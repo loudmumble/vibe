@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Build, Tests & Security Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies (no native postinstall scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck (renderer, main, CLI)
+        run: |
+          npm run typecheck
+          npx tsc -p tsconfig.main.json --noEmit
+          npx tsc -p tsconfig.cli.json --noEmit
+
+      - name: Build (renderer, main, CLI, tool-runner)
+        run: npm run build
+
+      - name: Run offline auditor eval gate
+        run: npm run eval:auditor -- --offline
+
+      - name: Run parallel sessions eval gate
+        run: npm run eval:parallel
+
+      - name: Verify CLI binary
+        run: |
+          test -x dist/cli/vibe.js
+          ./dist/cli/vibe.js --version
+          ./dist/cli/vibe.js --help
+
+      - name: Shell script syntax check
+        run: bash -n install.sh scripts/setup-tool-runner.sh
+
+      - name: Run Vitest suite
+        run: npx vitest run
+
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=high

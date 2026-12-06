@@ -1,0 +1,347 @@
+import { execFile, execFileSync } from 'child_process';
+import { createHash, randomUUID } from 'crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'fs';
+import os from 'os';
+import path from 'path';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
+const GIT_MAX_BUFFER = 50 * 1024 * 1024;
+const VALID_TREE_HASH_RE = /^[0-9a-f]{40,64}$/;
+
+export interface CheckpointRecord {
+  id: string;
+  cwd: string;
+  treeHash: string;
+  turnIndex: number;
+  label: string;
+  createdAt: number;
+  sessionId?: string;
+}
+
+export interface CheckpointManagerOptions {
+  persistenceDir?: string;
+}
+
+async function execGit(
+  cwd: string,
+  args: string[],
+  extraEnv?: Record<string, string>,
+): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+    maxBuffer: GIT_MAX_BUFFER,
+  });
+  return stdout;
+}
+
+function resolveRepoRootSync(cwd: string): string {
+  const normalized = path.resolve(cwd);
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: normalized,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim();
+    if (top) return path.resolve(top);
+  } catch {
+    // Not a git repo or git unavailable; fall back to normalized cwd
+  }
+  return normalized;
+}
+
+function treeObjectExistsSync(repoRoot: string, treeHash: string): boolean {
+  if (!VALID_TREE_HASH_RE.test(treeHash)) return false;
+  try {
+    execFileSync('git', ['cat-file', '-e', treeHash], {
+      cwd: repoRoot,
+      stdio: 'ignore',
+      timeout: 5000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidCheckpointRecord(value: unknown): value is CheckpointRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.id === 'string' &&
+    obj.id.length > 0 &&
+    typeof obj.cwd === 'string' &&
+    obj.cwd.length > 0 &&
+    typeof obj.treeHash === 'string' &&
+    VALID_TREE_HASH_RE.test(obj.treeHash) &&
+    typeof obj.turnIndex === 'number' &&
+    Number.isFinite(obj.turnIndex) &&
+    typeof obj.label === 'string' &&
+    typeof obj.createdAt === 'number' &&
+    Number.isFinite(obj.createdAt) &&
+    (obj.sessionId === undefined || typeof obj.sessionId === 'string')
+  );
+}
+
+export class CheckpointManager {
+  private readonly persistenceDir: string;
+  private checkpoints: CheckpointRecord[] = [];
+  private loadedRepos = new Set<string>();
+  private recordRepoRoots = new Map<string, string>();
+
+  constructor(options?: CheckpointManagerOptions | string) {
+    const dir = typeof options === 'string' ? options : options?.persistenceDir;
+    this.persistenceDir = path.resolve(
+      dir ?? path.join(os.homedir(), '.vibe', 'checkpoints'),
+    );
+  }
+
+  private getPersistenceFilePath(repoRoot: string): string {
+    const hash = createHash('sha256').update(repoRoot).digest('hex').slice(0, 16);
+    return path.join(this.persistenceDir, `${hash}.json`);
+  }
+
+  private ensureLoaded(cwd: string): string {
+    const repoRoot = resolveRepoRootSync(cwd);
+    if (this.loadedRepos.has(repoRoot)) {
+      return repoRoot;
+    }
+    this.loadedRepos.add(repoRoot);
+
+    const filePath = this.getPersistenceFilePath(repoRoot);
+    if (!existsSync(filePath)) {
+      return repoRoot;
+    }
+
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        return repoRoot;
+      }
+
+      const existingIds = new Set(this.checkpoints.map((cp) => cp.id));
+      let prunedCount = 0;
+
+      for (const item of parsed) {
+        if (!isValidCheckpointRecord(item)) {
+          prunedCount++;
+          continue;
+        }
+        if (!treeObjectExistsSync(repoRoot, item.treeHash)) {
+          prunedCount++;
+          continue;
+        }
+        if (!existingIds.has(item.id)) {
+          existingIds.add(item.id);
+          this.checkpoints.push(item);
+          this.recordRepoRoots.set(item.id, repoRoot);
+        }
+      }
+
+      if (prunedCount > 0) {
+        this.persistRepo(repoRoot);
+      }
+    } catch {
+      // Best-effort load: corrupt or unreadable metadata never breaks callers
+    }
+
+    return repoRoot;
+  }
+
+  private persistRepo(repoRoot: string): void {
+    const filePath = this.getPersistenceFilePath(repoRoot);
+    const records = this.checkpoints.filter(
+      (cp) => (this.recordRepoRoots.get(cp.id) ?? resolveRepoRootSync(cp.cwd)) === repoRoot,
+    );
+
+    try {
+      if (records.length === 0) {
+        rmSync(filePath, { force: true });
+        return;
+      }
+
+      mkdirSync(this.persistenceDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(this.persistenceDir, 0o700);
+        } catch {
+          // Ignore chmod errors on directories we don't own
+        }
+      }
+
+      const tmpPath = `${filePath}.tmp-${randomUUID()}`;
+      writeFileSync(tmpPath, JSON.stringify(records, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      if (process.platform !== 'win32') {
+        chmodSync(tmpPath, 0o600);
+      }
+      renameSync(tmpPath, filePath);
+      if (process.platform !== 'win32') {
+        chmodSync(filePath, 0o600);
+      }
+    } catch {
+      // Best-effort persistence: never fail checkpoint operations on disk issues
+    }
+  }
+
+  async createCheckpoint(
+    cwd: string,
+    meta?: { sessionId?: string; turnIndex?: number; label?: string } | string,
+  ): Promise<CheckpointRecord> {
+    const normalizedCwd = path.resolve(cwd);
+    const metaObj = typeof meta === 'string' ? { label: meta } : meta;
+    const repoRoot = this.ensureLoaded(normalizedCwd);
+    const tempIndexPath = path.join(
+      os.tmpdir(),
+      `vibe-checkpoint-idx-${randomUUID()}`,
+    );
+
+    try {
+      const indexRelPath = (
+        await execGit(normalizedCwd, ['rev-parse', '--git-path', 'index'])
+      ).trim();
+      const realIndexPath = path.resolve(normalizedCwd, indexRelPath);
+      if (existsSync(realIndexPath)) {
+        copyFileSync(realIndexPath, tempIndexPath);
+      }
+
+      const env = { GIT_INDEX_FILE: tempIndexPath };
+      await execGit(normalizedCwd, ['add', '-A'], env);
+      const treeHash = (
+        await execGit(normalizedCwd, ['write-tree'], env)
+      ).trim();
+
+      const existingForCwd = this.checkpoints.filter(
+        (cp) =>
+          cp.cwd === normalizedCwd ||
+          this.recordRepoRoots.get(cp.id) === repoRoot,
+      ).length;
+      const turnIndex = metaObj?.turnIndex ?? existingForCwd;
+      const record: CheckpointRecord = {
+        id: randomUUID(),
+        cwd: normalizedCwd,
+        treeHash,
+        turnIndex,
+        label: metaObj?.label ?? `Turn ${turnIndex}`,
+        createdAt: Date.now(),
+        ...(metaObj?.sessionId !== undefined ? { sessionId: metaObj.sessionId } : {}),
+      };
+
+      this.checkpoints.push(record);
+      this.recordRepoRoots.set(record.id, repoRoot);
+      this.persistRepo(repoRoot);
+      return record;
+    } finally {
+      try {
+        rmSync(tempIndexPath, { force: true });
+      } catch {
+        // Ignore cleanup errors for temp index file
+      }
+    }
+  }
+
+  listCheckpoints(cwd?: string): CheckpointRecord[] {
+    if (!cwd) {
+      return [...this.checkpoints];
+    }
+    const normalizedCwd = path.resolve(cwd);
+    const repoRoot = this.ensureLoaded(normalizedCwd);
+    return this.checkpoints.filter(
+      (cp) =>
+        cp.cwd === normalizedCwd ||
+        this.recordRepoRoots.get(cp.id) === repoRoot,
+    );
+  }
+
+  async diffCheckpoint(
+    cwd: string,
+    checkpointId: string,
+  ): Promise<{ success: boolean; diff: string; error?: string }> {
+    const normalizedCwd = path.resolve(cwd);
+    this.ensureLoaded(normalizedCwd);
+    const record = this.checkpoints.find((cp) => cp.id === checkpointId);
+    if (!record) {
+      return {
+        success: false,
+        diff: '',
+        error: `Checkpoint not found: ${checkpointId}`,
+      };
+    }
+
+    try {
+      const diff = await execGit(normalizedCwd, ['diff', record.treeHash]);
+      return { success: true, diff };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { success: false, diff: '', error: message };
+    }
+  }
+
+  async restoreCheckpoint(
+    cwd: string,
+    checkpointId: string,
+  ): Promise<{ success: boolean; error?: string }> {
+    const normalizedCwd = path.resolve(cwd);
+    this.ensureLoaded(normalizedCwd);
+    const record = this.checkpoints.find((cp) => cp.id === checkpointId);
+    if (!record) {
+      return {
+        success: false,
+        error: `Checkpoint not found: ${checkpointId}`,
+      };
+    }
+
+    try {
+      await execGit(normalizedCwd, ['read-tree', '--reset', '-u', record.treeHash]);
+      return { success: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { success: false, error: message };
+    }
+  }
+
+  clearCheckpoints(cwd?: string): void {
+    if (!cwd) {
+      const reposToClear = new Set<string>([
+        ...this.loadedRepos,
+        ...this.recordRepoRoots.values(),
+      ]);
+      this.checkpoints = [];
+      this.recordRepoRoots.clear();
+      for (const repoRoot of reposToClear) {
+        this.persistRepo(repoRoot);
+      }
+      this.loadedRepos.clear();
+      return;
+    }
+    const normalizedCwd = path.resolve(cwd);
+    const repoRoot = resolveRepoRootSync(normalizedCwd);
+    this.loadedRepos.add(repoRoot);
+    const remaining: CheckpointRecord[] = [];
+    for (const cp of this.checkpoints) {
+      if (cp.cwd === normalizedCwd || this.recordRepoRoots.get(cp.id) === repoRoot) {
+        this.recordRepoRoots.delete(cp.id);
+      } else {
+        remaining.push(cp);
+      }
+    }
+    this.checkpoints = remaining;
+    this.persistRepo(repoRoot);
+  }
+}
+
+export const checkpointManager = new CheckpointManager();

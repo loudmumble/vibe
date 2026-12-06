@@ -1,0 +1,187 @@
+{
+  "name": "vibe",
+  "version": "1.1.2",
+  "description": "Vibe — AI-powered Electron IDE with local LLM support (Claude/OpenAI/Ollama), binary exploitation, reverse engineering, gamification, and security tooling",
+  "main": "dist/main/index.js",
+  "author": "loudmumble <dev@loudmumble.com>",
+  "license": "AGPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/loudmumble/vibe.git"
+  },
+  "bin": {
+    "vibe": "./dist/cli/vibe.js"
+  },
+  "homepage": "https://loudmumble.com",
+  "scripts": {
+    "setup": "./install.sh",
+    "setup:minimal": "./install.sh --minimal",
+    "typecheck": "tsc --noEmit",
+    "dev": "concurrently \"npm run dev:renderer\" \"npm run dev:main\"",
+    "dev:renderer": "vite",
+    "dev:main": "tsc -p tsconfig.main.json && electron .",
+    "build": "npm run build:renderer && npm run build:main && npm run build:cli && npm run build:runner",
+    "build:runner": "node scripts/build-tool-runner.mjs",
+    "build:renderer": "vite build",
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:cli": "tsc -p tsconfig.cli.json && node scripts/add-shebang.js",
+    "package": "npm run build && rm -rf release && electron-builder",
+    "package:arch": "npm run build && rm -rf release && electron-builder --linux pacman AppImage",
+    "start": "electron .",
+    "tui": "node dist/cli/vibe.js tui",
+    "cli": "node dist/cli/vibe.js cli",
+    "mcp:memory": "node dist/main/memory-mcp-server.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "eval:auditor": "node scripts/eval-auditor.mjs",
+    "eval:parallel": "node scripts/eval-parallel-sessions.mjs",
+    "release": "semantic-release",
+    "release:dry": "semantic-release --dry-run",
+    "mobile:install": "cd mobile && npm install",
+    "mobile:dev": "cd mobile && npm start",
+    "mobile:android": "cd mobile && npm run android",
+    "mobile:ios": "cd mobile && npm run ios",
+    "mobile:build": "cd mobile && npm run build:android:preview"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@monaco-editor/react": "^4.6.0",
+    "@types/react-syntax-highlighter": "^15.5.13",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "better-sqlite3": "^13.2.0",
+    "electron-log": "^5.1.7",
+    "imapflow": "^1.3.6",
+    "mailparser": "^3.9.9",
+    "monaco-editor": "^0.45.0",
+    "node-pty": "^1.0.0",
+    "nodemailer": "^10.0.0",
+    "puppeteer": "^25.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-force-graph-2d": "^1.29.1",
+    "react-markdown": "^10.1.0",
+    "react-syntax-highlighter": "^16.1.1",
+    "remark-gfm": "^4.0.1",
+    "ws": "^8.20.0",
+    "zustand": "^4.5.0"
+  },
+  "devDependencies": {
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/git": "^10.0.1",
+    "@semantic-release/gitlab": "^13.3.2",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/node": "^20.14.0",
+    "@types/react": "^18.3.1",
+    "@types/react-dom": "^18.3.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.3.0",
+    "autoprefixer": "^10.4.19",
+    "concurrently": "^8.2.2",
+    "electron": "45.4.1",
+    "electron-builder": "^26.8.1",
+    "jsdom": "^29.1.1",
+    "postcss": "^8.4.38",
+    "semantic-release": "^25.0.5",
+    "tailwindcss": "^3.4.4",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.0",
+    "vite": "^6.4.1",
+    "vitest": "^4.1.4"
+  },
+  "build": {
+    "appId": "com.loudmumble.vibe",
+    "productName": "Vibe",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "resources/**/*"
+    ],
+    "icon": "resources/icons/png/512x512.png",
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb",
+        "rpm"
+      ],
+      "category": "Development",
+      "maintainer": "loudmumble <dev@loudmumble.com>",
+      "icon": "resources/icons/png"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "resources/icons/mac/icon.icns",
+      "darkModeSupport": true
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "resources/icons/win/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    },
+    "deb": {
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0"
+      ]
+    },
+    "pacman": {
+      "depends": [
+        "gtk3",
+        "libnotify",
+        "nss",
+        "libxss",
+        "libxtst",
+        "xdg-utils",
+        "at-spi2-core",
+        "util-linux-libs",
+        "libsecret"
+      ]
+    },
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "resources"
+      },
+      {
+        "from": "dist/tool-runner",
+        "to": "tool-runner"
+      },
+      {
+        "from": "src/mux/target/release",
+        "to": ".",
+        "filter": [
+          "vibe-mux"
+        ]
+      }
+    ]
+  },
+  "allowScripts": {
+    "electron@45.4.1": true,
+    "better-sqlite3@11.10.0": true,
+    "node-pty@1.1.0": true,
+    "esbuild@0.25.12": true,
+    "esbuild@0.27.2": true
+  }
+}

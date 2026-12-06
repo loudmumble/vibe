@@ -1,0 +1,88 @@
+/**
+ * Persistent sandbox configuration stored in ~/.vibe/sandbox.json (mode 0o600).
+ * Kept free of Electron imports so main, CLI, and tool-runner processes share the same config.
+ */
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { assertUserOwnedConfig, writeUserConfigAtomic } from '../security/config-trust';
+
+export type SandboxBackendKind = 'auto' | 'bwrap' | 'podman' | 'docker' | 'vibe-agent' | 'host';
+
+export interface SandboxConfig {
+  backend: SandboxBackendKind;
+  allowNetworkInAgent: boolean;
+  containerImage: string;
+}
+
+const VALID_BACKENDS: ReadonlySet<SandboxBackendKind> = new Set([
+  'auto',
+  'bwrap',
+  'podman',
+  'docker',
+  'vibe-agent',
+  'host',
+]);
+
+const DEFAULT_SANDBOX_CONFIG: SandboxConfig = {
+  backend: 'auto',
+  allowNetworkInAgent: true,
+  containerImage: 'ubuntu:24.04',
+};
+
+function getSandboxConfigPath(): string {
+  return path.join(os.homedir(), '.vibe', 'sandbox.json');
+}
+
+function normalizeSandboxConfig(raw: Partial<SandboxConfig> | null | undefined): SandboxConfig {
+  const backend: SandboxBackendKind =
+    raw && typeof raw.backend === 'string' && VALID_BACKENDS.has(raw.backend as SandboxBackendKind)
+      ? (raw.backend as SandboxBackendKind)
+      : DEFAULT_SANDBOX_CONFIG.backend;
+
+  const allowNetworkInAgent: boolean =
+    raw && typeof raw.allowNetworkInAgent === 'boolean'
+      ? raw.allowNetworkInAgent
+      : DEFAULT_SANDBOX_CONFIG.allowNetworkInAgent;
+
+  const containerImage: string =
+    raw && typeof raw.containerImage === 'string' && raw.containerImage.trim().length > 0
+      ? raw.containerImage.trim()
+      : DEFAULT_SANDBOX_CONFIG.containerImage;
+
+  return {
+    backend,
+    allowNetworkInAgent,
+    containerImage,
+  };
+}
+
+export function getSandboxConfig(): SandboxConfig {
+  const configPath = getSandboxConfigPath();
+  const trust = assertUserOwnedConfig(configPath, {
+    baseDir: path.dirname(configPath),
+    allowMissing: true,
+  });
+  if (!trust.trusted) {
+    console.warn(`[SandboxConfig] Refusing to load untrusted config ${configPath}: ${trust.reason}`);
+    return { ...DEFAULT_SANDBOX_CONFIG };
+  }
+  try {
+    const content = fs.readFileSync(configPath, 'utf-8');
+    const parsed = JSON.parse(content) as Partial<SandboxConfig>;
+    return normalizeSandboxConfig(parsed);
+  } catch {
+    return { ...DEFAULT_SANDBOX_CONFIG };
+  }
+}
+
+export function setSandboxConfig(partial: Partial<SandboxConfig>): SandboxConfig {
+  const current = getSandboxConfig();
+  const next = normalizeSandboxConfig({ ...current, ...partial });
+  const configPath = getSandboxConfigPath();
+
+  writeUserConfigAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
+
+  return next;
+}

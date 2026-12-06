@@ -1,0 +1,182 @@
+import { app, ipcMain, BrowserWindow, shell, clipboard } from 'electron';
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import { restartApiServer, stopApiServer, apiServerStatus } from '../api-server';
+import {
+  loadMobileServerConfig,
+  saveMobileServerConfig,
+  resolveBindHost,
+  lanAddresses,
+  generateToken,
+  type MobileServerConfig,
+} from '../mobile-server-config';
+import { lspManager, fileUri } from '../lsp-manager';
+import { getSandboxConfig, setSandboxConfig, type SandboxConfig } from '../sandbox/sandbox-config';
+import { detectSandboxBackends, resolveSandboxBackend } from '../sandbox/execution-backend';
+import { STATS_PATH, errMsg } from './shared';
+
+export function registerSystemHandlers(mainWindow: BrowserWindow): void {
+  // ─── Real LSP (roadmap L1) ────────────────────────────────────────────────
+  if (mainWindow) lspManager.setWindow(mainWindow);
+  ipcMain.handle('lsp:available', async (_e, language: string) => ({ available: lspManager.available(language) }));
+  ipcMain.handle('lsp:ensure', async (_e, language: string, absPath: string) => ({ ok: await lspManager.ensure(language, absPath) }));
+  ipcMain.handle('lsp:sync', async (_e, language: string, absPath: string, text: string) => {
+    lspManager.get(language, absPath)?.didOpenOrChange(fileUri(absPath), language, text);
+    return { ok: true };
+  });
+  ipcMain.handle('lsp:request', async (_e, language: string, absPath: string, method: string, params: unknown) => {
+    const srv = lspManager.get(language, absPath);
+    if (!srv) return { ok: false };
+    // Inject the canonical file URI so it always matches the one didOpen sent.
+    const p: Record<string, unknown> = (params && typeof params === 'object') ? { ...(params as Record<string, unknown>) } : {};
+    p.textDocument = { uri: fileUri(absPath) };
+    try { return { ok: true, result: await srv.request(method, p) }; }
+    catch (err: unknown) { return { ok: false, error: errMsg(err) }; }
+  });
+  app.on('before-quit', () => lspManager.disposeAll());
+
+  // ─── Gamification stats ────────────────────────────────────────────────────
+
+  ipcMain.handle('game:get-stats', async () => {
+    try {
+      if (fs.existsSync(STATS_PATH)) {
+        const data = JSON.parse(fs.readFileSync(STATS_PATH, 'utf-8'));
+        return { success: true, stats: data };
+      }
+      return { success: true, stats: null };
+    } catch (err: unknown) {
+      return { success: false, error: errMsg(err) };
+    }
+  });
+
+  ipcMain.handle('game:save-stats', async (_e, stats: Record<string, unknown>) => {
+    try {
+      fs.writeFileSync(STATS_PATH, JSON.stringify(stats, null, 2));
+      return { success: true };
+    } catch (err: unknown) {
+      return { success: false, error: errMsg(err) };
+    }
+  });
+
+  // ─── Window controls ──────────────────────────────────────────────────────
+
+  ipcMain.handle('window:minimize',     () => mainWindow?.minimize());
+  ipcMain.handle('window:maximize',     () => mainWindow?.isMaximized() ? mainWindow.unmaximize() : mainWindow?.maximize());
+  ipcMain.handle('window:close',        () => mainWindow?.close());
+  ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
+  ipcMain.handle('shell:open-external', async (_e, url: string) => {
+    if (!/^https?:\/\//i.test(url)) return;
+    return shell.openExternal(url);
+  });
+
+  // ─── Mobile API server config (Settings → Mobile; no env/launch command) ────
+  const mobileStatusPayload = (c: MobileServerConfig) => ({
+    config: c,
+    status: apiServerStatus(),
+    lanUrls: lanAddresses().map((ip) => `http://${ip}:${c.apiPort}`),
+  });
+
+  ipcMain.handle('mobile:get-config', async () => {
+    try { return { success: true, ...mobileStatusPayload(loadMobileServerConfig()) }; }
+    catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
+  });
+
+  ipcMain.handle('mobile:set-config', async (_e, partial: Partial<MobileServerConfig>) => {
+    try {
+      const c: MobileServerConfig = { ...loadMobileServerConfig(), ...partial };
+      // Never expose on LAN without a token — auto-generate one if missing.
+      if (c.exposeLan && !c.token) c.token = generateToken();
+      saveMobileServerConfig(c);
+      if (c.enabled) restartApiServer({ host: resolveBindHost(c), apiPort: c.apiPort, wsPort: c.wsPort, token: c.token });
+      else stopApiServer();
+      return { success: true, ...mobileStatusPayload(c) };
+    } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
+  });
+
+  ipcMain.handle('mobile:generate-token', async () => {
+    try { return { success: true, token: generateToken() }; }
+    catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
+  });
+
+  // ─── Optional tool detection ────────────────────────────────────────────
+  ipcMain.handle('tools:detect', async () => {
+    const TOOLS = ['ghidra', 'gdb', 'r2', 'checksec', 'strace', 'ltrace', 'pwndbg', 'radare2', 'pwntools', 'objdump', 'nm', 'strings', 'file'];
+    const results: Record<string, { found: boolean; path: string | null }> = {};
+    for (const tool of TOOLS) {
+      try {
+        const p = execFileSync('which', [tool], { encoding: 'utf-8' }).trim();
+        results[tool] = { found: p.length > 0, path: p || null };
+      } catch (_e: unknown) {
+        results[tool] = { found: false, path: null };
+      }
+    }
+    return { success: true, tools: results };
+  });
+
+  // ─── Clipboard ─────────────────────────────────────────────────────────────
+  ipcMain.handle('clipboard:read-image', async () => {
+    try {
+      // Electron 45 replaced the synchronous clipboard.readImage() with the
+      // W3C-style async clipboard.read() -> ClipboardItem[]. Find the first
+      // item carrying an image payload and return it as a base64 data URL,
+      // preserving the previous { hasImage, dataUrl } contract.
+      const items = await clipboard.read();
+      const imageItem = items.find((it) => it.types.some((t) => t.startsWith('image/')));
+      const mime = imageItem?.types.find((t) => t === 'image/png')
+        ?? imageItem?.types.find((t) => t.startsWith('image/'));
+      if (!imageItem || !mime) {
+        return { success: true, hasImage: false };
+      }
+      const blob = (await imageItem.getType(mime)) as Blob;
+      const dataUrl = `data:${mime};base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+      return { success: true, hasImage: true, dataUrl };
+    } catch (err: unknown) {
+      return { success: false, hasImage: false, error: String(err) };
+    }
+  });
+
+  // ── Voice Dictation (Whisper) ──────────────────────────────────────────────
+  ipcMain.handle('whisper:transcribe', async (_event, audioPath: string) => {
+    try {
+      const { whisperManager } = await import('../whisper-manager');
+      if (!whisperManager.available) {
+        return { success: false, error: 'Whisper not available — install whisper-cpp and download a model' };
+      }
+      const result = await whisperManager.transcribe(audioPath);
+      return { success: true, text: result.text, error: result.error };
+    } catch (err: unknown) {
+      return { success: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle('whisper:status', async () => {
+    try {
+      const { whisperManager } = await import('../whisper-manager');
+      return { success: true, available: whisperManager.available };
+    } catch (err: unknown) {
+      return { success: false, available: false, error: String(err) };
+    }
+  });
+
+  // ── Execution Sandbox ──────────────────────────────────────────────────────
+  ipcMain.handle('sandbox:status', async (_event, forceRefresh?: boolean) => {
+    const config = getSandboxConfig();
+    return {
+      ...detectSandboxBackends(Boolean(forceRefresh)),
+      config,
+      resolved: resolveSandboxBackend(config.backend),
+    };
+  });
+
+  ipcMain.handle('sandbox:get-config', async () => {
+    return getSandboxConfig();
+  });
+
+  ipcMain.handle('sandbox:set-config', async (_event, partial: Partial<SandboxConfig>) => {
+    const config = setSandboxConfig(partial);
+    return {
+      config,
+      resolved: resolveSandboxBackend(config.backend),
+    };
+  });
+}

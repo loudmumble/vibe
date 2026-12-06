@@ -1,0 +1,329 @@
+// Meta-Harness Variant Evaluator
+// Runs a harness variant against a task suite in isolation, captures full traces,
+// and returns scored evaluation results.
+// Follows the same sub-agent isolation pattern as AgentLoop.runSubAgent()
+// (SessionManager.inMemory() for ephemeral sessions).
+
+import * as crypto from 'crypto';
+import { BrowserWindow } from 'electron';
+import log from 'electron-log';
+import type { BenchmarkTask, BenchmarkScorer } from './types';
+import type {
+  HarnessVariant,
+  VariantEvaluation,
+  MetaHarnessTaskResult,
+  MetaHarnessConfig,
+  MetaHarnessTaskSuite,
+} from './meta-harness-types';
+import { TraceCollector } from './meta-harness-trace';
+import { scoreResponse, BENCHMARK_TASKS } from './benchmark';
+import { AgentLoop } from './agent-loop';
+import { ToolRegistry } from './tool-registry';
+import { SessionManager } from './session-manager';
+import { ModelManager } from './model-manager';
+import { ProviderRegistry } from './providers/registry';
+import { SkillRegistry } from './skills';
+import { PromptTemplateRegistry } from './prompt-templates';
+
+// Default task suite uses the built-in benchmark tasks
+const DEFAULT_SUITE: MetaHarnessTaskSuite = {
+  id: 'builtin',
+  name: 'Built-in Benchmark Suite',
+  description: 'Standard Vibe benchmark tasks across 6 categories',
+  tasks: BENCHMARK_TASKS,
+  categoryWeights: {
+    code_generation: 1.0,
+    bug_fixing: 1.0,
+    tool_use: 1.0,
+    instruction_following: 1.0,
+    code_explanation: 1.0,
+    security_reasoning: 1.0,
+  },
+};
+
+export function getDefaultTaskSuite(): MetaHarnessTaskSuite {
+  return DEFAULT_SUITE;
+}
+
+export class VariantEvaluator {
+  private readonly window: BrowserWindow;
+  private readonly toolRegistry: ToolRegistry;
+  private readonly modelManager: ModelManager;
+  private readonly providerRegistry: ProviderRegistry;
+  private readonly skillRegistry: SkillRegistry;
+  private readonly templateRegistry: PromptTemplateRegistry;
+  private readonly traceCollector: TraceCollector;
+  private readonly cwd: string;
+
+  constructor(opts: {
+    window: BrowserWindow;
+    toolRegistry: ToolRegistry;
+    modelManager: ModelManager;
+    providerRegistry: ProviderRegistry;
+    skillRegistry: SkillRegistry;
+    templateRegistry: PromptTemplateRegistry;
+    traceCollector: TraceCollector;
+    cwd: string;
+  }) {
+    this.window = opts.window;
+    this.toolRegistry = opts.toolRegistry;
+    this.modelManager = opts.modelManager;
+    this.providerRegistry = opts.providerRegistry;
+    this.skillRegistry = opts.skillRegistry;
+    this.templateRegistry = opts.templateRegistry;
+    this.traceCollector = opts.traceCollector;
+    this.cwd = opts.cwd;
+  }
+
+  /**
+   * Evaluate a variant against an entire task suite.
+   * Runs each task in sequence (isolation safety), captures traces, scores results.
+   */
+  async evaluate(
+    variant: HarnessVariant,
+    suite: MetaHarnessTaskSuite,
+    config: MetaHarnessConfig,
+    signal?: AbortSignal,
+    onTaskComplete?: (taskId: string, result: MetaHarnessTaskResult) => void,
+  ): Promise<VariantEvaluation> {
+    const startedAt = new Date().toISOString();
+    const taskResults: MetaHarnessTaskResult[] = [];
+    let totalTokens = 0;
+    let totalLatencyMs = 0;
+
+    for (const task of suite.tasks) {
+      if (signal?.aborted) break;
+
+      const result = await this.runTask(variant, task, config, signal);
+      taskResults.push(result);
+      totalLatencyMs += result.metrics.totalLatencyMs;
+      totalTokens += result.metrics.outputTokens;
+
+      if (onTaskComplete) {
+        onTaskComplete(task.id, result);
+      }
+    }
+
+    // Aggregate scores by category
+    const categoryScores = this.aggregateCategoryScores(taskResults, suite.categoryWeights);
+    const overallScore = this.computeOverallScore(categoryScores, suite.categoryWeights);
+
+    return {
+      variantId: variant.id,
+      suiteId: suite.id,
+      startedAt,
+      completedAt: new Date().toISOString(),
+      overallScore,
+      categoryScores,
+      taskResults,
+      totalTokens,
+      totalLatencyMs,
+    };
+  }
+
+  /**
+   * Run a single task with the variant's configuration in an isolated session.
+   */
+  private async runTask(
+    variant: HarnessVariant,
+    task: BenchmarkTask,
+    config: MetaHarnessConfig,
+    signal?: AbortSignal,
+  ): Promise<MetaHarnessTaskResult> {
+    const taskStart = Date.now();
+    let response = '';
+    let error: string | undefined;
+
+    // Create trace file
+    const traceHeader = {
+      variantId: variant.id,
+      taskId: task.id,
+      agentId: variant.agentId,
+      model: variant.model ?? 'default',
+      startedAt: new Date().toISOString(),
+    };
+    const tracePath = this.traceCollector.startTrace(traceHeader);
+
+    // Create ephemeral session (same pattern as AgentLoop.runSubAgent)
+    const session = SessionManager.inMemory();
+
+    // Create an isolated AgentLoop for this evaluation
+    const evalLoop = new AgentLoop({
+      window: this.window,
+      toolRegistry: this.toolRegistry,
+      sessionManager: session,
+      modelManager: this.modelManager,
+      providerRegistry: this.providerRegistry,
+      skillRegistry: this.skillRegistry,
+      templateRegistry: this.templateRegistry,
+      cwd: this.cwd,
+    });
+
+    // Capture streaming output for the trace
+    const originalSend = this.window.webContents.send.bind(this.window.webContents);
+    let capturedText = '';
+    const streamInterceptor = (channel: string, ...args: unknown[]) => {
+      if (channel === 'orchestrator:stream') {
+        const evt = args[0] as Record<string, unknown>;
+        if (evt.type === 'text' && typeof evt.accumulated === 'string') {
+          capturedText = evt.accumulated;
+        }
+        if (evt.type === 'tool_call_start') {
+          this.traceCollector.appendEntry(tracePath, {
+            timestamp: Date.now(),
+            type: 'tool_call',
+            toolId: evt.toolId as string,
+            toolArgs: evt.args as Record<string, unknown>,
+          });
+        }
+        if (evt.type === 'tool_call_end') {
+          this.traceCollector.appendEntry(tracePath, {
+            timestamp: Date.now(),
+            type: 'tool_result',
+            toolId: evt.toolId as string,
+            toolOutput: typeof evt.output === 'string' ? evt.output.slice(0, 5000) : '',
+            toolSuccess: evt.state === 'success',
+          });
+        }
+      }
+      return originalSend(channel, ...args);
+    };
+
+    // Temporarily intercept stream events for trace capture
+    this.window.webContents.send = streamInterceptor as typeof this.window.webContents.send;
+
+    try {
+      const taskAbort = new AbortController();
+      const timeout = setTimeout(() => taskAbort.abort(), config.evaluationTimeoutMs);
+
+      // Link parent signal
+      if (signal) {
+        signal.addEventListener('abort', () => taskAbort.abort(), { once: true });
+      }
+
+      const requestId = crypto.randomUUID().slice(0, 12);
+
+      // Record the task prompt in the trace
+      this.traceCollector.appendEntry(tracePath, {
+        timestamp: Date.now(),
+        type: 'message',
+        role: 'user',
+        content: task.prompt,
+      });
+
+      await evalLoop.run({
+        requestId,
+        agentId: variant.agentId,
+        userMessage: task.prompt,
+        signal: taskAbort.signal,
+        timeoutMs: config.evaluationTimeoutMs,
+        maxIterOverride: variant.maxIterations,
+        systemPromptOverride: variant.systemPrompt,
+        autoApprove: true,
+      });
+
+      clearTimeout(timeout);
+
+      // Extract response from the session
+      const ctx = session.buildSessionContext();
+      const lastAssistant = [...ctx.messages].reverse().find((m) => m.role === 'assistant');
+      response = lastAssistant?.content ?? capturedText;
+
+      // Record the response in the trace
+      this.traceCollector.appendEntry(tracePath, {
+        timestamp: Date.now(),
+        type: 'message',
+        role: 'assistant',
+        content: response,
+      });
+    } catch (err: unknown) {
+      error = err instanceof Error ? err.message : String(err);
+      this.traceCollector.appendEntry(tracePath, {
+        timestamp: Date.now(),
+        type: 'system',
+        content: 'Error: ' + error,
+      });
+    } finally {
+      // Restore original send
+      this.window.webContents.send = originalSend;
+    }
+
+    const totalLatencyMs = Date.now() - taskStart;
+
+    // Score the response
+    let score = 0;
+    let maxScore = 1;
+    if (response && task.scorer) {
+      try {
+        const scoreResult = await scoreResponse(response, task.scorer as BenchmarkScorer);
+        score = scoreResult.score;
+        maxScore = scoreResult.maxScore;
+      } catch (scoreErr: unknown) {
+        log.error('[MetaHarness] Scoring failed for task ' + task.id + ':', scoreErr);
+      }
+    }
+
+    // Finalize the trace
+    this.traceCollector.finalizeTrace(tracePath, new Date().toISOString(), score, maxScore, error);
+
+    return {
+      taskId: task.id,
+      category: task.category,
+      score,
+      maxScore,
+      response: response.slice(0, 2000),
+      metrics: {
+        ttftMs: 0,
+        totalLatencyMs,
+        tokensPerSecond: 0,
+        outputTokens: Math.ceil(response.length / 3),
+      },
+      error,
+      tracePath,
+    };
+  }
+
+  /**
+   * Aggregate task scores by category.
+   */
+  private aggregateCategoryScores(
+    results: MetaHarnessTaskResult[],
+    _weights: Record<string, number>,
+  ): Record<string, number> {
+    const byCategory = new Map<string, { total: number; count: number }>();
+
+    for (const r of results) {
+      const cat = r.category;
+      const current = byCategory.get(cat) ?? { total: 0, count: 0 };
+      current.total += r.maxScore > 0 ? r.score / r.maxScore : 0;
+      current.count++;
+      byCategory.set(cat, current);
+    }
+
+    const scores: Record<string, number> = {};
+    for (const [cat, { total, count }] of byCategory) {
+      scores[cat] = count > 0 ? total / count : 0;
+    }
+
+    return scores;
+  }
+
+  /**
+   * Compute weighted overall score from category scores.
+   */
+  private computeOverallScore(
+    categoryScores: Record<string, number>,
+    weights: Record<string, number>,
+  ): number {
+    let weightedSum = 0;
+    let totalWeight = 0;
+
+    for (const [cat, score] of Object.entries(categoryScores)) {
+      const weight = weights[cat] ?? 1.0;
+      weightedSum += score * weight;
+      totalWeight += weight;
+    }
+
+    return totalWeight > 0 ? weightedSum / totalWeight : 0;
+  }
+}

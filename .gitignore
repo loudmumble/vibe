@@ -1,0 +1,50 @@
+node_modules/
+dist/
+release/
+*.log
+.DS_Store
+.env
+.env.local
+.env.production
+.claude/
+.remember/
+.gstack-reference/
+scratch/
+src/main/orchestrator/*.js
+.vscode/
+*.tsbuildinfo
+
+# Mobile (React Native / Capacitor)
+mobile/node_modules/
+mobile/dist/
+mobile/.expo/
+mobile/android/
+mobile/ios/
+*.apk
+*.ipa
+.opencode/
+.sisyphus/
+CLAUDE.md
+MANUALTESTING.md
+VERIFICATION_LEDGER.md
+
+# Internal agent-only design notes — dev machine/repo only.
+# Never push to GitLab/GitHub; remove during the GitHub sanitization sprint.
+LOCKED-DESIGN-DECISIONS.md
+
+# install script log
+.install.log
+
+# Zig bootstrap toolchain (build artifact, not source)
+.zig-bootstrap/
+
+# Internal audit, eval, and session artifacts
+.baseline/
+.review/
+brain/
+.vibe/tasks/
+Claude outputs/
+EYE-WITNESS-TESTIMONY.md
+transcript.json
+transcript.txt
+test-strip*.ts

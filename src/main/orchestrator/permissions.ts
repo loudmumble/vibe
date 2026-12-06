@@ -1,0 +1,283 @@
+/**
+ * permissions.ts — the one decision every engine (Pi, Pi-Legacy, OpenMythos)
+ * makes before it runs a tool call.
+ *
+ * In order:
+ *   1. Exfiltration screen (MCPDefense, as the native AgentLoop uses). A call
+ *      whose arguments look like they carry a secret (API key, private key,
+ *      token, large base64 blob) is held, and the user sees what was found.
+ *      Only "Allow once" is offered, auto-approve does not release it, and with
+ *      no window to ask in it is blocked.
+ *   2. Folder access. A file tool pointed outside the working directory, the
+ *      temp folder and the folders already granted shows a folder card
+ *      (Allow once / for this run / always for that folder). Hard-blocked
+ *      locations (~/.ssh, /etc/shadow, …) are refused without a card.
+ *      Approving write access for a write_file/edit_file call also approves
+ *      that call, so the user is not asked twice.
+ *   3. Tool approval, by mode: auto-approve → run; otherwise the tools in the
+ *      risky list (or every tool, in "ask for everything" mode) and the agent's
+ *      own requireConfirmation list need approval, unless a saved or this-run
+ *      rule already allows the call.
+ *
+ * The caller must call `release()` after the tool has run: it ends any
+ * one-call folder grant.
+ */
+
+import * as os from 'os';
+import * as path from 'path';
+import type { BrowserWindow } from 'electron';
+import log from 'electron-log';
+import type { ApprovalMode } from './providers/types';
+import type { AgentDefinition } from './types';
+import {
+  currentApprovalMode,
+  deniedToolMessage,
+  waitForApprovalDecision,
+  type ApprovalDecision,
+  type ApprovalOutcome,
+  type ApprovalPrompt,
+} from './approval-gate';
+import {
+  permissionStore,
+  describeRule,
+  suggestCommandPrefix,
+  WRITE_FILE_TOOLS,
+  type PathAccess,
+  type PermissionRule,
+} from './permission-store';
+import { isPathAllowed } from './tools/path-jail';
+import { MCPDefense } from './security/mcp-defense';
+import { UPDATE_TASK_LIST_TOOL_ID } from './tools/task-list';
+import { getMcpServer } from '../mcp/mcp-config';
+
+/** The argument(s) each tool takes its filesystem path or working directory from. */
+const FILE_TOOL_PATH_ARG: Readonly<Record<string, string | readonly string[]>> = {
+  read_file: 'path',
+  write_file: 'path',
+  edit_file: 'path',
+  list_dir: 'path',
+  glob: 'path',
+  search_code: 'directory',
+  decompile: 'path',
+  binary_analyze: 'path',
+  bash: 'cwd',
+  git_status: 'cwd',
+  git_diff: 'cwd',
+  git_log: 'cwd',
+  git_stage: 'cwd',
+  git_commit: 'cwd',
+  git_fetch: 'cwd',
+  git_pull: 'cwd',
+  git_push: 'cwd',
+};
+
+/** Tools whose path argument names a folder to work in (grant the folder itself). */
+const DIRECTORY_TOOLS: ReadonlySet<string> = new Set([
+  'list_dir', 'glob', 'search_code', 'bash',
+  'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
+]);
+
+const mcpDefense = new MCPDefense();
+
+export interface AuthorizeRequest {
+  window: BrowserWindow | null | undefined;
+  requestId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  signal?: AbortSignal;
+  /** The approval mode the run started with. */
+  runMode: ApprovalMode;
+  /** The run follows the chat's live Auto-approve toggle. */
+  followsToggle: boolean;
+  agent?: AgentDefinition;
+  cwd: string;
+  pathJailOverride?: boolean;
+  /** Why a path is hard-blocked, or null (ToolRegistry.sensitivePathReason). */
+  sensitivePathReason?: (absPath: string) => string | null;
+}
+
+export type AuthorizeOutcome = ApprovalOutcome | 'allowed' | 'blocked';
+
+export interface AuthorizeResult {
+  allowed: boolean;
+  outcome: AuthorizeOutcome;
+  /** What to tell the model when the call does not run. */
+  message?: string;
+  /** End one-call grants. Call after the tool has run (or was skipped). */
+  release: () => void;
+}
+
+/** The error label a tool_call_end event carries for a call that did not run. */
+export function notRunError(outcome: AuthorizeOutcome): string {
+  if (outcome === 'denied') return 'Denied';
+  if (outcome === 'blocked') return 'SecurityBlocked';
+  return 'NotApproved';
+}
+
+interface RuleOption {
+  id: string;
+  label: string;
+  rule: PermissionRule;
+}
+
+function expandHome(p: string): string {
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function isFilesystemRoot(p: string): boolean {
+  return path.parse(p).root === p;
+}
+
+/** The rules a tool card offers to keep for this call. */
+export function ruleOptionsFor(toolName: string, args: Record<string, unknown>, writePath?: string): RuleOption[] {
+  const options: RuleOption[] = [];
+  if (toolName === 'bash') {
+    const command = typeof args.command === 'string' ? args.command : '';
+    const prefix = suggestCommandPrefix(command);
+    if (prefix) {
+      const rule: PermissionRule = { kind: 'command', tool: 'bash', prefix };
+      options.push({ id: 'command', label: describeRule(rule), rule });
+    }
+  }
+  if (writePath && WRITE_FILE_TOOLS.has(toolName)) {
+    const folder = path.dirname(writePath);
+    if (!isFilesystemRoot(folder)) {
+      const rule: PermissionRule = { kind: 'path', root: folder, access: 'write' };
+      options.push({ id: 'folder', label: describeRule(rule), rule });
+    }
+  }
+  const toolRule: PermissionRule = { kind: 'tool', tool: toolName };
+  options.push({ id: 'tool', label: describeRule(toolRule), rule: toolRule });
+  return options;
+}
+
+/** Keep the rule the user picked for 'run' / 'always'. */
+function keepRule(decision: ApprovalDecision, options: RuleOption[]): void {
+  if (decision.scope === 'once' || !decision.optionId) return;
+  const chosen = options.find((o) => o.id === decision.optionId);
+  if (!chosen) return;
+  if (decision.scope === 'always') permissionStore.addRule(chosen.rule);
+  else permissionStore.addRunRule(chosen.rule);
+  log.info(`[Permissions] ${decision.scope === 'always' ? 'Saved' : 'Allowed for this run'}: ${describeRule(chosen.rule)}`);
+}
+
+function toPrompt(toolName: string, args: Record<string, unknown>, extra: Omit<ApprovalPrompt, 'toolName' | 'args'>, options: RuleOption[]): ApprovalPrompt {
+  return { toolName, args, ...extra, options: options.map(({ id, label }) => ({ id, label })) };
+}
+
+export async function authorizeToolCall(req: AuthorizeRequest): Promise<AuthorizeResult> {
+  const releases: Array<() => void> = [];
+  const result = (allowed: boolean, outcome: AuthorizeOutcome, message?: string): AuthorizeResult => ({
+    allowed,
+    outcome,
+    ...(message ? { message } : {}),
+    release: () => { while (releases.length) releases.pop()?.(); },
+  });
+  const { toolName, args, signal } = req;
+  let writeFolderApproved = false;
+
+  // Only updates the task drawer; nothing runs and nothing leaves the app.
+  if (toolName === UPDATE_TASK_LIST_TOOL_ID) return result(true, 'allowed');
+
+  // ── 1. Exfiltration screen ──────────────────────────────────────────────
+  // Approving an exfiltration warning does NOT bypass folder-access or
+  // destructive-tool approval below.
+  const threats = mcpDefense.analyze(args);
+  if (threats.length > 0) {
+    const decision = await waitForApprovalDecision(req.window, req.requestId, toPrompt(toolName, args, {
+      kind: 'tool',
+      reason: 'exfiltration',
+      warning: `These arguments look like they contain sensitive data (${threats.join(', ')}). ` +
+        `Allow only if you expected this tool to send or write it.`,
+    }, []), { signal, followsToggle: false });
+    if (decision.outcome !== 'approved') {
+      if (decision.outcome === 'aborted') return result(false, 'aborted', deniedToolMessage(toolName, 'aborted'));
+      return result(false, 'blocked',
+        `Security Alert: Potential data exfiltration detected (${threats.join(', ')}). ` +
+        `The ${toolName} call was blocked and not run. Do not retry it with the same data.`);
+    }
+  }
+
+  // ── 2. Folder access ────────────────────────────────────────────────────
+  const pathArgSpec = FILE_TOOL_PATH_ARG[toolName];
+  let rawPath = '';
+  if (typeof pathArgSpec === 'string') {
+    rawPath = typeof args[pathArgSpec] === 'string' ? (args[pathArgSpec] as string) : '';
+  } else if (Array.isArray(pathArgSpec)) {
+    for (const key of pathArgSpec) {
+      if (typeof args[key] === 'string' && (args[key] as string).trim()) {
+        rawPath = args[key] as string;
+        break;
+      }
+    }
+  }
+  const absPath = rawPath ? path.resolve(req.cwd, expandHome(rawPath)) : undefined;
+  if (absPath) {
+    const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
+    const blocked = req.sensitivePathReason?.(absPath) ?? null;
+    if (blocked) {
+      return result(false, 'blocked',
+        `Access to ${blocked} is blocked for every tool and cannot be approved. Do not retry; continue without it.`);
+    }
+    if (!isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
+      const folder = DIRECTORY_TOOLS.has(toolName) ? absPath : path.dirname(absPath);
+      const folderRule: PermissionRule = { kind: 'path', root: folder, access };
+      const options: RuleOption[] = isFilesystemRoot(folder) ? [] : [{ id: 'folder', label: describeRule(folderRule), rule: folderRule }];
+      const decision = await waitForApprovalDecision(req.window, req.requestId, toPrompt(toolName, args, {
+        kind: 'path',
+        reason: 'folder',
+        path: absPath,
+        access,
+      }, options), { signal, followsToggle: false });
+      if (decision.outcome !== 'approved') {
+        const why = decision.outcome === 'denied'
+          ? `The user did not allow ${access} access to ${absPath}, so ${toolName} was not run. ` +
+            `Do not retry that path; work inside the project or the temp folder, or ask the user.`
+          : deniedToolMessage(toolName, decision.outcome);
+        return result(false, decision.outcome, why);
+      }
+      if (decision.scope === 'once') {
+        releases.push(permissionStore.grantOnce(absPath, access));
+      } else {
+        keepRule(decision, options);
+      }
+      // Approving the write to this file is approving the write.
+      if (access === 'write') writeFolderApproved = true;
+    }
+  }
+
+  if (writeFolderApproved) return result(true, 'allowed');
+
+  // ── 3. Tool approval ────────────────────────────────────────────────────
+  const liveMode = currentApprovalMode(req.runMode, req.followsToggle);
+  if (liveMode === 'autoApproveAll') return result(true, 'allowed');
+
+  const risky = permissionStore.getRiskyTools();
+  const isUntrustedMcpTool =
+    toolName.startsWith('mcp__') &&
+    getMcpServer(toolName.split('__')[1] ?? '')?.trusted !== true;
+  const agentRequires = req.agent?.permissions?.requireConfirmation?.some((t) => t === toolName) ?? false;
+  const needsApproval = liveMode === 'allReqApproval' || permissionStore.getAskMode() === 'all' ||
+    risky.has(toolName) || isUntrustedMcpTool || agentRequires;
+  if (!needsApproval) return result(true, 'allowed');
+
+  const writePath = WRITE_FILE_TOOLS.has(toolName) ? absPath : undefined;
+  const matched = permissionStore.findMatchingRule(toolName, args, writePath);
+  if (matched) {
+    log.info(`[Permissions] "${toolName}" allowed by rule: ${describeRule(matched)}`);
+    return result(true, 'allowed');
+  }
+
+  const options = ruleOptionsFor(toolName, args, writePath);
+  const decision = await waitForApprovalDecision(req.window, req.requestId, toPrompt(toolName, args, {
+    kind: 'tool',
+    reason: risky.has(toolName) || isUntrustedMcpTool ? 'destructive' : 'permission',
+  }, options), { signal, followsToggle: req.followsToggle });
+  if (decision.outcome !== 'approved') {
+    return result(false, decision.outcome, deniedToolMessage(toolName, decision.outcome));
+  }
+  keepRule(decision, options);
+  return result(true, 'allowed');
+}

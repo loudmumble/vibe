@@ -1,0 +1,1537 @@
+/**
+ * Pi.dev Reference Orchestrator — implements the agent loop pattern from
+ * earendil-works/pi's `packages/agent/src/agent-loop.ts`.
+ *
+ * Core loop: while (hasMoreToolCalls) → stream → execute → terminate check.
+ * Tools report `terminate` to signal they're done. Config hooks control stop behavior.
+ *
+ * INTENTIONAL DIVERGENCES FROM AgentLoop (DO NOT "FIX" THESE):
+ * - No doom-loop detection — STRUCTURAL termination only (terminate flag +
+ *   maxIterations ceiling + control signals). Heuristic signature-matching was
+ *   tried and churned ~10x on 2026-05-17, reverted twice (fa3b286, 8424a58),
+ *   removed for good in 8811bb1, and ratified as intentional in b649965. Legacy
+ *   keeps it as a feature-retention fallback; Pi must NOT re-add it.
+ * - No stalled/read-only loop breaker — structural termination only (same rationale;
+ *   the read-only breaker is the most false-positive-prone of the legacy guards).
+ * - No read_file dedup cache — rejected as unnecessary heuristic bloat.
+ * - No CLI tool discovery injection — rejected as bloat.
+ * - No structured format recovery cycling — simpler tool handling path.
+ * - Compaction thresholds use getCompactionThreshold() from compaction.ts (model-aware).
+ * Full rationale + commit trail: LOCKED-DESIGN-DECISIONS.md (internal, gitignored).
+ *
+ * TERMINATION CONTRACT (authoritative — verified against user intent, NOT against
+ * older "stop on text-only" comments which were themselves the recurring regression):
+ * - A text-only response (no tool calls) NEVER stops the loop on its own. The model
+ *   may be thinking out loud, narrating a tool result, or planning. Continue.
+ * - The ONLY clean stops are the two EXPLICIT control signals, detected via
+ *   AgentLoop.detectControlSignals() (no natural-language regex — it false-positives):
+ *     • <promise>DONE</promise>  → task complete.
+ *     • <ask_user>question</ask_user> → yield to the user (doneReason 'awaiting_user').
+ *   Plus: the task_complete tool, all-tools-terminate, max/ralph iterations, abort,
+ *   and a generous stall guard (consecutive no-progress turns) as a safety net.
+ * - Steering nudge fires ONLY on no-progress (text-only/empty) turns, re-injecting the
+ *   current task list. It never fires after tool calls/reads (those continue silently),
+ *   so it cannot spam. Ralph ON adds per-iteration nudges + an extended iteration budget.
+ */
+
+import { describeError } from '../providers/error-detail';
+import * as crypto from 'crypto';
+import { BrowserWindow } from 'electron';
+import log from 'electron-log';
+import type {
+  AgentId,
+  AgentDefinition,
+  ContentPart,
+  EngineRunOptions,
+  OrchestratorMessage,
+  OrchestratorStreamEvent,
+  ToolCallRef,
+  ToolDefinition,
+  ToolParameter,
+  TaskItemStatus,
+} from '../types';
+import type {
+  ProviderRequest,
+  TokenUsage,
+  ProviderMessage,
+  UnifiedToolDef,
+  ApprovalMode,
+  ProviderId,
+  JsonSchemaObject,
+  JsonSchemaProperty,
+} from '../providers/types';
+import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
+import { registerCompactionSession, unregisterCompactionSession } from '../tools/compact-context';
+import { SessionManager } from '../session-manager';
+import { ModelManager } from '../model-manager';
+import { ProviderRegistry } from '../providers/registry';
+import { getAgent, getAgentSystemPrompt, cleanResponseText } from '../agents';
+import { SkillRegistry } from '../skills';
+import { PromptTemplateRegistry } from '../prompt-templates';
+import { ContextCompactor, getCompactionThreshold, capToolOutput } from '../compaction';
+import { TaskPersistence } from '../task-persistence';
+import { AgentLoop } from '../agent-loop';
+// Token estimation uses fixed CHARS_PER_TOKEN (2.5) to match compaction.ts and session-manager.ts
+const CHARS_PER_TOKEN = 2.5;
+import { extractMemoriesLLMAsync } from '../memory-extractor';
+
+import { toolParameterSchema } from '../providers/types';
+import { messageCharSize } from '../image-parts';
+import { offersTaskListTool, TASK_LIST_TOOL_PROMPT, taskListTextFromToolCalls, UPDATE_TASK_LIST_TOOL_ID } from '../tools/task-list';
+import {
+  DEFERRED_TOOL_THRESHOLD,
+  setToolSearchCatalogProvider,
+} from '../tools/tool-search';
+import { currentApprovalMode } from '../approval-gate';
+import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
+import {
+  buildHarnessPromptContext,
+  buildHarnessToolCallbacks,
+  runLifecycleHook,
+  runSharedPostTurnAudit,
+} from '../harness-middleware';
+import { StreamingToolExecutor } from '../streaming-tool-executor';
+import { getGstackDirective, detectModelTier } from '../gstack-directives';
+import { muxManager } from '../../mux-manager';
+import { userMessageQueue } from '../user-message-queue';
+import { SyntheticWiki } from '../synthetic-wiki';
+import { checkpointManager } from '../checkpoint-manager';
+import type { UndoManager } from '../undo-manager';
+import type { PassiveOptimizer, PassiveToolCall } from '../passive-optimizer';
+import { localInferenceScheduler } from '../local-inference-scheduler';
+
+
+// ─── PiAgentLoop ─────────────────────────────────────────────────────────────
+
+export class PiAgentLoop {
+  private readonly window: BrowserWindow;
+  private readonly toolRegistry: ToolRegistry;
+  private readonly sessionManager: SessionManager;
+  private readonly modelManager: ModelManager;
+  private readonly providerRegistry: ProviderRegistry;
+  private readonly skillRegistry: SkillRegistry;
+  private readonly templateRegistry: PromptTemplateRegistry;
+  private readonly cwd: string;
+  private taskPersistence: TaskPersistence;
+  private memoryStore: import('../memory-store').MemoryStore | null;
+  private readonly undoManager: UndoManager | null;
+  private readonly passiveOptimizer: PassiveOptimizer | null;
+  private readonly onEvent?: (event: OrchestratorStreamEvent) => void;
+  private parallelSlotId?: string;
+
+  constructor(options: {
+    window: BrowserWindow;
+    toolRegistry: ToolRegistry;
+    sessionManager: SessionManager;
+    modelManager: ModelManager;
+    providerRegistry: ProviderRegistry;
+    skillRegistry: SkillRegistry;
+    templateRegistry: PromptTemplateRegistry;
+    cwd: string;
+    memoryStore?: import('../memory-store').MemoryStore;
+    undoManager?: UndoManager;
+    passiveOptimizer?: PassiveOptimizer;
+    parallelSlotId?: string;
+    onEvent?: (event: OrchestratorStreamEvent) => void;
+  }) {
+    this.window = options.window;
+    this.toolRegistry = options.toolRegistry;
+    this.sessionManager = options.sessionManager;
+    this.modelManager = options.modelManager;
+    this.providerRegistry = options.providerRegistry;
+    this.skillRegistry = options.skillRegistry;
+    this.templateRegistry = options.templateRegistry;
+    this.cwd = options.cwd;
+    this.memoryStore = options.memoryStore ?? null;
+    this.undoManager = options.undoManager ?? null;
+    this.passiveOptimizer = options.passiveOptimizer ?? null;
+    this.parallelSlotId = options.parallelSlotId;
+    this.onEvent = options.onEvent;
+    this.taskPersistence = new TaskPersistence(options.cwd);
+    setToolSearchCatalogProvider(() => this.toolRegistry.list());
+  }
+
+  async run(options: EngineRunOptions & { parallelSlotId?: string }): Promise<void> {
+    if (options.parallelSlotId !== undefined) {
+      this.parallelSlotId = options.parallelSlotId;
+    }
+    const { requestId, agentId, userMessage, signal } = options;
+    const forceFullPrompt = options.forceFullPrompt ?? false;
+    const ralphLoop = options.ralphLoop ?? false;
+    const ultraworkEnabled = options.ultraworkEnabled ?? false;
+    const gstackEnabled = options.gstackEnabled ?? false;
+    const enableWebSearch = options.enableWebSearch ?? false;
+    const planMode = options.planMode ?? false;
+    const autoAudit = options.autoAudit ?? false;
+    let ralphIteration = 0;
+    let truncationContinuationCount = 0;
+
+    const approvalMode: ApprovalMode = options.approvalMode ?? 'autoApproveAll';
+    // Delegated sub-agents follow the same setting (see runSubAgent).
+    this.currentApprovalMode = approvalMode;
+    this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
+
+    const agent = getAgent(agentId);
+    const maxIterations = options.maxIterOverride && options.maxIterOverride > 0
+      ? options.maxIterOverride
+      : agent.maxIterations;
+
+    // Ralph-Loop uses the agent's maxIterations as its continuation budget.
+    // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
+    const ralphMaxIterations = options.ralphMaxIterations ?? maxIterations;
+
+    log.info(`[PiAgent] Starting run ${requestId} for agent ${agentId} (maxIter=${maxIterations})`);
+
+    const sessionId = this.sessionManager.getSessionId();
+    registerCompactionSession(sessionId, this.sessionManager, (ev) => this.emit(ev));
+    await runLifecycleHook('SessionStart', { cwd: this.cwd, sessionId, agentId });
+    await runLifecycleHook('UserPromptSubmit', {
+      cwd: this.cwd,
+      sessionId,
+      agentId,
+      prompt: userMessage,
+    });
+    
+    // --- VibeMux Integration ---
+    let muxPaneId: string | undefined;
+    if (muxManager.socketClient.isConnected()) {
+      try {
+        const res = await muxManager.socketClient.request('pane.split', { direction: 'down', focus: false });
+        muxPaneId = res.pane?.pane_id || res.pane_id;
+        if (muxPaneId) {
+          await muxManager.socketClient.request('pane.rename', { pane_id: muxPaneId, label: `PiAgent-${requestId.slice(0, 4)}` });
+          await muxManager.socketClient.request('pane.report_agent', { pane_id: muxPaneId, source: 'vibe', agent: 'PiAgent', state: 'working' });
+        }
+      } catch (e) {
+        log.warn('[PiAgent] Failed to create VibeMux pane', e);
+      }
+    }
+
+    const runStartedAt = Date.now();
+    const traceToolCalls: PassiveToolCall[] = [];
+    let traceHadErrors = false;
+    let finalDoneReason = 'stop';
+
+    const parentLeafId = this.sessionManager.getLeafId?.() || null;
+    const hasImages = Boolean(options.userImages && options.userImages.length > 0);
+    const hasAttachments = Boolean(options.attachments && options.attachments.length > 0);
+    const userContentParts: ContentPart[] | undefined = hasImages || hasAttachments
+      ? [
+          { type: 'text' as const, text: userMessage },
+          ...(options.userImages ?? []).map((im) => ({
+            type: 'image' as const,
+            source: { type: 'base64' as const, media_type: im.media_type, data: im.data },
+          })),
+          ...(options.attachments ?? []),
+        ]
+      : undefined;
+    const userEntry = this.sessionManager.appendMessage({
+      id: requestId,
+      role: 'user',
+      content: userMessage,
+      ...(userContentParts ? { contentParts: userContentParts } : {}),
+      agentId,
+      timestamp: Date.now(),
+    });
+    if (this.undoManager) {
+      this.undoManager.startTurn(userEntry?.id ?? requestId, parentLeafId);
+    }
+
+    const assignment = this.modelManager.getAssignment(agentId);
+    if (!assignment) throw new Error(`No model assignment for agent ${agentId}`);
+    const providerId = assignment.provider as ProviderId;
+    const provider = this.providerRegistry.getProvider(providerId);
+    const modelInfo = this.modelManager.getModel(assignment.modelName);
+    const contextLimit = modelInfo?.contextLength ?? 4096;
+    if (!provider || !provider.isConfigured()) throw new Error(`Provider ${providerId} not configured`);
+
+    const compactor = new ContextCompactor({
+      sessionManager: this.sessionManager,
+      modelManager: this.modelManager,
+      providerRegistry: this.providerRegistry,
+      emit: (evt) => this.emit(evt),
+    });
+
+    const settings = this.providerRegistry.getSettings();
+    const retryEnabled = settings.retryEnabled ?? false;
+    const maxRetryAttempts = settings.maxRetryAttempts ?? 3;
+    const retryDelayMs = settings.retryDelayMs ?? 3000;
+
+    let lastTaskHash = '';
+    let lastTasks: Array<{ id: string; content: string; status: TaskItemStatus; priority?: 'high' | 'medium' | 'low' }> = [];
+    let iteration = 0;
+    let hasMoreToolCalls = true;
+    let lastIterToolNames: string[] = [];
+    let lastIterToolHadErrors = false;
+    let consecutiveReviseCount = 0;
+    let lastEmittedModel = assignment.modelName;
+    // Stall guard: consecutive no-progress iterations (text-only / empty, no tool calls).
+    // Reset to 0 whenever tool calls execute. Bounds the continue-by-default behavior so
+    // a genuinely stuck model can't loop forever, WITHOUT ever stopping on a normal
+    // text-only response. Set generously — review/planning turns are legitimate.
+    let stallCount = 0;
+    const STALLED_LOOP_THRESHOLD = 10;
+    // Repetition guard: 3 consecutive IDENTICAL text-only responses → stop.
+    // This is exact-match detection of a model literally repeating itself, NOT a
+    // natural-language completion heuristic (those are forbidden — they false-positive).
+    // A model emitting the same text three turns in a row is stuck, not thinking.
+    let lastTextOnlyResponse = '';
+    let identicalTextOnlyCount = 0;
+    const IDENTICAL_TEXT_STOP_THRESHOLD = 3;
+
+    const triggerMemoryExtraction = (text: string): void => {
+      if (this.memoryStore && text.length > 0) {
+        extractMemoriesLLMAsync(
+          userMessage,
+          text,
+          this.memoryStore,
+          this.providerRegistry,
+          this.modelManager,
+          agentId,
+          this.sessionManager.getSessionId()
+        ).catch(err => log.error('[PiAgent] Memory extraction error:', err));
+      }
+    };
+
+    try {
+    let auditBaselineTreeHash: string | undefined;
+    if (!planMode && this.cwd) {
+      try {
+        const promptPreview = userMessage.replace(/\s+/g, ' ').trim().slice(0, 60);
+        const cp = await checkpointManager.createCheckpoint(this.cwd, {
+          sessionId,
+          label: promptPreview ? `Before: ${promptPreview}` : 'auto-checkpoint',
+        });
+        auditBaselineTreeHash = cp.treeHash;
+      } catch (cpErr: unknown) {
+        log.debug(
+          '[PiAgent] Auto-checkpoint skipped:',
+          cpErr instanceof Error ? cpErr.message : String(cpErr),
+        );
+      }
+    }
+
+    while (hasMoreToolCalls && iteration < maxIterations) {
+      iteration++;
+
+      if (signal?.aborted) {
+        log.info(`[PiAgent] Run ${requestId} stopped by user before iteration ${iteration}`);
+        finalDoneReason = 'aborted';
+        this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+        return;
+      }
+
+      // ── MID-RUN QUEUE CHECK ──────────────────────────────────────────────
+      // Inject any user follow-ups queued while the run is in flight, so the
+      // user can steer without waiting for the loop to finish. The wrapper
+      // tells the model to keep its current task list unless the follow-up
+      // actually changes the requirements.
+      for (const queued of userMessageQueue.drain()) {
+        log.info('[PiAgent] Injecting queued user message mid-run');
+        this.sessionManager.appendMessage({
+          id: crypto.randomUUID(),
+          role: 'user',
+          content: `[User follow-up — received mid-run]\n${queued}\n\n(Incorporate this into your current work. Only modify your task list if this changes the requirements; otherwise continue the current task list and address it at the appropriate point.)`,
+          agentId,
+          timestamp: Date.now(),
+        });
+        this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
+      }
+
+      // ── Proactive compaction: check BEFORE building context ──────────────
+      const currentTokenEstimate = this.sessionManager.buildSessionContext().messages.reduce(
+        (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
+      );
+      const compactionRatio = getCompactionThreshold(
+        modelInfo ? { contextLength: contextLimit, provider: modelInfo.provider } : undefined,
+        assignment.modelName,
+      );
+      const proactiveRatio = Math.max(0.40, compactionRatio - 0.15);
+      const proactiveThreshold = Math.floor(contextLimit * proactiveRatio);
+      const currentUsage = this.sessionManager.getTokenUsage();
+
+      // Emit iteration telemetry so the UI shows real-time context usage
+      this.emit({
+        type: 'iteration',
+        requestId,
+        current: iteration,
+        max: maxIterations,
+        contextUsage: currentUsage,
+        contextLimit,
+      });
+
+      if (currentTokenEstimate > proactiveThreshold) {
+        log.info(`[PiAgent] Context at ${Math.round(currentTokenEstimate / contextLimit * 100)}% — proactive compaction before iteration ${iteration}`);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        if (signal?.aborted) {
+          log.info(`[PiAgent] Run ${requestId} stopped by user during context compaction`);
+          finalDoneReason = 'aborted';
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
+      }
+
+      // ── Dual-model / tier routing per turn ──────────────────────────────
+      let iterProviderId = providerId;
+      let iterModelName = assignment.modelName;
+      let iterProvider = provider;
+      const iterSettings = this.providerRegistry.getSettings();
+      if (agent.tierRouting?.enabled && iterSettings.dualModelEnabled) {
+        const phase = this.modelManager.detectPhase(iteration - 1, lastIterToolNames, lastIterToolHadErrors);
+        if (phase === 'revise') {
+          consecutiveReviseCount++;
+        } else if (phase !== 'review') {
+          consecutiveReviseCount = 0;
+        }
+        const phaseModel = this.modelManager.getPhaseModel(
+          agentId, agent.tierRouting, phase, consecutiveReviseCount,
+        );
+        if (phaseModel) {
+          const phaseProvider = this.providerRegistry.getProvider(phaseModel.provider);
+          if (phaseProvider?.isConfigured()) {
+            iterProviderId = phaseModel.provider;
+            iterModelName = phaseModel.model;
+            iterProvider = phaseProvider;
+          }
+        }
+      }
+      if (iterModelName !== lastEmittedModel) {
+        this.emit({
+          type: 'model_change',
+          requestId,
+          model: iterModelName,
+          provider: iterProviderId,
+          previousModel: lastEmittedModel,
+        });
+        lastEmittedModel = iterModelName;
+      }
+
+      const ctx = this.sessionManager.buildSessionContext();
+      const messages = this.sessionManager.maskObservations(ctx.messages);
+      const providerMessages: ProviderMessage[] = [];
+      const thinkingOverride = iterSettings.agentThinkingOverrides?.[agent.id];
+      const effectiveThinkingBudget = thinkingOverride ?? 0;
+      const systemPrompt = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], iterModelName, undefined, forceFullPrompt, effectiveThinkingBudget, contextLimit) +
+        (offersTaskListTool(agent.id) && (agent.tools?.length ?? 0) > 0 ? '\n\n' + TASK_LIST_TOOL_PROMPT : '');
+      const memoryBlock = this.memoryStore?.buildContextBlock();
+
+      setToolSearchCatalogProvider(() => this.toolRegistry.list());
+      const compactionMode = iterSettings.compactionMode ?? 'hybrid';
+      const baseAgentTools = this.resolveAgentTools(agent);
+      const compactTool =
+        compactionMode === 'model' && isToolAllowedForAgent(agent, 'compact_context', { compactionMode }).allowed
+          ? this.toolRegistry.get('compact_context')
+          : undefined;
+      const allAgentTools = compactTool && !baseAgentTools.some((t) => t.id === 'compact_context')
+        ? [...baseAgentTools, compactTool]
+        : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
+      const contextUsagePct = contextLimit > 0 ? Math.round((currentTokenEstimate / contextLimit) * 100) : 0;
+      const harnessPrompt = buildHarnessPromptContext({
+        cwd: this.cwd,
+        sessionId: this.sessionManager.getSessionId(),
+        allTools: allAgentTools,
+        planMode,
+        compactionMode,
+        contextUsagePct,
+      });
+      const { activeTools } = harnessPrompt;
+
+      const supplementaryBlocks: { label: string; content: string }[] = [];
+      for (const content of harnessPrompt.supplementaryBlocks) {
+        supplementaryBlocks.push({ label: 'harness', content });
+      }
+      // Project knowledge wiki read-back (FIX_PLAN E3) — search the agent-owned
+      // wiki for the current query and inject top hits instead of re-deriving.
+      const lastUserMsg = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
+      const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(lastUserMsg);
+      if (wikiBlock) {
+        supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
+      }
+      if (ultraworkEnabled) {
+        supplementaryBlocks.push({ label: 'ultrawork', content: '<ultrawork_directive>\nYou are in ULTRAWORK mode. Non-negotiable rules:\n1. MANDATORY PLANNING: Before any implementation, analyze the full scope. Use sub-agents for research.\n2. PARALLEL EXECUTION: Fire multiple tool calls simultaneously whenever possible. Never sequential when parallel is available.\n3. ZERO SHORTCUTS: No "simplified versions", no "you can extend later", no partial implementations.\n4. EVIDENCE REQUIRED: Nothing is "done" without proof — build output, test results, or verifiable behavior.\n5. NO STOPPING EARLY: If you encounter an error, fix it. If you need clarification, ask. Never silently stop.\n6. COMPLETE OR FAIL: Either deliver 100% of the requested work, or explicitly report what blocked you and why.\n</ultrawork_directive>' });
+      }
+      if (gstackEnabled) {
+        const tier = detectModelTier(iterModelName);
+        supplementaryBlocks.push({ label: 'gstack', content: getGstackDirective(tier) });
+      }
+
+      let finalSystemPrompt = memoryBlock ? systemPrompt + '\n\n' + memoryBlock : systemPrompt;
+      for (const block of supplementaryBlocks) {
+        finalSystemPrompt += '\n\n' + block.content;
+      }
+      providerMessages.push({ role: 'system', content: finalSystemPrompt });
+
+      for (const m of messages) {
+        if (m.role === 'tool') {
+          const entry: ProviderMessage = { role: 'tool', content: m.content || '', toolCallId: m.toolCallId, toolName: m.toolName };
+          if (m.contentParts && m.contentParts.length > 0) entry.contentParts = m.contentParts;
+          providerMessages.push(entry);
+        } else {
+          const entry: ProviderMessage = { role: m.role as 'user' | 'assistant' | 'system', content: m.content || '' };
+          // Pasted images ride on contentParts; the provider turns them into its image format.
+          if (m.contentParts && m.contentParts.length > 0) entry.contentParts = m.contentParts;
+          if (m.toolCalls && m.toolCalls.length > 0) {
+            entry.toolCalls = m.toolCalls.map(tc => ({ id: tc.id, name: tc.function.name, arguments: tc.function.arguments }));
+          }
+          providerMessages.push(entry);
+        }
+      }
+
+      // ── FINAL PROMPT-SIZE CLAMP (mirrors agent-loop.ts) ──────────────────────
+      // Threshold-based compaction above can lag the real assembled prompt: it
+      // targets a ratio, not a hard cap, and cannot shrink below the most-recent
+      // preserved messages. Without a final clamp the prompt can still exceed the
+      // model's actual context window — on llama.cpp that forces a full KV-cache
+      // re-tokenize (the multi-minute stall). This is a size clamp (LOCKED §3),
+      // NOT a loop heuristic (§2), and does not touch CHARS_PER_TOKEN or context
+      // resolution. Reserve 35% of the window for output, same as agent-loop.
+      {
+        const reserveTokens = compactionMode === 'model'
+          ? Math.floor(contextLimit * 0.10)
+          : Math.floor(contextLimit * 0.35);
+        const maxPromptTokens = contextLimit - reserveTokens;
+        let estimatedTokens = providerMessages.reduce(
+          (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
+        );
+        if (estimatedTokens > maxPromptTokens) {
+          log.warn(`[PiAgent] Assembled prompt exceeds model limit (${estimatedTokens} est. tokens vs ${maxPromptTokens} max) — clamping before send`);
+          // Trim oldest non-system messages first (system-role = compaction summaries, most dense).
+          let trimIdx = 1;
+          while (estimatedTokens > maxPromptTokens && trimIdx < providerMessages.length - 1) {
+            if (providerMessages[trimIdx].role === 'system') { trimIdx++; continue; }
+            const removed = providerMessages.splice(trimIdx, 1)[0];
+            estimatedTokens -= Math.ceil(messageCharSize(removed) / CHARS_PER_TOKEN);
+          }
+          // Still over: trim system messages too (keep index 0 — the live system prompt).
+          while (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
+            const removed = providerMessages.splice(1, 1)[0];
+            estimatedTokens -= Math.ceil(messageCharSize(removed) / CHARS_PER_TOKEN);
+          }
+          // Extreme overflow: a single monster last message or system prompt is monopolizing context.
+          if (estimatedTokens > maxPromptTokens && providerMessages.length > 0) {
+            log.warn('[PiAgent] Extreme context overflow: still over limit after removing history — slicing last message / system prompt');
+            const lastMsg = providerMessages.length > 1 ? providerMessages[providerMessages.length - 1] : null;
+            if (lastMsg && lastMsg.content) {
+              const allowedLastMsgChars = Math.floor(maxPromptTokens * 0.6 * CHARS_PER_TOKEN);
+              if (lastMsg.content.length > allowedLastMsgChars) {
+                log.warn(`[PiAgent] Last message is huge (${lastMsg.content.length} chars) — truncating to ${allowedLastMsgChars} chars`);
+                lastMsg.content = lastMsg.content.slice(0, allowedLastMsgChars) + '\n\n[... truncated by safety layer]';
+              }
+            }
+            const userMsgTokens = providerMessages.length > 1
+              ? Math.ceil((providerMessages[providerMessages.length - 1].content ?? '').length / CHARS_PER_TOKEN)
+              : 0;
+            const availableForSystem = Math.max(1500, (maxPromptTokens - userMsgTokens) * CHARS_PER_TOKEN);
+            if (providerMessages[0].role === 'system' && providerMessages[0].content && providerMessages[0].content.length > availableForSystem) {
+              const limit = Math.floor(availableForSystem);
+              log.warn(`[PiAgent] System prompt too large (${providerMessages[0].content.length} chars) — truncating to ${limit} chars`);
+              providerMessages[0].content = providerMessages[0].content.slice(0, limit) + '\n\n[System prompt truncated to fit context window]';
+            }
+            estimatedTokens = providerMessages.reduce(
+              (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
+            );
+          }
+          log.info(`[PiAgent] After clamp: ${estimatedTokens} est. tokens, ${providerMessages.length} messages`);
+        }
+      }
+
+      let responseText = '';
+      let toolCalls: ToolCallRef[] = [];
+      let consecutiveErrors = 0;
+      let doneReason: string | undefined;
+      let activeStreamingExecutor: StreamingToolExecutor | undefined;
+
+      const createStreamingExecutor = (): StreamingToolExecutor => {
+        const toolCtx = {
+          sessionId: this.sessionManager.getSessionId(),
+          messageId: requestId,
+          agentId,
+          abort: signal ?? new AbortController().signal,
+          cwd: this.cwd,
+          pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
+          contextBudgetChars: Math.max(0, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
+          onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
+        };
+        const harnessCallbacks = buildHarnessToolCallbacks({
+          sessionId: this.sessionManager.getSessionId(),
+          cwd: this.cwd,
+          planMode,
+        });
+        return new StreamingToolExecutor({
+          isParallelSafe: (name) => isParallelSafeTool(this.toolRegistry.normalizeToolName(name)),
+          execute: (tc) =>
+            executeSingleToolCall({
+              toolCall: tc,
+              toolRegistry: this.toolRegistry,
+              toolCtx,
+              requestId,
+              window: this.window,
+              agent,
+              cwd: this.cwd,
+              approvalMode: approvalMode ?? 'autoApproveAll',
+              followsToggle: this.currentRunFollowsToggle,
+              signal,
+              undoManager: this.undoManager,
+              compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+              ...harnessCallbacks,
+              logPrefix: '[PiAgent]',
+              onBeforeExecute: (normalizedId) => {
+                this.emit({ type: 'tool_call_start', requestId, toolCallId: tc.id, toolId: normalizedId });
+              },
+            }),
+        });
+      };
+
+      const callWithRetry = async (): Promise<{
+        text: string;
+        toolCalls: ToolCallRef[];
+        doneReason?: string;
+        streamingExecutor: StreamingToolExecutor;
+      }> => {
+        while (true) {
+          const executor = createStreamingExecutor();
+          try {
+            const result = await this.callProvider(
+              iterProvider,
+              providerMessages,
+              iterModelName,
+              agent,
+              requestId,
+              signal,
+              enableWebSearch,
+              activeTools,
+              executor,
+            );
+            consecutiveErrors = 0;
+            return { ...result, streamingExecutor: executor };
+          } catch (err: unknown) {
+            executor.abort();
+            // Stop cancels the request in flight; that surfaces here as an error
+            // from the provider. It is not one, and must never be retried.
+            if (signal?.aborted) throw err;
+            const msg = describeError(err);
+            const isRetryable = msg.includes('HTTP 500') || msg.includes('HTTP 503') || msg.includes('fetch failed');
+
+            if (retryEnabled && isRetryable && consecutiveErrors < maxRetryAttempts) {
+              consecutiveErrors++;
+              log.warn(`[PiAgent] Retryable error (attempt ${consecutiveErrors}/${maxRetryAttempts}) — retrying in ${retryDelayMs}ms`);
+              this.emit({ type: 'error', requestId, error: `${msg} (retry ${consecutiveErrors}/${maxRetryAttempts})` });
+              await new Promise<void>(r => {
+                const t = setTimeout(r, retryDelayMs);
+                signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
+              });
+              if (signal?.aborted) {
+                finalDoneReason = 'aborted';
+                this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+                throw new Error('Aborted during retry');
+              }
+              continue;
+            }
+            throw err;
+          }
+        }
+      };
+
+      try {
+        const result = await callWithRetry();
+        responseText = result.text;
+        toolCalls = result.toolCalls;
+        doneReason = result.doneReason;
+        activeStreamingExecutor = result.streamingExecutor;
+      } catch (err: unknown) {
+        if (signal?.aborted) {
+          log.info(`[PiAgent] Run ${requestId} stopped by user while the model was responding`);
+          finalDoneReason = 'aborted';
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
+        const msg = describeError(err);
+        log.error(`[PiAgent] Provider error: ${msg}`);
+        traceHadErrors = true;
+        finalDoneReason = 'error';
+        this.emit({ type: 'error', requestId, error: msg });
+        this.emit({ type: 'done', requestId, doneReason: 'error' });
+        return;
+      }
+
+      // Stopped mid-response: the partial reply and any half-received tool calls
+      // must not be acted on.
+      if (signal?.aborted) {
+        activeStreamingExecutor?.abort();
+        log.info(`[PiAgent] Run ${requestId} stopped by user while the model was responding`);
+        finalDoneReason = 'aborted';
+        this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+        return;
+      }
+
+      // Always append the assistant message when there is text OR tool calls so
+      // subsequent `role: 'tool'` results are never orphaned (HTTP 400).
+      if (responseText || toolCalls.length > 0) {
+        // Only strip plain-text <think> blocks when thinking is disabled.
+        // When budget > 0, think content is already routed to thought_delta by the provider.
+        // Strip task list markup from stored message — tasks are already emitted
+        // via task_update events and rendered in the dedicated task drawer.
+        // Leaving them in the message content causes them to appear in the chat feed
+        // and pollute the conversation context on subsequent iterations.
+        const strippedText = responseText ? AgentLoop.stripControlTags(AgentLoop.stripTaskListMarkup(responseText)) : '';
+        const displayText = effectiveThinkingBudget === 0 ? cleanResponseText(strippedText) : strippedText;
+        if (displayText) {
+          this.emit({ type: 'text', requestId, accumulated: displayText });
+
+          if (muxPaneId) {
+            muxManager.socketClient.request('pane.send_text', { pane_id: muxPaneId, text: displayText + '\r\n' }).catch(() => {});
+          }
+        }
+
+        this.sessionManager.appendMessage({
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: displayText,
+          agentId,
+          timestamp: Date.now(),
+          toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+        });
+      }
+
+      if (toolCalls.length > 0) {
+        const toolResults = await this.executeToolCalls(
+          toolCalls, requestId, agentId, signal, approvalMode, agent, contextLimit, traceToolCalls, planMode, activeStreamingExecutor,
+        );
+        lastIterToolNames = toolCalls.map(tc => tc.function.name);
+        lastIterToolHadErrors = toolResults.some(r => r.hadError);
+        if (lastIterToolHadErrors) traceHadErrors = true;
+        hasMoreToolCalls = true;
+        stallCount = 0; // tool calls = real progress; reset the stall guard
+        identicalTextOnlyCount = 0; // real progress also resets the repetition guard
+        lastTextOnlyResponse = '';
+
+        // Definitive completion via task_complete tool — stop immediately.
+        const taskCompleteResult = toolResults.find(r =>
+          toolCalls.find(tc => tc.id === r.toolCallId)?.function.name === 'task_complete'
+        );
+        if (taskCompleteResult && taskCompleteResult.output?.includes('Task marked as complete')) {
+          log.info('[PiAgent] Definitive completion detected via task_complete tool — stopping');
+          triggerMemoryExtraction(responseText || taskCompleteResult.output || '');
+          this._persistTasks([]);
+          this.emit({ type: 'task_update', requestId, agentId, model: iterModelName, tasks: [] });
+          break;
+        }
+
+        // Post-tool compaction: standard check at full context limit
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+
+        // Guard-rail: if tool results pushed context past threshold, force aggressive compaction
+        const postToolTokens = this.sessionManager.buildSessionContext().messages.reduce(
+          (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
+        );
+        const postToolCompactionMode = this.providerRegistry.getSettings().compactionMode ?? 'hybrid';
+        const guardRatio = postToolCompactionMode === 'model' ? 0.90 : compactionRatio;
+        const guardThreshold = Math.floor(contextLimit * guardRatio);
+        if (postToolTokens > guardThreshold) {
+          log.info(`[PiAgent] Post-tool context at ${Math.round(postToolTokens / contextLimit * 100)}% — guard-rail compaction`);
+          const aggressiveRatio = Math.max(0.40, compactionRatio - 0.25);
+          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, aggressiveRatio);
+        }
+      } else {
+        lastIterToolNames = [];
+        lastIterToolHadErrors = false;
+      }
+
+      // ── TRUNCATION CONTINUATION ──────────────────────────────────────────────
+      // When doneReason=length and tool calls were present, the model's output was
+      // truncated. Inject a continuation message so the model can complete its work.
+      if (toolCalls.length > 0 && doneReason === 'length') {
+        truncationContinuationCount++;
+        if (truncationContinuationCount < 3) {
+          log.warn(`[PiAgent] Response truncated (doneReason=length) — requesting continuation (${truncationContinuationCount}/3)`);
+          const truncatedToolNames = toolCalls.map(tc => tc.function.name).join(', ');
+          this.sessionManager.appendMessage({
+            id: crypto.randomUUID(),
+            role: 'user',
+            content: `Your previous response was cut off while making tool calls (${truncatedToolNames}). The tool results are included above. If any tool calls were incomplete or if you had more actions to take, continue now.`,
+            agentId,
+            timestamp: Date.now(),
+          });
+          hasMoreToolCalls = true;
+        } else {
+          log.warn(`[PiAgent] Truncation continuation limit reached (${truncationContinuationCount}) — stopping`);
+          break;
+        }
+      }
+
+      // ── TASK LIST PARSING ────────────────────────────────────────────────────
+      // Parse from the RAW responseText (the stored/displayed message has task markup
+      // stripped, so parsing that would always find nothing). Parse BEFORE the
+      // stop/continue decision so task state is always current, and retain the last
+      // non-empty list (lastTasks) for re-injection into the steering nudge below.
+      {
+        // An update_task_list call is the model's explicit report; otherwise
+        // read a <task_list> (or checkbox list) from the reply text as before.
+        const toolListText = taskListTextFromToolCalls(toolCalls);
+        const toolTasks = toolListText ? AgentLoop.parseTaskList(toolListText) : [];
+        const tasks = toolTasks.length > 0 ? toolTasks : AgentLoop.parseTaskList(responseText);
+        if (tasks.length > 0) {
+          lastTasks = tasks;
+          const hash = tasks.map(t => t.id + t.status).join('|');
+          if (hash !== lastTaskHash) {
+            lastTaskHash = hash;
+            this.emit({ type: 'task_update', requestId, agentId, model: iterModelName, tasks });
+            this._persistTasks(tasks);
+          }
+        }
+      }
+
+      // ── TOOL-CALL PATH: always continue ─────────────────────────────────────
+      // When the model executed tool calls this iteration, the loop must continue
+      // so the model can see the tool results and decide on the next action.
+      // DO NOT fall through to the text-only stop logic below — that path is only
+      // correct when the model produced text with NO tool calls (pure answer).
+      if (toolCalls.length > 0) {
+        continue;
+      }
+
+      // ── EXPLICIT CONTROL SIGNALS — the ONLY clean stops for a text-only turn ──
+      // Detected from the model's RAW text via the shared detector. Natural-language
+      // completion/question regexes are deliberately NOT used here: they cause
+      // false-positive premature stops, which is THE recurring regression in this
+      // codebase. A text-only response is NEVER a stop on its own.
+      const signals = AgentLoop.detectControlSignals(responseText);
+      if (signals.askUser) {
+        log.info('[PiAgent] <ask_user> signal — yielding to user for input');
+        triggerMemoryExtraction(responseText);
+        finalDoneReason = 'awaiting_user';
+        this.emit({
+          type: 'done',
+          requestId,
+          doneReason: 'awaiting_user',
+          question: signals.askUser,
+          contextUsage: this.sessionManager.getTokenUsage(),
+          contextLimit,
+        });
+        return;
+      }
+      if (signals.done) {
+        log.info('[PiAgent] <promise>DONE</promise> — task complete, stopping');
+        triggerMemoryExtraction(responseText);
+        break;
+      }
+
+      const normalizedText = responseText.trim();
+      const hasIncompleteTasks = lastTasks.some((t) => t.status !== 'completed');
+
+      // Stop cleanly on a non-empty text-only response when:
+      //  - Plan Mode is active (interactive planning/discussion), OR
+      //  - Normal mode (!ralphLoop) with no incomplete tasks remaining.
+      // Only nudge on empty responses, explicit incomplete tasks, or Ralph-Loop mode.
+      if (normalizedText.length > 0 && (planMode || (!ralphLoop && !hasIncompleteTasks))) {
+        log.info(
+          planMode
+            ? '[PiAgent] Plan Mode text-only response — stopping cleanly'
+            : '[PiAgent] Text-only response with no incomplete tasks — stopping cleanly',
+        );
+        triggerMemoryExtraction(responseText);
+        break;
+      }
+
+      // ── REPETITION GUARD: 3 consecutive IDENTICAL text-only responses → stop ──
+      // Exact-match only. A model that outputs the same text three turns in a row
+      // is looping, not working.
+      if (normalizedText.length > 0 && normalizedText === lastTextOnlyResponse) {
+        identicalTextOnlyCount++;
+      } else {
+        identicalTextOnlyCount = 1;
+        lastTextOnlyResponse = normalizedText;
+      }
+      if (normalizedText.length > 0 && identicalTextOnlyCount >= IDENTICAL_TEXT_STOP_THRESHOLD) {
+        log.warn(`[PiAgent] Repetition guard: ${identicalTextOnlyCount} consecutive identical text-only responses — stopping`);
+        this.emit({ type: 'error', requestId, error: `Stopped: the model repeated the same text-only response ${IDENTICAL_TEXT_STOP_THRESHOLD} times in a row.` });
+        break;
+      }
+
+      // ── CONTINUATION NUDGE (Ralph-Loop, incomplete tasks, or empty reply) ───
+      stallCount++;
+      if (stallCount > STALLED_LOOP_THRESHOLD) {
+        log.warn(`[PiAgent] Stall guard: ${stallCount} consecutive no-progress iterations — stopping`);
+        break;
+      }
+      if (ralphLoop) {
+        ralphIteration++;
+        if (ralphIteration > ralphMaxIterations) {
+          log.warn(`[PiAgent] Ralph-Loop max iterations (${ralphMaxIterations}) reached`);
+          break;
+        }
+      }
+
+      // Re-inject the task list ONLY when there are incomplete tasks remaining.
+      const taskListBlock = hasIncompleteTasks
+        ? '\n\nCurrent task list (for reference — keep working through it):\n' +
+          lastTasks.map(t => {
+            const mark = t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ';
+            return `- [${mark}] ${t.content}`;
+          }).join('\n')
+        : '';
+      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxIterations}] ` : '';
+      const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
+      this.sessionManager.appendMessage({
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: `${ralphPrefix}${emptyNote}Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>. If you need the user's permission, a decision, or clarification before continuing — including "should I proceed?" or any work the user scoped as read-only/approval-first — you MUST output <ask_user>your question here</ask_user> now. A plain-text question is IGNORED and this loop will continue without an answer.${taskListBlock}`,
+        agentId,
+        timestamp: Date.now(),
+      });
+      if (ralphLoop) {
+        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxIterations} — continuing...\n---\n\n` });
+      }
+      hasMoreToolCalls = true;
+
+      triggerMemoryExtraction(responseText);
+    }
+
+    if (iteration >= maxIterations) {
+      log.warn(`[PiAgent] Hit maxIterations (${maxIterations}) — stopping`);
+    }
+
+    if (autoAudit && !planMode && !signal?.aborted) {
+      await this.runPostTurnAutoAudit({
+        requestId,
+        agentId,
+        agent,
+        authorProviderId: providerId,
+        authorModel: lastEmittedModel,
+        authorProvider: provider,
+        baselineTreeHash: auditBaselineTreeHash,
+        approvalMode,
+        contextLimit,
+        enableWebSearch,
+        forceFullPrompt,
+        traceToolCalls,
+        signal,
+      });
+    }
+
+    this.emit({
+      type: 'done',
+      requestId,
+      doneReason: 'stop',
+      contextUsage: this.sessionManager.getTokenUsage(),
+      contextLimit,
+    });
+    } finally {
+      if (muxPaneId) {
+        muxManager.socketClient.request('pane.report_agent', {
+          pane_id: muxPaneId,
+          source: 'vibe',
+          agent: 'PiAgent',
+          state: 'idle',
+        }).catch(() => {});
+      }
+      if (this.undoManager) {
+        this.undoManager.finalizeTurn();
+      }
+      if (this.passiveOptimizer) {
+        this.passiveOptimizer.recordTrace({
+          sessionId: this.sessionManager.getSessionId(),
+          agentId,
+          model: lastEmittedModel,
+          startedAt: runStartedAt,
+          completedAt: Date.now(),
+          doneReason: finalDoneReason,
+          iterations: iteration,
+          toolCalls: traceToolCalls,
+          estimatedTokens: this.sessionManager.getTokenUsage(),
+          hadErrors: traceHadErrors,
+          aborted: finalDoneReason === 'aborted' || Boolean(signal?.aborted),
+        }).catch((err: unknown) => {
+          log.warn('[PiAgent] Failed to record passive trace:', err);
+        });
+      }
+      unregisterCompactionSession(sessionId, this.sessionManager);
+      await runLifecycleHook('Stop', { cwd: this.cwd, sessionId, agentId });
+    }
+  }
+
+  async forceCompact(requestId: string, contextLimit: number, signal: AbortSignal, agentId: AgentId): Promise<void> {
+    const compactor = new ContextCompactor({
+      sessionManager: this.sessionManager,
+      modelManager: this.modelManager,
+      providerRegistry: this.providerRegistry,
+      emit: (evt) => this.emit(evt),
+    });
+    await compactor.forceCompact(requestId, contextLimit, signal, agentId);
+  }
+
+  private emit(event: OrchestratorStreamEvent): void {
+    if (this.onEvent) {
+      this.onEvent(event);
+      return;
+    }
+    this.window?.webContents?.send('orchestrator:stream', event);
+  }
+
+  // Sub-agent delegation: spawn an AgentLoop in an isolated in-memory session and
+  // return the last 3 assistant messages. Mirrors AgentLoop.runSubAgent() so that
+  // orchestrator agents (sisyphus, atlas) can use the delegate tool in Pi engine.
+  async runSubAgent(subAgentId: AgentId, task: string, signal?: AbortSignal): Promise<string> {
+    const subSession = SessionManager.inMemory();
+    const parentCtx = this.sessionManager.buildSessionContext();
+    const contextParts: string[] = [];
+    const summaryMsg = parentCtx.messages.find(m => m.role === 'system' && m.content?.includes('[Conversation Summary'));
+    if (summaryMsg?.content) contextParts.push(summaryMsg.content);
+    const recentMsgs = parentCtx.messages.filter(m => m.role === 'user' || m.role === 'assistant').slice(-10);
+    if (recentMsgs.length > 0) {
+      contextParts.push('Recent conversation:\n' + recentMsgs.map(m => `[${m.role}]: ${(m.content ?? '').slice(0, 2000)}`).join('\n---\n'));
+    }
+    const contextBlock = contextParts.join('\n\n');
+    if (contextBlock) {
+      subSession.appendMessage({ id: crypto.randomUUID().slice(0, 8), role: 'system', content: '<parent_context>\n' + contextBlock + '\n</parent_context>', agentId: subAgentId, timestamp: Date.now() });
+    }
+    const subSessionId = subSession.getSessionId();
+    registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
+    try {
+      const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
+      // A sub-agent must not bypass the user's approval setting: with approval on,
+      // its bash/write/edit calls show the same card and wait for an answer.
+      await subLoop.run({ requestId: crypto.randomUUID().slice(0, 8), agentId: subAgentId, userMessage: task, signal, autoApprove: currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle) === 'autoApproveAll' });
+    } finally {
+      unregisterCompactionSession(subSessionId, subSession);
+    }
+    const subCtx = subSession.buildSessionContext();
+    const assistantMsgs = subCtx.messages.filter(m => m.role === 'assistant' && m.content?.trim()).slice(-3);
+    return assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Sub-agent produced no output]';
+  }
+
+  private resolveAgentTools(agent: AgentDefinition): ToolDefinition[] {
+    const seen = new Set<string>();
+    const resolved: ToolDefinition[] = [];
+    for (const toolId of agent.tools ?? []) {
+      const tool = this.toolRegistry.get(toolId);
+      if (tool && !seen.has(tool.id)) {
+        seen.add(tool.id);
+        resolved.push(tool);
+      }
+    }
+
+    // update_task_list: lets the model report its task list from a tool call —
+    // with native tool calling it often sends no reply text to carry <task_list>.
+    if (resolved.length > 0 && offersTaskListTool(agent.id) && !seen.has(UPDATE_TASK_LIST_TOOL_ID)) {
+      const tlTool = this.toolRegistry.get(UPDATE_TASK_LIST_TOOL_ID);
+      if (tlTool) {
+        seen.add(tlTool.id);
+        resolved.push(tlTool);
+      }
+    }
+
+    // Ensure tool_search is present whenever tools will be deferred.
+    if (resolved.length > DEFERRED_TOOL_THRESHOLD && !seen.has('tool_search')) {
+      const searchTool = this.toolRegistry.get('tool_search');
+      if (searchTool) {
+        seen.add(searchTool.id);
+        resolved.push(searchTool);
+      }
+    }
+
+    return resolved;
+  }
+
+  private async callProvider(
+    provider: import('../providers/types').AIProvider,
+    messages: ProviderMessage[],
+    model: string,
+    agent: AgentDefinition,
+    requestId: string,
+    signal?: AbortSignal,
+    enableWebSearch?: boolean,
+    activeTools?: ToolDefinition[],
+    streamingExecutor?: StreamingToolExecutor,
+  ): Promise<{ text: string; toolCalls: ToolCallRef[]; usage?: TokenUsage; thoughts?: string; doneReason?: string }> {
+    const toolParamsToSchema = (params: ToolParameter[]): JsonSchemaObject => {
+      const props: Record<string, JsonSchemaProperty> = {};
+      const required: string[] = [];
+      for (const p of params) {
+        // Vibe's 'string[]' is not a JSON Schema type — every backend rejects it.
+        props[p.name] = toolParameterSchema(p.type, p.description);
+        if (p.required) required.push(p.name);
+      }
+      return { type: 'object', properties: props, required };
+    };
+
+    const toolsForRequest = activeTools ?? this.resolveAgentTools(agent);
+    const unifiedTools: UnifiedToolDef[] = toolsForRequest.map((tool) => ({
+      name: tool.id,
+      description: tool.description,
+      parameters: toolParamsToSchema(tool.parameters),
+    }));
+
+    const settings = this.providerRegistry.getSettings();
+    const modelInfo = this.modelManager.getModel(model);
+
+    let responseText = '';
+    const toolCalls: ToolCallRef[] = [];
+    let usage: TokenUsage | undefined;
+    let accumulatedThoughts = '';
+    let doneReason: string | undefined;
+
+    const thinkingOverride = settings.agentThinkingOverrides?.[agent.id];
+    const effectiveThinkingBudget = thinkingOverride !== undefined ? thinkingOverride : 0;
+
+    const requestObj: ProviderRequest = {
+      model,
+      messages,
+      tools: unifiedTools.length > 0 ? unifiedTools : undefined,
+      temperature: settings.temperatureOverride ?? agent.temperature,
+      maxTokens: settings.maxTokensOverride ?? agent.maxTokens ?? (
+        messages.some(m => m.content?.includes('```') || m.content?.includes('implement') || m.content?.includes('write code'))
+          ? 8192 : 4096
+      ),
+      contextLength: modelInfo?.contextLength,
+      signal,
+    };
+
+    if (effectiveThinkingBudget > 0) {
+      requestObj.enableThinking = true;
+      requestObj.thinkingBudget = effectiveThinkingBudget;
+    }
+
+    if (enableWebSearch) {
+      requestObj.enableWebSearch = enableWebSearch;
+    }
+
+    if (unifiedTools.length > 0 && settings.temperatureOverride === undefined) {
+      const toolCallMaxTemp = 0.3;
+      if ((requestObj.temperature as number ?? 1) > toolCallMaxTemp) {
+        requestObj.temperature = toolCallMaxTemp;
+      }
+    }
+
+    if (settings.reasoningFormat) {
+      requestObj.reasoningFormat = settings.reasoningFormat;
+    }
+    if (settings.prefillKvCache && !requestObj.enableThinking) {
+      requestObj.prefillKvCache = settings.prefillKvCache;
+    }
+    if (settings.stripThinkingFromHistory) {
+      requestObj.stripThinkingFromHistory = settings.stripThinkingFromHistory;
+      requestObj.messages = SessionManager.stripThinkingFromMessages(requestObj.messages);
+    }
+
+    log.info(`[PiAgent] Request: enableThinking=${requestObj.enableThinking}, thinkingBudget=${requestObj.thinkingBudget}, model=${requestObj.model}`);
+
+    const gpuPermit = await localInferenceScheduler.acquire({
+      slotId: this.parallelSlotId ?? this.sessionManager.getSessionId(),
+      provider: provider.id,
+      model,
+      singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
+      maxLocalParallelSlots: settings.ollamaParallelSlots,
+      maxLoadedModels:
+        settings.ollamaMaxLoadedModels ??
+        (settings as { maxLoadedModels?: number }).maxLoadedModels,
+      signal,
+    });
+
+    try {
+      for await (const chunk of provider.stream(requestObj)) {
+        if (signal?.aborted) {
+          streamingExecutor?.abort();
+          break;
+        }
+
+        if (chunk.type === 'text') {
+          responseText += chunk.text;
+          this.emit({ type: 'text', requestId, delta: chunk.text });
+        } else if (chunk.type === 'thinking') {
+          accumulatedThoughts += chunk.text;
+          this.emit({ type: 'thought_delta', requestId, delta: chunk.text });
+        } else if (chunk.type === 'citations') {
+          this.emit({ type: 'citations', requestId, citations: chunk.citations });
+        } else if (chunk.type === 'tool_calls') {
+          const newCalls = chunk.toolCalls.map(tc => ({
+            id: tc.id,
+            function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
+          }));
+          toolCalls.push(...newCalls);
+          if (streamingExecutor) {
+            for (const tc of newCalls) {
+              streamingExecutor.enqueue(tc);
+            }
+          }
+        } else if (chunk.type === 'done') {
+          if (chunk.usage) {
+            usage = {
+              promptTokens: chunk.usage.promptTokens,
+              completionTokens: chunk.usage.completionTokens,
+              totalTokens: chunk.usage.totalTokens,
+            };
+          }
+          // Capture doneReason for truncation detection.
+          // CRITICAL: do NOT return early here. LlamaCppProvider sets doneReason
+          // ('stop') on EVERY response, and an early return skips the text-based
+          // tool-call extraction below — which silently disabled ALL tool calling
+          // on the llamacpp provider (the model's XML tool calls were treated as
+          // plain text, so the loop nudged/stalled instead of executing tools).
+          if (chunk.doneReason) {
+            doneReason = chunk.doneReason;
+          }
+        } else if (chunk.type === 'error') {
+          streamingExecutor?.abort();
+          throw new Error(chunk.error || 'Provider stream error');
+        }
+      }
+    } catch (err) {
+      streamingExecutor?.abort();
+      throw err;
+    } finally {
+      gpuPermit.release();
+    }
+
+    if (toolCalls.length === 0 && responseText.length > 0) {
+      const extracted = AgentLoop.extractToolCallsFromText(responseText, this.toolRegistry.listIds());
+      if (extracted.length > 0) {
+        log.info(`[PiAgent] Extracted ${extracted.length} tool call(s) from text`);
+        toolCalls.push(...extracted);
+        if (streamingExecutor) {
+          for (const tc of extracted) {
+            streamingExecutor.enqueue(tc);
+          }
+        }
+      }
+    }
+
+    return { text: responseText, toolCalls, usage, thoughts: accumulatedThoughts, doneReason };
+  }
+
+  private async executeToolCalls(
+    toolCalls: ToolCallRef[],
+    requestId: string,
+    agentId: AgentId,
+    signal?: AbortSignal,
+    approvalMode?: ApprovalMode,
+    agent?: AgentDefinition,
+    contextLimit = 4096,
+    traceToolCalls?: PassiveToolCall[],
+    planMode = false,
+    streamingExecutor?: StreamingToolExecutor,
+  ): Promise<Array<{ toolCallId: string; output: string; terminate: boolean; hadError?: boolean }>> {
+    const results: Array<{ toolCallId: string; output: string; terminate: boolean; hadError?: boolean }> = [];
+    const toolCtx = {
+      sessionId: this.sessionManager.getSessionId(),
+      messageId: requestId,
+      agentId,
+      abort: signal ?? new AbortController().signal,
+      cwd: this.cwd,
+      pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
+      // Remaining context (chars) so budget-aware tools (read_file) can fit output.
+      contextBudgetChars: Math.max(0, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
+      onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
+    };
+
+    const harnessCallbacks = buildHarnessToolCallbacks({
+      sessionId: this.sessionManager.getSessionId(),
+      cwd: this.cwd,
+      planMode,
+    });
+
+    const outcomes = streamingExecutor
+      ? await streamingExecutor.finish()
+      : await executeToolCallBatch({
+          toolCalls,
+          buildOptions: (tc) => ({
+            toolRegistry: this.toolRegistry,
+            toolCtx,
+            requestId,
+            window: this.window,
+            agent,
+            cwd: this.cwd,
+            approvalMode: approvalMode ?? 'autoApproveAll',
+            followsToggle: this.currentRunFollowsToggle,
+            signal,
+            undoManager: this.undoManager,
+            compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+            ...harnessCallbacks,
+            logPrefix: '[PiAgent]',
+            onBeforeExecute: (normalizedId) => {
+              this.emit({ type: 'tool_call_start', requestId, toolCallId: tc.id, toolId: normalizedId });
+            },
+          }),
+        });
+
+    for (let i = 0; i < outcomes.length; i++) {
+      const tc = toolCalls[i];
+      const { normalizedId, result, denied, durationMs, startedAt } = outcomes[i];
+      const terminate = result.terminate ?? false;
+      const hadError = result.success === false || Boolean(result.error);
+      const isExecuted =
+        !denied &&
+        result.error !== 'MalformedArgs' &&
+        result.error !== 'MissingArgs' &&
+        result.error !== 'ToolNotFound';
+      const cappedOutput = isExecuted
+        ? capToolOutput(result.output ?? '', contextLimit, this.sessionManager.getTokenUsage())
+        : (result.output ?? '');
+
+      this.sessionManager.appendToolResult(tc.id, cappedOutput, result.metadata);
+      results.push({ toolCallId: tc.id, output: cappedOutput, terminate, hadError });
+
+      if (isExecuted) {
+        traceToolCalls?.push({
+          tool: normalizedId,
+          timestamp: startedAt,
+          durationMs,
+          success: !hadError,
+          outputPreview: (result.output ?? '').slice(0, 200),
+        });
+      }
+
+      this.emit({
+        type: 'tool_call_end',
+        requestId,
+        toolCallId: tc.id,
+        result: { output: result.output, error: result.error },
+      });
+    }
+
+    return results;
+  }
+
+  /** Approval mode of the run in progress — sub-agents inherit it. */
+  private currentApprovalMode: ApprovalMode = 'autoApproveAll';
+  /** The run's mode came from the chat toggle, so the toggle is re-read live. */
+  private currentRunFollowsToggle = false;
+
+  private async runPostTurnAutoAudit(params: {
+    requestId: string;
+    agentId: AgentId;
+    agent: AgentDefinition;
+    authorProviderId: ProviderId;
+    authorModel: string;
+    authorProvider: import('../providers/types').AIProvider;
+    baselineTreeHash?: string;
+    approvalMode: ApprovalMode;
+    contextLimit: number;
+    enableWebSearch: boolean;
+    forceFullPrompt: boolean;
+    traceToolCalls: PassiveToolCall[];
+    signal?: AbortSignal;
+  }): Promise<void> {
+    const {
+      requestId,
+      agentId,
+      agent,
+      authorProviderId,
+      authorModel,
+      authorProvider,
+      baselineTreeHash,
+      approvalMode,
+      contextLimit,
+      enableWebSearch,
+      forceFullPrompt,
+      traceToolCalls,
+      signal,
+    } = params;
+
+    await runSharedPostTurnAudit({
+      cwd: this.cwd,
+      baselineTreeHash,
+      requestId,
+      providerRegistry: this.providerRegistry,
+      modelManager: this.modelManager,
+      authorProvider: authorProviderId,
+      authorModel,
+      signal,
+      runAuthorTurn: async (remediationPrompt) => {
+        const res = await this.runAuditRemediationTurn({
+          requestId,
+          agentId,
+          agent,
+          authorProvider,
+          authorModel,
+          remediationPrompt,
+          approvalMode,
+          contextLimit,
+          enableWebSearch,
+          forceFullPrompt,
+          traceToolCalls,
+          signal,
+        });
+        return res.text;
+      },
+      emit: (ev) => this.emit(ev),
+      logPrefix: '[PiAgent]',
+    });
+  }
+
+  private async runAuditRemediationTurn(params: {
+    requestId: string;
+    agentId: AgentId;
+    agent: AgentDefinition;
+    authorProvider: import('../providers/types').AIProvider;
+    authorModel: string;
+    remediationPrompt: string;
+    approvalMode: ApprovalMode;
+    contextLimit: number;
+    enableWebSearch: boolean;
+    forceFullPrompt: boolean;
+    traceToolCalls: PassiveToolCall[];
+    signal?: AbortSignal;
+  }): Promise<{ text: string }> {
+    const {
+      requestId,
+      agentId,
+      agent,
+      authorProvider,
+      authorModel,
+      remediationPrompt,
+      approvalMode,
+      contextLimit,
+      enableWebSearch,
+      forceFullPrompt,
+      traceToolCalls,
+      signal,
+    } = params;
+
+    const MAX_REMEDIATION_ITERATIONS = 4;
+
+    this.sessionManager.appendMessage({
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: remediationPrompt,
+      agentId,
+      timestamp: Date.now(),
+    });
+
+    const assistantChunks: string[] = [];
+
+    for (let remIter = 1; remIter <= MAX_REMEDIATION_ITERATIONS; remIter++) {
+      if (signal?.aborted) break;
+
+      const iterSettings = this.providerRegistry.getSettings();
+      const thinkingOverride = iterSettings.agentThinkingOverrides?.[agent.id];
+      const effectiveThinkingBudget = thinkingOverride ?? 0;
+
+      const ctx = this.sessionManager.buildSessionContext();
+      const messages = this.sessionManager.maskObservations(ctx.messages);
+      const baseSystemPrompt = getAgentSystemPrompt(
+        agent,
+        this.skillRegistry.list(),
+        [],
+        authorModel,
+        undefined,
+        forceFullPrompt,
+        effectiveThinkingBudget,
+        contextLimit,
+      );
+      const memoryBlock = this.memoryStore?.buildContextBlock();
+      const allAgentTools = this.resolveAgentTools(agent);
+      const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
+        cwd: this.cwd,
+        sessionId: this.sessionManager.getSessionId(),
+        allTools: allAgentTools,
+        planMode: false,
+      });
+
+      const finalSystemPrompt = [
+        baseSystemPrompt,
+        memoryBlock,
+        ...supplementaryBlocks,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const providerMessages: ProviderMessage[] = [{ role: 'system', content: finalSystemPrompt }];
+      for (const m of messages) {
+        if (m.role === 'tool') {
+          const entry: ProviderMessage = {
+            role: 'tool',
+            content: m.content || '',
+            toolCallId: m.toolCallId,
+            toolName: m.toolName,
+          };
+          if (m.contentParts && m.contentParts.length > 0) entry.contentParts = m.contentParts;
+          providerMessages.push(entry);
+        } else {
+          const entry: ProviderMessage = {
+            role: m.role as 'user' | 'assistant' | 'system',
+            content: m.content || '',
+          };
+          if (m.contentParts && m.contentParts.length > 0) entry.contentParts = m.contentParts;
+          if (m.toolCalls && m.toolCalls.length > 0) {
+            entry.toolCalls = m.toolCalls.map((tc) => ({
+              id: tc.id,
+              name: tc.function.name,
+              arguments: tc.function.arguments,
+            }));
+          }
+          providerMessages.push(entry);
+        }
+      }
+
+      const result = await this.callProvider(
+        authorProvider,
+        providerMessages,
+        authorModel,
+        agent,
+        requestId,
+        signal,
+        enableWebSearch,
+        activeTools,
+      );
+
+      if (signal?.aborted) break;
+
+      if (result.text) {
+        assistantChunks.push(result.text);
+      }
+
+      if (result.text || result.toolCalls.length > 0) {
+        const strippedText = result.text
+          ? AgentLoop.stripControlTags(AgentLoop.stripTaskListMarkup(result.text))
+          : '';
+        const displayText =
+          effectiveThinkingBudget === 0 ? cleanResponseText(strippedText) : strippedText;
+        if (displayText) {
+          this.emit({ type: 'text', requestId, accumulated: displayText });
+        }
+        this.sessionManager.appendMessage({
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: displayText,
+          agentId,
+          timestamp: Date.now(),
+          toolCalls: result.toolCalls.length > 0 ? result.toolCalls : undefined,
+        });
+      }
+
+      if (result.toolCalls.length > 0) {
+        const toolResults = await this.executeToolCalls(
+          result.toolCalls,
+          requestId,
+          agentId,
+          signal,
+          approvalMode,
+          agent,
+          contextLimit,
+          traceToolCalls,
+          false,
+        );
+        const taskCompleteResult = toolResults.find(
+          (r) =>
+            result.toolCalls.find((tc) => tc.id === r.toolCallId)?.function.name === 'task_complete',
+        );
+        if (taskCompleteResult && taskCompleteResult.output?.includes('Task marked as complete')) {
+          break;
+        }
+      } else {
+        // Author finished remediation pass and emitted disposition block
+        break;
+      }
+    }
+
+    return { text: assistantChunks.join('\n\n') };
+  }
+
+  private _persistTasks(tasks: import('../task-persistence').TaskItem[]): void {
+    const sessionId = this.sessionManager.getSessionId();
+    if (!sessionId) return;
+    this.sessionManager.appendCustom('task_state', tasks);
+    this.taskPersistence.writeTaskFile(sessionId, tasks);
+  }
+}

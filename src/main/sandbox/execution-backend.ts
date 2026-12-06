@@ -1,0 +1,644 @@
+/**
+ * Core sandbox execution engine supporting bubblewrap (bwrap), podman, docker,
+ * vibe-agent socket runner, and host fallback with environment scrubbing and
+ * sensitive path exclusion.
+ */
+
+import { spawn, spawnSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { getSandboxConfig, type SandboxBackendKind } from './sandbox-config';
+
+export type { SandboxBackendKind } from './sandbox-config';
+
+export type SandboxProfile = 'agent-workspace' | 'exploit-lab' | 'tutor-grader';
+
+export type ResolvedSandboxBackend = Exclude<SandboxBackendKind, 'auto'>;
+
+export interface SandboxDetectionResult {
+  available: ResolvedSandboxBackend[];
+  preferred: ResolvedSandboxBackend;
+  details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string }>;
+}
+
+export interface SandboxExecOptions {
+  profile: SandboxProfile;
+  cwd: string;
+  backend?: SandboxBackendKind;
+  allowNetwork?: boolean;
+  grantedPaths?: string[];
+  containerImage?: string;
+  timeoutMs?: number;
+  maxBuffer?: number;
+  input?: string;
+  signal?: AbortSignal;
+  env?: Record<string, string>;
+}
+
+const DETECTION_CACHE_TTL_MS = 30_000;
+const PROBE_TIMEOUT_MS = 2_000;
+const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
+const DEFAULT_VIBE_AGENT_SOCKET = '/run/vibe-agent/runner.sock';
+
+const BACKEND_PREFERENCE_ORDER: readonly ResolvedSandboxBackend[] = [
+  'bwrap',
+  'vibe-agent',
+  'podman',
+  'docker',
+  'host',
+];
+
+const SENSITIVE_ENV_SUFFIXES = ['_API_KEY', '_TOKEN', '_SECRET'];
+const SENSITIVE_ENV_PREFIXES = [
+  'GITHUB_',
+  'GH_',
+  'AWS_',
+  'ANTHROPIC_',
+  'OPENAI_',
+  'GOOGLE_',
+];
+
+let cachedDetection: { result: SandboxDetectionResult; expiresAt: number } | null = null;
+
+function probeCliVersion(binary: string): { available: boolean; reason?: string } {
+  try {
+    const res = spawnSync(binary, ['--version'], {
+      timeout: PROBE_TIMEOUT_MS,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf-8',
+    });
+    if (res.error) {
+      return { available: false, reason: res.error.message };
+    }
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      return {
+        available: false,
+        reason: detail || `${binary} --version exited with code ${res.status}`,
+      };
+    }
+    return { available: true };
+  } catch (err) {
+    return {
+      available: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function probeVibeAgentSocket(): { available: boolean; reason?: string } {
+  const candidates: string[] = [];
+  const envSock = process.env.VIBE_TOOL_RUNNER_SOCKET;
+  if (envSock && envSock.trim().length > 0) {
+    candidates.push(envSock.trim());
+  }
+  candidates.push(DEFAULT_VIBE_AGENT_SOCKET);
+
+  for (const sock of candidates) {
+    try {
+      if (fs.existsSync(sock)) {
+        return { available: true };
+      }
+    } catch {
+      // Ignore permission or stat errors and continue checking candidates.
+    }
+  }
+
+  return {
+    available: false,
+    reason: `Socket not found (${candidates.join(', ')})`,
+  };
+}
+
+function probeContainerRuntime(cmd: 'docker' | 'podman'): { available: boolean; reason?: string } {
+  const versionCheck = probeCliVersion(cmd);
+  if (!versionCheck.available) return versionCheck;
+  try {
+    const res = spawnSync(cmd, ['info'], {
+      stdio: 'ignore',
+      timeout: 2_000,
+    });
+    if (res.status === 0) {
+      return { available: true };
+    }
+    return { available: false, reason: `${cmd} daemon not reachable` };
+  } catch (err: unknown) {
+    return {
+      available: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function detectSandboxBackends(forceRefresh = false): SandboxDetectionResult {
+  const now = Date.now();
+  if (!forceRefresh && cachedDetection && now < cachedDetection.expiresAt) {
+    return {
+      available: [...cachedDetection.result.available],
+      preferred: cachedDetection.result.preferred,
+      details: {
+        bwrap: { ...cachedDetection.result.details.bwrap },
+        'vibe-agent': { ...cachedDetection.result.details['vibe-agent'] },
+        podman: { ...cachedDetection.result.details.podman },
+        docker: { ...cachedDetection.result.details.docker },
+        host: { ...cachedDetection.result.details.host },
+      },
+    };
+  }
+
+  const details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string }> = {
+    bwrap: probeCliVersion('bwrap'),
+    'vibe-agent': probeVibeAgentSocket(),
+    podman: probeContainerRuntime('podman'),
+    docker: probeContainerRuntime('docker'),
+    host: { available: true },
+  };
+
+  const available = BACKEND_PREFERENCE_ORDER.filter((backend) => details[backend].available);
+  const preferred: ResolvedSandboxBackend = available[0] ?? 'host';
+
+  const result: SandboxDetectionResult = {
+    available,
+    preferred,
+    details,
+  };
+
+  cachedDetection = {
+    result,
+    expiresAt: now + DETECTION_CACHE_TTL_MS,
+  };
+
+  return {
+    available: [...result.available],
+    preferred: result.preferred,
+    details: {
+      bwrap: { ...details.bwrap },
+      'vibe-agent': { ...details['vibe-agent'] },
+      podman: { ...details.podman },
+      docker: { ...details.docker },
+      host: { ...details.host },
+    },
+  };
+}
+
+export function resolveSandboxBackend(configured: SandboxBackendKind): ResolvedSandboxBackend {
+  const detection = detectSandboxBackends();
+  if (configured === 'auto') {
+    return detection.preferred;
+  }
+  if (configured === 'host') {
+    return 'host';
+  }
+  if (detection.details[configured]?.available) {
+    return configured;
+  }
+  return 'host';
+}
+
+function isSensitiveEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  for (const suffix of SENSITIVE_ENV_SUFFIXES) {
+    if (upper.endsWith(suffix)) {
+      return true;
+    }
+  }
+  for (const prefix of SENSITIVE_ENV_PREFIXES) {
+    if (upper.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildScrubbedEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...process.env, ...(extraEnv ?? {}) };
+  const scrubbed: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(merged)) {
+    if (value === undefined) continue;
+    if (isSensitiveEnvKey(key)) continue;
+    scrubbed[key] = value;
+  }
+  return scrubbed;
+}
+
+function expandHome(inputPath: string, homeDir: string): string {
+  if (inputPath === '~') {
+    return homeDir;
+  }
+  if (inputPath.startsWith('~/') || inputPath.startsWith(`~${path.sep}`)) {
+    return path.join(homeDir, inputPath.slice(2));
+  }
+  return inputPath;
+}
+
+function isForbiddenBindPath(candidatePath: string, homeDir: string): boolean {
+  const resolvedHome = path.resolve(homeDir);
+  const resolved = path.resolve(expandHome(candidatePath, resolvedHome));
+
+  const forbiddenExactOrSubtree = [
+    path.resolve(resolvedHome, '.ssh'),
+    path.resolve(resolvedHome, '.gnupg'),
+    path.resolve(resolvedHome, '.aws'),
+    path.resolve(resolvedHome, '.vibe'),
+    path.resolve('/etc/shadow'),
+    path.resolve('/etc/sudoers'),
+    path.resolve('/etc/sudoers.d'),
+  ];
+
+  // Also disallow binding broad ancestors that would expose forbidden paths.
+  const forbiddenExact = new Set<string>([
+    path.resolve('/'),
+    path.resolve('/etc'),
+    resolvedHome,
+  ]);
+
+  const checkResolved = (p: string): boolean => {
+    if (forbiddenExact.has(p)) {
+      return true;
+    }
+    for (const forbidden of forbiddenExactOrSubtree) {
+      if (p === forbidden || p.startsWith(forbidden + path.sep)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (checkResolved(resolved)) {
+    return true;
+  }
+
+  try {
+    const real = fs.realpathSync(resolved);
+    if (checkResolved(real)) {
+      return true;
+    }
+  } catch {
+    // Path may not exist yet; lexical check above already ran.
+  }
+
+  return false;
+}
+
+function filterGrantedPaths(grantedPaths: string[] | undefined, resolvedCwd: string): string[] {
+  if (!grantedPaths || grantedPaths.length === 0) {
+    return [];
+  }
+  const homeDir = os.homedir();
+  const seen = new Set<string>([resolvedCwd]);
+  const safe: string[] = [];
+
+  for (const rawPath of grantedPaths) {
+    if (!rawPath || typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+      continue;
+    }
+    const expanded = expandHome(rawPath.trim(), homeDir);
+    const resolved = path.resolve(expanded);
+    if (seen.has(resolved)) {
+      continue;
+    }
+    if (isForbiddenBindPath(resolved, homeDir)) {
+      continue;
+    }
+    seen.add(resolved);
+    safe.push(resolved);
+  }
+
+  return safe;
+}
+
+export function buildSandboxCommand(
+  executable: string,
+  args: string[],
+  options: SandboxExecOptions
+): {
+  executable: string;
+  args: string[];
+  backend: ResolvedSandboxBackend;
+  isolated: boolean;
+  env: NodeJS.ProcessEnv;
+} {
+  const resolvedCwd = path.resolve(options.cwd);
+  const env = buildScrubbedEnv(options.env);
+
+  const backend: ResolvedSandboxBackend =
+    options.backend && options.backend !== 'auto'
+      ? options.backend
+      : resolveSandboxBackend(options.backend ?? getSandboxConfig().backend);
+
+  const allowNetwork =
+    options.profile === 'agent-workspace' ? (options.allowNetwork ?? true) : false;
+
+  const safeGrantedPaths = filterGrantedPaths(options.grantedPaths, resolvedCwd);
+
+  if (backend === 'bwrap') {
+    const bwrapArgs: string[] = [
+      '--unshare-pid',
+      '--die-with-parent',
+      '--new-session',
+      '--proc',
+      '/proc',
+      '--dev',
+      '/dev',
+      '--tmpfs',
+      '/tmp',
+      '--ro-bind',
+      '/usr',
+      '/usr',
+      '--ro-bind-try',
+      '/lib',
+      '/lib',
+      '--ro-bind-try',
+      '/lib64',
+      '/lib64',
+      '--ro-bind-try',
+      '/bin',
+      '/bin',
+      '--ro-bind-try',
+      '/sbin',
+      '/sbin',
+      '--ro-bind-try',
+      '/etc/alternatives',
+      '/etc/alternatives',
+      '--ro-bind-try',
+      '/etc/ssl',
+      '/etc/ssl',
+      '--ro-bind-try',
+      '/etc/ca-certificates',
+      '/etc/ca-certificates',
+    ];
+
+    if (!allowNetwork) {
+      bwrapArgs.push('--unshare-net');
+    } else {
+      bwrapArgs.push('--ro-bind-try', '/etc/resolv.conf', '/etc/resolv.conf');
+    }
+
+    if (options.profile === 'agent-workspace') {
+      bwrapArgs.push('--bind', resolvedCwd, resolvedCwd);
+      for (const granted of safeGrantedPaths) {
+        bwrapArgs.push('--bind', granted, granted);
+      }
+      bwrapArgs.push('--chdir', resolvedCwd);
+    } else if (options.profile === 'tutor-grader') {
+      bwrapArgs.push('--ro-bind', resolvedCwd, resolvedCwd);
+      bwrapArgs.push('--chdir', resolvedCwd);
+    } else {
+      // exploit-lab
+      bwrapArgs.push('--ro-bind', resolvedCwd, resolvedCwd);
+      bwrapArgs.push('--chdir', '/tmp');
+    }
+
+    bwrapArgs.push(
+      '--clearenv',
+      '--setenv',
+      'PATH',
+      '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      '--setenv',
+      'HOME',
+      '/tmp',
+      '--setenv',
+      'TERM',
+      'xterm-256color',
+      '--',
+      executable,
+      ...args
+    );
+
+    return {
+      executable: 'bwrap',
+      args: bwrapArgs,
+      backend: 'bwrap',
+      isolated: true,
+      env,
+    };
+  }
+
+  if (backend === 'podman' || backend === 'docker') {
+    const image =
+      (options.containerImage && options.containerImage.trim()) ||
+      getSandboxConfig().containerImage ||
+      'ubuntu:24.04';
+
+    const containerArgs: string[] = [
+      'run',
+      '--rm',
+      '--init',
+      '--read-only',
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges',
+      '--pids-limit=128',
+      '--memory=512m',
+    ];
+
+    if (!allowNetwork) {
+      containerArgs.push('--network=none');
+    }
+
+    if (resolvedCwd !== '/tmp') {
+      containerArgs.push('--tmpfs', '/tmp:rw,nosuid,size=128m');
+    }
+    containerArgs.push(
+      '-v',
+      `${resolvedCwd}:${resolvedCwd}:${options.profile === 'agent-workspace' ? 'rw' : 'ro'}`
+    );
+
+    if (options.profile === 'agent-workspace') {
+      for (const granted of safeGrantedPaths) {
+        containerArgs.push('-v', `${granted}:${granted}:rw`);
+      }
+    }
+
+    containerArgs.push('-w', resolvedCwd, image, executable, ...args);
+
+    return {
+      executable: backend,
+      args: containerArgs,
+      backend,
+      isolated: true,
+      env,
+    };
+  }
+
+  // 'host' or 'vibe-agent'
+  return {
+    executable,
+    args: [...args],
+    backend,
+    isolated: backend === 'vibe-agent',
+    env,
+  };
+}
+
+export function execSandboxed(
+  executable: string,
+  args: string[],
+  options: SandboxExecOptions
+): Promise<{
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  backend: ResolvedSandboxBackend;
+  isolated: boolean;
+}> {
+  const configuredBackend = options.backend ?? getSandboxConfig().backend;
+  const resolvedBackend = resolveSandboxBackend(configuredBackend);
+  const cmd = buildSandboxCommand(executable, args, {
+    ...options,
+    backend: resolvedBackend,
+  });
+
+  const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
+
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      stdout: '',
+      stderr: 'Aborted',
+      exitCode: null,
+      timedOut: false,
+      backend: cmd.backend,
+      isolated: cmd.isolated,
+    });
+  }
+
+  return new Promise((resolve) => {
+    const resolvedCwd = path.resolve(options.cwd);
+    const spawnCwd =
+      resolvedBackend === 'host' || resolvedBackend === 'vibe-agent'
+        ? resolvedCwd
+        : fs.existsSync(resolvedCwd)
+          ? resolvedCwd
+          : undefined;
+
+    const child = spawn(cmd.executable, cmd.args, {
+      cwd: spawnCwd,
+      env: cmd.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const terminateChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore if already exited.
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore if already exited.
+          }
+        }, 2_000);
+        if (typeof killTimer.unref === 'function') {
+          killTimer.unref();
+        }
+      }
+    };
+
+    const onAbort = () => {
+      terminateChild();
+    };
+
+    const finish = (exitCode: number | null, fallbackErr?: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(stdoutChunks).toString('utf-8');
+      const stderrBuf = Buffer.concat(stderrChunks).toString('utf-8');
+      const stderr = stderrBuf || fallbackErr || '';
+      resolve({
+        stdout,
+        stderr,
+        exitCode,
+        timedOut,
+        backend: cmd.backend,
+        isolated: cmd.isolated,
+      });
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, options.timeoutMs);
+      if (typeof timeoutTimer.unref === 'function') {
+        timeoutTimer.unref();
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdoutBytes >= maxBuffer) return;
+      const remaining = maxBuffer - stdoutBytes;
+      if (chunk.length <= remaining) {
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
+      } else {
+        stdoutChunks.push(chunk.subarray(0, remaining));
+        stdoutBytes = maxBuffer;
+        terminateChild();
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBytes >= maxBuffer) return;
+      const remaining = maxBuffer - stderrBytes;
+      if (chunk.length <= remaining) {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      } else {
+        stderrChunks.push(chunk.subarray(0, remaining));
+        stderrBytes = maxBuffer;
+        terminateChild();
+      }
+    });
+
+    child.on('error', (err) => {
+      finish(null, err.message);
+    });
+
+    child.on('close', (code) => {
+      finish(code);
+    });
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if child exits before consuming stdin.
+      });
+      if (options.input !== undefined) {
+        child.stdin.end(options.input);
+      } else {
+        child.stdin.end();
+      }
+    }
+  });
+}

@@ -1,0 +1,115 @@
+import React, { useState } from 'react';
+import { useGameStore } from '../../stores/gameStore';
+
+const SERVICE_MAP: Record<number, string> = {
+  21:'FTP',22:'SSH',23:'Telnet',25:'SMTP',53:'DNS',80:'HTTP',110:'POP3',
+  143:'IMAP',443:'HTTPS',445:'SMB',3306:'MySQL',5432:'PostgreSQL',6379:'Redis',
+  27017:'MongoDB',8080:'HTTP-alt',8443:'HTTPS-alt',4444:'Metasploit',1337:'CTF',
+};
+
+const NetworkAnalyzer: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<'connections' | 'scan' | 'dns' | 'whois'>('connections');
+  const [output, setOutput]       = useState('');
+  const [target, setTarget]       = useState('localhost');
+  const [portRange, setPortRange] = useState('1-1024');
+  const [dnsQuery, setDnsQuery]   = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const { addXP }                 = useGameStore();
+
+  const run = async (cmd: string) => {
+    setIsLoading(true);
+    const r = await window.electronAPI.execute(cmd, '/tmp');
+    setOutput(r.stdout || r.stderr || 'No output');
+    setIsLoading(false);
+  };
+
+  const fetchConnections = () => run('ss -tunap 2>/dev/null | head -60 || netstat -tunap 2>/dev/null | head -60');
+
+  const portScan = async () => {
+    const [lo, hi] = portRange.split('-').map(Number);
+    if (!lo || !hi || hi - lo > 5000) { setOutput('Invalid range (max 5000 ports)'); return; }
+    setIsLoading(true);
+    setOutput(`[*] Scanning ${target} ports ${lo}-${hi}...\n`);
+    // Use nmap if available, else bash /dev/tcp
+    const r = await window.electronAPI.execute(
+      `nmap -T4 -p ${portRange} --open ${target} 2>/dev/null || \
+       { for p in $(seq ${lo} ${hi}); do (echo >/dev/tcp/${target}/$p) 2>/dev/null && echo "$p/tcp open ${SERVICE_MAP[hi]||'unknown'}"; done; }`,
+      '/tmp'
+    );
+    setOutput(r.stdout || r.stderr || 'Scan complete — no output');
+    addXP(30, 'Port scan');
+    setIsLoading(false);
+  };
+
+  const dnsLookup = () => {
+    if (!dnsQuery) return;
+    run(`dig ${dnsQuery} 2>/dev/null || nslookup ${dnsQuery} 2>/dev/null || host ${dnsQuery} 2>/dev/null`);
+  };
+
+  const whoisLookup = () => {
+    if (!dnsQuery) return;
+    run(`whois ${dnsQuery} 2>/dev/null | head -80`);
+  };
+
+  const TABS = [
+    { id: 'connections' as const, label: '🔌 Connections' },
+    { id: 'scan'        as const, label: '🔍 Port Scan' },
+    { id: 'dns'         as const, label: '🌐 DNS' },
+    { id: 'whois'       as const, label: '📋 WHOIS' },
+  ];
+
+  return (
+    <div className="h-full flex flex-col bg-mantle">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-surface0">
+        <span>🌐</span>
+        <span className="font-semibold text-sm">Network Analyzer</span>
+      </div>
+
+      <div className="flex items-center gap-1 px-3 py-1 border-b border-surface0">
+        {TABS.map(t => (
+          <button key={t.id} onClick={() => setActiveTab(t.id)}
+            className={`tab-button ${activeTab === t.id ? 'tab-button-active' : 'tab-button-inactive'}`}>{t.label}</button>
+        ))}
+      </div>
+
+      <div className="p-3 border-b border-surface0">
+        {activeTab === 'connections' && (
+          <button onClick={fetchConnections} disabled={isLoading} className="btn-primary text-sm">
+            {isLoading ? '⏳' : '🔄'} Refresh Connections
+          </button>
+        )}
+        {activeTab === 'scan' && (
+          <div className="flex gap-2">
+            <input value={target} onChange={e => setTarget(e.target.value)} placeholder="Target IP/host" className="input text-sm flex-1" />
+            <input value={portRange} onChange={e => setPortRange(e.target.value)} placeholder="1-1024" className="input text-sm w-28" />
+            <button onClick={portScan} disabled={isLoading} className="btn-primary text-sm">
+              {isLoading ? '⏳' : '⚡'} Scan
+            </button>
+          </div>
+        )}
+        {(activeTab === 'dns' || activeTab === 'whois') && (
+          <div className="flex gap-2">
+            <input value={dnsQuery} onChange={e => setDnsQuery(e.target.value)}
+              placeholder="Domain or IP..." className="input text-sm flex-1" />
+            {activeTab === 'dns'   && <button onClick={dnsLookup}  disabled={isLoading || !dnsQuery} className="btn-primary text-sm">Lookup</button>}
+            {activeTab === 'whois' && <button onClick={whoisLookup} disabled={isLoading || !dnsQuery} className="btn-primary text-sm">WHOIS</button>}
+          </div>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3">
+        {isLoading && !output && <div className="text-center text-mauve animate-pulse py-8 text-xs">Running...</div>}
+        {output ? (
+          <pre className="text-xs font-mono whitespace-pre-wrap text-text">{output}</pre>
+        ) : (
+          !isLoading && <div className="text-center text-subtext0 py-8 text-xs">
+            <div className="text-4xl mb-2">🌐</div>
+            <p>Select a tab and run a network command</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default NetworkAnalyzer;

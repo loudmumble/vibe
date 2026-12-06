@@ -1,0 +1,429 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import log from 'electron-log';
+import type { PromptTemplate } from './types';
+
+// ─── Constants ──────────────────────────────────────────────────────────────
+
+const CONFIG_DIR_NAME = '.vibe';
+
+// ─── Frontmatter parser ─────────────────────────────────────────────────────
+
+interface ParsedFrontmatter {
+  frontmatter: Record<string, string>;
+  body: string;
+}
+
+/**
+ * Parse YAML frontmatter from a markdown file.
+ * Splits on '---' delimiters and extracts simple key: value pairs.
+ */
+function parseFrontmatter(content: string): ParsedFrontmatter {
+  const lines = content.split(/\r?\n/);
+
+  if (lines[0]?.trim() !== '---') {
+    return { frontmatter: {}, body: content };
+  }
+
+  let endIndex = -1;
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim() === '---') {
+      endIndex = i;
+      break;
+    }
+  }
+
+  if (endIndex === -1) {
+    return { frontmatter: {}, body: content };
+  }
+
+  const fmLines = lines.slice(1, endIndex);
+  const fm: Record<string, string> = {};
+
+  for (const line of fmLines) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) continue;
+
+    const key = line.slice(0, colonIdx).trim();
+    let value = line.slice(colonIdx + 1).trim();
+
+    // Strip surrounding quotes
+    if (value.length >= 2) {
+      const first = value.charAt(0);
+      const last = value.charAt(value.length - 1);
+      if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+        value = value.slice(1, -1);
+      }
+    }
+
+    fm[key] = value;
+  }
+
+  const body = lines.slice(endIndex + 1).join('\n');
+  return { frontmatter: fm, body };
+}
+
+// ─── Argument parsing ───────────────────────────────────────────────────────
+
+/**
+ * Parse command arguments respecting quoted strings (bash-style).
+ * "hello world" → single arg, unquoted splits on whitespace.
+ */
+export function parseCommandArgs(argsString: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let inQuote: string | null = null;
+
+  for (let i = 0; i < argsString.length; i++) {
+    const char = argsString[i];
+
+    if (inQuote) {
+      if (char === inQuote) {
+        inQuote = null;
+      } else {
+        current += char;
+      }
+    } else if (char === '"' || char === "'") {
+      inQuote = char;
+    } else if (char === ' ' || char === '\t') {
+      if (current) {
+        args.push(current);
+        current = '';
+      }
+    } else {
+      current += char;
+    }
+  }
+
+  if (current) {
+    args.push(current);
+  }
+
+  return args;
+}
+
+// ─── Argument substitution ──────────────────────────────────────────────────
+
+/**
+ * Substitute argument placeholders in template content.
+ *
+ * Supports:
+ *   $1, $2, ...         Positional args (1-indexed)
+ *   $@ and $ARGUMENTS   All args joined by space
+ *   ${@:N}              Args from Nth position onward (1-indexed)
+ *   ${@:N:L}            L args starting from Nth position
+ *
+ * Argument values containing placeholder patterns are NOT recursively substituted.
+ */
+export function substituteArgs(content: string, args: string[]): string {
+  let result = content;
+
+  // Replace $1, $2, etc. FIRST (before wildcards to prevent recursive substitution)
+  result = result.replace(/\$(\d+)/g, (_, num) => {
+    const index = parseInt(num, 10) - 1;
+    return args[index] ?? '';
+  });
+
+  // Replace ${@:start} and ${@:start:length} (bash-style slicing)
+  result = result.replace(/\$\{@:(\d+)(?::(\d+))?\}/g, (_, startStr, lengthStr) => {
+    let start = parseInt(startStr, 10) - 1; // Convert to 0-indexed
+    if (start < 0) start = 0;
+
+    if (lengthStr) {
+      const length = parseInt(lengthStr, 10);
+      return args.slice(start, start + length).join(' ');
+    }
+    return args.slice(start).join(' ');
+  });
+
+  const allArgs = args.join(' ');
+
+  // Replace $ARGUMENTS with all args
+  result = result.replace(/\$ARGUMENTS/g, allArgs);
+
+  // Replace $@ with all args
+  result = result.replace(/\$@/g, allArgs);
+
+  return result;
+}
+
+// ─── PromptTemplateRegistry ─────────────────────────────────────────────────
+
+export class PromptTemplateRegistry {
+  private templates: Map<string, PromptTemplate> = new Map();
+
+  // ── Loading ─────────────────────────────────────────────────────────────
+
+  /**
+   * Scan a directory for .md files (non-recursive) and load them
+   * as prompt templates. Returns loaded templates.
+   */
+  loadFromDir(dir: string, source: 'user' | 'project'): PromptTemplate[] {
+    const loaded: PromptTemplate[] = [];
+
+    if (!fs.existsSync(dir)) {
+      return loaded;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.warn(`[PromptTemplateRegistry] Failed to read directory ${dir}: ${msg}`);
+      return loaded;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+
+      // Resolve symlinks
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
+        try {
+          const stats = fs.statSync(fullPath);
+          isFile = stats.isFile();
+        } catch (_e: unknown) {
+          continue; // Broken symlink
+        }
+      }
+
+      if (isFile && entry.name.endsWith('.md')) {
+        const template = this.loadTemplateFromFile(fullPath, source);
+        if (template) {
+          loaded.push(template);
+          // Only register if not already present (first wins)
+          if (!this.templates.has(template.name)) {
+            this.templates.set(template.name, template);
+          }
+        }
+      }
+    }
+
+    return loaded;
+  }
+
+  /**
+   * Load templates from default directories:
+   *   ~/.vibe/prompts/   (user)
+   *   {cwd}/.vibe/prompts/ (project)
+   */
+  loadDefaults(cwd: string): PromptTemplate[] {
+    const allTemplates: PromptTemplate[] = [];
+
+    // User templates
+    const userDir = path.join(os.homedir(), CONFIG_DIR_NAME, 'prompts');
+    allTemplates.push(...this.loadFromDir(userDir, 'user'));
+
+    // Project templates
+    const projectDir = path.resolve(cwd, CONFIG_DIR_NAME, 'prompts');
+    allTemplates.push(...this.loadFromDir(projectDir, 'project'));
+
+    log.info(`[PromptTemplateRegistry] Loaded ${allTemplates.length} prompt templates`);
+    return allTemplates;
+  }
+
+  // ── Registry ────────────────────────────────────────────────────────────
+
+  get(name: string): PromptTemplate | undefined {
+    return this.templates.get(name);
+  }
+
+  list(): PromptTemplate[] {
+    return Array.from(this.templates.values());
+  }
+
+  registerBuiltIn(template: PromptTemplate): void {
+    if (!this.templates.has(template.name)) {
+      this.templates.set(template.name, template);
+    }
+  }
+
+  loadSpecKitTemplates(): void {
+    const specKitTemplates: PromptTemplate[] = [
+      {
+        name: 'speckit.specify',
+        description: 'Create a structured spec from a feature description (Spec-Driven Development)',
+        content: `You are executing the Spec-Driven Development "specify" workflow. Given the feature description: $ARGUMENTS
+
+1. Create a git branch for this feature (NNN-feature-name format)
+2. Generate a structured spec with:
+   - User Stories prioritized as P1 (must-have), P2 (should-have), P3 (nice-to-have)
+   - Each story has: independent test scenario, acceptance criteria (Given/When/Then)
+   - Functional Requirements: FR-001 format with MUST/SHOULD/MAY verbs
+   - Success Criteria: SC-001 format with measurable outcomes
+   - Mark max 3 items as [NEEDS CLARIFICATION] instead of guessing
+3. Save as spec.md in the project's .specify/specs/ directory
+4. Generate a requirements checklist (CHK-001 format)
+
+Do NOT implement anything. Spec only.`,
+        source: 'user',
+        filePath: 'built-in:speckit',
+      },
+      {
+        name: 'speckit.clarify',
+        description: 'Resolve ambiguities in the current spec through structured Q&A',
+        content: `You are executing the Spec-Driven Development "clarify" workflow. $ARGUMENTS
+
+1. Read the current spec.md in .specify/specs/
+2. Scan for ambiguities across: scope boundaries, error handling, edge cases, data validation, performance, security, UX, integration, migration, monitoring
+3. Ask max 5 sequential clarifying questions (one at a time, with your recommendation)
+4. After each answer, update the spec.md incrementally
+5. Add a ## Clarifications section with today's session
+
+Do NOT plan or implement. Clarify only.`,
+        source: 'user',
+        filePath: 'built-in:speckit',
+      },
+      {
+        name: 'speckit.plan',
+        description: 'Generate implementation plan from spec (research, data model, API contracts)',
+        content: `You are executing the Spec-Driven Development "plan" workflow. $ARGUMENTS
+
+1. Read the spec.md and any clarifications
+2. Phase 0 — Research: generate research.md resolving all technical unknowns
+3. Phase 1 — Architecture:
+   - data-model.md: entities, relationships, constraints
+   - contracts/: API specs (OpenAPI/JSON Schema), event schemas
+   - quickstart.md: validation scenarios to verify the plan works
+4. Generate plan.md tying everything together with phased implementation approach
+5. Check plan against project constitution (if .specify/memory/constitution.md exists)
+
+Do NOT implement. Plan only.`,
+        source: 'user',
+        filePath: 'built-in:speckit',
+      },
+      {
+        name: 'speckit.tasks',
+        description: 'Break implementation plan into ordered, parallelizable tasks',
+        content: `You are executing the Spec-Driven Development "tasks" workflow. $ARGUMENTS
+
+1. Read plan.md, spec.md, data-model.md, and contracts/
+2. Generate tasks.md with phases:
+   - Phase 1: Setup (project scaffolding, dependencies)
+   - Phase 2: Foundational (blocking — must complete before others)
+   - Phase 3+: One phase per user story (P1 first, then P2, P3)
+   - Final Phase: Polish (docs, cleanup, integration tests)
+3. Task format: - [ ] T001 [P] [US1] Description with /path/to/file.ext
+   - [P] = can run in parallel with adjacent [P] tasks
+   - [US1] = links to user story in spec
+4. Each phase has a Goal, Independent Test, and Checkpoint
+
+Do NOT implement. Generate task list only.`,
+        source: 'user',
+        filePath: 'built-in:speckit',
+      },
+      {
+        name: 'speckit.implement',
+        description: 'Execute tasks from tasks.md phase by phase, marking checkboxes as complete',
+        content: `You are executing the Spec-Driven Development "implement" workflow. $ARGUMENTS
+
+1. Read tasks.md — this is your execution plan
+2. Check checklists/ — if any checklist has unchecked items, STOP and ask the user
+3. Execute tasks phase by phase:
+   - Respect ordering: non-[P] tasks are sequential, [P] tasks can parallelize
+   - After completing each task, mark it: - [x] T001 ...
+   - At each phase checkpoint, verify the Independent Test passes
+4. Follow the constitution principles (if they exist)
+5. Write tests BEFORE implementation (TDD per constitution)
+
+Implement now. Mark tasks complete as you go.`,
+        source: 'user',
+        filePath: 'built-in:speckit',
+      },
+      {
+        name: 'speckit.constitution',
+        description: 'Create or update project constitution with architectural principles',
+        content: `You are executing the Spec-Driven Development "constitution" workflow. $ARGUMENTS
+
+Create or update .specify/memory/constitution.md with the project's immutable architectural principles.
+
+Include:
+1. Core principles (e.g., TDD, simplicity, library-first, no premature optimization)
+2. Technology constraints and decisions
+3. Governance rules (what requires review, what can be auto-approved)
+4. Version and ratification date
+
+The constitution gates all future plans — nothing can violate it without amendment.`,
+        source: 'user',
+        filePath: 'built-in:speckit',
+      },
+    ];
+
+    for (const t of specKitTemplates) {
+      this.registerBuiltIn(t);
+    }
+    log.info('[PromptTemplateRegistry] Registered ' + specKitTemplates.length + ' Spec-Kit built-in templates');
+  }
+
+  // ── Expansion ───────────────────────────────────────────────────────────
+
+  /**
+   * Expand a template by name: look up the template, substitute
+   * argument placeholders, and return the expanded content.
+   * Returns undefined if the template is not found.
+   */
+  expand(name: string, args: string[]): string | undefined {
+    const template = this.templates.get(name);
+    if (!template) return undefined;
+
+    return substituteArgs(template.content, args);
+  }
+
+  /**
+   * Try to expand user input as a prompt template invocation.
+   * Input format: /template-name arg1 arg2 "arg three"
+   * Returns the expanded content, or the original text if not a template.
+   */
+  expandFromInput(text: string): string {
+    if (!text.startsWith('/')) return text;
+
+    const spaceIndex = text.indexOf(' ');
+    const templateName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
+    const argsString = spaceIndex === -1 ? '' : text.slice(spaceIndex + 1);
+
+    const template = this.templates.get(templateName);
+    if (!template) return text;
+
+    const args = parseCommandArgs(argsString);
+    return substituteArgs(template.content, args);
+  }
+
+  // ── Private ─────────────────────────────────────────────────────────────
+
+  private loadTemplateFromFile(filePath: string, source: 'user' | 'project'): PromptTemplate | null {
+    let rawContent: string;
+    try {
+      rawContent = fs.readFileSync(filePath, 'utf-8');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.warn(`[PromptTemplateRegistry] Failed to read ${filePath}: ${msg}`);
+      return null;
+    }
+
+    const { frontmatter, body } = parseFrontmatter(rawContent);
+    const name = path.basename(filePath, '.md');
+
+    // Description: from frontmatter, or derive from first non-empty line
+    let description = frontmatter.description ?? '';
+    if (!description) {
+      const firstLine = body.split('\n').find((line) => line.trim());
+      if (firstLine) {
+        description = firstLine.length > 60 ? firstLine.slice(0, 60) + '...' : firstLine;
+      }
+    }
+
+    // Append source label
+    const sourceLabel = `(${source})`;
+    description = description ? `${description} ${sourceLabel}` : sourceLabel;
+
+    return {
+      name,
+      description,
+      content: body,
+      source,
+      filePath,
+    };
+  }
+}

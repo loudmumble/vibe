@@ -1,0 +1,160 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { ToolRegistry, isToolAllowedForAgent } from './tool-registry';
+import { suggestCommandPrefix } from './permission-store';
+import { DESTRUCTIVE_TOOLS } from './providers/types';
+import { AGENT_DEFINITIONS } from './agents';
+import { browserNavigate } from './tools/browser';
+import { bashTool } from './tools/bash';
+import type { ToolContext } from './types';
+
+describe('Engine & ToolRegistry security hardening', () => {
+  let tmpDir: string;
+  let registry: ToolRegistry;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-sec-test-'));
+    registry = new ToolRegistry();
+    registry.register({
+      id: 'read_file',
+      description: 'mock read',
+      parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+      execute: async () => ({ success: true, output: 'mock-read-ok' }),
+    });
+    registry.register({
+      id: 'bash',
+      description: 'mock bash',
+      parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+      execute: async () => ({ success: true, output: 'mock-bash-ok' }),
+    });
+    registry.register({
+      id: 'browser_navigate',
+      description: 'mock nav',
+      parameters: [{ name: 'url', type: 'string', description: 'url', required: true }],
+      execute: async () => ({ success: true, output: 'mock-nav-ok' }),
+    });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const makeCtx = (cwd: string): ToolContext => ({
+    sessionId: 's1',
+    messageId: 'm1',
+    agentId: 'build',
+    cwd,
+    abort: new AbortController().signal,
+  });
+
+  describe('isToolAllowedForAgent', () => {
+    it('blocks write, execute, and git tools for read-only agents (plan)', () => {
+      const plan = AGENT_DEFINITIONS.plan;
+      expect(isToolAllowedForAgent(plan, 'read_file').allowed).toBe(true);
+      expect(isToolAllowedForAgent(plan, 'write_file').allowed).toBe(false);
+      expect(isToolAllowedForAgent(plan, 'bash').allowed).toBe(false);
+      expect(isToolAllowedForAgent(plan, 'git_push').allowed).toBe(false);
+    });
+
+    it('enforces blockedTools (junior cannot delegate)', () => {
+      const junior = AGENT_DEFINITIONS.junior;
+      expect(isToolAllowedForAgent(junior, 'delegate').allowed).toBe(false);
+      expect(isToolAllowedForAgent(junior, 'read_file').allowed).toBe(true);
+    });
+
+    it('enforces deniedTools (verifier cannot write_file or git_commit)', () => {
+      const verifier = AGENT_DEFINITIONS.verifier;
+      expect(isToolAllowedForAgent(verifier, 'write_file').allowed).toBe(false);
+      expect(isToolAllowedForAgent(verifier, 'git_commit').allowed).toBe(false);
+      expect(isToolAllowedForAgent(verifier, 'bash').allowed).toBe(true);
+    });
+  });
+
+  describe('ToolRegistry sensitive paths & command blocklist', () => {
+    it('blocks Vibe secret config paths', () => {
+      const home = os.homedir();
+      expect(registry.sensitivePathReason(path.join(home, '.vibe_config.json'))).toBe('~/.vibe_config.json');
+      expect(registry.sensitivePathReason(path.join(home, '.vibe', 'provider_settings.json'))).toBe('~/.vibe/provider_settings.json');
+      expect(registry.sensitivePathReason(path.join(home, '.vibe', 'permissions.json'))).toBe('~/.vibe/permissions.json');
+      expect(registry.sensitivePathReason(path.join(home, '.vibe', 'mobile-server.json'))).toBe('~/.vibe/mobile-server.json');
+      expect(registry.sensitivePathReason(path.join(home, '.vibe', 'library', 'doc.md'))).toBe('~/.vibe/library');
+    });
+
+    it('blocks relative path traversal and symlinks pointing to sensitive paths', async () => {
+      const link = path.join(tmpDir, 'passwd-link');
+      fs.symlinkSync('/etc/passwd', link);
+
+      const res = await registry.execute('read_file', { path: 'passwd-link' }, makeCtx(tmpDir));
+      expect(res.success).toBe(false);
+      expect(res.output).toMatch(/Blocked read of sensitive path/i);
+    });
+
+    it('blocks browser_navigate file://localhost and percent-encoded bypasses', async () => {
+      const r1 = await registry.execute('browser_navigate', { url: 'file://localhost/etc/passwd' }, makeCtx(tmpDir));
+      expect(r1.success).toBe(false);
+      expect(r1.output).toMatch(/Blocked browser navigation/i);
+
+      const r2 = await registry.execute('browser_navigate', { url: 'file:///%65tc/passwd' }, makeCtx(tmpDir));
+      expect(r2.success).toBe(false);
+      expect(r2.output).toMatch(/Blocked browser navigation/i);
+    });
+
+    it('blocks $HOME and expanded homedir sensitive paths in bash commands', async () => {
+      const home = os.homedir();
+      const r1 = await registry.execute('bash', { command: 'cat $HOME/.ssh/id_rsa' }, makeCtx(tmpDir));
+      expect(r1.success).toBe(false);
+      expect(r1.output).toMatch(/Blocked dangerous command/i);
+
+      const r2 = await registry.execute('bash', { command: `cat ${home}/.vibe/permissions.json` }, makeCtx(tmpDir));
+      expect(r2.success).toBe(false);
+      expect(r2.output).toMatch(/Blocked dangerous command/i);
+    });
+  });
+
+  describe('permission-store & DESTRUCTIVE_TOOLS', () => {
+    it('never suggests bare interpreter prefixes when runner has flags or no subcommand', () => {
+      expect(suggestCommandPrefix('python3 -m http.server')).toBeNull();
+      expect(suggestCommandPrefix('node -e "process.exit(0)"')).toBeNull();
+      expect(suggestCommandPrefix('python3')).toBeNull();
+      expect(suggestCommandPrefix('npm test')).toBe('npm test');
+      expect(suggestCommandPrefix('git status')).toBe('git status');
+    });
+  });
+
+  describe('browser & bash tool hardening', () => {
+    it('blocks cloud metadata SSRF and out-of-jail file:// in browserNavigate', async () => {
+      const ssrf = await browserNavigate.execute({ url: 'http://169.254.169.254/latest/meta-data/' }, makeCtx(tmpDir));
+      expect(ssrf.success).toBe(false);
+      expect(ssrf.error).toBe('SSRFBlocked');
+
+      const fileRes = await browserNavigate.execute({ url: 'file:///etc/hosts' }, makeCtx(tmpDir));
+      expect(fileRes.success).toBe(false);
+      expect(fileRes.error).toBe('PathDenied');
+    });
+
+    it('blocks $(rm ...) command substitution in bashTool', async () => {
+      const res = await bashTool.execute({ command: 'echo $(rm -rf /tmp/nonexistent)' }, makeCtx(tmpDir));
+      expect(res.success).toBe(false);
+      expect(res.output).toMatch(/Command blocked for safety/i);
+    });
+  });
+
+  describe('agents.ts ALL_TOOLS coverage', () => {
+    it('advertises semantic_search, mona_*, graphify_*, email_*, calendar_*, compile_brain, mojodojo_*', () => {
+      const tools = new Set(AGENT_DEFINITIONS.sisyphus.tools);
+      for (const expected of [
+        'semantic_search',
+        'mona_pattern_create',
+        'graphify_query',
+        'email_list',
+        'calendar_list',
+        'compile_brain',
+        'mojodojo_benchmark',
+      ]) {
+        expect(tools.has(expected), `Expected ${expected} in sisyphus tools`).toBe(true);
+      }
+    });
+  });
+});

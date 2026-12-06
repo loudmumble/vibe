@@ -1,0 +1,219 @@
+import React, { useState, useEffect } from 'react';
+import { OrchestratorPanel } from './OrchestratorPanel';
+import { ClaudeCodePanel } from './ClaudeCodePanel';
+import { QwenCodePanel } from './QwenCodePanel';
+import { HermesAgentPanel } from './HermesAgentPanel';
+import { InsightsPanel } from './InsightsPanel';
+import { HardwareOptimizationPanel } from './HardwareOptimizationPanel';
+import { PromptFeedbackPanel } from './PromptFeedbackPanel';
+import ResourceMonitorPanel from '../Monitor/ResourceMonitorPanel';
+import { TUIOrchestratorLayout } from '../Terminal/TUIOrchestratorLayout';
+import { useOrchestratorStore } from '../../stores/orchestratorStore';
+
+type AgentMode = 'orchestrator' | 'mythos' | 'legacy' | 'hermesagent' | 'claudecode-local' | 'qwencode-local' | 'claudecode-direct' | 'qwencode-direct' | 'pi' | 'cli' | 'hardware' | 'insights' | 'feedback' | 'resources';
+
+const ModelStatusIndicator: React.FC = () => {
+  const { isRunning, defaultProvider } = useOrchestratorStore();
+  const [models, setModels] = useState<Array<{ name: string; loaded: boolean }>>([]);
+
+  useEffect(() => {
+    let isActive = true;
+    const poll = async () => {
+      try {
+        const ps = await window.electronAPI.providerPs(defaultProvider);
+        if (!isActive) return;
+        const loadedNames = (ps?.models ?? []).map((m: { name: string }) => m.name);
+        setModels(loadedNames.map((name: string) => ({ name, loaded: true })));
+      } catch (_err: unknown) {
+        if (!isActive) return;
+        setModels([]);
+      }
+    };
+    void poll();
+    const iv = window.setInterval(() => { void poll(); }, 5000);
+    return () => {
+      isActive = false;
+      window.clearInterval(iv);
+    };
+  }, [defaultProvider]);
+
+  if (models.length === 0) return (
+    <span className="flex items-center gap-1 text-[10px] text-subtext0">
+      <span className="inline-block w-1.5 h-1.5 rounded-full bg-red" title="Disconnected" />
+      <span>No model</span>
+    </span>
+  );
+
+  return (
+    <div className="flex items-center gap-2">
+      {models.map(m => {
+        const color = isRunning ? 'bg-green animate-pulse' : m.loaded ? 'bg-yellow' : 'bg-red';
+        const title = isRunning ? 'Generating' : m.loaded ? 'Loaded (idle)' : 'Not loaded';
+        return (
+          <span key={m.name} className="flex items-center gap-1 text-[10px] text-subtext0">
+            <span className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${color}`} title={title} />
+            <span className="truncate max-w-[100px]">{m.name.split(':')[0]}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+};
+
+interface AgentPanelProps {
+  onExpand?: (expanded: boolean) => void;
+  currentPath?: string | null;
+}
+
+const AgentPanel: React.FC<AgentPanelProps> = ({ onExpand, currentPath }) => {
+  const [mode, setMode] = useState<AgentMode>(() => {
+    const saved = localStorage.getItem('vibe_panel_mode') as string | null;
+    if (saved === 'claudecode') return 'claudecode-local'; // Migration
+    return (saved as AgentMode | null) ?? 'orchestrator';
+  });
+  const [expanded, setExpanded] = useState(false);
+
+  // Persist mode selection to localStorage
+  useEffect(() => {
+    localStorage.setItem('vibe_panel_mode', mode);
+  }, [mode]);
+
+  const handleExpand = (expand: boolean) => {
+    setExpanded(expand);
+    onExpand?.(expand);
+  };
+
+  return (
+    <div className={`h-full flex flex-col ${expanded ? 'flex-1' : ''}`}>
+      {/* Compact mode toggle */}
+      <div className="flex items-center justify-between px-2 py-0.5 border-b border-surface0 bg-crust flex-shrink-0">
+        <div className="flex items-center gap-2">
+          {/* Group 1: Vibe's agentic frameworks */}
+          <div className="flex gap-0.5">
+            {(['orchestrator', 'mythos', 'legacy'] as const).map(m => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
+                  mode === m
+                    ? 'bg-mauve/80 text-crust font-semibold'
+                    : 'text-subtext0 hover:text-text hover:bg-surface0'
+                }`}
+              >
+                {m === 'orchestrator' ? 'Orchestrator' :
+                 m === 'mythos' ? 'OpenMythos' :
+                 'Legacy'}
+              </button>
+            ))}
+          </div>
+
+          <div className="w-px h-4 bg-surface2" />
+
+          {/* Group 2: Open source based (local models) */}
+          <div className="flex gap-0.5">
+            {(['hermesagent', 'claudecode-local', 'qwencode-local', 'pi'] as const).map(m => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
+                  mode === m
+                    ? 'bg-mauve/80 text-crust font-semibold'
+                    : 'text-subtext0 hover:text-text hover:bg-surface0'
+                }`}
+              >
+                {m === 'hermesagent' ? 'HermesAgent' :
+                 m === 'claudecode-local' ? 'ClaudeCode' :
+                 m === 'qwencode-local' ? 'QwenCode' :
+                 'Pi.dev'}
+              </button>
+            ))}
+          </div>
+
+          <div className="w-px h-4 bg-surface2" />
+
+          {/* Group 3: Cloud/subscription services */}
+          <div className="flex gap-0.5">
+            {(['claudecode-direct', 'qwencode-direct'] as const).map(m => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
+                  mode === m
+                    ? 'bg-mauve/80 text-crust font-semibold'
+                    : 'text-subtext0 hover:text-text hover:bg-surface0'
+                }`}
+              >
+                {m === 'claudecode-direct' ? 'ClaudeCode-Direct' :
+                 'QwenCode-Direct'}
+              </button>
+            ))}
+          </div>
+
+          <div className="w-px h-4 bg-surface2" />
+
+          {/* Group 4: Terminal multiplexer */}
+          <button
+            onClick={() => setMode('cli')}
+            className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
+              mode === 'cli'
+                ? 'bg-mauve/80 text-crust font-semibold'
+                : 'text-subtext0 hover:text-text hover:bg-surface0'
+            }`}
+          >
+            ⬡ Mux
+          </button>
+
+          <div className="w-px h-4 bg-surface2" />
+
+          {/* Group 5: Hardware, Resources, Insights and Prompt Feedback */}
+          <div className="flex gap-0.5">
+            {(['hardware', 'resources', 'insights', 'feedback'] as const).map(m => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
+                  mode === m
+                    ? 'bg-mauve/80 text-crust font-semibold'
+                    : 'text-subtext0 hover:text-text hover:bg-surface0'
+                }`}
+              >
+                {m === 'hardware' ? '⚡ HW' : m === 'resources' ? '📈 Resources' : m === 'feedback' ? '✍️ Feedback' : 'Insights'}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <ModelStatusIndicator />
+          <button
+            onClick={() => handleExpand(!expanded)}
+            className="text-[10px] px-1.5 py-0.5 rounded text-subtext0 hover:text-text hover:bg-surface0 transition-colors"
+            title={expanded ? 'Collapse' : 'Expand'}
+          >
+            {expanded ? '⤓' : '⤒'}
+          </button>
+        </div>
+      </div>
+      <div className="flex-1 min-h-0">
+        {/* defaultAgentId MUST be a REAL agent id from agents.ts (sisyphus is the
+            spec'd default orchestrator agent). 'pi-agent'/'mythos-agent'/'legacy-agent'
+            do not exist — passing them broke agent name, model chip, and every send
+            (getAgent threw before any provider call). Engines are set independently. */}
+        {mode === 'orchestrator'      && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
+        {mode === 'mythos'            && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="mythos" />}
+        {mode === 'legacy'            && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="legacy" />}
+        {mode === 'hermesagent'       && <HermesAgentPanel />}
+        {mode === 'claudecode-local'  && <OrchestratorPanel defaultAgentId="claude-code" defaultEngine="claude_code" />}
+        {mode === 'qwencode-local'    && <OrchestratorPanel defaultAgentId="qwen-code" defaultEngine="qwen_code" />}
+        {mode === 'pi'                && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
+        {mode === 'claudecode-direct' && <ClaudeCodePanel />}
+        {mode === 'qwencode-direct'   && <QwenCodePanel />}
+        {mode === 'cli'               && <TUIOrchestratorLayout initialCwd={currentPath ?? undefined} />}
+        {mode === 'hardware'          && <HardwareOptimizationPanel />}
+        {mode === 'resources'         && <ResourceMonitorPanel />}
+        {mode === 'insights'          && <InsightsPanel />}
+        {mode === 'feedback'          && <PromptFeedbackPanel />}
+      </div>
+    </div>
+  );
+};
+export default AgentPanel;

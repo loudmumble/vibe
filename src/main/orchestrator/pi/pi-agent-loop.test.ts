@@ -1,0 +1,525 @@
+/**
+ * Direct unit tests for PiAgentLoop (src/main/orchestrator/pi/pi-agent-loop.ts).
+ *
+ * Covers:
+ * - Structural termination on text-only responses (<promise>DONE</promise>,
+ *   <ask_user>, continuation on plain text, repetition guard)
+ * - Tool execution calling authorizeToolCall + release (allow & deny paths)
+ * - Forwarding contentParts on role: 'tool' messages to the provider
+ * - Passing parallelSlotId & maxLocalParallelSlots to localInferenceScheduler.acquire
+ * - Firing SessionStart, UserPromptSubmit, and Stop lifecycle hooks
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { BrowserWindow } from 'electron';
+import { PiAgentLoop } from './pi-agent-loop';
+import { SessionManager } from '../session-manager';
+import { ToolRegistry } from '../tool-registry';
+import { SkillRegistry } from '../skills';
+import { PromptTemplateRegistry } from '../prompt-templates';
+import type { ModelManager } from '../model-manager';
+import type { ProviderRegistry } from '../providers/registry';
+import type { AIProvider, ProviderRequest, ProviderSettings, ProviderStreamChunk } from '../providers/types';
+import type { OrchestratorStreamEvent, ToolDefinition } from '../types';
+import * as permissions from '../permissions';
+import { localInferenceScheduler } from '../local-inference-scheduler';
+import { hooksEngine } from '../hooks-engine';
+import { resetLifecycleHookSessions } from '../harness-middleware';
+import { checkpointManager } from '../checkpoint-manager';
+
+function makeMockWindow(): BrowserWindow {
+  return {
+    isDestroyed: () => false,
+    webContents: { send: vi.fn() },
+  } as unknown as BrowserWindow;
+}
+
+function makeMockProvider(
+  chunksPerCall: ProviderStreamChunk[][],
+  id: 'anthropic' | 'ollama' = 'anthropic',
+): { provider: AIProvider; requests: ProviderRequest[] } {
+  const requests: ProviderRequest[] = [];
+  let callIndex = 0;
+
+  const provider: AIProvider = {
+    id,
+    displayName: `Mock ${id}`,
+    isConfigured: () => true,
+    configure: () => {},
+    dispose: () => {},
+    listModels: async () => [],
+    formatToolsForProvider: (tools) => tools,
+    async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
+      requests.push(request);
+      const chunks = chunksPerCall[callIndex++] ?? [
+        { type: 'text', text: '<promise>DONE</promise>' },
+        { type: 'done', doneReason: 'stop' },
+      ];
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    },
+  };
+
+  return { provider, requests };
+}
+
+function makeHarness(options: {
+  provider: AIProvider;
+  modelName?: string;
+  settings?: Partial<ProviderSettings>;
+  tools?: ToolDefinition[];
+  sessionManager?: SessionManager;
+  parallelSlotId?: string;
+}) {
+  const events: OrchestratorStreamEvent[] = [];
+  const toolRegistry = new ToolRegistry();
+  for (const tool of options.tools ?? []) {
+    toolRegistry.register(tool);
+  }
+  const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+  const modelName = options.modelName ?? 'claude-sonnet-4-5';
+
+  const settings = {
+    retryEnabled: false,
+    ...options.settings,
+  } as ProviderSettings;
+
+  const providerRegistry = {
+    getProvider: vi.fn((pid: string) => (pid === options.provider.id ? options.provider : undefined)),
+    getSettings: vi.fn(() => settings),
+  } as unknown as ProviderRegistry;
+
+  const modelManager = {
+    getAssignment: vi.fn(() => ({
+      agentId: 'build',
+      provider: options.provider.id,
+      modelName,
+    })),
+    getModel: vi.fn(() => ({
+      name: modelName,
+      provider: options.provider.id,
+      contextLength: 32768,
+    })),
+    detectPhase: vi.fn(() => 'implement'),
+    getPhaseModel: vi.fn(() => null),
+  } as unknown as ModelManager;
+
+  const skillRegistry = new SkillRegistry();
+  const templateRegistry = new PromptTemplateRegistry();
+
+  const loop = new PiAgentLoop({
+    window: makeMockWindow(),
+    toolRegistry,
+    sessionManager,
+    modelManager,
+    providerRegistry,
+    skillRegistry,
+    templateRegistry,
+    cwd: '/tmp/vibe-pi-test',
+    parallelSlotId: options.parallelSlotId,
+    onEvent: (evt) => events.push(evt),
+  });
+
+  return { loop, events, sessionManager, toolRegistry, providerRegistry, modelManager };
+}
+
+describe('PiAgentLoop', () => {
+  beforeEach(() => {
+    resetLifecycleHookSessions();
+    vi.spyOn(checkpointManager, 'createCheckpoint').mockRejectedValue(new Error('skip git in unit test'));
+    vi.spyOn(hooksEngine, 'runHooks').mockResolvedValue({});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  describe('structural termination on text-only responses', () => {
+    it('stops cleanly on explicit <promise>DONE</promise> signal', async () => {
+      const { provider, requests } = makeMockProvider([
+        [
+          { type: 'text', text: 'Work finished. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-done',
+        agentId: 'build',
+        userMessage: 'Say hello',
+      });
+
+      expect(requests).toHaveLength(1);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({ type: 'done', requestId: 'req-done', doneReason: 'stop' });
+    });
+
+    it('yields cleanly on explicit <ask_user> signal', async () => {
+      const { provider, requests } = makeMockProvider([
+        [
+          { type: 'text', text: '<ask_user>Should I delete the file?</ask_user>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-ask',
+        agentId: 'build',
+        userMessage: 'Clean up',
+      });
+
+      expect(requests).toHaveLength(1);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({
+        type: 'done',
+        requestId: 'req-ask',
+        doneReason: 'awaiting_user',
+        question: 'Should I delete the file?',
+      });
+    });
+
+    it('stops cleanly on plain text-only response in normal mode without nudging when no incomplete tasks exist', async () => {
+      const { provider, requests } = makeMockProvider([
+        [
+          { type: 'text', text: 'Understood — English only from here on. What would you like help with?' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+        [
+          { type: 'text', text: 'Should never be called.' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-normal-stop',
+        agentId: 'build',
+        userMessage: 'english only',
+      });
+
+      expect(requests).toHaveLength(1);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({ type: 'done', doneReason: 'stop' });
+    });
+
+    it('stops cleanly on plain text-only response in Plan Mode without nudging', async () => {
+      const { provider, requests } = makeMockProvider([
+        [
+          { type: 'text', text: 'Here is my read-only review plan. Ready when you are.' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-plan-stop',
+        agentId: 'build',
+        userMessage: 'Plan the review',
+        planMode: true,
+        ralphLoop: true,
+      });
+
+      expect(requests).toHaveLength(1);
+      expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
+    });
+
+    it('continues on plain text-only response in Ralph-Loop mode and stops once <promise>DONE</promise> is emitted', async () => {
+      const { provider, requests } = makeMockProvider([
+        [
+          { type: 'text', text: 'Thinking through the plan first...' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+        [
+          { type: 'text', text: 'All finished. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-continue',
+        agentId: 'build',
+        userMessage: 'Do the work',
+        ralphLoop: true,
+      });
+
+      expect(requests).toHaveLength(2);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({ type: 'done', doneReason: 'stop' });
+    });
+
+    it('stops via repetition guard after 3 consecutive identical plain text-only responses in Ralph-Loop mode', async () => {
+      const repeated: ProviderStreamChunk[] = [
+        { type: 'text', text: 'I am stuck repeating myself.' },
+        { type: 'done', doneReason: 'stop' },
+      ];
+      const { provider, requests } = makeMockProvider([repeated, repeated, repeated, repeated]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-repeat',
+        agentId: 'build',
+        userMessage: 'Loop forever',
+        ralphLoop: true,
+        maxIterOverride: 10,
+      });
+
+      expect(requests).toHaveLength(3);
+      const errorEvents = events.filter((e) => e.type === 'error');
+      expect(errorEvents.some((e) => e.type === 'error' && e.error.includes('repeated'))).toBe(true);
+      expect(events.some((e) => e.type === 'done')).toBe(true);
+    });
+  });
+
+  describe('tool execution and authorization', () => {
+    it('calls authorizeToolCall and invokes release after tool execution', async () => {
+      const releaseSpy = vi.fn();
+      const authSpy = vi.spyOn(permissions, 'authorizeToolCall').mockResolvedValue({
+        allowed: true,
+        outcome: 'allowed',
+        release: releaseSpy,
+      });
+
+      const toolExecute = vi.fn(async () => ({
+        success: true,
+        output: 'file contents: hello world',
+      }));
+
+      const readFileTool: ToolDefinition = {
+        id: 'read_file',
+        description: 'Read a file',
+        parameters: [{ name: 'path', type: 'string', description: 'Path', required: true }],
+        execute: toolExecute,
+      };
+
+      const { provider, requests } = makeMockProvider([
+        [
+          {
+            type: 'tool_calls',
+            toolCalls: [{ id: 'tc-1', name: 'read_file', arguments: { path: 'README.md' } }],
+          },
+          { type: 'done', doneReason: 'tool_use' },
+        ],
+        [
+          { type: 'text', text: 'Read complete. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+
+      const { loop, events } = makeHarness({ provider, tools: [readFileTool] });
+
+      await loop.run({
+        requestId: 'req-tool-ok',
+        agentId: 'build',
+        userMessage: 'Read README.md',
+        approvalMode: 'autoApproveAll',
+      });
+
+      expect(authSpy).toHaveBeenCalledTimes(1);
+      expect(authSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolName: 'read_file',
+          args: { path: 'README.md' },
+          requestId: 'req-tool-ok',
+        }),
+      );
+      expect(toolExecute).toHaveBeenCalledTimes(1);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+
+      // Second provider request should include the tool result
+      expect(requests).toHaveLength(2);
+      const toolResultMsg = requests[1].messages.find((m) => m.role === 'tool' && m.toolCallId === 'tc-1');
+      expect(toolResultMsg?.content).toContain('file contents: hello world');
+      expect(events.some((e) => e.type === 'tool_call_end' && e.toolCallId === 'tc-1')).toBe(true);
+    });
+
+    it('calls release and skips tool execution when authorizeToolCall denies the call', async () => {
+      const releaseSpy = vi.fn();
+      const authSpy = vi.spyOn(permissions, 'authorizeToolCall').mockResolvedValue({
+        allowed: false,
+        outcome: 'denied',
+        message: 'Denied by policy',
+        release: releaseSpy,
+      });
+
+      const toolExecute = vi.fn(async () => ({ success: true, output: 'should not run' }));
+      const readFileTool: ToolDefinition = {
+        id: 'read_file',
+        description: 'Read a file',
+        parameters: [{ name: 'path', type: 'string', description: 'Path', required: true }],
+        execute: toolExecute,
+      };
+
+      const { provider } = makeMockProvider([
+        [
+          {
+            type: 'tool_calls',
+            toolCalls: [{ id: 'tc-deny', name: 'read_file', arguments: { path: '/etc/shadow' } }],
+          },
+          { type: 'done', doneReason: 'tool_use' },
+        ],
+        [
+          { type: 'text', text: 'Understood. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+
+      const { loop } = makeHarness({ provider, tools: [readFileTool] });
+
+      await loop.run({
+        requestId: 'req-tool-deny',
+        agentId: 'build',
+        userMessage: 'Read secret',
+      });
+
+      expect(authSpy).toHaveBeenCalledTimes(1);
+      expect(toolExecute).not.toHaveBeenCalled();
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('multimodal tool contentParts forwarding', () => {
+    it('forwards contentParts on role: "tool" messages to the provider', async () => {
+      const sessionManager = SessionManager.inMemory();
+      sessionManager.appendMessage({
+        id: 'asst-prev',
+        role: 'assistant',
+        content: '',
+        agentId: 'build',
+        timestamp: Date.now(),
+        toolCalls: [
+          { id: 'tc-shot', function: { name: 'computer_use', arguments: { action: 'screenshot' } } },
+        ],
+      });
+      sessionManager.appendToolResult('tc-shot', 'Screenshot captured', {
+        screenshot: 'iVBORw0KGgoAAAANSUhEUg==',
+        mimeType: 'image/png',
+      });
+
+      const { provider, requests } = makeMockProvider([
+        [
+          { type: 'text', text: 'I see the screenshot. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+
+      const { loop } = makeHarness({ provider, sessionManager });
+
+      await loop.run({
+        requestId: 'req-tool-parts',
+        agentId: 'build',
+        userMessage: 'Describe the screenshot',
+      });
+
+      expect(requests).toHaveLength(1);
+      const toolMsg = requests[0].messages.find((m) => m.role === 'tool' && m.toolCallId === 'tc-shot');
+      expect(toolMsg).toBeDefined();
+      expect(toolMsg?.contentParts).toEqual([
+        { type: 'text', text: 'Screenshot captured' },
+        {
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: 'image/png',
+            data: 'iVBORw0KGgoAAAANSUhEUg==',
+          },
+        },
+      ]);
+    });
+  });
+
+  describe('local inference scheduler integration', () => {
+    it('passes parallelSlotId and maxLocalParallelSlots to localInferenceScheduler.acquire and releases permit', async () => {
+      const permitRelease = vi.fn();
+      const acquireSpy = vi.spyOn(localInferenceScheduler, 'acquire').mockResolvedValue({
+        release: permitRelease,
+        waitedMs: 0,
+        wasQueued: false,
+      });
+
+      const { provider } = makeMockProvider(
+        [
+          [
+            { type: 'text', text: 'Local model reply. <promise>DONE</promise>' },
+            { type: 'done', doneReason: 'stop' },
+          ],
+        ],
+        'ollama',
+      );
+
+      const { loop } = makeHarness({
+        provider,
+        modelName: 'qwen2.5:7b',
+        settings: {
+          singleGpuParallelEnabled: true,
+          ollamaParallelSlots: 4,
+          ollamaMaxLoadedModels: 2,
+        },
+      });
+
+      await loop.run({
+        requestId: 'req-gpu-slot',
+        agentId: 'build',
+        userMessage: 'Run locally',
+        parallelSlotId: 'parallel-slot-42',
+      });
+
+      expect(acquireSpy).toHaveBeenCalledTimes(1);
+      expect(acquireSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          slotId: 'parallel-slot-42',
+          provider: 'ollama',
+          model: 'qwen2.5:7b',
+          singleGpuParallelEnabled: true,
+          maxLocalParallelSlots: 4,
+          maxLoadedModels: 2,
+        }),
+      );
+      expect(permitRelease).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('lifecycle hooks', () => {
+    it('fires SessionStart, UserPromptSubmit, and Stop hooks in order', async () => {
+      const hookSpy = vi.mocked(hooksEngine.runHooks);
+      const { provider } = makeMockProvider([
+        [
+          { type: 'text', text: 'Done. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+
+      const { loop, sessionManager } = makeHarness({ provider });
+      const sessionId = sessionManager.getSessionId();
+
+      await loop.run({
+        requestId: 'req-hooks',
+        agentId: 'build',
+        userMessage: 'Trigger lifecycle hooks',
+      });
+
+      const firedEvents = hookSpy.mock.calls.map(([event]) => event);
+      expect(firedEvents).toEqual(['SessionStart', 'UserPromptSubmit', 'Stop']);
+      expect(hookSpy.mock.calls[0][1]).toMatchObject({
+        cwd: '/tmp/vibe-pi-test',
+        sessionId,
+      });
+      expect(hookSpy.mock.calls[1][1]).toMatchObject({
+        cwd: '/tmp/vibe-pi-test',
+        sessionId,
+        prompt: 'Trigger lifecycle hooks',
+      });
+      expect(hookSpy.mock.calls[2][1]).toMatchObject({
+        cwd: '/tmp/vibe-pi-test',
+        sessionId,
+      });
+    });
+  });
+});

@@ -1,0 +1,290 @@
+/**
+ * useChatSession — shared rich transcript for the isolated dedicated-chat panels
+ * (Manus / Tutor / Mentor). It consumes the STRUCTURED chat-once events (text /
+ * tool_call_start / tool_call_end / tool_calls / task_update / done), so multi-step
+ * agent runs render the same way the Orchestrator does: assistant turns append (not
+ * overwrite), tool calls persist and are encased, and the TODO list renders. Replaces
+ * the old "show only the final text" behaviour that wiped intermediate steps.
+ */
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AssistantContent } from './MarkdownMessage';
+
+const genId = (): string => crypto.randomUUID().slice(0, 8);
+
+export interface ToolEntry {
+  id: string;
+  name: string;
+  args?: unknown;
+  result?: string;
+  status: 'running' | 'done' | 'error';
+}
+export interface ChatEntry {
+  id: string;
+  role: 'user' | 'assistant' | 'tool';
+  text?: string;
+  tool?: ToolEntry;
+}
+export interface TodoItem { id: string; content: string; status: string }
+
+// Defensive view of the OrchestratorStreamEvent union (renderer doesn't import main types).
+interface RawEvent {
+  type?: string;
+  accumulated?: string;
+  toolCallId?: string;
+  toolId?: string;
+  name?: string;
+  args?: unknown;
+  result?: unknown;
+  toolCalls?: Array<{ name?: string; toolId?: string; args?: unknown }>;
+  tasks?: Array<{ id?: string; content?: string; title?: string; status?: string }>;
+}
+
+const stringifyResult = (result: unknown): string => {
+  if (result == null) return '';
+  if (typeof result === 'string') return result;
+  const r = result as { output?: unknown; content?: unknown; error?: unknown };
+  const pick = r.error ?? r.output ?? r.content;
+  if (typeof pick === 'string') return pick;
+  try { return JSON.stringify(result); } catch { return String(result); }
+};
+const isErrorResult = (result: unknown): boolean => {
+  if (result && typeof result === 'object') {
+    const r = result as { error?: unknown; ok?: unknown; success?: unknown };
+    if (r.error) return true;
+    if (r.ok === false || r.success === false) return true;
+  }
+  return false;
+};
+
+export interface ChatSendOptions { systemPromptOverride?: string; maxIterations?: number }
+
+export function useChatSession(chatId: string, agentId: string, options?: ChatSendOptions) {
+  const [entries, setEntries] = useState<ChatEntry[]>([]);
+  const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [, setTick] = useState(0); // forces re-render while the in-progress bubble streams
+
+  const current = useRef<{ id: string; text: string } | null>(null);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+
+  const commitCurrent = useCallback(() => {
+    const c = current.current;
+    current.current = null;
+    if (c && c.text.trim()) {
+      setEntries(prev => [...prev, { id: c.id, role: 'assistant', text: c.text }]);
+    }
+  }, []);
+
+  useEffect(() => {
+    const off = window.electronAPI.onChatOnceEvent((payload) => {
+      if (payload.chatId !== chatId || !payload.event) return;
+      const ev = payload.event as RawEvent;
+      switch (ev.type) {
+        case 'text': {
+          const acc = ev.accumulated ?? '';
+          if (!current.current) current.current = { id: genId(), text: acc };
+          else if (acc.length < current.current.text.length) { commitCurrent(); current.current = { id: genId(), text: acc }; }
+          else current.current.text = acc;
+          setTick(t => t + 1);
+          break;
+        }
+        case 'tool_call_start': {
+          commitCurrent();
+          const id = ev.toolCallId ?? genId();
+          setEntries(prev => [...prev, { id, role: 'tool', tool: { id, name: ev.toolId ?? ev.name ?? 'tool', args: ev.args, status: 'running' } }]);
+          break;
+        }
+        case 'tool_call_end': {
+          setEntries(prev => {
+            // Prefer matching by id; fall back to the last still-running tool so a tool
+            // never gets stuck on "running…" when ids don't line up.
+            let idx = prev.findIndex(e => e.tool && e.tool.id === ev.toolCallId && e.tool.status === 'running');
+            if (idx === -1) {
+              for (let k = prev.length - 1; k >= 0; k--) { const tk = prev[k].tool; if (tk && tk.status === 'running') { idx = k; break; } }
+            }
+            if (idx === -1) return prev;
+            const next = [...prev];
+            const t = next[idx].tool;
+            if (t) next[idx] = { ...next[idx], tool: { ...t, status: isErrorResult(ev.result) ? 'error' : 'done', result: stringifyResult(ev.result) } };
+            return next;
+          });
+          break;
+        }
+        case 'tool_calls': {
+          commitCurrent();
+          const calls = ev.toolCalls ?? [];
+          setEntries(prev => [...prev, ...calls.map(tc => {
+            const id = genId();
+            return { id, role: 'tool' as const, tool: { id, name: tc.name ?? tc.toolId ?? 'tool', args: tc.args, status: 'done' as const } };
+          })]);
+          break;
+        }
+        case 'task_update': {
+          const tasks = ev.tasks ?? [];
+          setTodos(tasks.map(t => ({ id: t.id ?? genId(), content: t.content ?? t.title ?? '', status: t.status ?? 'pending' })));
+          break;
+        }
+        case 'done':
+          commitCurrent();
+          // Never leave a tool stuck on "running…" once the turn ends.
+          setEntries(prev => prev.some(e => e.tool && e.tool.status === 'running')
+            ? prev.map(e => e.tool && e.tool.status === 'running' ? { ...e, tool: { ...e.tool, status: 'done' } } : e)
+            : prev);
+          break;
+        default:
+          break;
+      }
+    });
+    return off;
+  }, [chatId, commitCurrent]);
+
+  // Sends a turn and returns the final assistant text (callers like Tutor parse/grade it).
+  // `pushUser=false` lets one-shot panels (scaffold/explain) skip a user bubble.
+  const send = useCallback(async (promptToSend: string, userDisplay: string, pushUser = true): Promise<string> => {
+    if (pushUser) setEntries(prev => [...prev, { id: genId(), role: 'user', text: userDisplay }]);
+    current.current = null;
+    setBusy(true);
+    try {
+      const r = await window.electronAPI.orchestratorChatOnce(chatId, promptToSend, agentId, optionsRef.current);
+      commitCurrent();
+      const finalText = r.success ? (r.text ?? '') : `Error: ${r.error ?? 'request failed'}`;
+      if (!r.success) {
+        setEntries(prev => [...prev, { id: genId(), role: 'assistant', text: finalText }]);
+      } else if (finalText.trim()) {
+        // Ensure the final answer is present even if no trailing text event arrived.
+        setEntries(prev => (prev.length && prev[prev.length - 1].role === 'assistant' && prev[prev.length - 1].text === finalText)
+          ? prev
+          : [...prev, { id: genId(), role: 'assistant', text: finalText }]);
+      }
+      return finalText;
+    } catch (err: unknown) {
+      const msg = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      setEntries(prev => [...prev, { id: genId(), role: 'assistant', text: msg }]);
+      return msg;
+    } finally {
+      setBusy(false);
+      current.current = null;
+      setEntries(prev => prev.some(e => e.tool && e.tool.status === 'running')
+        ? prev.map(e => e.tool && e.tool.status === 'running' ? { ...e, tool: { ...e.tool, status: 'done' } } : e)
+        : prev);
+    }
+  }, [chatId, agentId, commitCurrent]);
+
+  const stop = useCallback(() => { void window.electronAPI.orchestratorChatOnceAbort(chatId); }, [chatId]);
+  const reset = useCallback(() => { setEntries([]); setTodos([]); current.current = null; }, []);
+  // Replace the transcript wholesale — used to restore persisted history when a
+  // panel re-mounts or switches context (e.g. Tutor switching lessons).
+  const hydrate = useCallback((nextEntries: ChatEntry[], nextTodos: TodoItem[] = []) => {
+    current.current = null;
+    setEntries(nextEntries);
+    setTodos(nextTodos);
+  }, []);
+
+  return { entries, todos, busy, streamingText: current.current?.text ?? '', send, stop, reset, hydrate };
+}
+
+// ─── Renderer ────────────────────────────────────────────────────────────────
+
+// Strip tool-call + task-list representations from assistant prose so it renders cleanly
+// like the Orchestrator (which extracts these out of the text and shows them separately).
+// Handles {tool,args} JSON (brace-matched, since it nests), XML task/tool tags, and ⟫/⎘ markers.
+const stripToolJson = (s: string): string => {
+  let out = ''; let i = 0;
+  while (i < s.length) {
+    if (s[i] === '{' && /^\{\s*"(tool|name)"\s*:/.test(s.slice(i, i + 40))) {
+      let depth = 0, inStr = false, esc = false, j = i;
+      for (; j < s.length; j++) {
+        const c = s[j];
+        if (esc) { esc = false; continue; }
+        if (c === '\\') { esc = true; continue; }
+        if (c === '"') inStr = !inStr;
+        else if (!inStr && c === '{') depth++;
+        else if (!inStr && c === '}') { depth--; if (depth === 0) { j++; break; } }
+      }
+      i = j;
+    } else { out += s[i]; i++; }
+  }
+  return out;
+};
+export const cleanAssistantText = (s: string): string =>
+  stripToolJson(s)
+    .replace(/<task_list>[\s\S]*?<\/task_list>/gi, '')
+    .replace(/<task\b[^>]*>[\s\S]*?<\/task>/gi, '')
+    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+    .replace(/<tool>[\s\S]*?<\/tool>/gi, '')
+    .replace(/⟫[^\n]*\n?⎘[^\n]*/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+// Tool call rendered to match the Orchestrator's inline ToolCallBlock (yellow call header
+// + arg body + green result), with live running/done/error state.
+const ToolBlock: React.FC<{ tool: ToolEntry }> = ({ tool }) => {
+  const argStr = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args, null, 0));
+  return (
+    <div className="my-1 rounded border border-yellow/25 bg-yellow/5 overflow-hidden font-mono text-[11px]">
+      <div className="flex items-center justify-between px-2 py-0.5 bg-yellow/10 border-b border-yellow/20">
+        <span className="text-[9px] font-bold text-yellow/80 uppercase tracking-widest">⟫ {tool.name.replace(/_/g, ' ')}</span>
+        {tool.status === 'running' && <span className="text-[9px] text-subtext0 animate-pulse">running…</span>}
+        {tool.status === 'error' && <span className="text-[9px] text-red">✗ error</span>}
+        {tool.status === 'done' && <span className="text-[9px] text-green/70">✓</span>}
+      </div>
+      {argStr && <pre className="px-2 py-1 text-yellow/90 whitespace-pre-wrap break-all m-0 bg-transparent">{argStr.slice(0, 1000)}</pre>}
+      {tool.result && <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-transparent border-t border-yellow/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>}
+    </div>
+  );
+};
+
+export const ChatTranscript: React.FC<{
+  entries: ChatEntry[];
+  todos?: TodoItem[];
+  streamingText?: string;
+  busy?: boolean;
+}> = ({ entries, todos, streamingText, busy }) => {
+  const cleanStream = cleanAssistantText(streamingText ?? '');
+  return (
+    <div className="space-y-3">
+      {todos && todos.length > 0 && (
+        <div className="sticky top-0 z-10 rounded border border-mauve/30 bg-mantle/95 backdrop-blur p-2 shadow">
+          <div className="text-[10px] font-semibold text-mauve mb-1">TODO ({todos.filter(t => t.status === 'completed').length}/{todos.length})</div>
+          {todos.map(t => (
+            <div key={t.id} className="text-[11px] flex items-center gap-1.5">
+              <span>{t.status === 'completed' ? '☑' : t.status === 'in_progress' ? '◐' : '☐'}</span>
+              <span className={t.status === 'completed' ? 'line-through text-subtext0' : 'text-text'}>{t.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {entries.map(e => {
+        if (e.role === 'tool' && e.tool) return <ToolBlock key={e.id} tool={e.tool} />;
+        if (e.role === 'user') return (
+          <div key={e.id} className="flex justify-end">
+            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap">{e.text}</div>
+          </div>
+        );
+        const clean = cleanAssistantText(e.text ?? '');
+        if (!clean) return null; // all tool-calls / no prose → no empty bubble
+        return (
+          <div key={e.id} className="flex justify-start">
+            <div className="max-w-[90%] rounded-2xl rounded-tl-none bg-surface0 text-text border border-surface1 p-3 shadow">
+              <AssistantContent content={clean} />
+            </div>
+          </div>
+        );
+      })}
+      {busy && cleanStream && (
+        <div className="flex justify-start">
+          <div className="max-w-[90%] rounded-2xl rounded-tl-none bg-surface0 text-text border border-surface1 p-3 shadow">
+            <AssistantContent content={cleanStream} />
+            <span className="inline-block w-0.5 h-[1em] bg-mauve ml-0.5 align-text-bottom animate-pulse" />
+          </div>
+        </div>
+      )}
+      {busy && !cleanStream && (
+        <div className="flex items-center gap-2 text-sm text-subtext0">
+          <span className="w-1.5 h-1.5 bg-mauve rounded-full animate-pulse" /> Working…
+        </div>
+      )}
+    </div>
+  );
+};

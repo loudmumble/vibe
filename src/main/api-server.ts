@@ -1,0 +1,931 @@
+/**
+ * api-server.ts — HTTP REST API + WebSocket terminal relay for Vibe Mobile.
+ *
+ * Exposes the same capabilities as Electron IPC over HTTP/WS so the mobile
+ * companion app can connect to a running desktop Vibe instance over the LAN.
+ *
+ * Configured entirely in-app via Settings → Mobile (enable, expose-on-LAN,
+ * token, ports) — see mobile-server-config.ts. VIBE_* env vars are optional overrides.
+ */
+
+import * as http from 'http';
+import * as https from 'https';
+import type * as tls from 'tls';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as net from 'net';
+import { resolve as resolvePath, sep as pathSep } from 'path';
+import { timingSafeEqual, randomBytes } from 'crypto';
+import { WebSocketServer, WebSocket } from 'ws';
+import * as pty from 'node-pty';
+import log from 'electron-log';
+import type { OrchestratorStreamEvent } from './orchestrator/types';
+import { dispatchInvoke, listChannels, onClientEmit } from './ipc-bridge';
+import { resolveOllamaUrl } from './ollama-client';
+
+// ─── Configuration ──────────────────────────────────────────────────────────
+
+// Runtime config — defaults here, overridden by startApiServer(config) from the
+// saved in-app Mobile settings (Settings → Mobile). VIBE_* env vars are optional
+// advanced overrides. No separate launch command is needed to enable mobile access.
+export interface ApiServerRuntimeConfig {
+  host: string;
+  apiPort: number;
+  wsPort: number;
+  token: string;
+}
+const cfg: ApiServerRuntimeConfig = {
+  host: process.env.VIBE_API_HOST || '127.0.0.1',
+  apiPort: parseInt(process.env.VIBE_API_PORT || '3101', 10),
+  wsPort: parseInt(process.env.VIBE_WS_PORT || '3100', 10),
+  token: process.env.VIBE_API_TOKEN || '',
+};
+let serverRunning = false;
+
+// ─── Shared State ───────────────────────────────────────────────────────────
+
+/** PTY sessions keyed by connection (one per WebSocket client) */
+const wsPtyMap = new Map<WebSocket, pty.IPty>();
+
+/** SSE clients subscribed to orchestrator stream events */
+const sseClients = new Set<http.ServerResponse>();
+/** Generic event subscribers (all push channels) for the /api/events SSE stream. */
+const eventClients = new Set<http.ServerResponse>();
+let eventBusWired = false;
+
+/** Reference to the orchestrator IPC module's run function, set via wireOrchestrator() */
+let orchestratorRunFn: ((agentId: string, prompt: string, sessionId?: string) => Promise<{ sessionId?: string; error?: string }>) | null = null;
+
+/** Reference to orchestrator state getter */
+let orchestratorStateFn: (() => Promise<Record<string, unknown> | null>) | null = null;
+
+/** Reference to orchestrator isRunning check */
+let orchestratorIsRunningFn: (() => boolean) | null = null;
+
+/** Whether the HTTP server is running with mutual TLS. */
+let tlsEnabled = false;
+
+// ── Optional module seams ────────────────────────────────────────────────────
+// Let internal/optional modules (e.g. an internal adapter excluded from
+// public builds) inject TLS material and extra HTTP routes WITHOUT api-server
+// importing them. When no provider/extensions are registered, behavior is the
+// plain public one (env-based TLS or plain HTTP, built-in routes only).
+
+export interface ServerTLSMaterial {
+  cert: string | Buffer;
+  key: string | Buffer;
+  ca: string | Buffer;
+}
+
+export interface RouteHandlerCtx {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  pathname: string;
+  method: string;
+  /** Channel-bound identity (verified mTLS peer) or null. */
+  caller: string | null;
+}
+
+/** Returns true if the extension handled the request (response already sent). */
+export type RouteExtension = (ctx: RouteHandlerCtx) => boolean | Promise<boolean>;
+
+/** TLS material provider (e.g. a rotating in-memory certificate). Returns null → fall back to env TLS. */
+let tlsMaterialProvider: (() => ServerTLSMaterial | null) | null = null;
+export function setTlsMaterialProvider(fn: (() => ServerTLSMaterial | null) | null): void {
+  tlsMaterialProvider = fn;
+}
+
+/** Extra HTTP routes contributed by optional modules (checked after built-ins). */
+const routeExtensions: RouteExtension[] = [];
+export function registerRouteExtension(fn: RouteExtension): void {
+  routeExtensions.push(fn);
+}
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+/**
+ * Channel-bound identity: with mutual TLS, the CA-verified client certificate IS
+ * the authentication. Returns the agent identity (spiffe URI-SAN agent segment,
+ * else CN) or null when there is no verified peer certificate.
+ */
+function peerIdentity(req: http.IncomingMessage): string | null {
+  const sock = req.socket as tls.TLSSocket;
+  if (!sock || typeof sock.getPeerCertificate !== 'function' || !sock.authorized) {
+    return null;
+  }
+  const cert = sock.getPeerCertificate();
+  if (!cert || Object.keys(cert).length === 0) return null;
+  if (cert.subjectaltname) {
+    const m = /URI:spiffe:\/\/[^,]*\/agent\/([^,/\s]+)/.exec(cert.subjectaltname);
+    if (m) return m[1];
+  }
+  const cn = cert.subject?.CN;
+  return (Array.isArray(cn) ? cn[0] : cn) || null;
+}
+
+/**
+ * Resolve the server's TLS material: prefer a registered provider (e.g. an
+ * in-memory certificate that rotates on renewal), else explicit VIBE_TLS_CERT/KEY/CA
+ * files. Returns null → plain HTTP.
+ */
+function resolveServerTLS(): ServerTLSMaterial | null {
+  const fromProvider = tlsMaterialProvider?.() ?? null;
+  if (fromProvider) return fromProvider;
+  const c = process.env.VIBE_TLS_CERT;
+  const k = process.env.VIBE_TLS_KEY;
+  const ca = process.env.VIBE_TLS_CA;
+  if (c && k && ca) {
+    try {
+      return { cert: fs.readFileSync(c), key: fs.readFileSync(k), ca: fs.readFileSync(ca) };
+    } catch (err: unknown) {
+      log.error('[api-server] Failed to read VIBE_TLS_* files:', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+  return null;
+}
+
+const resReqMap = new WeakMap<http.ServerResponse, http.IncomingMessage>();
+
+function corsHeaders(req?: http.IncomingMessage): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  };
+  const origin = typeof req?.headers?.origin === 'string' ? req.headers.origin : '';
+  if (origin && splitEnvList(process.env.VIBE_API_ALLOWED_ORIGINS).includes(origin.toLowerCase())) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Vary'] = 'Origin';
+  }
+  return headers;
+}
+
+// ─── Tokenless-request gate ─────────────────────────────────────────────────
+//
+// With no token configured, "it came from localhost" is not proof the user sent
+// it: any web page open in a browser on this machine can reach 127.0.0.1, and a
+// WebSocket is not subject to CORS at all. Until a token is set, only accept
+// requests that could not have been issued by a foreign web page:
+//   - Host must name this machine directly (an IP literal, localhost, or the
+//     machine's own hostname) — a DNS-rebinding page arrives with its own domain;
+//   - Origin, when a browser sends one, must be this server itself, a loopback
+//     page, or an origin listed in VIBE_API_ALLOWED_ORIGINS.
+// Native clients (the mobile app, curl) send no foreign Origin and are unaffected.
+// Once a token is configured the token is the proof and this gate is skipped.
+
+function splitEnvList(value: string | undefined): string[] {
+  return (value ?? '').split(',').map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0);
+}
+
+function hostnameFromHostHeader(hostHeader: string): string | null {
+  try {
+    return new URL('http://' + hostHeader).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch (hostErr: unknown) {
+    log.debug('[api-server] Unparseable Host header:', hostErr instanceof Error ? hostErr.message : String(hostErr));
+    return null;
+  }
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '::1' || /^127\./.test(hostname);
+}
+
+function isOwnHostname(hostname: string): boolean {
+  if (net.isIP(hostname) !== 0 || isLoopbackHostname(hostname)) return true;
+  const own = os.hostname().toLowerCase();
+  if (own && (hostname === own || hostname === own + '.local')) return true;
+  return splitEnvList(process.env.VIBE_API_ALLOWED_HOSTS).includes(hostname);
+}
+
+/** Returns null when the request is acceptable without a token, else the reason it is not. */
+export function tokenlessRejection(headers: http.IncomingHttpHeaders): string | null {
+  const hostHeader = typeof headers.host === 'string' ? headers.host : '';
+  if (hostHeader) {
+    const hostname = hostnameFromHostHeader(hostHeader);
+    if (!hostname || !isOwnHostname(hostname)) {
+      return 'Host "' + hostHeader + '" is not this machine';
+    }
+  }
+
+  const origin = typeof headers.origin === 'string' ? headers.origin : '';
+  if (!origin) return null;
+  if (splitEnvList(process.env.VIBE_API_ALLOWED_ORIGINS).includes(origin.toLowerCase())) return null;
+
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch (originErr: unknown) {
+    // Includes the literal "null" origin sent by sandboxed and file-less pages.
+    log.debug('[api-server] Unparseable Origin header:', originErr instanceof Error ? originErr.message : String(originErr));
+    return 'Origin "' + origin + '" is not allowed';
+  }
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return 'Origin "' + origin + '" is not allowed';
+  if (isLoopbackHostname(originUrl.hostname.toLowerCase().replace(/^\[|\]$/g, ''))) return null;
+  if (hostHeader && originUrl.host.toLowerCase() === hostHeader.toLowerCase()) return null;
+  return 'Origin "' + origin + '" is not allowed';
+}
+
+function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  const bare = address.startsWith('::ffff:') ? address.slice(7) : address;
+  return bare === '::1' || /^127\./.test(bare);
+}
+
+const TOKENLESS_HINT = ' — set a token in Settings → Mobile and send it with the request';
+
+function safeTokenCompare(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  } catch (_e: unknown) {
+    void _e;
+    return false;
+  }
+}
+
+export function jsonResponse(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { ...corsHeaders(resReqMap.get(res)), 'Content-Type': 'application/json' });
+  res.end(payload);
+}
+
+const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MB
+
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    req.on('data', (c: Buffer) => {
+      totalBytes += c.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        req.destroy(new Error('Request body too large'));
+        reject(new Error('Request body exceeds 5 MB limit'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString()));
+    req.on('error', reject);
+  });
+}
+
+export async function parseJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = await readBody(req);
+  if (!raw) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+// ─── Git Handler ────────────────────────────────────────────────────────────
+
+async function handleGit(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const body = await parseJsonBody(req);
+  const command = String(body.command || '');
+  const rawCwd = String(body.cwd || os.homedir());
+  // Security: restrict cwd to the user's home directory tree (resolve symlinks)
+  const home = fs.existsSync(os.homedir()) ? fs.realpathSync(os.homedir()) : resolvePath(os.homedir());
+  const resolved = resolvePath(rawCwd);
+  const cwd = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  if (cwd !== home && !cwd.startsWith(home + pathSep)) {
+    jsonResponse(res, 403, { success: false, error: 'cwd must be within the home directory' });
+    return;
+  }
+
+  if (!command) {
+    jsonResponse(res, 400, { success: false, error: 'Missing command' });
+    return;
+  }
+
+  // Security: allowlist subcommand (first token) and deny dangerous flags
+  const args = command.trim().split(/\s+/);
+  const subcommand = args[0];
+  const ALLOWED_SUBCOMMANDS = new Set([
+    'status', 'diff', 'log', 'add', 'commit', 'branch', 'stash',
+    'remote', 'fetch', 'pull', 'push', 'rev-parse', 'show',
+  ]);
+  const DENIED_FLAGS = new Set([
+    '--force', '-f', '--hard', '--no-verify', '--delete', '-D',
+    '--upload-pack', '--receive-pack', '--output', '-c',
+  ]);
+
+  if (!ALLOWED_SUBCOMMANDS.has(subcommand)) {
+    jsonResponse(res, 403, { success: false, error: `Git subcommand not allowed: ${subcommand}` });
+    return;
+  }
+
+  if (subcommand === 'remote' && args.includes('set-url')) {
+    jsonResponse(res, 403, { success: false, error: 'Git remote set-url is not allowed' });
+    return;
+  }
+
+  const isDeniedFlag = (a: string): boolean => (
+    DENIED_FLAGS.has(a) ||
+    a.startsWith('--upload-pack=') ||
+    a.startsWith('--receive-pack=') ||
+    a.startsWith('--output=') ||
+    /^-c.+/.test(a)
+  );
+  const deniedFound = args.filter(isDeniedFlag);
+  if (deniedFound.length > 0) {
+    jsonResponse(res, 403, { success: false, error: 'Dangerous flag denied: ' + deniedFound.join(', ') });
+    return;
+  }
+
+  const { execFile } = await import('child_process');
+
+  await new Promise<void>((resolve) => {
+    execFile('git', args, { cwd, timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        jsonResponse(res, 200, { success: false, output: '', error: stderr || err.message });
+      } else {
+        jsonResponse(res, 200, { success: true, output: stdout, error: stderr || undefined });
+      }
+      resolve();
+    });
+  });
+}
+
+// ─── Process Manager Handler ────────────────────────────────────────────────
+
+async function handleProcesses(action: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const { execFile } = await import('child_process');
+
+  if (action === 'list') {
+    await new Promise<void>((resolve) => {
+      execFile('ps', ['aux', '--sort=-pcpu'], { timeout: 10000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+        if (err) {
+          jsonResponse(res, 200, { success: false, error: err.message });
+          resolve();
+          return;
+        }
+        const lines = stdout.trim().split('\n').slice(1); // skip header
+        const data = lines.slice(0, 100).map(line => {
+          const parts = line.trim().split(/\s+/);
+          return {
+            user: parts[0],
+            pid: parseInt(parts[1], 10),
+            cpu: parseFloat(parts[2]),
+            mem: parseFloat(parts[3]),
+            name: parts[10] || parts[parts.length - 1],
+            command: parts.slice(10).join(' '),
+          };
+        });
+        jsonResponse(res, 200, { success: true, data });
+        resolve();
+      });
+    });
+  } else if (action === 'kill') {
+    const body = await parseJsonBody(req);
+    const pid = Number(body.pid);
+    if (!pid || pid < 100) {
+      jsonResponse(res, 400, { success: false, error: 'Invalid PID' });
+      return;
+    }
+    // Safety: verify the process belongs to the current user before killing
+    try {
+      const { execFileSync } = await import('child_process');
+      const psOut = execFileSync('ps', ['-o', 'user=', '-p', String(pid)], { timeout: 3000 }).toString().trim();
+      if (psOut !== os.userInfo().username) {
+        jsonResponse(res, 403, { success: false, error: 'PID does not belong to current user' });
+        return;
+      }
+    } catch (err: unknown) {
+      log.warn('[api-server] PID ownership check failed:', err instanceof Error ? err.message : String(err));
+      jsonResponse(res, 404, { success: false, error: 'PID not found or inaccessible' });
+      return;
+    }
+    try {
+      process.kill(pid, 'SIGTERM');
+      jsonResponse(res, 200, { success: true });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      jsonResponse(res, 200, { success: false, error: msg });
+    }
+  } else {
+    jsonResponse(res, 404, { success: false, error: `Unknown action: ${action}` });
+  }
+}
+
+// ─── Orchestrator Handler ───────────────────────────────────────────────────
+
+async function handleOrchestrator(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  if (!orchestratorRunFn) {
+    jsonResponse(res, 503, { success: false, error: 'Orchestrator not initialized' });
+    return;
+  }
+
+  const body = await parseJsonBody(req);
+  const agentId = String(body.agentId || 'sisyphus');
+  const prompt = String(body.prompt || '');
+  const sessionId = body.sessionId ? String(body.sessionId) : undefined;
+
+  if (!prompt) {
+    jsonResponse(res, 400, { success: false, error: 'Missing prompt' });
+    return;
+  }
+
+  // Pre-check: reject immediately if already running (don't fire-and-forget a no-op)
+  if (orchestratorIsRunningFn?.()) {
+    jsonResponse(res, 409, { success: false, error: 'Agent loop already running' });
+    return;
+  }
+
+  // Fire-and-forget: return immediately, let client watch SSE stream.
+  // Blocking the HTTP connection for the full agent run would cause client timeouts.
+  orchestratorRunFn(agentId, prompt, sessionId).catch((err: unknown) => {
+    log.error('[api-server] Orchestrator run error:', err instanceof Error ? err.message : String(err));
+  });
+  jsonResponse(res, 202, { success: true, message: 'Agent run started. Subscribe to /api/orchestrator/stream for updates.' });
+}
+
+// ─── Orchestrator State Handler ─────────────────────────────────────────────
+
+async function handleOrchestratorState(res: http.ServerResponse): Promise<void> {
+  if (!orchestratorStateFn) {
+    jsonResponse(res, 503, { success: false, error: 'Orchestrator not initialized' });
+    return;
+  }
+  const state = await orchestratorStateFn();
+  if (!state) {
+    jsonResponse(res, 503, { success: false, error: 'Orchestrator state not yet available' });
+    return;
+  }
+  jsonResponse(res, 200, { success: true, ...state });
+}
+
+// ─── SSE Stream Handler ────────────────────────────────────────────────────
+
+function handleSSEStream(req: http.IncomingMessage, res: http.ServerResponse): void {
+  res.writeHead(200, {
+    ...corsHeaders(req),
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+  });
+  res.write('data: {"type":"connected"}\n\n');
+  sseClients.add(res);
+  res.on('close', () => sseClients.delete(res));
+}
+
+// ─── Generic IPC bridge (all 371 invoke channels + all push events) ──────────────
+
+const BLOCKED_RPC_EXACT = new Set(['ai:get-provider-key', 'config:export', 'config:import']);
+
+function isBlockedRpcChannel(channel: string): boolean {
+  return (
+    channel.startsWith('library:') ||
+    channel.startsWith('publish:') ||
+    BLOCKED_RPC_EXACT.has(channel)
+  );
+}
+
+/** GET /api/channels → the list of invokable channel names. */
+function handleChannels(res: http.ServerResponse): void {
+  jsonResponse(res, 200, { success: true, channels: listChannels().filter((c) => !isBlockedRpcChannel(c)) });
+}
+
+/** POST /api/rpc { channel, args? } → invoke any captured ipcMain.handle handler. */
+async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const body = await parseJsonBody(req);
+  const channel = typeof body.channel === 'string' ? body.channel : '';
+  const args = Array.isArray(body.args) ? (body.args as unknown[]) : [];
+  if (!channel) {
+    jsonResponse(res, 400, { success: false, error: 'Missing "channel"' });
+    return;
+  }
+  if (isBlockedRpcChannel(channel)) {
+    jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is restricted to the desktop app` });
+    return;
+  }
+  try {
+    const result = await dispatchInvoke(channel, args);
+    jsonResponse(res, 200, { success: true, result });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Unknown-channel is a client error; everything else is a handler failure.
+    const status = msg.startsWith('No IPC handler registered') ? 404 : 500;
+    jsonResponse(res, status, { success: false, error: msg });
+  }
+}
+
+/** GET /api/events → SSE stream of ALL push events as { channel, args } envelopes. */
+function handleEventStream(req: http.IncomingMessage, res: http.ServerResponse): void {
+  res.writeHead(200, {
+    ...corsHeaders(req),
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+  });
+  res.write('data: {"type":"connected"}\n\n');
+  eventClients.add(res);
+  res.on('close', () => eventClients.delete(res));
+}
+
+/** Subscribe the generic event stream to the IPC emit bus (once). */
+function wireEventBus(): void {
+  if (eventBusWired) return;
+  eventBusWired = true;
+  onClientEmit((channel, args) => {
+    const payload = `data: ${JSON.stringify({ channel, args })}\n\n`;
+    for (const client of eventClients) {
+      try {
+        client.write(payload);
+      } catch (err: unknown) {
+        log.debug('[api-server] event client write failed, removing:', err instanceof Error ? err.message : String(err));
+        eventClients.delete(client);
+      }
+    }
+  });
+}
+
+// ─── HTTP Server ────────────────────────────────────────────────────────────
+
+let httpServer: http.Server | null = null;
+
+function startHTTPServer(): void {
+  const requestHandler = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    resReqMap.set(res, req);
+    const method = req.method || 'GET';
+
+    // CORS preflight. Strict origin matching: Access-Control-Allow-Origin is only
+    // emitted if the request's Origin is listed in VIBE_API_ALLOWED_ORIGINS.
+    if (method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders(req));
+      res.end();
+      return;
+    }
+
+    // Parse pathname once — strip query strings so route matching is reliable
+    let pathname: string;
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch (urlErr: unknown) {
+      log.warn('[api-server] Malformed URL:', req.url, urlErr instanceof Error ? urlErr.message : String(urlErr));
+      jsonResponse(res, 400, { success: false, error: 'Malformed URL' });
+      return;
+    }
+
+    // Channel-bound identity: a CA-verified client certificate authenticates the
+    // caller (mutual TLS). Otherwise a valid bearer token is mandatory on all
+    // endpoints except HEAD /api/health.
+    const caller = peerIdentity(req);
+    const isUnauthenticatedHealthProbe = pathname === '/api/health' && method === 'HEAD';
+    if (!caller && !isUnauthenticatedHealthProbe) {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      if (!cfg.token || !safeTokenCompare(token, cfg.token)) {
+        jsonResponse(res, 401, { success: false, error: 'Unauthorized — pass a valid Bearer token (or present a client certificate for mTLS)' });
+        return;
+      }
+    }
+
+    try {
+      // Health check
+      if (pathname === '/api/health') {
+        if (method === 'HEAD') {
+          res.writeHead(200, corsHeaders(req));
+          res.end();
+        } else {
+          jsonResponse(res, 200, { status: 'ok', uptime: process.uptime() });
+        }
+        return;
+      }
+
+      // Git
+      if (pathname === '/api/git' && method === 'POST') {
+        await handleGit(req, res);
+        return;
+      }
+
+      // Processes
+      if (pathname.startsWith('/api/processes/') && method === 'POST') {
+        const action = pathname.replace('/api/processes/', '');
+        await handleProcesses(action, req, res);
+        return;
+      }
+
+      // Orchestrator run
+      if (pathname === '/api/orchestrator/run' && method === 'POST') {
+        await handleOrchestrator(req, res);
+        return;
+      }
+
+      // Orchestrator state
+      if (pathname === '/api/orchestrator/state' && method === 'GET') {
+        await handleOrchestratorState(res);
+        return;
+      }
+
+      // Orchestrator stream (SSE)
+      if (pathname === '/api/orchestrator/stream' && method === 'GET') {
+        handleSSEStream(req, res);
+        return;
+      }
+
+      // Generic IPC bridge — invoke any of the ~371 captured channels, list them,
+      // and stream all push events. This is the full-surface mobile transport.
+      if (pathname === '/api/channels' && method === 'GET') {
+        handleChannels(res);
+        return;
+      }
+      if (pathname === '/api/rpc' && method === 'POST') {
+        await handleRpc(req, res);
+        return;
+      }
+      if (pathname === '/api/events' && method === 'GET') {
+        handleEventStream(req, res);
+        return;
+      }
+
+      // Optional module routes (contributed by internal modules — absent in public
+      // builds). Checked after built-ins; an extension that returns true has
+      // already sent the response.
+      for (const ext of routeExtensions) {
+        if (await ext({ req, res, pathname, method, caller })) return;
+      }
+
+      // Models (proxy to Ollama)
+      if (pathname === '/api/models' && method === 'GET') {
+        try {
+          const ollamaResp = await fetch(resolveOllamaUrl() + '/api/tags', { signal: AbortSignal.timeout(10_000) });
+          const data = await ollamaResp.json();
+          jsonResponse(res, 200, { success: true, data });
+        } catch (err: unknown) {
+          log.warn('[api-server] Ollama proxy failed:', err instanceof Error ? err.message : String(err));
+          jsonResponse(res, 200, { success: false, error: 'Ollama not reachable' });
+        }
+        return;
+      }
+
+      // 404
+      jsonResponse(res, 404, { success: false, error: 'Not found' });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error('[api-server] Request error:', msg);
+      jsonResponse(res, 500, { success: false, error: msg });
+    }
+  };
+
+  const tlsOpts = resolveServerTLS();
+  if (tlsOpts) {
+    httpServer = https.createServer(
+      { ...tlsOpts, requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3' },
+      requestHandler,
+    );
+    tlsEnabled = true;
+  } else {
+    httpServer = http.createServer(requestHandler);
+    tlsEnabled = false;
+  }
+
+  httpServer.listen(cfg.apiPort, cfg.host, () => {
+    log.info(`[api-server] ${tlsEnabled ? 'HTTPS (mTLS, TLS 1.3)' : 'HTTP'} API listening on ${cfg.host}:${cfg.apiPort}`);
+  });
+
+  httpServer.on('error', (err) => {
+    log.error('[api-server] HTTP server error:', err.message);
+  });
+}
+
+/**
+ * Re-resolve TLS material (via the registered provider) and swap it into the
+ * running HTTPS server without a restart. Called by the optional TLS-material
+ * module when its credentials rotate. No-op on plain HTTP.
+ */
+export function refreshTlsContext(): void {
+  if (!httpServer || !tlsEnabled) return;
+  const mat = resolveServerTLS();
+  if (!mat) return;
+  try {
+    (httpServer as https.Server).setSecureContext({ ...mat, minVersion: 'TLSv1.3' });
+    log.info('[api-server] TLS context refreshed after credential renewal');
+  } catch (err: unknown) {
+    log.error('[api-server] setSecureContext failed:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+// ─── WebSocket Terminal Server ──────────────────────────────────────────────
+
+let wsServer: WebSocketServer | null = null;
+
+function startWSServer(): void {
+  if (tlsEnabled && httpServer) {
+    wsServer = new WebSocketServer({ noServer: true });
+    httpServer.on('upgrade', (req, socket, head) => {
+      wsServer?.handleUpgrade(req, socket, head, (ws) => {
+        wsServer?.emit('connection', ws, req);
+      });
+    });
+    log.info(`[api-server] WebSocket terminal relay attached to HTTPS (wss://) on ${cfg.host}:${cfg.apiPort}`);
+  } else {
+    wsServer = new WebSocketServer({ port: cfg.wsPort, host: cfg.host });
+    wsServer.on('listening', () => {
+      log.info(`[api-server] WebSocket terminal relay on ${cfg.host}:${cfg.wsPort}`);
+    });
+  }
+
+  wsServer.on('connection', (ws, req) => {
+    // Authentication for WebSocket: verified mTLS peer or mandatory Bearer token
+    // (via Authorization: Bearer header or ?token= query param).
+    const caller = peerIdentity(req);
+    if (!caller) {
+      const authHeader = req.headers.authorization || '';
+      const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      const urlParams = new URL(req.url || '', 'http://localhost').searchParams;
+      const queryToken = urlParams.get('token') || '';
+      const token = headerToken || queryToken;
+      if (!cfg.token || !safeTokenCompare(token, cfg.token)) {
+        ws.send(JSON.stringify({ type: 'error', data: 'Unauthorized — pass token via Authorization: Bearer header or ?token= query param' }));
+        ws.close(4001, 'Unauthorized');
+        return;
+      }
+    }
+
+    const shell = process.env.SHELL || 'bash';
+    let ptyProc: pty.IPty;
+
+    try {
+      ptyProc = pty.spawn(shell, [], {
+        name: 'xterm-256color',
+        cols: 80,
+        rows: 24,
+        cwd: os.homedir(),
+        env: (() => {
+          // Build a sanitized env — strip API keys and tokens
+          const env = { ...process.env };
+          const sensitivePatterns = /^(VIBE_API_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|GOOGLE_API_KEY|OLLAMA_API_KEY|.*_SECRET|.*_TOKEN$)/i;
+          for (const key of Object.keys(env)) {
+            if (sensitivePatterns.test(key)) delete env[key];
+          }
+          env.TERM = 'xterm-256color';
+          env.COLORTERM = 'truecolor';
+          return env;
+        })(),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      ws.send(JSON.stringify({ type: 'error', data: `Failed to spawn shell: ${msg}` }));
+      ws.close();
+      return;
+    }
+
+    wsPtyMap.set(ws, ptyProc);
+
+    // PTY → WebSocket
+    ptyProc.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'data', data }));
+      }
+    });
+
+    ptyProc.onExit(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'exit' }));
+        ws.close();
+      }
+      wsPtyMap.delete(ws);
+    });
+
+    // WebSocket → PTY
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as { type: string; data?: string; cols?: number; rows?: number };
+
+        switch (msg.type) {
+          case 'input':
+            if (msg.data) ptyProc.write(msg.data);
+            break;
+          case 'resize':
+            if (msg.cols && msg.rows) ptyProc.resize(msg.cols, msg.rows);
+            break;
+          case 'disconnect':
+            ptyProc.kill();
+            wsPtyMap.delete(ws);
+            ws.close();
+            break;
+        }
+      } catch (err: unknown) {
+        log.debug('[api-server] WS message not JSON, treating as raw input:', err instanceof Error ? err.message : String(err));
+        ptyProc.write(raw.toString());
+      }
+    });
+
+    ws.on('close', () => {
+      const p = wsPtyMap.get(ws);
+      if (p) {
+        p.kill();
+        wsPtyMap.delete(ws);
+      }
+    });
+
+    ws.on('error', (err) => {
+      log.warn('[api-server] WebSocket error:', err.message);
+    });
+  });
+
+  wsServer.on('error', (err) => {
+    log.error('[api-server] WebSocket server error:', err.message);
+  });
+}
+
+// ─── Public API ─────────────────────────────────────────────────────────────
+
+/**
+ * Broadcast an orchestrator stream event to all connected SSE clients.
+ * Called from the orchestrator IPC layer's webContents.send intercept.
+ */
+export function broadcastStreamEvent(event: OrchestratorStreamEvent): void {
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch (err: unknown) {
+      log.debug('[api-server] SSE client write failed, removing:', err instanceof Error ? err.message : String(err));
+      sseClients.delete(client);
+    }
+  }
+}
+
+/**
+ * Wire the orchestrator's run and state functions so the API can invoke them.
+ * Call this after orchestrator initialization completes.
+ */
+export function wireOrchestrator(fns: {
+  run: (agentId: string, prompt: string, sessionId?: string) => Promise<{ sessionId?: string; error?: string }>;
+  state: () => Promise<Record<string, unknown> | null>;
+  isRunning: () => boolean;
+}): void {
+  orchestratorRunFn = fns.run;
+  orchestratorStateFn = fns.state;
+  orchestratorIsRunningFn = fns.isRunning;
+  log.info('[api-server] Orchestrator wired');
+}
+
+/**
+ * Start both the HTTP API server and WebSocket terminal relay.
+ * Call from app.whenReady() in index.ts.
+ */
+export function startApiServer(config?: Partial<ApiServerRuntimeConfig>): void {
+  if (config) Object.assign(cfg, config);
+  if (!cfg.token) {
+    cfg.token = randomBytes(32).toString('hex');
+    log.info('[api-server] No bearer token configured; generated ephemeral 32-byte token for this session');
+  }
+  wireEventBus();
+  startHTTPServer();
+  startWSServer();
+  serverRunning = true;
+  log.info(`[api-server] Mobile API layer started on ${cfg.host}:${cfg.apiPort}`);
+}
+
+/** Current active bearer token (for internal callers/tests). */
+export function getApiToken(): string {
+  return cfg.token;
+}
+
+/** Apply new config and rebind (used when Settings → Mobile changes). */
+export function restartApiServer(config?: Partial<ApiServerRuntimeConfig>): void {
+  stopApiServer();
+  startApiServer(config);
+}
+
+/** Current runtime status for the Settings → Mobile UI. */
+export function apiServerStatus(): { running: boolean; host: string; apiPort: number; wsPort: number; hasToken: boolean } {
+  return { running: serverRunning, host: cfg.host, apiPort: cfg.apiPort, wsPort: cfg.wsPort, hasToken: !!cfg.token };
+}
+
+/**
+ * Gracefully shut down both servers.
+ */
+export function stopApiServer(): void {
+  // Close SSE connections
+  for (const client of [...sseClients, ...eventClients]) {
+    try { client.end(); } catch (err: unknown) {
+      log.debug('[api-server] SSE client close error:', err instanceof Error ? err.message : String(err));
+    }
+  }
+  sseClients.clear();
+  eventClients.clear();
+
+  // Kill all WebSocket PTY sessions
+  for (const [ws, p] of wsPtyMap) {
+    try { p.kill(); } catch (err: unknown) {
+      log.debug('[api-server] PTY kill error:', err instanceof Error ? err.message : String(err));
+    }
+    try { ws.close(); } catch (err: unknown) {
+      log.debug('[api-server] WS close error:', err instanceof Error ? err.message : String(err));
+    }
+  }
+  wsPtyMap.clear();
+
+  if (httpServer) {
+    httpServer.close();
+    httpServer = null;
+  }
+  if (wsServer) {
+    wsServer.close();
+    wsServer = null;
+  }
+
+  serverRunning = false;
+  log.info('[api-server] Servers stopped');
+}

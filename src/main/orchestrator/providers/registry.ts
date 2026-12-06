@@ -1,0 +1,359 @@
+/**
+ * Provider Registry — manages all AI provider instances and aggregates models.
+ *
+ * Handles:
+ * - Provider lifecycle (create, configure, dispose)
+ * - Model listing across all enabled providers
+ * - Provider lookup by ID
+ * - Per-agent model override resolution
+ * - Config persistence helpers
+ */
+
+import log from 'electron-log';
+import type {
+  ProviderId,
+  AIProvider,
+  ProviderConfig,
+  ProviderModelInfo,
+  ProviderSettings,
+  AgentModelOverride,
+  KvCacheType,
+} from './types';
+import { ALL_PROVIDER_IDS, DEFAULT_OLLAMA_URL } from './types';
+import { OllamaProvider } from './ollama';
+import { AnthropicProvider } from './anthropic';
+import { OpenAIProvider } from './openai';
+import { GoogleProvider } from './google';
+import { OpenRouterProvider } from './openrouter';
+import { LlamaCppProvider } from './llamacpp';
+import { GPUPoolRouter } from './gpu-pool-router';
+
+// ─── Default Settings ───────────────────────────────────────────────────────
+
+export function createDefaultProviderSettings(): ProviderSettings {
+  return {
+    providers: {
+      ollama: { id: 'ollama', enabled: true, baseUrl: DEFAULT_OLLAMA_URL },
+      anthropic: { id: 'anthropic', enabled: false },
+      openai: { id: 'openai', enabled: false },
+      google: {
+        id: 'google',
+        enabled: false,
+        google: {
+          accounts: [],
+          endpointStyle: 'antigravity',
+          useAntigravity: true,
+        },
+      },
+      openrouter: { id: 'openrouter', enabled: false },
+      llamacpp: {
+        id: 'llamacpp',
+        enabled: false,
+        baseUrl: 'http://localhost:11435',
+        llamacpp: {
+          mode: 'server',
+          baseUrl: 'http://localhost:11435',
+          binaryPath: '',
+          args: [],
+          contextSize: 32768,
+        },
+      },
+    },
+    agentModelOverrides: {},
+    agentThinkingOverrides: {},
+    defaultProvider: 'llamacpp',
+    defaultModel: '',
+    defaultReasoningEffort: 'medium',
+    ollamaParallelSlots: 1,
+    maxContextBudget: 32000,
+    localModelMode: true,
+    gpuPool: {
+      enabled: false,
+      endpoints: [],
+    },
+    kvCacheType: 'f16' as KvCacheType,
+    dualModelEnabled: false,
+    ralphLoopEnabled: false,
+    ultraworkEnabled: false,
+    gstackEnabled: false,
+    useFullSystemPrompt: false,
+    mythosLoopCount: 5,
+    autoApprove: false,
+    pathJailOverride: false,
+    maxIterOverride: 0,
+  };
+}
+
+// ─── ProviderRegistry ───────────────────────────────────────────────────────
+
+export class ProviderRegistry {
+  private providers: Map<ProviderId, AIProvider> = new Map();
+  private cachedModels: Map<ProviderId, ProviderModelInfo[]> = new Map();
+  private settings: ProviderSettings;
+  private gpuPoolRouter: GPUPoolRouter | null = null;
+
+  constructor(settings?: ProviderSettings) {
+    this.settings = settings ?? createDefaultProviderSettings();
+    this.initializeProviders();
+    this.applyGPUPoolSettings(this.settings);
+  }
+
+  private initializeProviders(): void {
+    this.providers.set('ollama', new OllamaProvider());
+    this.providers.set('anthropic', new AnthropicProvider());
+    this.providers.set('openai', new OpenAIProvider());
+    this.providers.set('google', new GoogleProvider());
+    this.providers.set('openrouter', new OpenRouterProvider());
+    this.providers.set('llamacpp', new LlamaCppProvider());
+
+    for (const providerId of ALL_PROVIDER_IDS) {
+      const config = this.settings.providers[providerId];
+      if (config) {
+        const provider = this.providers.get(providerId);
+        if (provider) {
+          provider.configure(config);
+        }
+      }
+    }
+
+    log.info(
+      '[ProviderRegistry] Initialized: ' +
+      (this.getEnabledProviderIds().join(', ') || '(none enabled)'),
+    );
+  }
+
+  configureProvider(providerId: ProviderId, config: ProviderConfig): void {
+    this.settings.providers[providerId] = config;
+    const provider = this.providers.get(providerId);
+    if (provider) {
+      provider.configure(config);
+      this.cachedModels.delete(providerId);
+    }
+  }
+
+  updateSettings(settings: ProviderSettings): void {
+    this.settings = settings;
+    log.info(`[ProviderRegistry] Settings updated. Enabled providers: ${this.getEnabledProviderIds().join(', ') || 'none'}. Default provider: ${settings.defaultProvider}`);
+    this.cachedModels.clear();
+    for (const providerId of ALL_PROVIDER_IDS) {
+      const config = settings.providers[providerId];
+      if (config) {
+        const provider = this.providers.get(providerId);
+        if (provider) provider.configure(config);
+      }
+    }
+    this.applyGPUPoolSettings(settings);
+  }
+
+  dispose(): void {
+    for (const provider of this.providers.values()) {
+      provider.dispose();
+    }
+    if (this.gpuPoolRouter) {
+      this.gpuPoolRouter.dispose();
+      this.gpuPoolRouter = null;
+    }
+  }
+
+  getProvider(id: ProviderId): AIProvider | undefined {
+    return this.providers.get(id);
+  }
+
+  getEnabledProviderIds(): ProviderId[] {
+    return ALL_PROVIDER_IDS.filter((id) => {
+      const provider = this.providers.get(id);
+      return provider?.isConfigured() ?? false;
+    });
+  }
+
+  isProviderConfigured(id: ProviderId): boolean {
+    return this.providers.get(id)?.isConfigured() ?? false;
+  }
+
+  async refreshAllModels(): Promise<ProviderModelInfo[]> {
+    this.cachedModels.clear();
+    const allModels: ProviderModelInfo[] = [];
+
+    const tasks = this.getEnabledProviderIds().map(async (providerId) => {
+      const provider = this.providers.get(providerId);
+      if (!provider) return;
+      try {
+        const models = await provider.listModels();
+        this.cachedModels.set(providerId, models);
+        allModels.push(...models);
+        log.info('[ProviderRegistry] ' + providerId + ': ' + models.length + ' models');
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error('[ProviderRegistry] ' + providerId + ' model refresh failed: ' + msg);
+        this.cachedModels.set(providerId, []);
+      }
+    });
+
+    await Promise.allSettled(tasks);
+    log.info('[ProviderRegistry] Total models: ' + allModels.length);
+    return allModels;
+  }
+
+  async refreshProviderModels(providerId: ProviderId): Promise<ProviderModelInfo[]> {
+    const provider = this.providers.get(providerId);
+    if (!provider || !provider.isConfigured()) {
+      this.cachedModels.set(providerId, []);
+      return [];
+    }
+    try {
+      const models = await provider.listModels();
+      this.cachedModels.set(providerId, models);
+      return models;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error('[ProviderRegistry] ' + providerId + ' refresh failed: ' + msg);
+      return [];
+    }
+  }
+
+  getAllModels(): ProviderModelInfo[] {
+    const all: ProviderModelInfo[] = [];
+    for (const models of this.cachedModels.values()) {
+      all.push(...models);
+    }
+    return all;
+  }
+
+  getProviderModels(providerId: ProviderId): ProviderModelInfo[] {
+    return this.cachedModels.get(providerId) ?? [];
+  }
+
+  findModel(modelId: string): ProviderModelInfo | undefined {
+    // Exact match first (includes tag)
+    for (const models of this.cachedModels.values()) {
+      const found = models.find((m) => m.id === modelId);
+      if (found) return found;
+    }
+    // Base-name fallback: "qwen3.5" matches "qwen3.5:latest" and vice versa.
+    // Ollama /api/tags returns names with :tag but user configs often omit it.
+    // When the request HAS a tag (e.g. "qwen3.5:9b"), only fall back to the
+    // base name if the exact tag wasn't found — don't silently swap to :latest.
+    const hasTag = modelId.includes(':');
+    const reqBase = modelId.split(':')[0];
+    if (!hasTag) {
+      for (const models of this.cachedModels.values()) {
+        const found = models.find((m) => m.id.split(':')[0] === reqBase);
+        if (found) return found;
+      }
+    }
+    // Placeholder resolution: 'default' is the assignment fallback used before the model
+    // cache is populated (see ModelManager assignment). A llama.cpp server is single-model,
+    // so when exactly one llama.cpp model is cached, resolve 'default' to it — this recovers
+    // the server's real detected context window instead of leaving the lookup unresolved.
+    if (modelId === 'default') {
+      const llamacppModels = this.cachedModels.get('llamacpp') ?? [];
+      if (llamacppModels.length === 1) return llamacppModels[0];
+    }
+    return undefined;
+  }
+
+  findProviderModel(
+    providerId: ProviderId,
+    modelId: string,
+  ): ProviderModelInfo | undefined {
+    const models = this.cachedModels.get(providerId) ?? [];
+    const exact = models.find((m) => m.id === modelId);
+    if (exact) return exact;
+    // Only fall back to base-name when the request has no tag
+    if (!modelId.includes(':')) {
+      return models.find((m) => m.id.split(':')[0] === modelId.split(':')[0]);
+    }
+    return undefined;
+  }
+
+  setAgentModelOverride(agentId: string, override: AgentModelOverride): void {
+    this.settings.agentModelOverrides[agentId] = override;
+  }
+
+  removeAgentModelOverride(agentId: string): void {
+    delete this.settings.agentModelOverrides[agentId];
+  }
+
+  getAgentModelOverride(agentId: string): AgentModelOverride | null {
+    return this.settings.agentModelOverrides[agentId] ?? null;
+  }
+
+  getAllAgentModelOverrides(): Record<string, AgentModelOverride> {
+    return { ...this.settings.agentModelOverrides };
+  }
+
+  resolveAgentModel(
+    agentId: string,
+  ): { provider: ProviderId; model: string } | null {
+    const override = this.settings.agentModelOverrides[agentId];
+    if (override) {
+      const provider = this.providers.get(override.provider);
+      if (provider?.isConfigured()) {
+        return { provider: override.provider, model: override.model };
+      }
+      log.warn(
+        '[ProviderRegistry] Override for "' + agentId + '" points to unconfigured ' +
+        'provider "' + override.provider + '" — falling back',
+      );
+    }
+
+    if (this.settings.defaultModel && this.settings.defaultProvider) {
+      const provider = this.providers.get(this.settings.defaultProvider);
+      if (provider?.isConfigured()) {
+        return {
+          provider: this.settings.defaultProvider,
+          model: this.settings.defaultModel,
+        };
+      }
+    }
+
+    for (const providerId of this.getEnabledProviderIds()) {
+      const models = this.cachedModels.get(providerId);
+      if (models && models.length > 0) {
+        return { provider: providerId, model: models[0].id };
+      }
+    }
+
+    return null;
+  }
+
+  getSettings(): ProviderSettings {
+    return this.settings;
+  }
+
+  getProviderConfig(id: ProviderId): ProviderConfig {
+    return this.settings.providers[id];
+  }
+
+  setDefaultProvider(providerId: ProviderId): void {
+    this.settings.defaultProvider = providerId;
+  }
+
+  setDefaultModel(model: string): void {
+    this.settings.defaultModel = model;
+  }
+
+  getGoogleProvider(): GoogleProvider {
+    return this.providers.get('google') as GoogleProvider;
+  }
+
+  getGPUPoolRouter(): GPUPoolRouter | null {
+    return this.gpuPoolRouter;
+  }
+
+  applyGPUPoolSettings(settings: ProviderSettings): void {
+    if (settings.gpuPool?.enabled && settings.gpuPool.endpoints.length > 0) {
+      if (!this.gpuPoolRouter) {
+        this.gpuPoolRouter = new GPUPoolRouter();
+      }
+      this.gpuPoolRouter.configure(settings.gpuPool.endpoints);
+      const ollamaProvider = this.providers.get('ollama') as OllamaProvider | undefined;
+      if (ollamaProvider) {
+        ollamaProvider.setPoolRouter(this.gpuPoolRouter);
+      }
+    } else if (this.gpuPoolRouter) {
+      this.gpuPoolRouter.dispose();
+      this.gpuPoolRouter = null;
+    }
+  }
+}

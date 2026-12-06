@@ -1,0 +1,575 @@
+/**
+ * code-intelligence.ts — read-only compiler diagnostics & symbol intelligence
+ * tools (`get_diagnostics`, `find_references`, `go_to_definition`) backed by
+ * the TypeScript Compiler / Language Service API.
+ *
+ * Security & performance guarantees:
+ *   - Strictly read-only (never executes project code or modifies files).
+ *   - Enforces `isPathAllowed` path-jail checks on every requested file path.
+ *   - Lazy-loads `typescript` so packaged builds without devDependencies
+ *     degrade gracefully instead of crashing.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import type ts from 'typescript';
+import type { ToolContext, ToolDefinition, ToolResult } from '../types';
+import { isPathAllowed, pathDeniedMessage } from './path-jail';
+
+const TS_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
+const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', 'release', '.next', 'coverage']);
+const MAX_FALLBACK_FILES = 200;
+
+export interface CodeDiagnosticItem {
+  file: string;
+  line: number;
+  col: number;
+  code: number;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+}
+
+export interface SymbolLocationItem {
+  file: string;
+  line: number;
+  col: number;
+  isDefinition?: boolean;
+  preview: string;
+}
+
+let cachedTs: typeof ts | null | undefined;
+
+function loadTypeScript(): typeof ts | null {
+  if (cachedTs !== undefined) return cachedTs;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    cachedTs = require('typescript') as typeof ts;
+  } catch {
+    cachedTs = null;
+  }
+  return cachedTs;
+}
+
+function walkSourceFiles(rootDir: string, limit = MAX_FALLBACK_FILES): string[] {
+  const results: string[] = [];
+  const stack: string[] = [rootDir];
+  while (stack.length > 0 && results.length < limit) {
+    const dir = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (results.length >= limit) break;
+      if (entry.name.startsWith('.') && entry.name !== '.') continue;
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && TS_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+        results.push(full);
+      }
+    }
+  }
+  return results;
+}
+
+interface ProjectService {
+  tsMod: typeof ts;
+  service: ts.LanguageService;
+  fileNames: string[];
+}
+
+function createProjectLanguageService(cwd: string, ensureFile?: string): ProjectService | null {
+  const tsMod = loadTypeScript();
+  if (!tsMod) return null;
+
+  const resolvedCwd = path.resolve(cwd);
+  let compilerOptions: ts.CompilerOptions = {
+    target: tsMod.ScriptTarget.ES2022,
+    module: tsMod.ModuleKind.CommonJS,
+    moduleResolution: tsMod.ModuleResolutionKind.Node10,
+    allowJs: true,
+    checkJs: false,
+    strict: false,
+    noEmit: true,
+    skipLibCheck: true,
+    esModuleInterop: true,
+  };
+  let fileNames: string[] = [];
+
+  const configPath = tsMod.findConfigFile(resolvedCwd, tsMod.sys.fileExists, 'tsconfig.json');
+  if (configPath) {
+    const configFile = tsMod.readConfigFile(configPath, tsMod.sys.readFile);
+    if (!configFile.error && configFile.config) {
+      const parsed = tsMod.parseJsonConfigFileContent(
+        configFile.config,
+        tsMod.sys,
+        path.dirname(configPath),
+      );
+      compilerOptions = {
+        ...parsed.options,
+        noEmit: true,
+        skipLibCheck: true,
+      };
+      fileNames = parsed.fileNames.filter((f) => fs.existsSync(f));
+    }
+  }
+
+  if (fileNames.length === 0) {
+    fileNames = walkSourceFiles(resolvedCwd);
+  }
+
+  if (ensureFile) {
+    const abs = path.resolve(resolvedCwd, ensureFile);
+    if (fs.existsSync(abs) && !fileNames.includes(abs)) {
+      fileNames = [...fileNames, abs];
+    }
+  }
+
+  const host: ts.LanguageServiceHost = {
+    getScriptFileNames: () => fileNames,
+    getScriptVersion: (fileName) => {
+      try {
+        return String(fs.statSync(fileName).mtimeMs);
+      } catch {
+        return '0';
+      }
+    },
+    getScriptSnapshot: (fileName) => {
+      try {
+        if (!fs.existsSync(fileName)) return undefined;
+        return tsMod.ScriptSnapshot.fromString(fs.readFileSync(fileName, 'utf-8'));
+      } catch {
+        return undefined;
+      }
+    },
+    getCurrentDirectory: () => resolvedCwd,
+    getCompilationSettings: () => compilerOptions,
+    getDefaultLibFileName: (opts) => tsMod.getDefaultLibFilePath(opts),
+    fileExists: tsMod.sys.fileExists,
+    readFile: tsMod.sys.readFile,
+    readDirectory: tsMod.sys.readDirectory,
+    directoryExists: tsMod.sys.directoryExists,
+    getDirectories: tsMod.sys.getDirectories,
+  };
+
+  const service = tsMod.createLanguageService(host, tsMod.createDocumentRegistry());
+  return { tsMod, service, fileNames };
+}
+
+function lineColToOffset(content: string, line1: number, col1: number): number {
+  const lines = content.split('\n');
+  const clampedLine = Math.max(1, Math.min(line1, lines.length));
+  let offset = 0;
+  for (let i = 0; i < clampedLine - 1; i++) {
+    offset += lines[i].length + 1;
+  }
+  const lineText = lines[clampedLine - 1] ?? '';
+  const clampedCol = Math.max(1, Math.min(col1, lineText.length + 1));
+  return offset + (clampedCol - 1);
+}
+
+function offsetToLineCol(content: string, offset: number): { line: number; col: number; preview: string } {
+  const clamped = Math.max(0, Math.min(offset, content.length));
+  const before = content.slice(0, clamped);
+  const lines = before.split('\n');
+  const line = lines.length;
+  const col = (lines[lines.length - 1]?.length ?? 0) + 1;
+  const allLines = content.split('\n');
+  const preview = (allLines[line - 1] ?? '').trim().slice(0, 140);
+  return { line, col, preview };
+}
+
+function findSymbolOffsetInFile(content: string, symbol: string): number {
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`\\b${escaped}\\b`);
+  const match = re.exec(content);
+  return match ? match.index : -1;
+}
+
+function formatDiagnostic(
+  tsMod: typeof ts,
+  diag: ts.Diagnostic,
+  cwd: string,
+): CodeDiagnosticItem | null {
+  if (!diag.file || diag.start === undefined) return null;
+  const { line, character } = diag.file.getLineAndCharacterOfPosition(diag.start);
+  const severity: CodeDiagnosticItem['severity'] =
+    diag.category === tsMod.DiagnosticCategory.Error
+      ? 'error'
+      : diag.category === tsMod.DiagnosticCategory.Warning
+        ? 'warning'
+        : 'info';
+  return {
+    file: path.relative(cwd, diag.file.fileName) || diag.file.fileName,
+    line: line + 1,
+    col: character + 1,
+    code: diag.code,
+    severity,
+    message: tsMod.flattenDiagnosticMessageText(diag.messageText, ' '),
+  };
+}
+
+/**
+ * Lightweight post-edit diagnostic check for `.ts`/`.tsx` files.
+ * Returns a concise formatted block of up to `maxErrors` compiler errors, or `null` if clean.
+ * Never throws.
+ */
+export function runQuickFileDiagnostics(
+  filePath: string,
+  cwd: string,
+  maxErrors = 5,
+): string | null {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext !== '.ts' && ext !== '.tsx' && ext !== '.mts' && ext !== '.cts') {
+    return null;
+  }
+  try {
+    const abs = path.resolve(cwd, filePath);
+    if (!fs.existsSync(abs)) return null;
+    const proj = createProjectLanguageService(cwd, abs);
+    if (!proj) return null;
+    const { tsMod, service } = proj;
+    const diags = [
+      ...service.getSyntacticDiagnostics(abs),
+      ...service.getSemanticDiagnostics(abs),
+    ].filter((d) => d.category === tsMod.DiagnosticCategory.Error);
+
+    if (diags.length === 0) return null;
+
+    const items = diags
+      .slice(0, maxErrors)
+      .map((d) => formatDiagnostic(tsMod, d, cwd))
+      .filter((d): d is CodeDiagnosticItem => d !== null);
+
+    if (items.length === 0) return null;
+    const rel = path.relative(cwd, abs) || abs;
+    const extra = diags.length > items.length ? ` (+${diags.length - items.length} more)` : '';
+    const lines = items.map((d) => `  - ${d.file}:${d.line}:${d.col} TS${d.code}: ${d.message}`);
+    return `\n\n[Auto-Diagnostics] ${diags.length} TypeScript error(s) in ${rel}${extra}:\n${lines.join('\n')}`;
+  } catch {
+    return null;
+  }
+}
+
+function resolveTargetPosition(
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  proj: ProjectService,
+): { ok: true; filePath: string; offset: number } | { ok: false; output: string; error: string } {
+  const rawFile = typeof args.file === 'string' ? args.file.trim() : '';
+  const symbol = typeof args.symbol === 'string' ? args.symbol.trim() : '';
+
+  if (rawFile) {
+    const filePath = path.isAbsolute(rawFile) ? rawFile : path.resolve(ctx.cwd, rawFile);
+    if (!isPathAllowed(filePath, ctx, 'read')) {
+      return { ok: false, output: pathDeniedMessage(rawFile, ctx, 'path'), error: 'PathDenied' };
+    }
+    if (!fs.existsSync(filePath)) {
+      return { ok: false, output: `File not found: ${filePath}`, error: 'FileNotFound' };
+    }
+    const content = fs.readFileSync(filePath, 'utf-8');
+    if (typeof args.line === 'number' && Number.isFinite(args.line)) {
+      const col = typeof args.col === 'number' && Number.isFinite(args.col) ? args.col : 1;
+      return { ok: true, filePath, offset: lineColToOffset(content, args.line, col) };
+    }
+    if (symbol) {
+      const offset = findSymbolOffsetInFile(content, symbol);
+      if (offset >= 0) return { ok: true, filePath, offset };
+      return { ok: false, output: `Symbol "${symbol}" not found in ${rawFile}.`, error: 'SymbolNotFound' };
+    }
+    return {
+      ok: false,
+      output: 'Provide either (line, col) or symbol along with file.',
+      error: 'InvalidArguments',
+    };
+  }
+
+  if (symbol) {
+    for (const candidate of proj.fileNames) {
+      if (!isPathAllowed(candidate, ctx, 'read')) continue;
+      try {
+        const content = fs.readFileSync(candidate, 'utf-8');
+        const offset = findSymbolOffsetInFile(content, symbol);
+        if (offset >= 0) {
+          return { ok: true, filePath: candidate, offset };
+        }
+      } catch {
+        // skip unreadable file
+      }
+    }
+    return { ok: false, output: `Symbol "${symbol}" not found in project files.`, error: 'SymbolNotFound' };
+  }
+
+  return {
+    ok: false,
+    output: 'Provide either file + (line, col) or symbol.',
+    error: 'InvalidArguments',
+  };
+}
+
+// ─── Tool Definitions ────────────────────────────────────────────────────────
+
+export const getDiagnosticsTool: ToolDefinition = {
+  id: 'get_diagnostics',
+  description:
+    'Run read-only TypeScript/JavaScript compiler diagnostics on a specific file or the project. ' +
+    'Returns structured line/column error and warning reports without modifying files or executing code.',
+  parameters: [
+    {
+      name: 'file',
+      type: 'string',
+      description: 'Optional relative or absolute file path. Omit to check all project files.',
+      required: false,
+    },
+    {
+      name: 'maxErrors',
+      type: 'number',
+      description: 'Maximum number of diagnostics to return (default 25, max 100).',
+      required: false,
+    },
+  ],
+  execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
+    const rawFile = typeof args.file === 'string' ? args.file.trim() : '';
+    const maxErrors = Math.min(100, Math.max(1, typeof args.maxErrors === 'number' ? Math.floor(args.maxErrors) : 25));
+
+    let targetFile: string | undefined;
+    if (rawFile) {
+      targetFile = path.isAbsolute(rawFile) ? rawFile : path.resolve(ctx.cwd, rawFile);
+      if (!isPathAllowed(targetFile, ctx, 'read')) {
+        return { success: false, output: pathDeniedMessage(rawFile, ctx, 'path'), error: 'PathDenied' };
+      }
+      if (!fs.existsSync(targetFile)) {
+        return { success: false, output: `File not found: ${targetFile}`, error: 'FileNotFound' };
+      }
+    }
+
+    const proj = createProjectLanguageService(ctx.cwd, targetFile);
+    if (!proj) {
+      return {
+        success: false,
+        output: 'TypeScript compiler API is unavailable in this environment.',
+        error: 'TypeScriptUnavailable',
+      };
+    }
+
+    const { tsMod, service, fileNames } = proj;
+    const filesToCheck = targetFile ? [targetFile] : fileNames.slice(0, MAX_FALLBACK_FILES);
+    const items: CodeDiagnosticItem[] = [];
+
+    for (const f of filesToCheck) {
+      if (items.length >= maxErrors) break;
+      const diags = [
+        ...service.getSyntacticDiagnostics(f),
+        ...service.getSemanticDiagnostics(f),
+      ];
+      for (const d of diags) {
+        if (items.length >= maxErrors) break;
+        const formatted = formatDiagnostic(tsMod, d, ctx.cwd);
+        if (formatted) items.push(formatted);
+      }
+    }
+
+    if (items.length === 0) {
+      return {
+        success: true,
+        output: targetFile
+          ? `No compiler diagnostics in ${path.relative(ctx.cwd, targetFile) || targetFile}.`
+          : `No compiler diagnostics across ${filesToCheck.length} file(s).`,
+        metadata: { diagnostics: [], count: 0 },
+      };
+    }
+
+    const lines = items.map(
+      (d) => `[${d.severity.toUpperCase()}] ${d.file}:${d.line}:${d.col} TS${d.code} — ${d.message}`,
+    );
+    return {
+      success: true,
+      output: `Found ${items.length} diagnostic(s):\n${lines.join('\n')}`,
+      metadata: { diagnostics: items, count: items.length },
+    };
+  },
+};
+
+export const findReferencesTool: ToolDefinition = {
+  id: 'find_references',
+  description:
+    'Find all cross-file TypeScript/JavaScript references to a symbol by (file, line, col) or symbol name. Strictly read-only.',
+  parameters: [
+    {
+      name: 'file',
+      type: 'string',
+      description: 'Relative or absolute path to the file containing the symbol (optional if symbol is provided).',
+      required: false,
+    },
+    {
+      name: 'line',
+      type: 'number',
+      description: '1-based line number of the symbol.',
+      required: false,
+    },
+    {
+      name: 'col',
+      type: 'number',
+      description: '1-based column number of the symbol (default 1).',
+      required: false,
+    },
+    {
+      name: 'symbol',
+      type: 'string',
+      description: 'Identifier name to locate if (line, col) is not specified.',
+      required: false,
+    },
+  ],
+  execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
+    const rawFile = typeof args.file === 'string' ? args.file.trim() : undefined;
+    const proj = createProjectLanguageService(ctx.cwd, rawFile);
+    if (!proj) {
+      return {
+        success: false,
+        output: 'TypeScript compiler API is unavailable in this environment.',
+        error: 'TypeScriptUnavailable',
+      };
+    }
+
+    const pos = resolveTargetPosition(args, ctx, proj);
+    if (!pos.ok) {
+      return { success: false, output: pos.output, error: pos.error };
+    }
+
+    const refGroups = proj.service.findReferences(pos.filePath, pos.offset) ?? [];
+    const locations: SymbolLocationItem[] = [];
+    const seen = new Set<string>();
+
+    for (const group of refGroups) {
+      for (const ref of group.references) {
+        if (!isPathAllowed(ref.fileName, ctx, 'read')) continue;
+        const key = `${ref.fileName}:${ref.textSpan.start}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        try {
+          const content = fs.readFileSync(ref.fileName, 'utf-8');
+          const { line, col, preview } = offsetToLineCol(content, ref.textSpan.start);
+          locations.push({
+            file: path.relative(ctx.cwd, ref.fileName) || ref.fileName,
+            line,
+            col,
+            isDefinition: Boolean(ref.isDefinition),
+            preview,
+          });
+        } catch {
+          // skip unreadable
+        }
+      }
+    }
+
+    if (locations.length === 0) {
+      return {
+        success: true,
+        output: 'No references found.',
+        metadata: { references: [], count: 0 },
+      };
+    }
+
+    const lines = locations.map(
+      (l) => `- ${l.file}:${l.line}:${l.col}${l.isDefinition ? ' (def)' : ''} — ${l.preview}`,
+    );
+    return {
+      success: true,
+      output: `Found ${locations.length} reference(s):\n${lines.join('\n')}`,
+      metadata: { references: locations, count: locations.length },
+    };
+  },
+};
+
+export const goToDefinitionTool: ToolDefinition = {
+  id: 'go_to_definition',
+  description:
+    'Resolve the exact definition location(s) of a TypeScript/JavaScript symbol across imports and re-exports. Strictly read-only.',
+  parameters: [
+    {
+      name: 'file',
+      type: 'string',
+      description: 'Relative or absolute path to the file containing the symbol usage.',
+      required: true,
+    },
+    {
+      name: 'line',
+      type: 'number',
+      description: '1-based line number of the symbol.',
+      required: false,
+    },
+    {
+      name: 'col',
+      type: 'number',
+      description: '1-based column number of the symbol (default 1).',
+      required: false,
+    },
+    {
+      name: 'symbol',
+      type: 'string',
+      description: 'Identifier name to locate inside `file` if (line, col) is omitted.',
+      required: false,
+    },
+  ],
+  execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
+    const rawFile = typeof args.file === 'string' ? args.file.trim() : undefined;
+    const proj = createProjectLanguageService(ctx.cwd, rawFile);
+    if (!proj) {
+      return {
+        success: false,
+        output: 'TypeScript compiler API is unavailable in this environment.',
+        error: 'TypeScriptUnavailable',
+      };
+    }
+
+    const pos = resolveTargetPosition(args, ctx, proj);
+    if (!pos.ok) {
+      return { success: false, output: pos.output, error: pos.error };
+    }
+
+    const defs = proj.service.getDefinitionAtPosition(pos.filePath, pos.offset) ?? [];
+    const locations: SymbolLocationItem[] = [];
+
+    for (const def of defs) {
+      if (!isPathAllowed(def.fileName, ctx, 'read')) continue;
+      try {
+        const content = fs.readFileSync(def.fileName, 'utf-8');
+        const { line, col, preview } = offsetToLineCol(content, def.textSpan.start);
+        locations.push({
+          file: path.relative(ctx.cwd, def.fileName) || def.fileName,
+          line,
+          col,
+          isDefinition: true,
+          preview,
+        });
+      } catch {
+        // skip unreadable
+      }
+    }
+
+    if (locations.length === 0) {
+      return {
+        success: true,
+        output: 'No definition found within allowed workspace paths.',
+        metadata: { definitions: [], count: 0 },
+      };
+    }
+
+    const lines = locations.map((l) => `- ${l.file}:${l.line}:${l.col} — ${l.preview}`);
+    return {
+      success: true,
+      output: `Found ${locations.length} definition(s):\n${lines.join('\n')}`,
+      metadata: { definitions: locations, count: locations.length },
+    };
+  },
+};
+
+export const codeIntelligenceTools: ToolDefinition[] = [
+  getDiagnosticsTool,
+  findReferencesTool,
+  goToDefinitionTool,
+];

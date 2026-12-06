@@ -1,0 +1,1779 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Vibe — One-Command Setup Wizard
+# ============================================================================
+# Supports: Arch Linux, Kali Linux, Ubuntu, Debian, Pop!_OS, Fedora
+# Windows:  Detects WSL and guides accordingly
+#
+# Usage:
+#   ./install.sh               Full install (default; non-interactive)
+#   ./install.sh --interactive Wizard with prompts
+#   ./install.sh --minimal     Core dependencies only
+#   ./install.sh --with-ollama Also install/configure Ollama
+#   ./install.sh --help        Show usage
+# ============================================================================
+
+set -euo pipefail
+
+# ─── Constants ───────────────────────────────────────────────────────────────
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Single source of truth: package.json version (no duplicate VERSION file).
+VIBE_VERSION="v$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/package.json" 2>/dev/null | head -1)"
+[ "$VIBE_VERSION" = "v" ] && VIBE_VERSION="v0.0.0"
+NODE_MIN_MAJOR=20
+NODE_MAX_MAJOR=22
+REQUIRED_CMDS_BUILD=(g++ make python3)
+OLLAMA_MODELS_RECOMMENDED=(
+    "qwen3-coder"
+    "devstral"
+    "nomic-embed-text"
+)
+OLLAMA_MODELS_OPTIONAL=(
+    "qwen3.5"
+    "magistral"
+    "llama-scout"
+)
+LOG_FILE="${SCRIPT_DIR}/.install.log"
+TOTAL_PHASES=12
+CURRENT_PHASE=0
+
+# ─── Colors & Output ────────────────────────────────────────────────────────
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+MAGENTA='\033[0;35m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+info()    { printf "${BLUE}[INFO]${NC}    %s\n" "$*"; }
+success() { printf "${GREEN}[  OK]${NC}    %s\n" "$*"; }
+warn()    { printf "${YELLOW}[WARN]${NC}    %s\n" "$*"; }
+error()   { printf "${RED}[FAIL]${NC}    %s\n" "$*"; }
+substep() { printf "${DIM}  →${NC} %s\n" "$*"; }
+
+step() {
+    ((CURRENT_PHASE++)) || true
+    local pct=$(( (CURRENT_PHASE * 100) / TOTAL_PHASES ))
+    if [[ $pct -gt 100 ]]; then pct=100; fi
+    local filled=$(( pct / 5 ))
+    local empty=$(( 20 - filled ))
+    printf "\n${BOLD}${CYAN}━━━ Phase %d/%d: %s ━━━${NC}\n" "$CURRENT_PHASE" "$TOTAL_PHASES" "$*"
+    local bar_fill="" bar_empty=""
+    local i
+    for ((i=0; i<filled; i++)); do bar_fill+="█"; done
+    for ((i=0; i<empty; i++)); do bar_empty+="░"; done
+    printf "${DIM}  [${GREEN}%s${DIM}%s${NC}${DIM}] %d%%${NC}\n\n" "$bar_fill" "$bar_empty" "$pct"
+}
+
+banner() {
+    printf "\n"
+    printf "${MAGENTA}${BOLD}"
+    printf "   ╔═══════════════════════════════════════════════════════╗\n"
+    printf "   ║               Vibe %s — Installer                 ║\n" "${VIBE_VERSION}"
+    printf "   ║          Local-First AI Coding IDE for Linux          ║\n"
+    printf "   ╚═══════════════════════════════════════════════════════╝${NC}\n"
+    printf "\n"
+}
+
+# ─── Logging ─────────────────────────────────────────────────────────────────
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"
+}
+
+# ─── Spinner / Progress ─────────────────────────────────────────────────────
+#
+# IMPORTANT: No tput civis/cnorm — hiding the cursor causes invisible prompts
+# if a subsequent ask_* function runs before cursor is restored.
+
+SPINNER_CHARS='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+
+spinner() {
+    local pid="$1"
+    local msg="$2"
+    local start_time
+    start_time="$(date +%s)"
+    local i=0
+
+    while kill -0 "$pid" 2>/dev/null; do
+        local now
+        now="$(date +%s)"
+        local elapsed=$(( now - start_time ))
+        local mins=$(( elapsed / 60 ))
+        local secs=$(( elapsed % 60 ))
+        local char="${SPINNER_CHARS:$((i % ${#SPINNER_CHARS})):1}"
+        printf "\r${CYAN}  %s${NC} %s ${DIM}(%dm %02ds)${NC}    " "$char" "$msg" "$mins" "$secs"
+        ((i++)) || true
+        sleep 0.2
+    done
+
+    # Clear spinner line
+    printf "\r%-80s\r" ""
+
+    wait "$pid" 2>/dev/null
+    return $?
+}
+
+# Run a command silently with a spinner. Output goes to log file only.
+# Usage: run_with_spinner "message" command arg1 arg2 ...
+run_with_spinner() {
+    local msg="$1"
+    shift
+    log "CMD: $*"
+    "$@" >> "$LOG_FILE" 2>&1 &
+    local cmd_pid=$!
+    local rc=0
+    spinner "$cmd_pid" "$msg" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        log "CMD OK: $*"
+    else
+        log "CMD FAIL (rc=$rc): $*"
+    fi
+    return $rc
+}
+
+# Run a command with live output visible to user. For commands that have
+# their own progress (npm install, ollama pull, pwndbg setup).
+# Uses a temp file for reliable exit code capture.
+run_with_output() {
+    local msg="$1"
+    shift
+    log "CMD: $*"
+    printf "${CYAN}  ▶${NC} %s\n" "$msg"
+    printf "${DIM}  ┌─────────────────────────────────────────────${NC}\n"
+    local start_time
+    start_time="$(date +%s)"
+
+    local rc_file
+    rc_file="$(mktemp)"
+
+    # Run command, show output, and capture exit code reliably
+    ( "$@" 2>&1; echo $? > "$rc_file" ) | while IFS= read -r line; do
+        printf "${DIM}  │${NC} %s\n" "$line"
+        echo "$line" >> "$LOG_FILE"
+    done
+
+    local rc
+    rc="$(cat "$rc_file" 2>/dev/null)" || rc=1
+    rm -f "$rc_file"
+
+    local now
+    now="$(date +%s)"
+    local elapsed=$(( now - start_time ))
+    local mins=$(( elapsed / 60 ))
+    local secs=$(( elapsed % 60 ))
+    printf "${DIM}  └──── completed in %dm %02ds ─────────────────${NC}\n" "$mins" "$secs"
+
+    if [[ "$rc" -eq 0 ]]; then
+        log "CMD OK: $*"
+    else
+        log "CMD FAIL (rc=$rc): $*"
+    fi
+    return "$rc"
+}
+
+# ─── Prompts ─────────────────────────────────────────────────────────────────
+#
+# CRITICAL: All prompt output goes to /dev/tty, NOT stdout.
+# These functions are called inside $() subshells — stdout is captured.
+# If prompts go to stdout, the user never sees them and it looks like a hang.
+# Only the ANSWER goes to stdout (for the $() to capture).
+
+ask_yn() {
+    local prompt="$1"
+    local default="${2:-y}"
+    if [[ "$MODE" == "auto" ]]; then
+        echo "$default"
+        return
+    fi
+    if [[ "$MODE" == "minimal" ]]; then
+        echo "n"
+        return
+    fi
+    local yn_hint
+    if [[ "$default" == "y" ]]; then
+        yn_hint="[Y/n]"
+    else
+        yn_hint="[y/N]"
+    fi
+    printf "${BOLD}  ? ${NC}%s %s " "$prompt" "$yn_hint" > /dev/tty
+    local answer
+    read -r answer < /dev/tty
+    answer="${answer:-$default}"
+    echo "${answer,,}"
+}
+
+ask_choice() {
+    local prompt="$1"
+    shift
+    local options=("$@")
+    if [[ "$MODE" != "interactive" ]]; then
+        echo "1"
+        return
+    fi
+    {
+        printf "\n${BOLD}  ? ${NC}%s\n" "$prompt"
+        local i=1
+        for opt in "${options[@]}"; do
+            printf "    ${CYAN}%d)${NC} %s\n" "$i" "$opt"
+            ((i++))
+        done
+        printf "\n  ${DIM}Enter choice [1-%d]:${NC} " "${#options[@]}"
+    } > /dev/tty
+    local choice
+    read -r choice < /dev/tty
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [[ $choice -ge 1 ]] && [[ $choice -le ${#options[@]} ]]; then
+        echo "$choice"
+    else
+        echo "1"
+    fi
+}
+
+ask_select() {
+    local prompt="$1"
+    shift
+    local options=("$@")
+    if [[ "$MODE" == "auto" ]]; then
+        echo "all"
+        return
+    fi
+    if [[ "$MODE" == "minimal" ]]; then
+        echo "s"
+        return
+    fi
+    {
+        printf "\n${BOLD}  ? ${NC}%s\n" "$prompt"
+        local i=1
+        for opt in "${options[@]}"; do
+            printf "    ${CYAN}%d)${NC} %s\n" "$i" "$opt"
+            ((i++))
+        done
+        printf "    ${CYAN}a)${NC} All of the above\n"
+        printf "    ${CYAN}s)${NC} Skip\n"
+        printf "  ${DIM}Enter choices (e.g. 1 3, a for all, s to skip):${NC} "
+    } > /dev/tty
+    local choices
+    read -r choices < /dev/tty
+    echo "$choices"
+}
+
+ask_text() {
+    local prompt="$1"
+    local default="${2:-}"
+    if [[ "$MODE" != "interactive" ]]; then
+        echo "$default"
+        return
+    fi
+    if [[ -n "$default" ]]; then
+        printf "${BOLD}  ? ${NC}%s ${DIM}[%s]${NC}: " "$prompt" "$default" > /dev/tty
+    else
+        printf "${BOLD}  ? ${NC}%s: " "$prompt" > /dev/tty
+    fi
+    local answer
+    read -r answer < /dev/tty
+    echo "${answer:-$default}"
+}
+
+# ─── Detection ───────────────────────────────────────────────────────────────
+
+DISTRO=""
+DISTRO_FAMILY=""
+PKG_MGR=""
+IS_WSL=false
+NEEDS_SUDO=true
+OLLAMA_WANTED="false"
+
+detect_system() {
+    step "Detecting System"
+
+    # WSL detection
+    if grep -qi microsoft /proc/version 2>/dev/null; then
+        IS_WSL=true
+        warn "Windows Subsystem for Linux detected"
+        info "Full Linux setup will proceed inside WSL"
+        info "For native Windows, see INSTALL.md (lowest priority)"
+    fi
+
+    # OS detection via /etc/os-release
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        source /etc/os-release
+        DISTRO="${ID:-unknown}"
+        local id_like="${ID_LIKE:-}"
+
+        case "$DISTRO" in
+            arch|endeavouros|manjaro|garuda|cachyos)
+                DISTRO_FAMILY="arch"
+                PKG_MGR="pacman"
+                ;;
+            kali)
+                DISTRO_FAMILY="debian"
+                PKG_MGR="apt"
+                ;;
+            ubuntu|pop|linuxmint|elementary|zorin)
+                DISTRO_FAMILY="ubuntu"
+                PKG_MGR="apt"
+                ;;
+            debian)
+                DISTRO_FAMILY="debian"
+                PKG_MGR="apt"
+                ;;
+            fedora|nobara)
+                DISTRO_FAMILY="fedora"
+                PKG_MGR="dnf"
+                ;;
+            *)
+                if echo "$id_like" | grep -q "arch"; then
+                    DISTRO_FAMILY="arch"
+                    PKG_MGR="pacman"
+                elif echo "$id_like" | grep -q "ubuntu\|debian"; then
+                    DISTRO_FAMILY="debian"
+                    PKG_MGR="apt"
+                elif echo "$id_like" | grep -q "fedora"; then
+                    DISTRO_FAMILY="fedora"
+                    PKG_MGR="dnf"
+                else
+                    error "Unsupported distribution: $DISTRO ($id_like)"
+                    error "Supported: Arch, Kali, Ubuntu, Debian, Fedora and derivatives"
+                    exit 1
+                fi
+                ;;
+        esac
+    else
+        error "Cannot detect OS: /etc/os-release not found"
+        exit 1
+    fi
+
+    # sudo check
+    if [[ $EUID -eq 0 ]]; then
+        NEEDS_SUDO=false
+        warn "Running as root — sudo will not be used"
+    elif ! command -v sudo &>/dev/null; then
+        error "sudo is not installed and you are not root"
+        error "Install sudo or run as root: su -c './install.sh'"
+        exit 1
+    fi
+
+local pretty_name
+    pretty_name="$(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d'"' -f2)" || pretty_name="$DISTRO"
+    success "Detected: ${pretty_name} (family: ${DISTRO_FAMILY}, pkg: ${PKG_MGR})"
+    [[ "$IS_WSL" == true ]] && info "Environment: WSL"
+    log "System: distro=$DISTRO family=$DISTRO_FAMILY pkg=$PKG_MGR wsl=$IS_WSL"
+}
+
+check_dns() {
+    local nameservers
+    nameservers="$(grep '^nameserver' /etc/resolv.conf 2>/dev/null || true)"
+
+    if [[ -z "$nameservers" ]]; then
+        warn "/etc/resolv.conf has no nameserver entries — DNS may fail for builds."
+        warn "Configure DNS manually (e.g. via systemd-resolved or NetworkManager) if downloads fail."
+    elif echo "$nameservers" | grep -q '::1'; then
+        warn "/etc/resolv.conf points to ::1 (IPv6 loopback) — if IPv6 is disabled, configure an IPv4 resolver."
+    fi
+
+    # Connectivity probe across the hosts the install actually uses. Non-fatal:
+    # apt may work behind a proxy that blocks github, and individual downloads
+    # surface their own errors later — so this only warns, it never halts setup.
+    local net_ok=false host
+    for host in https://github.com https://registry.npmjs.org https://pypi.org; do
+        if curl -sf --connect-timeout 5 --max-time 10 "$host" &>/dev/null; then net_ok=true; break; fi
+    done
+    if [[ "$net_ok" == true ]]; then
+        success "Network connectivity OK"
+    else
+        warn "Could not reach github.com / npm / pypi over HTTPS — downloads may fail."
+        warn "If you are behind a proxy, export http_proxy/https_proxy before re-running."
+        warn "Otherwise check connectivity and /etc/resolv.conf, then re-run: ./install.sh"
+    fi
+}
+
+# ─── Package Installation Helpers ───────────────────────────────────────────
+
+_sudo() {
+    if [[ "$NEEDS_SUDO" == true ]]; then
+        sudo "$@"
+    else
+        "$@"
+    fi
+}
+
+pkg_install() {
+    local packages=("$@")
+    log "Installing packages: ${packages[*]}"
+    case "$PKG_MGR" in
+        pacman)
+            _sudo pacman -S --noconfirm --needed "${packages[@]}"
+            ;;
+        apt)
+            _sudo apt-get install -y "${packages[@]}"
+            ;;
+        dnf)
+            _sudo dnf install -y "${packages[@]}"
+            ;;
+    esac
+}
+
+pkg_update() {
+    log "Updating package lists"
+    case "$PKG_MGR" in
+        pacman) _sudo pacman -Sy ;;
+        apt)    _sudo apt-get update ;;
+        dnf)    _sudo dnf check-update || true ;;
+    esac
+}
+
+# ─── Phase 1: System Dependencies ───────────────────────────────────────────
+
+install_system_deps() {
+    step "System Dependencies"
+
+    # Package managers may need sudo password — run directly (not in spinner
+    # background) so the sudo password prompt is visible to the user.
+    info "Updating package lists..."
+    if [[ "$PKG_MGR" == "apt" ]]; then
+        # Check for packagekitd lock
+        if pgrep -x packagekitd >/dev/null; then
+            warn "packagekitd is running (software updater) — waiting for lock to release..."
+            while fuser /var/lib/apt/lists/lock >/dev/null 2>&1 ; do sleep 1; done
+        fi
+    fi
+    if pkg_update >> "$LOG_FILE" 2>&1; then
+        success "Package lists updated"
+    else
+        warn "Package list update had warnings (continuing)"
+    fi
+
+    info "Installing C/C++ toolchain, Python 3, and build tools..."
+    case "$DISTRO_FAMILY" in
+        arch)
+            local fuse_pkg="fuse3"
+            if pacman -Qi fuse2 &>/dev/null 2>&1; then
+                fuse_pkg="fuse2"
+            elif pacman -Si fuse2 &>/dev/null 2>&1; then
+                fuse_pkg="fuse2"
+            fi
+
+            if run_with_spinner "Installing base-devel, python, curl, git, ${fuse_pkg}" \
+                pkg_install base-devel python python-pip openssl curl git "${fuse_pkg}"; then
+                success "Arch packages installed"
+            else
+                warn "Some packages may have failed — checking..."
+            fi
+            ;;
+        debian|ubuntu)
+            local fuse_pkg=""
+            for candidate in libfuse3-3 fuse3 libfuse2; do
+                if apt-cache show "$candidate" &>/dev/null 2>&1; then
+                    fuse_pkg="$candidate"
+                    break
+                fi
+            done
+
+            if run_with_spinner "Installing build-essential, python3, curl, git, dev libs, deb tools" \
+                pkg_install build-essential python3 python3-pip python3-venv \
+                            libssl-dev libffi-dev python3-dev make g++ libc6-dev \
+                            curl git${fuse_pkg:+ }${fuse_pkg} fakeroot dpkg-dev; then
+                success "Debian/Ubuntu packages installed"
+            else
+                warn "Some packages may have failed — checking..."
+            fi
+            ;;
+        fedora)
+            if run_with_spinner "Installing gcc, python3, curl, git, dev libs" \
+                pkg_install gcc gcc-c++ make python3 python3-pip python3-devel \
+                            openssl-devel libffi-devel curl git fuse-libs; then
+                success "Fedora packages installed"
+            else
+                warn "Some packages may have failed — checking..."
+            fi
+            ;;
+    esac
+
+    # Verify critical commands
+    local missing=()
+    for cmd in "${REQUIRED_CMDS_BUILD[@]}"; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        error "Missing required commands after install: ${missing[*]}"
+        error "Please install them manually and re-run setup"
+        exit 1
+    fi
+
+    success "System build dependencies verified"
+}
+
+# ─── Phase 2: Node.js ───────────────────────────────────────────────────────
+
+install_nodejs() {
+    step "Node.js"
+
+    local node_version=""
+    local node_major=0
+
+    local node_path=""
+    if command -v node &>/dev/null; then
+        node_path="$(which node)"
+        node_version="$(node --version)"
+        node_major="${node_version#v}"
+        node_major="${node_major%%.*}"
+        info "Found Node.js ${node_version} at ${node_path} (major: ${node_major})"
+    fi
+
+    # Check nodejs binary as well (sometimes node is an old link or nvm-provided)
+    local nodejs_major=0
+    if command -v nodejs &>/dev/null; then
+        local nodejs_v
+        nodejs_v="$(nodejs --version)"
+        nodejs_major="${nodejs_v#v}"
+        nodejs_major="${nodejs_major%%.*}"
+        info "Found nodejs binary ${nodejs_v} (major: ${nodejs_major})"
+    fi
+
+    # Use the higher of the two detected versions
+    local detected_major=$(( node_major > nodejs_major ? node_major : nodejs_major ))
+
+    # Node v23+ has breaking V8 changes that prevent native addons (better-sqlite3,
+    # node-pty) from compiling. Electron bundles its own runtime — this ceiling is
+    # for the system Node used by npm install / node-gyp.
+    if [[ $detected_major -gt $NODE_MAX_MAJOR ]]; then
+        warn "Node.js v${detected_major} exceeds v${NODE_MAX_MAJOR} LTS ceiling — native addons won't compile"
+        info "Auto-fixing: replacing incompatible Node.js with v${NODE_MAX_MAJOR} LTS..."
+
+        case "$DISTRO_FAMILY" in
+            arch)
+                _sudo pacman -Rdd --noconfirm nodejs 2>/dev/null || true
+                if run_with_spinner "Installing Node.js v22 LTS" pkg_install nodejs-lts-jod npm; then
+                    success "Replaced Node.js v${detected_major} with v22 LTS (nodejs-lts-jod)"
+                elif run_with_spinner "Fallback: Node.js v20 LTS" pkg_install nodejs-lts-iron npm; then
+                    success "Replaced Node.js v${detected_major} with v20 LTS (nodejs-lts-iron)"
+                else
+                    error "Could not install any LTS Node.js package"
+                    exit 1
+                fi
+                hash -r
+                if ! command -v node &>/dev/null; then
+                    local lts_bin=""
+                    for lts_cmd in nodejs-lts-jod nodejs-lts-iron; do
+                        if command -v "$lts_cmd" &>/dev/null; then
+                            lts_bin="$(which "$lts_cmd")"
+                            break
+                        fi
+                    done
+                    if [[ -n "$lts_bin" ]]; then
+                        _sudo ln -sf "$lts_bin" /usr/local/bin/node
+                        info "Created 'node' symlink → ${lts_bin}"
+                    fi
+                fi
+                ;;
+            debian|ubuntu)
+                if pkg_install nodejs npm; then
+                    success "Installed Node.js via apt"
+                else
+                    error "Failed to install Node.js via apt"
+                    exit 1
+                fi
+                ;;
+            fedora)
+                if run_with_spinner "Enabling Node.js v${NODE_MAX_MAJOR} dnf module" _sudo dnf module enable -y "nodejs:${NODE_MAX_MAJOR}" \
+                   && run_with_spinner "Installing Node.js v${NODE_MAX_MAJOR} via dnf" _sudo dnf install -y nodejs npm; then
+                    success "Installed Node.js v${NODE_MAX_MAJOR} LTS via dnf module (alongside v${detected_major})"
+                    if command -v alternatives &>/dev/null; then
+                        local node22_path="/usr/bin/node"
+                        if [[ -x "$node22_path" ]]; then
+                            local node22_version
+                            node22_version="$($node22_path --version 2>/dev/null || echo "unknown")"
+                            info "dnf installed ${node22_version} at ${node22_path}"
+                            _sudo alternatives --set node "$node22_path" 2>/dev/null || true
+                            success "Configured alternatives to prefer Node.js v${NODE_MAX_MAJOR}"
+                        fi
+                    fi
+                else
+                    error "Failed to install Node.js v${NODE_MAX_MAJOR} LTS via dnf"
+                    exit 1
+                fi
+                ;;
+            *)
+                error "Node.js v${detected_major} is too new (max v${NODE_MAX_MAJOR}) and auto-fix not available for your distro"
+                error "Please install Node.js v${NODE_MIN_MAJOR}-${NODE_MAX_MAJOR} LTS manually using your package manager"
+                exit 1
+                ;;
+        esac
+
+        hash -r
+        node_version=""
+        node_major=0
+        if command -v node &>/dev/null; then
+            node_path="$(which node)"
+            node_version="$(node --version)"
+            node_major="${node_version#v}"
+            node_major="${node_major%%.*}"
+        fi
+        detected_major=$node_major
+        info "Now using Node.js ${node_version:-unknown} (major: ${detected_major})"
+    fi
+
+    if [[ $detected_major -ge $NODE_MIN_MAJOR ]] && [[ $detected_major -le $NODE_MAX_MAJOR ]]; then
+        success "Node.js meets requirement (v${NODE_MIN_MAJOR}-${NODE_MAX_MAJOR}, found v${detected_major})"
+        return 0
+    fi
+
+    if [[ -n "$node_version" ]]; then
+        warn "Node.js ${node_version} is below minimum v${NODE_MIN_MAJOR}"
+    else
+        warn "Node.js is not installed"
+    fi
+
+    info "Installing Node.js v${NODE_MAX_MAJOR} LTS..."
+
+    case "$DISTRO_FAMILY" in
+        arch)
+            # Arch's 'nodejs' package is the bleeding-edge Current release (v26+)
+            # which breaks native addon compilation. Use 'nodejs-lts-jod' (v22) instead.
+            if run_with_spinner "Installing Node.js v22 LTS via pacman" pkg_install nodejs-lts-jod npm; then
+                success "Node.js v22 LTS installed via pacman"
+            else
+                warn "nodejs-lts-jod install failed — trying nodejs-lts-iron (v20)..."
+                if run_with_spinner "Installing Node.js v20 LTS via pacman" pkg_install nodejs-lts-iron npm; then
+                    success "Node.js v20 LTS installed via pacman"
+                else
+                    warn "LTS packages not available — falling back to nodejs package"
+                    pkg_install nodejs npm
+                fi
+            fi
+            if ! command -v node &>/dev/null && command -v nodejs-lts-jod &>/dev/null; then
+                local lts_bin
+                lts_bin="$(which nodejs-lts-jod 2>/dev/null || true)"
+                if [[ -n "$lts_bin" ]]; then
+                    _sudo ln -sf "$lts_bin" /usr/local/bin/node
+                    info "Created 'node' symlink → ${lts_bin}"
+                fi
+            fi
+            ;;
+        debian|ubuntu)
+            if pkg_install nodejs npm; then
+                success "Installed Node.js via apt"
+            else
+                error "Failed to install Node.js via apt"
+                exit 1
+            fi
+            ;;
+        fedora)
+            run_with_spinner "Enabling Node.js v${NODE_MAX_MAJOR} dnf module" _sudo dnf module enable -y "nodejs:${NODE_MAX_MAJOR}"
+            run_with_spinner "Installing Node.js v${NODE_MAX_MAJOR} via dnf" _sudo dnf install -y nodejs npm
+            ;;
+    esac
+
+    # Re-check via full path to bypass shell hash or nvm overrides if possible
+    hash -r
+    local final_node_v="none"
+    local final_major=0
+    
+    if command -v node &>/dev/null; then
+        final_node_v="$(node --version)"
+        final_major="${final_node_v#v}"
+        final_major="${final_major%%.*}"
+    fi
+    
+    # Try /usr/bin/node specifically if nvm is masking it
+    if [[ $final_major -lt $NODE_MIN_MAJOR ]] && [[ -x /usr/bin/node ]]; then
+        final_node_v="$(/usr/bin/node --version)"
+        final_major="${final_node_v#v}"
+        final_major="${final_major%%.*}"
+        if [[ $final_major -ge $NODE_MIN_MAJOR ]]; then
+            warn "Active 'node' is still ${final_node_v} (potentially NVM-managed)."
+            info "However, /usr/bin/node was successfully updated to version ${final_node_v}."
+            return 0
+        fi
+    fi
+
+    if [[ $final_major -ge $NODE_MIN_MAJOR ]] && [[ $final_major -le $NODE_MAX_MAJOR ]]; then
+        success "Node.js ${final_node_v} installed successfully"
+    elif [[ $final_major -ge $NODE_MIN_MAJOR ]]; then
+        warn "Node.js ${final_node_v} was installed but exceeds v${NODE_MAX_MAJOR} — native addons may fail to compile"
+        warn "Consider installing Node.js v${NODE_MAX_MAJOR} LTS instead"
+    else
+        error "Node.js ${final_node_v} still below v${NODE_MIN_MAJOR} after install"
+        if echo "${node_path:-}" | grep -q "\.nvm"; then
+            error "Conflicting version detected in NVM: ${node_path}"
+            error "Please run: nvm install ${NODE_MAX_MAJOR} && nvm use ${NODE_MAX_MAJOR}"
+        else
+            error "Please install Node.js v${NODE_MIN_MAJOR}-${NODE_MAX_MAJOR} manually"
+        fi
+        exit 1
+    fi
+}
+
+# ─── Phase 3: Project Dependencies ──────────────────────────────────────────
+
+install_project_deps() {
+    step "Project Dependencies"
+
+    cd "$SCRIPT_DIR"
+
+    if [[ ! -f package.json ]]; then
+        error "package.json not found in $SCRIPT_DIR"
+        exit 1
+    fi
+
+    info "Running npm install (compiles native modules — typically 1-3 minutes)..."
+    if run_with_output "npm install" npm install; then
+        success "npm install completed"
+    else
+        warn "npm install had issues — attempting electron-rebuild..."
+        rebuild_native_modules
+    fi
+
+    if [[ ! -d node_modules ]] || [[ ! -d node_modules/electron ]]; then
+        error "node_modules is missing or incomplete — check ${LOG_FILE}"
+        exit 1
+    fi
+
+    success "Project dependencies installed"
+}
+
+install_vibe_mux() {
+    step "Vibe-Mux Native TUI"
+    
+    if command -v vibe-mux &>/dev/null; then
+        success "vibe-mux is already installed at $(command -v vibe-mux)"
+        return
+    fi
+
+    info "Compiling vibe-mux (Agent Multiplexer TUI)..."
+    if ! command -v cargo &>/dev/null; then
+        warn "Cargo not found, skipping vibe-mux compilation. Please install Rust."
+        return
+    fi
+
+    local ZIG_VER="0.15.2"
+    local NEED_ZIG=true
+    if command -v zig &>/dev/null; then
+        local CURRENT_ZIG_VER
+        CURRENT_ZIG_VER=$(zig version 2>/dev/null || echo "0.0.0")
+        if [[ "$CURRENT_ZIG_VER" == "$ZIG_VER" ]]; then
+            NEED_ZIG=false
+            info "Found system Zig $ZIG_VER"
+        else
+            info "System Zig is version $CURRENT_ZIG_VER, but Vibe-Mux requires $ZIG_VER"
+        fi
+    fi
+
+    if [ "$NEED_ZIG" = true ]; then
+        local LOCAL_ZIG_DIR="${SCRIPT_DIR}/.zig-bootstrap"
+        if [ ! -f "${LOCAL_ZIG_DIR}/zig" ]; then
+            local ARCH
+            ARCH="$(uname -m)"
+            case "$ARCH" in
+                x86_64|aarch64) ;;
+                *)
+                    warn "Unsupported architecture '${ARCH}' for Zig bootstrap — skipping vibe-mux build"
+                    return 0
+                    ;;
+            esac
+            info "Downloading Zig $ZIG_VER (${ARCH}) for vibe-mux native compilation..."
+            mkdir -p "${LOCAL_ZIG_DIR}"
+            local TARBALL="zig-${ARCH}-linux-${ZIG_VER}.tar.xz"
+            local URL="https://ziglang.org/download/${ZIG_VER}/${TARBALL}"
+            local ZIG_TMP
+            ZIG_TMP="$(mktemp -d)"
+
+            if ! curl -fsSL "$URL" -o "${ZIG_TMP}/${TARBALL}"; then
+                error "Failed to download Zig $ZIG_VER"
+                rm -rf "${ZIG_TMP}"
+                return 1
+            fi
+
+            # Verify SHA-256 against official ziglang.org/download/index.json when sha256sum is available
+            if command -v sha256sum &>/dev/null && command -v python3 &>/dev/null; then
+                local EXPECTED_SHA
+                EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json 2>/dev/null | ZIG_VER="$ZIG_VER" ZIG_ARCH="${ARCH}-linux" python3 -c "
+import json, os, sys
+try:
+    idx = json.load(sys.stdin)
+    print(idx[os.environ['ZIG_VER']][os.environ['ZIG_ARCH']]['shasum'])
+except Exception:
+    pass
+" || true)"
+                if [[ -n "$EXPECTED_SHA" ]]; then
+                    local ACTUAL_SHA
+                    ACTUAL_SHA="$(sha256sum "${ZIG_TMP}/${TARBALL}" | awk '{print $1}')"
+                    if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+                        error "Zig $ZIG_VER SHA-256 mismatch (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+                        rm -rf "${ZIG_TMP}" "${LOCAL_ZIG_DIR}"
+                        return 1
+                    fi
+                    success "Verified Zig $ZIG_VER SHA-256 checksum"
+                else
+                    warn "Could not fetch Zig checksum index — skipping SHA-256 verification"
+                fi
+            fi
+
+            if ! tar -xf "${ZIG_TMP}/${TARBALL}" -C "${LOCAL_ZIG_DIR}" --strip-components=1; then
+                error "Failed to extract Zig $ZIG_VER"
+                rm -rf "${ZIG_TMP}" "${LOCAL_ZIG_DIR}"
+                return 1
+            fi
+            rm -rf "${ZIG_TMP}"
+            success "Zig $ZIG_VER bootstrap successfully installed locally"
+        fi
+        export PATH="${LOCAL_ZIG_DIR}:$PATH"
+    fi
+
+    if run_with_output "cd src/mux && cargo install --path . --locked" bash -c "cd src/mux && cargo install --path . --locked"; then
+        success "vibe-mux installed successfully"
+        # cargo install puts binaries in ~/.cargo/bin by default; ensure it's findable
+        local CARGO_BIN="${HOME}/.cargo/bin"
+        if [ -f "${CARGO_BIN}/vibe-mux" ] && ! command -v vibe-mux &>/dev/null; then
+            export PATH="${CARGO_BIN}:${PATH}"
+            info "Added ~/.cargo/bin to PATH for vibe-mux"
+        fi
+    else
+        warn "vibe-mux compilation failed. Check ${LOG_FILE}"
+    fi
+}
+
+rebuild_native_modules() {
+    info "Rebuilding native modules for Electron..."
+    cd "$SCRIPT_DIR"
+
+    if ! npx --no -- electron-rebuild --version &>/dev/null 2>&1; then
+        run_with_spinner "Installing @electron/rebuild" \
+            npm install --save-dev @electron/rebuild
+    fi
+
+    if run_with_spinner "Rebuilding node-pty for Electron" \
+        npx electron-rebuild -f -w node-pty; then
+        success "node-pty rebuilt"
+    else
+        error "node-pty rebuild failed — check ${LOG_FILE}"
+        exit 1
+    fi
+
+    if run_with_spinner "Rebuilding better-sqlite3 for Electron" \
+        npx electron-rebuild -f -w better-sqlite3; then
+        success "better-sqlite3 rebuilt"
+    else
+        error "better-sqlite3 rebuild failed — check ${LOG_FILE}"
+        exit 1
+    fi
+}
+
+# ─── Phase 4: Build ─────────────────────────────────────────────────────────
+
+build_project() {
+    step "Build"
+
+    cd "$SCRIPT_DIR"
+
+    if run_with_spinner "Building renderer (Vite)" npm run build:renderer; then
+        success "Renderer built → dist/renderer/"
+    else
+        error "Renderer build failed — check ${LOG_FILE}"
+        exit 1
+    fi
+
+    if run_with_spinner "Building main process (TypeScript)" npm run build:main; then
+        success "Main process built → dist/main/"
+    else
+        error "Main process build failed — check ${LOG_FILE}"
+        exit 1
+    fi
+
+    if run_with_spinner "Building CLI (TypeScript)" npm run build:cli; then
+        success "CLI built → dist/cli/"
+    else
+        warn "CLI build failed — check ${LOG_FILE}"
+    fi
+
+    if run_with_spinner "Building agent tool runner" npm run build:runner; then
+        success "Tool runner built → dist/tool-runner/"
+    else
+        warn "Tool runner build failed — agent tools will run as your user (check ${LOG_FILE})"
+    fi
+
+    if [[ -f dist/main/index.js ]] && [[ -f dist/renderer/index.html ]]; then
+        success "Build output verified"
+    else
+        error "Build output is incomplete"
+        exit 1
+    fi
+}
+
+# ─── Phase 4.5: Agent service account ───────────────────────────────────────
+# Agent shell/file/git tools run as a separate system account (vibe-agent) so
+# the OS limits what they can touch: only folders shared with the `vibe` group
+# (see vibe-agent-grant). Skip with --no-service-account.
+
+setup_tool_runner() {
+    step "Agent service account"
+
+    if [[ "${SERVICE_ACCOUNT_WANTED:-true}" != "true" ]]; then
+        info "Skipping the agent service account (--no-service-account)"
+        return 0
+    fi
+    if [[ "$(uname -s)" != "Linux" ]] || ! command -v systemctl &>/dev/null; then
+        warn "The agent service account needs Linux with systemd — skipping (tools run as your user)"
+        return 0
+    fi
+    if [[ "$MODE" == "interactive" ]]; then
+        local answer
+        answer="$(ask_yn "Run agent tools as a separate 'vibe-agent' account (recommended)?" "y")"
+        if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
+            info "Skipped — agent tools will run as your user"
+            return 0
+        fi
+    fi
+
+    cd "$SCRIPT_DIR"
+    local runner="dist/tool-runner/vibe-tool-runner.js"
+    if [[ ! -f "$runner" ]]; then
+        warn "Tool runner not built (${runner}) — skipping; run: npm run build:runner && make install-service"
+        return 0
+    fi
+    if ! command -v setfacl &>/dev/null; then
+        pkg_install acl || warn "Could not install 'acl' (setfacl) — vibe-agent-grant needs it"
+    fi
+
+    local me="${SUDO_USER:-$USER}"
+    info "Creating the vibe-agent system account and the vibe-tool-runner service (needs sudo)"
+    if _sudo bash "$SCRIPT_DIR/scripts/setup-tool-runner.sh" --runner "$SCRIPT_DIR/$runner" --user "$me" 2>&1 | tee -a "$LOG_FILE"; then
+        success "Agent tools will run as 'vibe-agent'"
+        substep "Share a project folder with the agent:  vibe-agent-grant /path/to/project"
+        substep "Log out and back in once so your account's new 'vibe' group membership applies"
+    else
+        warn "Service account setup failed — check ${LOG_FILE}; retry with: make install-service"
+    fi
+}
+
+# ─── Phase 5: Package ───────────────────────────────────────────────────────
+
+package_project() {
+    step "Package"
+
+    cd "$SCRIPT_DIR"
+
+    info "Creating distributable packages (AppImage + .deb)..."
+    info "This runs electron-builder — may take 1-2 minutes..."
+
+    # Clean stale artifacts from previous builds so only the current version is output
+    # (electron-builder does not clear its output dir, which would otherwise leave
+    # old-version AppImages/.debs alongside the new ones).
+    rm -rf "${SCRIPT_DIR}/release"
+
+    # On Arch, build pacman + AppImage; on Debian/Kali, build deb + AppImage
+    local eb_args=""
+    if [[ "$PKG_MGR" == "pacman" ]]; then
+        eb_args="--linux pacman AppImage"
+    fi
+    if run_with_spinner "Packaging with electron-builder" npx electron-builder $eb_args; then
+        success "Packaging complete"
+    else
+        warn "Packaging failed — check ${LOG_FILE}"
+        warn "You can retry manually: npm run package"
+        return 1
+    fi
+
+    # Show what was created
+    if [[ -d release ]]; then
+        success "Distributable packages created in release/:"
+        local found_any=false
+        shopt -s nullglob
+        for f in release/*.AppImage release/*.deb release/*.pacman release/*.rpm release/*.snap; do
+            if [[ -f "$f" ]]; then
+                local size
+                size="$(du -h "$f" | cut -f1)"
+                substep "$(basename "$f") (${size})"
+                found_any=true
+            fi
+        done
+        shopt -u nullglob
+        if [[ "$found_any" == false ]]; then
+            substep "(check release/ for output files)"
+        fi
+    else
+        warn "release/ directory not found — packaging may have failed"
+        warn "Run manually: npm run package"
+    fi
+}
+
+# ─── Phase 6: Ollama Setup Wizard ───────────────────────────────────────────
+
+OLLAMA_ENDPOINT=""
+OLLAMA_MODE=""  # "local" | "remote" | "skip"
+
+setup_ollama() {
+    step "Ollama Setup"
+
+    if [[ "$MODE" != "interactive" && "$OLLAMA_WANTED" != "true" ]]; then
+        info "Skipping Ollama setup (use --with-ollama to enable)"
+        OLLAMA_MODE="skip"
+        return 0
+    fi
+
+    info "Vibe is optimized for local AI models via Ollama."
+    info "You can run Ollama on this machine, connect to a remote server,"
+    info "or skip Ollama entirely and use cloud providers (Anthropic/OpenAI)."
+
+    local choice
+    choice="$(ask_choice "How do you want to connect to Ollama?" \
+        "Install/use Ollama locally (this machine runs models)" \
+        "Connect to a remote Ollama server (enter URL)" \
+        "Skip Ollama — use cloud providers only"
+    )"
+
+    case "$choice" in
+        1) OLLAMA_MODE="local";  setup_ollama_local ;;
+        2) OLLAMA_MODE="remote"; setup_ollama_remote ;;
+        3) OLLAMA_MODE="skip"
+           warn "Skipping Ollama — configure cloud API keys in Vibe Settings"
+           ;;
+    esac
+}
+
+setup_ollama_local() {
+    info "Setting up Ollama locally..."
+
+    if command -v ollama &>/dev/null; then
+        local ollama_version
+        ollama_version="$(ollama --version 2>/dev/null || echo "unknown")"
+        success "Ollama is already installed (${ollama_version})"
+    else
+        info "Downloading and installing Ollama..."
+        if run_with_output "Ollama installer" bash -c \
+            "curl -fsSL https://ollama.com/install.sh | sh"; then
+            success "Ollama installed"
+        else
+            error "Ollama installation failed"
+            warn "Install manually: curl -fsSL https://ollama.com/install.sh | sh"
+            return 1
+        fi
+    fi
+
+    OLLAMA_ENDPOINT="http://localhost:11434"
+    start_ollama_local
+    pull_ollama_models
+}
+
+start_ollama_local() {
+    if curl -sf http://localhost:11434/api/tags &>/dev/null; then
+        success "Ollama server is already running"
+        return 0
+    fi
+
+    info "Starting Ollama server..."
+
+    if systemctl is-active --quiet ollama 2>/dev/null; then
+        success "Ollama is running via systemd"
+        return 0
+    fi
+
+    if _sudo systemctl start ollama 2>/dev/null; then
+        info "Waiting for Ollama to start..."
+        local waited=0
+        while [[ $waited -lt 15 ]]; do
+            if curl -sf http://localhost:11434/api/tags &>/dev/null; then
+                success "Ollama started via systemd"
+                return 0
+            fi
+            sleep 1
+            ((waited++))
+        done
+        warn "Ollama systemd started but not yet responding"
+        return 0
+    fi
+
+    info "No systemd service — starting Ollama in background..."
+    ollama serve >> "$LOG_FILE" 2>&1 &
+    disown
+    local waited=0
+    while [[ $waited -lt 10 ]]; do
+        if curl -sf http://localhost:11434/api/tags &>/dev/null; then
+            success "Ollama started in background"
+            return 0
+        fi
+        sleep 1
+        ((waited++))
+    done
+    warn "Could not start Ollama automatically"
+    warn "Start it manually: ollama serve"
+}
+
+setup_ollama_remote() {
+    info "Connecting to a remote Ollama server..."
+    info "Enter the URL of the machine running Ollama."
+    info "Examples: http://192.168.1.100:11434  or  http://myserver:11434"
+
+    local url
+    url="$(ask_text "Ollama server URL" "http://192.168.1.100:11434")"
+    url="${url%/}"
+
+    info "Testing connection to ${url}..."
+
+    if curl -sf --connect-timeout 10 "${url}/api/tags" &>/dev/null; then
+        success "Connected to Ollama at ${url}"
+        OLLAMA_ENDPOINT="$url"
+
+        # Show remote models
+        local model_list
+        model_list="$(curl -sf "${url}/api/tags" | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    for m in data.get('models', []):
+        name = m.get('name', 'unknown')
+        size = m.get('size', 0)
+        gb = size / (1024**3)
+        print(f'  {name} ({gb:.1f} GB)')
+except:
+    pass
+" 2>/dev/null)" || model_list=""
+
+        if [[ -n "$model_list" ]]; then
+            info "Models available on remote server:"
+            echo "$model_list"
+        else
+            info "No models detected (or could not parse response)"
+        fi
+
+        save_ollama_url "$url"
+    else
+        error "Cannot reach Ollama at ${url}"
+        warn "Make sure Ollama is running on the remote machine:"
+        substep "OLLAMA_HOST=0.0.0.0:11434 ollama serve"
+        warn "And that the firewall allows port 11434"
+
+        local save_anyway
+        save_anyway="$(ask_yn "Save this URL anyway and configure later?" "y")"
+        if [[ "$save_anyway" == "y" ]]; then
+            OLLAMA_ENDPOINT="$url"
+            save_ollama_url "$url"
+            warn "URL saved — connect to Ollama later via Vibe Settings"
+        else
+            OLLAMA_MODE="skip"
+            warn "Skipping Ollama remote setup"
+        fi
+    fi
+}
+
+save_ollama_url() {
+    local url="$1"
+    local config_file="$HOME/.vibe_config.json"
+
+    (
+        umask 077
+        VIBE_CFG_FILE="$config_file" VIBE_OLLAMA_URL="$url" python3 -c '
+import json, os, sys
+cfg_file = os.environ["VIBE_CFG_FILE"]
+url = os.environ["VIBE_OLLAMA_URL"]
+try:
+    cfg = {}
+    if os.path.isfile(cfg_file):
+        with open(cfg_file, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    cfg["ollamaUrl"] = url
+    with open(cfg_file, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(cfg_file, 0o600)
+except Exception as e:
+    print(f"fail: {e}", file=sys.stderr)
+    sys.exit(1)
+'
+    ) 2>/dev/null && success "Ollama URL saved to ${config_file}" \
+                  || warn "Could not update config — set URL in Vibe Settings"
+}
+
+# ─── Baseline Configuration ─────────────────────────────────────────────────
+
+write_baseline_config() {
+    local config_file="$HOME/.vibe_config.json"
+    info "Writing baseline configuration..."
+
+    local default_provider ollama_url
+    case "${OLLAMA_MODE:-skip}" in
+        local)  default_provider="ollama"; ollama_url="http://localhost:11434" ;;
+        remote) default_provider="ollama"; ollama_url="${OLLAMA_ENDPOINT:-http://localhost:11434}" ;;
+        *)      default_provider="anthropic"; ollama_url="http://localhost:11434" ;;
+    esac
+
+    (
+        umask 077
+        VIBE_CFG_FILE="$config_file" \
+        VIBE_OLLAMA_URL="$ollama_url" \
+        VIBE_DEFAULT_PROVIDER="$default_provider" \
+        python3 -c '
+import json, os, sys
+config_file = os.path.expanduser(os.environ["VIBE_CFG_FILE"])
+defaults = {
+    "ollamaUrl": os.environ["VIBE_OLLAMA_URL"],
+    "defaultProvider": os.environ["VIBE_DEFAULT_PROVIDER"],
+    "defaultAgent": "sisyphus",
+    "theme": "catppuccin-mocha",
+}
+try:
+    cfg = {}
+    if os.path.isfile(config_file):
+        with open(config_file, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    for key, val in defaults.items():
+        cfg.setdefault(key, val)
+    with open(config_file, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(config_file, 0o600)
+except Exception as e:
+    print(f"Config write failed: {e}", file=sys.stderr)
+    sys.exit(1)
+'
+    ) 2>/dev/null && success "Baseline config: defaultProvider=${default_provider}, defaultAgent=sisyphus" \
+                  || warn "Could not write baseline config — configure in Vibe Settings"
+}
+
+# ─── Model Pulling ──────────────────────────────────────────────────────────
+
+pull_ollama_models() {
+    if [[ "$OLLAMA_MODE" != "local" ]]; then
+        return 0
+    fi
+
+    local endpoint="${OLLAMA_ENDPOINT:-http://localhost:11434}"
+
+    if ! curl -sf "${endpoint}/api/tags" &>/dev/null; then
+        warn "Ollama server not reachable — skipping model pull"
+        warn "Pull models manually: ollama pull <model>"
+        return 0
+    fi
+
+    # Get installed models
+    local installed_models
+    installed_models="$(curl -sf "${endpoint}/api/tags" | python3 -c "
+import sys, json
+try:
+    for m in json.load(sys.stdin).get('models', []):
+        print(m.get('name', '').split(':')[0])
+except:
+    pass
+" 2>/dev/null)" || installed_models=""
+
+    info "Currently installed models:"
+    if [[ -n "$installed_models" ]]; then
+        echo "$installed_models" | while read -r m; do substep "$m"; done
+    else
+        substep "(none)"
+    fi
+
+    printf "\n"
+    info "Recommended models for Vibe:"
+    substep "1. qwen3-coder      — Primary coding model"
+    substep "2. devstral          — Mistral coding model"
+    substep "3. nomic-embed-text  — Embeddings for semantic search (~274MB)"
+    printf "\n"
+    info "Optional models:"
+    substep "4. qwen3.5           — General purpose"
+    substep "5. magistral         — Mistral reasoning"
+    substep "6. llama-scout       — Meta efficiency model"
+
+    if [[ "$MODE" == "auto" ]]; then
+        local all_models=("${OLLAMA_MODELS_RECOMMENDED[@]}" "${OLLAMA_MODELS_OPTIONAL[@]}")
+        for model in "${all_models[@]}"; do
+            pull_single_model "$model" "$installed_models"
+        done
+        return 0
+    fi
+
+    if [[ "$MODE" == "minimal" ]]; then
+        return 0
+    fi
+
+    local choices
+    choices="$(ask_select "Which models to pull?" \
+        "qwen3-coder (recommended)" \
+        "devstral (recommended)" \
+        "nomic-embed-text (recommended)" \
+        "qwen3.5 (optional)" \
+        "magistral (optional)" \
+        "llama-scout (optional)"
+    )"
+
+    local model_map=(
+        "qwen3-coder" "devstral" "nomic-embed-text"
+        "qwen3.5" "magistral" "llama-scout"
+    )
+
+    if [[ "$choices" == "s" ]]; then
+        info "Skipping model pull"
+        return 0
+    fi
+
+    local selected_models=()
+    if [[ "$choices" == "a" || "$choices" == "all" ]]; then
+        selected_models=("${model_map[@]}")
+    else
+        for num in $choices; do
+            if [[ "$num" =~ ^[0-9]+$ ]] && [[ $num -ge 1 ]] && [[ $num -le ${#model_map[@]} ]]; then
+                selected_models+=("${model_map[$((num-1))]}")
+            fi
+        done
+    fi
+
+    for model in "${selected_models[@]}"; do
+        pull_single_model "$model" "$installed_models"
+    done
+}
+
+pull_single_model() {
+    local model="$1"
+    local installed="$2"
+
+    if echo "$installed" | grep -q "^${model}$"; then
+        substep "${model} — already installed"
+        return 0
+    fi
+
+    info "Pulling ${model} (this downloads the model — may take a while)..."
+    # ollama pull has its own progress bar — let it show directly
+    if ollama pull "$model" 2>&1 | tee -a "$LOG_FILE"; then
+        success "${model} pulled"
+    else
+        warn "Failed to pull ${model} — try: ollama pull ${model}"
+    fi
+}
+
+# ─── Phase 7: Ollama Performance Tuning ─────────────────────────────────────
+
+configure_ollama_performance() {
+    step "Ollama Performance Tuning"
+
+    if [[ "$OLLAMA_MODE" == "skip" ]]; then
+        info "Ollama not configured — skipping"
+        return 0
+    fi
+
+    if [[ "$OLLAMA_MODE" == "remote" ]]; then
+        info "Using remote Ollama — performance settings apply on the server."
+        info "Recommended server-side environment variables:"
+        substep "OLLAMA_NUM_PARALLEL=2       (concurrent request slots)"
+        substep "OLLAMA_KV_CACHE_TYPE=q8_0   (halves KV cache VRAM)"
+        substep "OLLAMA_FLASH_ATTENTION=1    (faster attention)"
+        substep "OLLAMA_HOST=0.0.0.0:11434  (accept remote connections)"
+        return 0
+    fi
+
+    if ! command -v ollama &>/dev/null; then
+        info "Ollama not installed — skipping"
+        return 0
+    fi
+
+    info "These environment variables optimize Ollama model inference."
+
+    local answer
+    answer="$(ask_yn "Apply recommended Ollama performance settings?" "y")"
+    if [[ "$answer" != "y" ]]; then
+        return 0
+    fi
+
+    local env_vars=(
+        "OLLAMA_NUM_PARALLEL=2"
+        "OLLAMA_KV_CACHE_TYPE=q8_0"
+        "OLLAMA_FLASH_ATTENTION=1"
+        "OLLAMA_HOST=127.0.0.1:11434"
+    )
+
+    if systemctl list-unit-files ollama.service &>/dev/null 2>&1; then
+        info "Detected Ollama systemd service — creating override..."
+        _sudo mkdir -p /etc/systemd/system/ollama.service.d
+
+        local override_content="[Service]"
+        for var in "${env_vars[@]}"; do
+            override_content+=$'\n'"Environment=\"${var}\""
+        done
+        override_content+=$'\n'
+
+        echo "$override_content" | _sudo tee /etc/systemd/system/ollama.service.d/override.conf > /dev/null
+        _sudo systemctl daemon-reload
+
+        info "Restarting Ollama with new settings..."
+        if _sudo systemctl restart ollama 2>/dev/null; then
+            sleep 2
+            success "Ollama restarted with performance settings"
+        else
+            warn "Could not restart — run: sudo systemctl restart ollama"
+        fi
+    else
+        local profile_file=""
+        if [[ -f "$HOME/.zshrc" ]]; then
+            profile_file="$HOME/.zshrc"
+        elif [[ -f "$HOME/.bashrc" ]]; then
+            profile_file="$HOME/.bashrc"
+        else
+            profile_file="$HOME/.bashrc"
+        fi
+
+        local marker="# Vibe Ollama settings"
+        if grep -q "$marker" "$profile_file" 2>/dev/null; then
+            info "Ollama settings already in ${profile_file}"
+        else
+            {
+                printf "\n%s\n" "$marker"
+                for var in "${env_vars[@]}"; do
+                    printf "export %s\n" "$var"
+                done
+            } >> "$profile_file"
+            success "Ollama settings added to ${profile_file}"
+            warn "Run 'source ${profile_file}' or restart your terminal"
+        fi
+    fi
+
+    info "Applied settings:"
+    for var in "${env_vars[@]}"; do
+        substep "$var"
+    done
+}
+
+# ─── Phase 8: Optional Security Tools ───────────────────────────────────────
+
+install_optional_tools() {
+    step "Optional Security Tools"
+
+    info "Vibe includes binary analysis, exploitation, and CTF tools."
+    info "These require optional system packages."
+
+    local answer
+    answer="$(ask_yn "Install optional security tools? (GDB, pwntools, ROPgadget)" "y")"
+    if [[ "$answer" != "y" ]]; then
+        info "Skipping optional security tools"
+        return 0
+    fi
+
+    install_gdb
+    install_pwntools
+    install_ropgadget
+    install_ghidra_prompt
+}
+
+install_gdb() {
+    if command -v gdb &>/dev/null; then
+        success "GDB is already installed"
+    else
+        if run_with_spinner "Installing GDB" pkg_install gdb; then
+            success "GDB installed"
+        else
+            warn "GDB installation failed"
+        fi
+    fi
+
+    # PWNDBG
+    if [[ -d "$HOME/pwndbg" ]]; then
+        success "PWNDBG is already cloned"
+    else
+        local answer
+        answer="$(ask_yn "Install PWNDBG (enhanced GDB for exploit dev)?" "y")"
+        if [[ "$answer" == "y" ]]; then
+            info "Cloning + installing PWNDBG (this takes several minutes)..."
+            if run_with_spinner "Cloning PWNDBG" \
+                git clone https://github.com/pwndbg/pwndbg.git "$HOME/pwndbg"; then
+                success "PWNDBG cloned to ~/pwndbg"
+                cd "$HOME/pwndbg"
+                if run_with_output "PWNDBG setup.sh" ./setup.sh; then
+                    success "PWNDBG installed"
+                else
+                    warn "PWNDBG setup had issues — check ${LOG_FILE}"
+                fi
+                cd "$SCRIPT_DIR"
+            else
+                warn "PWNDBG clone failed"
+            fi
+        fi
+    fi
+}
+
+install_pwntools() {
+    if python3 -c "import pwn" &>/dev/null 2>&1; then
+        success "pwntools is already installed"
+        return 0
+    fi
+
+    local pip_flags=()
+    if [[ "$DISTRO_FAMILY" == "arch" ]] || python3 -m pip install --help 2>&1 | grep -q "break-system-packages"; then
+        if command -v pipx &>/dev/null; then
+            if run_with_spinner "Installing pwntools via pipx" pipx install pwntools; then
+                success "pwntools installed via pipx"
+                return 0
+            fi
+        fi
+        pip_flags=("--break-system-packages")
+    fi
+
+    if run_with_spinner "Installing pwntools via pip" \
+        python3 -m pip install "${pip_flags[@]}" pwntools; then
+        success "pwntools installed"
+    else
+        warn "pwntools install failed — try: pip3 install pwntools"
+    fi
+}
+
+install_ropgadget() {
+    if command -v ROPgadget &>/dev/null || python3 -c "import ropgadget" &>/dev/null 2>&1; then
+        success "ROPgadget is already installed"
+        return 0
+    fi
+
+    local pip_flags=()
+    if [[ "$DISTRO_FAMILY" == "arch" ]] || python3 -m pip install --help 2>&1 | grep -q "break-system-packages"; then
+        pip_flags=("--break-system-packages")
+    fi
+
+    if run_with_spinner "Installing ROPgadget via pip" \
+        python3 -m pip install "${pip_flags[@]}" ROPgadget; then
+        success "ROPgadget installed"
+    else
+        warn "ROPgadget install failed — try: pip3 install ROPgadget"
+    fi
+}
+
+install_ghidra_prompt() {
+    if command -v ghidra &>/dev/null || [[ -d /opt/ghidra ]] || [[ -d "$HOME/ghidra" ]]; then
+        success "Ghidra appears to be installed"
+        return 0
+    fi
+
+    info "Ghidra is NOT installed (enables full decompilation)."
+    info "Without it, Vibe falls back to objdump/readelf."
+
+    if [[ "$MODE" == "auto" ]]; then
+        warn "Ghidra requires manual install: https://ghidra-sre.org/"
+        return 0
+    fi
+
+    local answer
+    answer="$(ask_yn "Show Ghidra install instructions?" "n")"
+    if [[ "$answer" == "y" ]]; then
+        case "$DISTRO_FAMILY" in
+            arch)
+                substep "yay -S ghidra  OR  download from https://ghidra-sre.org/"
+                ;;
+            *)
+                substep "1. Install Java: sudo apt install openjdk-21-jdk"
+                substep "2. Download Ghidra from https://ghidra-sre.org/"
+                substep "3. Unzip to /opt/ghidra"
+                substep "4. Set Ghidra Home in Vibe Settings"
+                ;;
+        esac
+    fi
+}
+
+# ─── Phase 10: Final Verification ───────────────────────────────────────────
+
+final_verification() {
+    step "Verification"
+
+    cd "$SCRIPT_DIR"
+
+    local checks_passed=0
+    local checks_total=0
+
+    ((checks_total++))
+    local node_v
+    node_v="$(node --version 2>/dev/null || echo "none")"
+    local node_major="${node_v#v}"
+    node_major="${node_major%%.*}"
+    if [[ "$node_major" =~ ^[0-9]+$ ]] && [[ $node_major -ge $NODE_MIN_MAJOR ]]; then
+        success "Node.js ${node_v}"
+        ((checks_passed++))
+    else
+        error "Node.js ${node_v} — need v${NODE_MIN_MAJOR}+"
+    fi
+
+    ((checks_total++))
+    if command -v npm &>/dev/null; then
+        success "npm $(npm --version)"
+        ((checks_passed++))
+    else
+        error "npm not found"
+    fi
+
+    ((checks_total++))
+    if [[ -d node_modules/electron ]]; then
+        success "node_modules (electron present)"
+        ((checks_passed++))
+    else
+        error "node_modules incomplete"
+    fi
+
+    ((checks_total++))
+    if [[ -f dist/main/index.js ]] && [[ -f dist/renderer/index.html ]]; then
+        success "Build output (dist/)"
+        ((checks_passed++))
+    else
+        error "Build output missing"
+    fi
+
+    ((checks_total++))
+    if [[ -d release ]] && ls release/*.AppImage release/*.deb 2>/dev/null | head -1 &>/dev/null; then
+        success "Package output (release/)"
+        ((checks_passed++))
+    else
+        warn "No packages in release/ — run: npm run package"
+        ((checks_passed++))  # non-blocking
+    fi
+
+    ((checks_total++))
+    if [[ -d node_modules/node-pty ]] && [[ -d node_modules/better-sqlite3 ]]; then
+        success "Native modules (node-pty, better-sqlite3)"
+        ((checks_passed++))
+    else
+        error "Native modules missing"
+    fi
+
+    ((checks_total++))
+    case "${OLLAMA_MODE:-}" in
+        local)
+            if curl -sf http://localhost:11434/api/tags &>/dev/null; then
+                local mc
+                mc="$(curl -sf http://localhost:11434/api/tags | python3 -c "
+import sys,json
+try: print(len(json.load(sys.stdin).get('models',[])))
+except: print(0)
+" 2>/dev/null)" || mc="0"
+                success "Ollama local (${mc} models)"
+            else
+                warn "Ollama installed but not running"
+            fi
+            ((checks_passed++))
+            ;;
+        remote)
+            if [[ -n "$OLLAMA_ENDPOINT" ]] && curl -sf "${OLLAMA_ENDPOINT}/api/tags" &>/dev/null; then
+                success "Ollama remote (${OLLAMA_ENDPOINT})"
+            else
+                warn "Ollama remote (${OLLAMA_ENDPOINT}) — not reachable"
+            fi
+            ((checks_passed++))
+            ;;
+        *)
+            warn "Ollama not configured"
+            ((checks_passed++))
+            ;;
+    esac
+
+    printf "\n"
+    if [[ $checks_passed -eq $checks_total ]]; then
+        printf "${GREEN}${BOLD}  ✓ All %d/%d checks passed${NC}\n" "$checks_passed" "$checks_total"
+    else
+        printf "${YELLOW}${BOLD}  ⚠ %d/%d checks passed${NC}\n" "$checks_passed" "$checks_total"
+    fi
+}
+
+# ─── Summary ─────────────────────────────────────────────────────────────────
+
+print_summary() {
+    printf "\n"
+    printf "${GREEN}${BOLD}"
+    printf "   ╔═══════════════════════════════════════════════════════╗\n"
+    printf "   ║              ✓  Vibe %s is ready!              ║\n" "${VIBE_VERSION}"
+    printf "   ╚═══════════════════════════════════════════════════════╝${NC}\n"
+    printf "\n"
+
+    info "Quick start:"
+    substep "${BOLD}Development:${NC}   npm run dev"
+    substep "${BOLD}Production:${NC}    npm start"
+    substep "${BOLD}Re-package:${NC}    npm run package"
+    printf "\n"
+
+    case "${OLLAMA_MODE:-}" in
+        local)
+            info "Ollama (local):"
+            substep "Ensure server is running: ollama serve"
+            substep "Auto-detected at http://localhost:11434"
+            ;;
+        remote)
+            info "Ollama (remote):"
+            substep "Server: ${OLLAMA_ENDPOINT}"
+            substep "Change URL in Vibe Settings if needed"
+            ;;
+        *)
+            info "To enable local AI later:"
+            substep "curl -fsSL https://ollama.com/install.sh | sh"
+            substep "ollama serve && ollama pull qwen3-coder"
+            ;;
+    esac
+
+    printf "\n"
+    info "Logs: ${LOG_FILE}"
+    printf "\n"
+}
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+MODE="auto"
+
+usage() {
+    printf "${BOLD}Usage:${NC} %s [OPTIONS]\n\n" "$0"
+    printf "${BOLD}Options:${NC}\n"
+    printf "  (no flags)     Full install (default; non-interactive)\n"
+    printf "  --interactive  Run the wizard with prompts (-i)\n"
+    printf "  --minimal      Core dependencies only\n"
+    printf "  --with-ollama  Also install/configure Ollama\n"
+    printf "  --no-service-account  Run agent tools as your user (no vibe-agent account)\n"
+    printf "  --help         Show this help (-h)\n\n"
+    printf "${BOLD}Remote Ollama:${NC}\n"
+    printf "  To allow remote connections, start the Ollama server with:\n"
+    printf "  ${CYAN}OLLAMA_HOST=0.0.0.0:11434 ollama serve${NC}\n"
+}
+
+main() {
+    # Initialize OLLAMA_WANTED if not already set (e.g. by loop or env)
+    [[ -z "${OLLAMA_WANTED:-}" ]] && OLLAMA_WANTED="false"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --interactive|-i) MODE="interactive"; shift ;;
+            --minimal) MODE="minimal"; shift ;;
+            --auto)    shift ;;  # back-compat no-op: full install is the default
+            --with-ollama) OLLAMA_WANTED="true"; shift ;;
+            --no-service-account) SERVICE_ACCOUNT_WANTED="false"; shift ;;
+            --help|-h) usage; exit 0 ;;
+            *)
+                error "Unknown option: $1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+
+    echo "=== Vibe Install — $(date) ===" > "$LOG_FILE"
+    echo "Mode: $MODE" >> "$LOG_FILE"
+
+    banner
+
+    case "$MODE" in
+        interactive) info "Interactive mode — you will be prompted for choices" ;;
+        auto)        info "Auto mode — installing everything non-interactively" ;;
+        minimal)     info "Minimal mode — core dependencies only" ;;
+    esac
+    printf "\n"
+
+    detect_system               # Phase 1
+    check_dns                   # DNS sanity check
+    install_system_deps         # Phase 2
+    install_nodejs              # Phase 3
+    install_project_deps        # Phase 4
+    install_vibe_mux            # Phase 4.1
+    build_project               # Phase 5
+    setup_tool_runner           # Phase 5.5: vibe-agent service account
+    package_project             # Phase 6
+    setup_ollama                # Phase 7
+    configure_ollama_performance # Phase 8
+    write_baseline_config        # Write ~/.vibe_config.json with defaults
+    install_optional_tools      # Phase 9
+    final_verification          # Phase 10
+    print_summary
+}
+
+main "$@"

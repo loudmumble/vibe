@@ -1,0 +1,153 @@
+/* ThinkingIndicator — Neural pulse animation for AI processing states */
+
+/* ── Keyframes ────────────────────────────────────────────────────────── */
+
+@keyframes ti-shimmer {
+  0%   { background-position: 200% center; }
+  100% { background-position: -200% center; }
+}
+
+@keyframes ti-neural-pulse {
+  0%, 100% {
+    transform: scale(0.4);
+    opacity: 0.18;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 1;
+  }
+}
+
+@keyframes ti-glow-text {
+  0%, 100% {
+    opacity: 0.72;
+    text-shadow: 0 0 6px rgba(0, 206, 209, 0.35);
+  }
+  50% {
+    opacity: 1;
+    text-shadow:
+      0 0 12px rgba(0, 206, 209, 0.9),
+      0 0 28px rgba(0, 206, 209, 0.35),
+      0 0 48px rgba(0, 206, 209, 0.1);
+  }
+}
+
+@keyframes ti-fade-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ti-bar-pulse {
+  0%, 100% {
+    opacity: 0.6;
+    filter: brightness(0.9);
+  }
+  50% {
+    opacity: 1;
+    filter: brightness(1.25);
+    box-shadow:
+      0 0 8px rgba(0, 206, 209, 0.65),
+      0 0 18px rgba(0, 206, 209, 0.2);
+  }
+}
+
+@keyframes ti-tool-badge-pulse {
+  0%, 100% { opacity: 0.7; }
+  50%       { opacity: 1; }
+}
+
+/* ── Component classes ────────────────────────────────────────────────── */
+
+.ti-root {
+  animation: ti-fade-slide-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-left: 1.75rem;
+  padding-top: 6px;
+  padding-bottom: 4px;
+}
+
+.ti-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ti-dots {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ti-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background-color: #00CED1;
+  will-change: transform, opacity;
+  animation: ti-neural-pulse 0.88s ease-in-out infinite;
+}
+
+.ti-text {
+  font-family:
+    "SF Mono", "Fira Code", "Fira Mono", "JetBrains Mono",
+    "Cascadia Code", ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.055em;
+  color: #00CED1;
+  white-space: nowrap;
+  animation: ti-glow-text 1.9s ease-in-out infinite;
+}
+
+.ti-agent-badge {
+  font-size: 10px;
+  font-family: monospace;
+  color: rgba(203, 166, 247, 0.72);  /* Catppuccin mauve with opacity */
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ti-tool-badge {
+  font-size: 10px;
+  font-family: monospace;
+  color: rgba(249, 226, 175, 0.75);  /* Catppuccin yellow with opacity */
+  white-space: nowrap;
+  flex-shrink: 0;
+  animation: ti-tool-badge-pulse 1.4s ease-in-out infinite;
+}
+
+.ti-iter {
+  font-size: 10px;
+  font-family: monospace;
+  color: rgba(166, 173, 200, 0.6);  /* Catppuccin subtext0 with opacity */
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ti-bar {
+  height: 2px;
+  width: 100%;
+  border-radius: 1px;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 206, 209, 0)    0%,
+    rgba(0, 206, 209, 0.85) 25%,
+    rgba(118, 100, 255, 0.7) 50%,
+    rgba(0, 206, 209, 0.85) 75%,
+    rgba(0, 206, 209, 0)    100%
+  );
+  background-size: 300% 100%;
+  will-change: background-position;
+  animation:
+    ti-shimmer 1.7s linear infinite,
+    ti-bar-pulse 2.3s ease-in-out infinite;
+}
