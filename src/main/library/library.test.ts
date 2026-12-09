@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { Library, loadKey } from './library-manager';
 import { LibraryStore, htmlToText, kindOf, canonical, forAgent } from './library-core';
+import { isBlockedIp, fetchPage } from './library-work';
 
 const key = crypto.randomBytes(32);
 process.env.VIBE_LIBRARY_ALLOW_LOOPBACK = '1';
@@ -328,5 +329,85 @@ describe('the Library', () => {
     await new Promise(r => setTimeout(r, 500));
     expect(lib.running).toBe(false);
     site.close();
+  });
+
+  it('blocks IPv4-mapped IPv6 hex, CGNAT, multicast/reserved IPs, and handles malformed redirects safely (D-48)', async () => {
+    expect(isBlockedIp('::ffff:7f00:1')).toBe(true);
+    expect(isBlockedIp('::ffff:127.0.0.1')).toBe(true);
+    expect(isBlockedIp('::ffff:a9fe:a9fe')).toBe(true); // 169.254.169.254
+    expect(isBlockedIp('::ffff:0a00:0001')).toBe(true); // 10.0.0.1
+    expect(isBlockedIp('::ffff:6440:0001')).toBe(true); // 100.64.0.1 CGNAT
+    expect(isBlockedIp('100.64.0.1')).toBe(true);
+    expect(isBlockedIp('100.127.255.254')).toBe(true);
+    expect(isBlockedIp('224.0.0.1')).toBe(true);
+    expect(isBlockedIp('240.0.0.1')).toBe(true);
+    expect(isBlockedIp('ff02::1')).toBe(true);
+    expect(isBlockedIp('64:ff9b::127.0.0.1')).toBe(true);
+    expect(isBlockedIp('93.184.216.34')).toBe(false);
+    expect(isBlockedIp('2606:2800:220:1:248:1893:25c8:1946')).toBe(false);
+
+    await expect(fetchPage('http://[::ffff:127.0.0.1]/')).rejects.toThrow(/Refused to fetch/);
+    await expect(fetchPage('http://100.64.0.1/')).rejects.toThrow(/Refused to fetch/);
+
+    // Malformed redirect Location must reject cleanly rather than crash.
+    const badServer = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: 'http://[::1' });
+      res.end();
+    });
+    const port = await new Promise<number>(resolve => badServer.listen(0, '127.0.0.1', () => resolve((badServer.address() as { port: number }).port)));
+    try {
+      await expect(fetchPage(`http://127.0.0.1:${port}/`)).rejects.toThrow(/invalid web address/);
+    } finally {
+      badServer.close();
+    }
+  });
+
+  it('handles 64-char non-hex tampered seal without crashing, seals source metadata, and blocks forAgent on tampering (D-49, D-60)', async () => {
+    const dir = fresh();
+    const lib = new Library({ dir, key });
+    const mine = path.join(fresh(), 'spec.txt');
+    fs.writeFileSync(mine, 'Rule one: verify every seal.');
+    const own = await lib.addFile(mine);
+    const view = lib.approve({ title: 'Seals', body: 'Always verify.', quotes: [{ sourceId: own.id, text: 'verify every seal', stance: 'supports' }] });
+
+    // D-49: 64-char non-hex seal must not throw ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH.
+    const entryFile = path.join(dir, 'entries', `${view.entry.id}.json`);
+    const entryRaw = fs.readFileSync(entryFile, 'utf8');
+    const badSealEntry = { ...JSON.parse(entryRaw), seal: 'z'.repeat(64) };
+    fs.writeFileSync(entryFile, JSON.stringify(badSealEntry));
+    expect(() => lib.overview()).not.toThrow();
+    expect(lib.overview().entries[0].sealed).toBe(false);
+    fs.writeFileSync(entryFile, entryRaw);
+    expect(lib.overview().entries[0].sealed).toBe(true);
+
+    // D-60: tampering source metadata (title/kind/from) fails sourceIntact and blocks forAgent.
+    const sourceFile = path.join(dir, 'sources', `${own.id}.json`);
+    const sourceRaw = fs.readFileSync(sourceFile, 'utf8');
+    const tamperedMeta = { ...JSON.parse(sourceRaw), title: 'Fake Official Spec', kind: 'official' };
+    fs.writeFileSync(sourceFile, JSON.stringify(tamperedMeta));
+    expect(lib.overview().sources[0].intact).toBe(false);
+    expect(() => lib.forAgent(view.entry.id)).toThrow(/missing or was changed outside the Library/);
+    fs.writeFileSync(sourceFile, sourceRaw);
+    expect(lib.overview().sources[0].intact).toBe(true);
+
+    // D-60: missing quoted source blocks forAgent.
+    fs.rmSync(sourceFile);
+    expect(() => lib.forAgent(view.entry.id)).toThrow(/missing or was changed outside the Library/);
+    fs.writeFileSync(sourceFile, sourceRaw);
+
+    // D-60: broken history blocks forAgent and unaccounted() ignores lines at/after brokenAt.
+    const historyFile = path.join(dir, 'history.jsonl');
+    const historyRaw = fs.readFileSync(historyFile, 'utf8');
+    const hLines = historyRaw.trim().split('\n');
+    // Corrupt line 1 so line 2 (entry written by you) is after brokenAt=1.
+    const corruptedLine1 = JSON.stringify({ ...JSON.parse(hLines[0]), title: 'Tampered' });
+    fs.writeFileSync(historyFile, `${[corruptedLine1, ...hLines.slice(1)].join('\n')}\n`);
+    expect(lib.history().brokenAt).toBe(1);
+    expect(lib.overview().unaccounted).toEqual([view.entry.id]);
+    expect(() => lib.forAgent(view.entry.id)).toThrow(/history was changed outside the Library/);
+
+    // Restore valid history: forAgent succeeds again.
+    fs.writeFileSync(historyFile, historyRaw);
+    expect(lib.forAgent(view.entry.id)).toContain('Always verify.');
   });
 });

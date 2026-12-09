@@ -36,13 +36,25 @@ import {
 // ─── Classic Scope Drawer ──────────────────────────────────────────────────────
 const ClassicScopeDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const {
-    model, setModel, provider, temperature, setTemperature,
+    model, setModel, provider, setProvider, temperature, setTemperature,
     systemPrompt, setSystemPrompt, contextBudget, setContextBudget,
     availableModels, localModelMode,
   } = useAIStore();
 
   const inputCls = 'w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-text font-mono text-[10px] outline-none focus:border-mauve';
   const labelCls = 'text-subtext0 block mb-1 font-semibold';
+
+  const handleModelSelect = (encoded: string) => {
+    const sep = encoded.indexOf('::');
+    if (sep !== -1) {
+      const nextProv = encoded.slice(0, sep);
+      const nextModel = encoded.slice(sep + 2);
+      setProvider(nextProv as Parameters<typeof setProvider>[0]);
+      setModel(nextModel);
+    } else {
+      setModel(encoded);
+    }
+  };
 
   return (
     <div className="flex flex-col h-full bg-mantle border-l border-surface0 text-xs">
@@ -54,10 +66,10 @@ const ClassicScopeDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         {/* Model */}
         <div>
           <label className={labelCls}>Model</label>
-          <select value={model} onChange={e => setModel(e.target.value)} className={inputCls}>
+          <select value={`${provider}::${model}`} onChange={e => handleModelSelect(e.target.value)} className={inputCls}>
             {Object.entries(availableModels).flatMap(([prov, models]) =>
               (models ?? []).map((m: string) => (
-                <option key={`${prov}-${m}`} value={m}>{m}{prov !== 'ollama' ? ` (${prov})` : ''}</option>
+                <option key={`${prov}-${m}`} value={`${prov}::${m}`}>{m}{prov !== 'ollama' ? ` (${prov})` : ''}</option>
               ))
             )}
           </select>
@@ -124,15 +136,13 @@ export const ClassicAgentPanel: React.FC = () => {
   const { addXP, incrementAction } = useGameStore();
   const promptHistory = usePromptHistory();
 
-  const aiState = useAIStore(s => ({
-    provider:          s.provider,
-    model:             s.model,
-    localModelMode:    s.localModelMode,
-    modelSupportsTools: s.modelSupportsTools,
-    availableModels:   s.availableModels,
-    setModel:          s.setModel,
-    systemPrompt:      s.systemPrompt,
-  }));
+  const aiProvider           = useAIStore(s => s.provider);
+  const aiModel              = useAIStore(s => s.model);
+  const aiLocalModelMode     = useAIStore(s => s.localModelMode);
+  const aiModelSupportsTools = useAIStore(s => s.modelSupportsTools);
+  const aiAvailableModels    = useAIStore(s => s.availableModels);
+  const setAiModel           = useAIStore(s => s.setModel);
+  const setAiProvider        = useAIStore(s => s.setProvider);
 
   // ---- Auto-scroll to bottom on new messages ----
   useEffect(() => {
@@ -273,14 +283,25 @@ export const ClassicAgentPanel: React.FC = () => {
       const eventQueue: string[] = [];
       let resolveWait: (() => void) | null = null;
       let streamDone = false;
+      let ipcError: unknown = null;
+
+      const wakeWait = () => {
+        if (resolveWait) {
+          const fn = resolveWait;
+          resolveWait = null;
+          fn();
+        }
+      };
+
+      const onAbort = () => {
+        wakeWait();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
 
       const cleanupListener = window.electronAPI.onClassicStreamEvent((rid, eventJson) => {
         if (rid !== requestId) return;
         eventQueue.push(eventJson);
-        if (resolveWait) {
-          resolveWait();
-          resolveWait = null;
-        }
+        wakeWait();
       });
 
       // Fire the IPC call (returns when streaming is complete)
@@ -294,11 +315,13 @@ export const ClassicAgentPanel: React.FC = () => {
         requestId,
       }).then(result => {
         streamDone = true;
-        if (resolveWait) {
-          resolveWait();
-          resolveWait = null;
-        }
+        wakeWait();
         return result;
+      }).catch(err => {
+        ipcError = err;
+        streamDone = true;
+        wakeWait();
+        return null;
       });
 
       // Process events as they arrive
@@ -380,26 +403,35 @@ export const ClassicAgentPanel: React.FC = () => {
         }
       };
 
-      // Drain event queue until IPC call completes
-      while (!streamDone || eventQueue.length > 0) {
-        if (signal.aborted) {
-          cleanupListener();
-          throw new DOMException('Aborted', 'AbortError');
+      // Drain event queue until IPC call completes or signal aborts
+      try {
+        while (!streamDone || eventQueue.length > 0) {
+          if (signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          while (eventQueue.length > 0) {
+            processEvent(eventQueue.shift()!);
+          }
+          if (!streamDone) {
+            await new Promise<void>(resolve => {
+              if (signal.aborted || streamDone || eventQueue.length > 0) {
+                resolve();
+              } else {
+                resolveWait = resolve;
+              }
+            });
+          }
         }
-        while (eventQueue.length > 0) {
-          processEvent(eventQueue.shift()!);
-        }
-        if (!streamDone) {
-          await new Promise<void>(resolve => { resolveWait = resolve; });
-        }
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+        cleanupListener();
       }
 
-      cleanupListener();
-
       // Check if the IPC call itself returned an error
+      if (ipcError) throw ipcError;
       const result = await ipcPromise;
-      if (!result.success) {
-        throw new Error(result.error || 'Classic chat stream failed');
+      if (!result || !result.success) {
+        throw new Error(result?.error || 'Classic chat stream failed');
       }
 
       // Convert accumulated streaming blocks -> typed ContentBlock[]
@@ -428,7 +460,7 @@ export const ClassicAgentPanel: React.FC = () => {
     // Both modes support streaming text + abort.
     // =====================================================================
 
-    if (currentProvider === 'ollama' || !supportsTools) {
+    if (currentProvider === 'ollama') {
       // Generate a unique request ID for abort support
       const requestId = crypto.randomUUID();
       const useNativeTools = supportsTools && currentProvider === 'ollama';
@@ -820,18 +852,27 @@ export const ClassicAgentPanel: React.FC = () => {
         <div className="flex items-center gap-2">
           <span className="text-mauve font-bold text-sm">{'\u{1F916}'} Agent</span>
           <select
-            value={aiState.model}
-            onChange={(e) => aiState.setModel(e.target.value)}
+            value={`${aiProvider}::${aiModel}`}
+            onChange={(e) => {
+              const encoded = e.target.value;
+              const sep = encoded.indexOf('::');
+              if (sep !== -1) {
+                setAiProvider(encoded.slice(0, sep) as Parameters<typeof setAiProvider>[0]);
+                setAiModel(encoded.slice(sep + 2));
+              } else {
+                setAiModel(encoded);
+              }
+            }}
             className="input text-xs py-0.5 max-w-[140px]"
           >
-            {Object.entries(aiState.availableModels).flatMap(([prov, models]) =>
+            {Object.entries(aiAvailableModels).flatMap(([prov, models]) =>
               (models ?? []).map((m: string) => (
-                <option key={`${prov}-${m}`} value={m}>{m}{prov !== 'ollama' ? ` (${prov})` : ''}</option>
+                <option key={`${prov}-${m}`} value={`${prov}::${m}`}>{m}{prov !== 'ollama' ? ` (${prov})` : ''}</option>
               ))
             )}
           </select>
           <span className="text-[10px] text-subtext0">
-            {aiState.localModelMode ? 'ollama (local)' : aiState.provider}
+            {aiLocalModelMode ? 'ollama (local)' : aiProvider}
           </span>
           {isRunning && (
             <div className="flex items-center gap-2">
@@ -839,10 +880,10 @@ export const ClassicAgentPanel: React.FC = () => {
                 isActive={true}
                 status={getClassicThinkingStatus(messages)}
                 iterCount={iterCount}
-                maxIter={aiState.localModelMode ? 10 : 15}
+                maxIter={aiLocalModelMode ? 10 : 15}
               />
               <span className="text-xs text-subtext0 animate-pulse">
-                iter {iterCount} / {aiState.localModelMode ? 10 : 15}
+                iter {iterCount} / {aiLocalModelMode ? 10 : 15}
               </span>
             </div>
           )}
@@ -880,9 +921,9 @@ export const ClassicAgentPanel: React.FC = () => {
             <div className="text-xs text-subtext0 max-w-xs mx-auto">
               Autonomous AI that reads files, runs commands, analyzes binaries, and writes exploits.
               Unlike the AI chat panel — this agent <em>acts</em>.
-              {aiState.localModelMode && (
+              {aiLocalModelMode && (
                 <span className="block mt-1 text-yellow">
-                  Local mode: {aiState.modelSupportsTools ? 'native tool calling' : 'text-based tool calling'} for {aiState.model}
+                  Local mode: {aiModelSupportsTools ? 'native tool calling' : 'text-based tool calling'} for {aiModel}
                 </span>
               )}
             </div>
@@ -987,7 +1028,7 @@ export const ClassicAgentPanel: React.FC = () => {
                 : undefined
             }
             iterCount={iterCount}
-            maxIter={aiState.localModelMode ? 10 : 15}
+            maxIter={aiLocalModelMode ? 10 : 15}
           />
         )}
 
@@ -1037,7 +1078,7 @@ export const ClassicAgentPanel: React.FC = () => {
 
       {/* Input */}
       <div className="border-t border-surface0 p-3 flex-shrink-0">
-        {aiState.provider === 'anthropic' && !aiState.model && (
+        {aiProvider === 'anthropic' && !aiModel && (
           <div className="text-xs text-yellow bg-yellow/10 border border-yellow/20 rounded px-2 py-1 mb-2">
             {'\u26A0'} Configure Anthropic provider in Settings {'\u2192'} Config
           </div>

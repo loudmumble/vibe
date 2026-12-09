@@ -72,6 +72,8 @@ import type { TaskItem } from './task-persistence';
 import { SyntheticWiki } from './synthetic-wiki';
 import { getTMuxManager } from '../tmux-manager';
 import { muxManager } from '../mux-manager';
+import { executeSingleToolCall } from './tool-pipeline';
+import { buildHarnessToolCallbacks } from './harness-middleware';
 
 // --- Options ---
 
@@ -284,6 +286,9 @@ export class AgentLoop {
   private readonly taskPersistence: TaskPersistence;
   /** Set during run() — true when the caller has enabled auto-approve for this run */
   private currentRunAutoApprove = false;
+  private currentPlanMode = false;
+  private currentApprovalMode: import('./providers/types').ApprovalMode = 'destructiveReqConfirm';
+  private currentApprovalFollowsToggle = false;
   /** Ralph-Loop iteration counter — reset at run start, incremented each continuation */
   private _ralphIteration: number = 1;
   /** Consecutive compaction failures — trips circuit breaker at MAX_COMPACTION_FAILURES */
@@ -336,8 +341,12 @@ export class AgentLoop {
     // OMO framework agents (Sisyphus etc.) default to autoApprove for autonomous operation
     const agentId: AgentId = options.agentId ?? 'sisyphus';
     log.info(`[AgentLoop] run() START: agent="${agentId}" requestId="${requestId}" window=${!!this.window} emitCallback=${!!this.emitCallback} toolRegistry=${this.toolRegistry.listIds().length} tools`);
-    // Store autoApprove for this run — accessible by executeSingleTool
+    // Store autoApprove, approvalMode, and planMode for this run — accessible by executeSingleTool
     this.currentRunAutoApprove = options.autoApprove ?? false;
+    this.currentPlanMode = options.planMode ?? false;
+    this.currentApprovalMode = options.approvalMode ??
+      (this.currentRunAutoApprove ? 'autoApproveAll' : 'destructiveReqConfirm');
+    this.currentApprovalFollowsToggle = options.approvalFollowsToggle ?? false;
     // Reset Ralph-Loop counter for each new run (prevents stale counter from prior runs)
     this._ralphIteration = 1;
     this._compactionFailures = 0;
@@ -2309,89 +2318,24 @@ export class AgentLoop {
     ctx: ToolContext,
     requestId: string,
     signal: AbortSignal,
-    assistantText: string,
+    _assistantText: string,
     agent: AgentDefinition,
   ): Promise<{ toolCallId: string; result: ToolResult }> {
     if (signal.aborted) {
-      return { toolCallId: tc.id, result: { success: false, output: 'Aborted' } };
+      return { toolCallId: tc.id, result: { success: false, output: 'Aborted', error: 'Aborted' } };
     }
 
-    const toolCall: ToolCall = {
-      id: tc.id,
-      toolId: tc.function.name,
-      input: tc.function.arguments,
-      state: 'running' as ToolCallState,
-      startedAt: Date.now(),
-    };
-
-    this.emit({ type: 'tool_call_start', requestId, toolCall });
-    this.sessionManager.appendToolCall(toolCall);
-
-    // --- Approval Gate (HOG-style) ---
-    // IMPORTANT: autoApprove must take precedence over ALL other checks
-    // This was the bug — confidence gate was checked before auto-approve
-    const savedRule = this.currentRunAutoApprove ? null
-      : permissionStore.findMatchingRule(tc.function.name, (tc.function.arguments ?? {}) as Record<string, unknown>,
-        typeof (tc.function.arguments as Record<string, unknown> | undefined)?.path === 'string'
-          ? resolvePath(ctx.cwd, (tc.function.arguments as Record<string, unknown>).path as string) : undefined);
-    if (this.currentRunAutoApprove) {
-      log.info(`[AgentLoop] Auto-approve enabled — bypassing all confirmation for "${tc.function.name}"`);
-    } else if (savedRule) {
-      // The user allowed this already (Settings ▸ Permissions, or "for this run" on a card).
-      log.info(`[AgentLoop] "${tc.function.name}" allowed by rule: ${describeRule(savedRule)}`);
-    } else {
-      const gate = DEFAULT_CONFIDENCE_GATE;
-      const permissions = agent.permissions;
-      const confidence = extractConfidence(assistantText);
-
-      const requiresExplicitConfirmation = permissions.requireConfirmation.includes(tc.function.name as ToolId);
-      const lowConfidence = gate.enabled && confidence < gate.autoExecuteThreshold;
-      const isRestrictedTool = gate.alwaysConfirmTools.includes(tc.function.name);
-
-      if (requiresExplicitConfirmation || lowConfidence || isRestrictedTool) {
-        log.info(`[AgentLoop] Tool "${tc.function.name}" requires approval (perm=${requiresExplicitConfirmation}, conf=${confidence.toFixed(2)}, restricted=${isRestrictedTool})`);
-
-        const approved = await this.requestUserApproval(tc, requestId, {
-          reason: requiresExplicitConfirmation ? 'permission' : (isRestrictedTool ? 'restricted_tool' : 'low_confidence'),
-          confidence
-        }, signal);
-
-        if (!approved) {
-          log.warn(`[AgentLoop] Tool "${tc.function.name}" was denied by user`);
-          const deniedResult: ToolResult = { success: false, output: 'Tool execution denied by user.' };
-          this.emit({
-            type: 'tool_call_end',
-            requestId,
-            toolCallId: tc.id,
-            result: { ...deniedResult, error: 'Denied' }
-          });
-          return { toolCallId: tc.id, result: deniedResult };
-        }
-      }
-    }
-
-    // --- MCP Defense (Exfiltration Protection) ---
-    const threats = this.mcpDefense.analyze(tc.function.arguments);
-    if (threats.length > 0) {
-      log.warn(`[AgentLoop] Exfiltration threat blocked: ${threats.join(', ')}`);
-      const blockedResult: ToolResult = { success: false, output: `Security Alert: Potential data exfiltration detected (${threats.join(', ')}). Action blocked by MCPDefense.` };
-      this.emit({
-        type: 'tool_call_end',
-        requestId,
-        toolCallId: tc.id,
-        result: { ...blockedResult, error: 'SecurityBlocked' }
-      });
-      return { toolCallId: tc.id, result: blockedResult };
-    }
+    const normalizedName = this.toolRegistry.normalizeToolName(tc.function.name);
 
     // --- Read-file deduplication ---
     // If the model calls read_file with a path it already read this session,
-    // return cached content immediately. This prevents doom loops caused by
-    // models obsessively re-reading the same file (common with qwen3-coder).
-    if (tc.function.name === 'read_file') {
-      const args = tc.function.arguments as Record<string, unknown>;
-      const filePath = typeof args?.path === 'string' ? args.path : '';
-      if (filePath && this.readFileCache.has(filePath)) {
+    // return cached content after verifying agent permissions & non-sensitive path.
+    if (normalizedName === 'read_file') {
+      const args = (tc.function.arguments ?? {}) as Record<string, unknown>;
+      const filePath = typeof args.path === 'string'
+        ? args.path
+        : (typeof args.file_path === 'string' ? args.file_path : '');
+      if (filePath && this.readFileCache.has(filePath) && !this.toolRegistry.sensitivePathReason(filePath, ctx.cwd)) {
         log.info('[AgentLoop] read_file cache hit for "' + filePath + '" — returning cached content');
         const cached = this.readFileCache.get(filePath)!;
         const cachedResult: ToolResult = {
@@ -2408,32 +2352,56 @@ export class AgentLoop {
       }
     }
 
-    // Capture file snapshot before file-modifying tools (for undo)
-    if (this.undoManager) {
-      this.undoManager.captureBeforeToolExecution(tc.function.name, tc.function.arguments, ctx.cwd);
-    }
+    const harnessCallbacks = buildHarnessToolCallbacks({
+      sessionId: this.sessionManager.getSessionId(),
+      cwd: this.cwd,
+      planMode: this.currentPlanMode,
+    });
 
-    let result: ToolResult;
-    try {
-      result = await this.toolRegistry.execute(tc.function.name, tc.function.arguments, ctx);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error('[AgentLoop] Tool "' + tc.function.name + '" error:', errMsg);
-      result = { success: false, output: 'Tool execution failed: ' + errMsg };
-    }
+    const outcome = await executeSingleToolCall({
+      toolCall: tc,
+      toolRegistry: this.toolRegistry,
+      toolCtx: ctx,
+      requestId,
+      window: this.window,
+      agent,
+      cwd: this.cwd,
+      approvalMode: this.currentApprovalMode,
+      followsToggle: this.currentApprovalFollowsToggle,
+      signal,
+      undoManager: this.undoManager,
+      compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+      ...harnessCallbacks,
+      logPrefix: '[AgentLoop]',
+      onBeforeExecute: (normalizedId, parsedArgs) => {
+        const toolCall: ToolCall = {
+          id: tc.id,
+          toolId: normalizedId,
+          input: parsedArgs,
+          state: 'running' as ToolCallState,
+          startedAt: Date.now(),
+        };
+        this.emit({ type: 'tool_call_start', requestId, toolCall });
+        this.sessionManager.appendToolCall(toolCall);
+      },
+    });
+
+    const result = outcome.result;
 
     // Cache successful read_file results for deduplication
-    if (tc.function.name === 'read_file' && result.success && result.output) {
-      const args = tc.function.arguments as Record<string, unknown>;
-      const filePath = typeof args?.path === 'string' ? args.path : '';
+    if (outcome.normalizedId === 'read_file' && result.success && result.output) {
+      const filePath = typeof outcome.parsedArgs.path === 'string'
+        ? outcome.parsedArgs.path
+        : (typeof outcome.parsedArgs.file_path === 'string' ? outcome.parsedArgs.file_path : '');
       if (filePath) {
         this.readFileCache.set(filePath, result.output);
       }
     }
-    // Invalidate read cache when files are modified
-    if ((tc.function.name === 'write_file' || tc.function.name === 'edit_file') && result.success) {
-      const args = tc.function.arguments as Record<string, unknown>;
-      const filePath = typeof args?.path === 'string' ? (args.path || args.file_path) as string : '';
+    // Invalidate read cache when files are modified (supports both path and file_path aliases)
+    if ((outcome.normalizedId === 'write_file' || outcome.normalizedId === 'edit_file') && result.success) {
+      const filePath = typeof outcome.parsedArgs.path === 'string' && outcome.parsedArgs.path
+        ? outcome.parsedArgs.path
+        : (typeof outcome.parsedArgs.file_path === 'string' ? outcome.parsedArgs.file_path : '');
       if (filePath) this.readFileCache.delete(filePath);
     }
 
@@ -2445,7 +2413,7 @@ export class AgentLoop {
         success: result.success,
         output: result.output,
         metadata: result.metadata as Record<string, unknown> | undefined,
-        error: result.success ? undefined : result.output,
+        error: result.success ? undefined : (result.error || result.output),
       },
     });
 

@@ -53,7 +53,7 @@ export const CalendarPanel: React.FC = () => {
     loadAccounts();
   }, []);
 
-  const loadAccounts = async () => {
+  const loadAccounts = async (removedAccountId?: string) => {
     setIsLoading(true);
     setError(null);
     try {
@@ -61,9 +61,17 @@ export const CalendarPanel: React.FC = () => {
       if (result.success && result.accounts) {
         const typed = (result.accounts as unknown) as CalendarAccount[];
         setAccounts(typed);
-        if (typed.length > 0 && !selectedAccountId) {
+        const currentStillPresent =
+          !!selectedAccountId &&
+          selectedAccountId !== removedAccountId &&
+          typed.some(a => a.id === selectedAccountId);
+        if (typed.length > 0 && !currentStillPresent) {
           const primary = typed.find(a => a.isPrimary) || typed[0];
           setSelectedAccountId(primary.id);
+        } else if (typed.length === 0) {
+          setSelectedAccountId('');
+          setCalendars([]);
+          setEvents([]);
         }
       } else {
         setError(result.error || 'Failed to load accounts');
@@ -111,8 +119,8 @@ export const CalendarPanel: React.FC = () => {
 
   useEffect(() => {
     if (selectedAccountId) {
-      loadCalendars(selectedAccountId);
-      loadEvents();
+      void loadCalendars(selectedAccountId);
+      void loadEvents();
     }
   }, [selectedAccountId, viewDate.getMonth(), viewDate.getFullYear()]);
 
@@ -144,8 +152,7 @@ export const CalendarPanel: React.FC = () => {
     try {
       const result = await window.electronAPI.calendarRemoveAccount(accountId);
       if (result.success) {
-        if (selectedAccountId === accountId) setSelectedAccountId('');
-        await loadAccounts();
+        await loadAccounts(accountId);
       } else {
         setError(result.error || 'Failed to remove account');
       }
@@ -226,6 +233,14 @@ export const CalendarPanel: React.FC = () => {
               <option key={a.id} value={a.id}>{a.name}</option>
             ))}
           </select>
+          {calendars.length > 0 && (
+            <span
+              className="text-[10px] px-1.5 py-0.5 rounded bg-surface1 text-subtext0 border border-surface2"
+              title={calendars.map(c => c.name).join(', ')}
+            >
+              {calendars.length} cal{calendars.length === 1 ? '' : 's'}
+            </span>
+          )}
           <button onClick={prevMonth} className="text-subtext0 hover:text-text text-xs px-1">&#9664;</button>
           <span className="text-sm font-medium">{monthName}</span>
           <button onClick={nextMonth} className="text-subtext0 hover:text-text text-xs px-1">&#9654;</button>
@@ -249,7 +264,7 @@ export const CalendarPanel: React.FC = () => {
       {error && (
         <div className="px-3 py-1.5 bg-red/10 text-red text-[10px] flex justify-between">
           <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-red/60 hover:text-red">\u2715</button>
+          <button onClick={() => setError(null)} className="text-red/60 hover:text-red">✕</button>
         </div>
       )}
 

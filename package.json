@@ -25,8 +25,9 @@
     "build:renderer": "vite build",
     "build:main": "tsc -p tsconfig.main.json",
     "build:cli": "tsc -p tsconfig.cli.json && node scripts/add-shebang.js",
-    "package": "npm run build && rm -rf release && electron-builder",
-    "package:arch": "npm run build && rm -rf release && electron-builder --linux pacman AppImage",
+    "build:mux": "cargo build --release --manifest-path src/mux/Cargo.toml",
+    "package": "npm run build && npm run build:mux && rm -rf release && electron-builder",
+    "package:arch": "npm run build && npm run build:mux && rm -rf release && electron-builder --linux pacman AppImage",
     "start": "electron .",
     "tui": "node dist/cli/vibe.js tui",
     "cli": "node dist/cli/vibe.js cli",
@@ -179,7 +180,7 @@
   },
   "allowScripts": {
     "electron@45.4.1": true,
-    "better-sqlite3@11.10.0": true,
+    "better-sqlite3@13.2.0": true,
     "node-pty@1.1.0": true,
     "esbuild@0.25.12": true,
     "esbuild@0.27.2": true

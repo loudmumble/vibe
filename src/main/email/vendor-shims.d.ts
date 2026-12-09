@@ -29,5 +29,5 @@ declare module 'mailparser' {
     html?: string;
     attachments?: Array<{ filename?: string; contentType: string; content: Buffer; size: number }>;
   }
-  export function simpleParser(source: Buffer | string, options?: { keepCcidLinks?: boolean }): Promise<ParsedMail>;
+  export function simpleParser(source: Buffer | string, options?: { keepCidLinks?: boolean }): Promise<ParsedMail>;
 }

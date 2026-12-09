@@ -40,4 +40,16 @@ describe('TMuxManager literal environment forwarding', () => {
     // Non-GitHub secret must NOT appear in pane scrollback since it was never typed via send-keys
     expect(output).not.toContain(hiddenSecret);
   });
+
+  it('does not immediately kill a session when timeoutMs is 0 or negative (D-38)', async () => {
+    mgr = new TMuxManager();
+    sessionName = mgr.createSession({
+      name: `vibe-notimeout-${Date.now().toString(36)}`,
+      cwd: os.tmpdir(),
+      timeoutMs: 0,
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const sessions = mgr.listSessions().map((s) => s.name);
+    expect(sessions).toContain(sessionName);
+  });
 });

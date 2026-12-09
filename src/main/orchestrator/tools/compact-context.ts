@@ -115,7 +115,7 @@ export function createCompactContextTool(
         };
       }
 
-      const cleanSummary = stripLoneSurrogates(rawSummary).slice(0, 6000);
+      const cleanSummary = stripLoneSurrogates(rawSummary.slice(0, 6000));
       const lastCandidate = candidates[candidates.length - 1];
       const branch = typeof sm.getBranch === 'function' ? sm.getBranch() : [];
       const lastCandidateIdx = branch.findIndex((e) => e.id === lastCandidate.id);

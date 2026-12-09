@@ -21,6 +21,7 @@
 import log from 'electron-log';
 import { getAgent } from './agents';
 import { hooksEngine } from './hooks-engine';
+import { isLocalInferenceProvider, localInferenceScheduler } from './local-inference-scheduler';
 import type { SessionManager } from './session-manager';
 import type { ModelManager } from './model-manager';
 import type { ProviderRegistry } from './providers/registry';
@@ -409,13 +410,17 @@ export class ContextCompactor {
 
     log.info('[ContextCompactor] Context approaching limit — applying observation masking (Layer 1)');
 
-    // Estimate post-Layer-1 size from the maskedMessages that the next request actually sends.
+    // Combine microcompactCacheAware savings with SessionManager observation masking (D-25).
+    const microChars = micro.messages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
     const maskedMessages = this.opts.sessionManager.maskObservations(ctx.messages);
-    const maskedChars = maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+    const maskedChars = Math.min(
+      micro.clearedCount > 0 ? microChars : originalChars,
+      maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0),
+    );
     const maskedTokens = maskedChars / CHARS_PER_TOKEN;
     const savedPct = originalChars > 0 ? Math.round((1 - maskedChars / originalChars) * 100) : 0;
     log.info(
-      `[ContextCompactor] Layer 1: ${originalChars} → ${maskedChars} chars (${savedPct}% reduction)`,
+      `[ContextCompactor] Layer 1: ${originalChars} → ${maskedChars} chars (${savedPct}% reduction, microCleared=${micro.clearedCount})`,
     );
 
     if (maskedTokens <= threshold) {
@@ -467,7 +472,7 @@ export class ContextCompactor {
         // causes the UI to display a shrunken context window for the rest of the session.
         // The model's real context limit is already correct in the store from iteration/done events.
       });
-      return { compacted: true, layer: 1, tokensBefore: Math.ceil(originalChars / 2.5), tokensAfter: Math.ceil(maskedChars / 2.5) };
+      return { compacted: true, layer: 1, tokensBefore: Math.ceil(originalChars / CHARS_PER_TOKEN), tokensAfter: Math.ceil(maskedChars / CHARS_PER_TOKEN) };
     }
 
     return this._runLayer2(requestId, contextLimit, signal, agentId, true);
@@ -482,6 +487,9 @@ export class ContextCompactor {
     agentId: AgentId,
     allowSmall = false,
   ): Promise<CompactionResult> {
+    if (signal.aborted) {
+      return { compacted: false, layer: null };
+    }
     if (this._compactionFailures >= MAX_COMPACTION_FAILURES) {
       log.warn('[ContextCompactor] Layer 2 circuit breaker tripped — skipping LLM summarization (Layer 1 already applied)');
       return { compacted: false, layer: null };
@@ -509,6 +517,10 @@ export class ContextCompactor {
       log.warn(`[ContextCompactor] PreCompact hook error (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
     }
 
+    if (signal.aborted) {
+      return { compacted: false, layer: null };
+    }
+
     // Build candidate text with ephemeral read-tool outputs omitted and media stripped
     const toolCallIdToName = new Map<string, string>();
     const candidateProviderMessages: ProviderMessage[] = [];
@@ -516,6 +528,11 @@ export class ContextCompactor {
       if (entry.type === 'tool_call') {
         toolCallIdToName.set(entry.toolCall.id, entry.toolCall.toolId);
       } else if (entry.type === 'message') {
+        if (entry.message.role === 'assistant' && entry.message.toolCalls) {
+          for (const tc of entry.message.toolCalls) {
+            if (tc.id && tc.function?.name) toolCallIdToName.set(tc.id, tc.function.name);
+          }
+        }
         candidateProviderMessages.push({
           role: entry.message.role as ProviderMessage['role'],
           content: entry.message.content || '',
@@ -584,7 +601,7 @@ export class ContextCompactor {
 
     // Safety truncate: candidate text must not exceed 75% of context limit
     let targetText = candidateText;
-    const maxCandidateChars = Math.floor(contextLimit * 0.75 * 2.5);
+    const maxCandidateChars = Math.floor(contextLimit * 0.75 * CHARS_PER_TOKEN);
     if (targetText.length > maxCandidateChars) {
       log.warn(`[ContextCompactor] Truncating candidateText (${targetText.length} chars) to ${maxCandidateChars}`);
       // slice(-N) can split a surrogate pair at the cut point; sanitize so the
@@ -610,7 +627,22 @@ export class ContextCompactor {
       },
     ]);
 
-    const tokensBefore = Math.floor(candidateText.length / 3);
+    const tokensBefore = Math.ceil(candidateText.length / CHARS_PER_TOKEN);
+
+    const settings = typeof this.opts.providerRegistry.getSettings === 'function'
+      ? this.opts.providerRegistry.getSettings()
+      : undefined;
+    const gpuPermit = isLocalInferenceProvider(assignment.provider)
+      ? await localInferenceScheduler.acquire({
+          slotId: `compaction:${requestId}`,
+          provider: assignment.provider,
+          model: assignment.modelName,
+          singleGpuParallelEnabled: settings?.singleGpuParallelEnabled,
+          maxLocalParallelSlots: settings?.ollamaParallelSlots,
+          maxLoadedModels: settings?.ollamaMaxLoadedModels,
+          signal,
+        })
+      : null;
 
     try {
       // Stream silently — no events emitted to renderer during summarization
@@ -623,6 +655,12 @@ export class ContextCompactor {
         if (signal.aborted) break;
         if (chunk.type === 'text') summaryText += chunk.text;
         if (chunk.type === 'error') throw new Error(chunk.error);
+      }
+
+      // Never commit a truncated partial summary when aborted mid-stream (D-25)
+      if (signal.aborted) {
+        log.info('[ContextCompactor] Layer 2 aborted — discarding partial summary');
+        return { compacted: false, layer: null };
       }
 
       if (!summaryText) {
@@ -643,7 +681,7 @@ export class ContextCompactor {
       }
 
       this.opts.sessionManager.appendCompaction(summaryText, firstKeptEntryId, tokensBefore);
-      const tokensAfter = Math.floor(summaryText.length / 3);
+      const tokensAfter = Math.ceil(summaryText.length / CHARS_PER_TOKEN);
       const compressionRatio = tokensBefore > 0 ? (tokensAfter / tokensBefore * 100).toFixed(1) : '0';
       log.info(`[ContextCompactor] Layer 2: ~${tokensBefore} → ~${tokensAfter} tokens (${compressionRatio}% of original)`);
 
@@ -658,10 +696,16 @@ export class ContextCompactor {
       this._compactionFailures = 0;
       return { compacted: true, layer: 2, tokensBefore, tokensAfter };
     } catch (err: unknown) {
+      if (signal.aborted) {
+        log.info('[ContextCompactor] Layer 2 aborted during streaming');
+        return { compacted: false, layer: null };
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       this._compactionFailures++;
       log.error(`[ContextCompactor] Layer 2 failed (${this._compactionFailures}/${MAX_COMPACTION_FAILURES}):`, errMsg);
       return { compacted: false, layer: null };
+    } finally {
+      gpuPermit?.release();
     }
   }
 }

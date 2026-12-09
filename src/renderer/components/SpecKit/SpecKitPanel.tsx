@@ -51,43 +51,12 @@ const WORKFLOW_STEPS = [
   },
 ];
 
-function setTextareaValue(el: HTMLTextAreaElement, text: string): void {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-  if (setter) {
-    setter.call(el, text);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-  el.focus();
-  el.scrollIntoView({ block: 'nearest' });
-}
-
-function tryInjectIntoChat(text: string): boolean {
-  const inputEl = document.querySelector<HTMLTextAreaElement>('textarea[data-agent-input]');
-  if (inputEl) {
-    setTextareaValue(inputEl, text);
-    return true;
-  }
-
-  const fallbackEl = document.querySelector<HTMLTextAreaElement>(
-    'textarea[placeholder*="message"], textarea[placeholder*="task"], textarea[placeholder*="Ask"]',
-  );
-  if (fallbackEl) {
-    setTextareaValue(fallbackEl, text);
-    return true;
-  }
-  return false;
-}
-
 function injectIntoChat(text: string): void {
   window.dispatchEvent(new CustomEvent('vibe:switch-panel', { detail: { panel: 'agent' } }));
-  if (tryInjectIntoChat(text)) return;
-  // Retry briefly in case Agent panel is mounting or becoming visible
-  let attempts = 0;
-  const retry = () => {
-    if (tryInjectIntoChat(text) || ++attempts >= 10) return;
-    setTimeout(retry, 50);
-  };
-  setTimeout(retry, 50);
+  window.dispatchEvent(new CustomEvent('vibe:agent-prompt', { detail: { prompt: text } }));
+  setTimeout(() => {
+    window.dispatchEvent(new CustomEvent('vibe:agent-prompt', { detail: { prompt: text } }));
+  }, 120);
 }
 
 const SpecKitPanel: React.FC = () => {

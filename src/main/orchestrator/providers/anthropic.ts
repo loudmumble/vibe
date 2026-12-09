@@ -275,8 +275,17 @@ export class AnthropicProvider implements AIProvider {
     }
 
     // How this model is asked to think differs by model: see anthropic-models.ts.
+    // Anthropic rejects combining extended thinking with forced tool_choice (type: 'tool') (D-30).
+    const hasForcedToolChoice = Boolean(
+      body.tool_choice && typeof body.tool_choice === 'object' && (body.tool_choice as { type?: string }).type === 'tool',
+    );
     const info = this.models?.find((m) => m.id === request.model) ?? null;
-    const plan = thinkingPlan(request.model, info, !!request.enableThinking, request.thinkingBudget ?? DEFAULT_THINKING_BUDGET);
+    const plan = thinkingPlan(
+      request.model,
+      info,
+      !!request.enableThinking && !hasForcedToolChoice,
+      request.thinkingBudget ?? DEFAULT_THINKING_BUDGET,
+    );
     if (plan.thinking) body.thinking = plan.thinking;
     if (plan.minMaxTokens && (body.max_tokens as number) < plan.minMaxTokens) body.max_tokens = plan.minMaxTokens;
     if (!plan.dropSampling) {
@@ -586,14 +595,17 @@ export class AnthropicProvider implements AIProvider {
   private buildMessages(
     request: ProviderRequest,
   ): { systemPrompt: string | undefined; messages: AnthropicRequestMessage[] } {
-    let systemPrompt: string | undefined;
+    const systemParts: string[] = [];
     const messages: AnthropicRequestMessage[] = [];
 
     for (const msg of request.messages) {
       switch (msg.role) {
         case 'system': {
-          // Anthropic takes system prompt as a top-level field, not in messages
-          systemPrompt = msg.content;
+          // Anthropic takes system prompt as a top-level field, not in messages.
+          // Concatenate multiple system messages (base prompt + workspace context + memories) (D-08).
+          if (msg.content) {
+            systemParts.push(msg.content);
+          }
           break;
         }
 
@@ -683,6 +695,9 @@ export class AnthropicProvider implements AIProvider {
       }
     }
 
-    return { systemPrompt, messages };
+    return {
+      systemPrompt: systemParts.length > 0 ? systemParts.join('\n\n') : undefined,
+      messages,
+    };
   }
 }

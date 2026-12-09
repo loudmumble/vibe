@@ -1,29 +1,40 @@
 import { execFileSync } from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
+import { isPathAllowed, pathDeniedMessage } from './path-jail';
+import type { PathAccess } from '../permission-store';
 
 /**
- * Helper: resolve cwd from args or context.
+ * Helper: resolve and path-jail cwd from args or context.
  */
-function resolveCwd(args: Record<string, unknown>, ctx: ToolContext): string {
-  const rawCwd = args.cwd as string | undefined;
+function resolveCwd(args: Record<string, unknown>, ctx: ToolContext, access: PathAccess = 'read'): string {
+  const rawCwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '';
   if (!rawCwd) return ctx.cwd;
-  const resolved = path.isAbsolute(rawCwd) ? rawCwd : path.resolve(ctx.cwd, rawCwd);
-  // Path jail: git operations must stay within the session's working directory.
-  const resolvedDir = path.resolve(resolved);
-  const resolvedBase = path.resolve(ctx.cwd);
-  if (resolvedDir !== resolvedBase && !resolvedDir.startsWith(resolvedBase + path.sep)) {
-    return ctx.cwd; // Silently fall back to session cwd for out-of-bounds paths
+  if (!isPathAllowed(rawCwd, ctx, access)) {
+    throw new Error(pathDeniedMessage(rawCwd, ctx, 'directory'));
   }
-  return resolved;
+  const resolved = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : path.resolve(ctx.cwd, rawCwd);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 /**
- * Helper: run a git command using execFileSync (no shell interpolation).
+ * Helper: run a git command using execFileSync (no shell interpolation),
+ * scoping safe.directory strictly to the validated working directory rather than '*'.
  */
 function runGit(gitArgs: string[], cwd: string): { success: boolean; output: string } {
+  let safeDir = path.resolve(cwd);
   try {
-    const result = execFileSync('git', gitArgs, {
+    safeDir = fs.realpathSync(safeDir);
+  } catch {
+    // Directory may not exist yet; use lexical resolved path
+  }
+  try {
+    const result = execFileSync('git', ['-c', `safe.directory=${safeDir}`, ...gitArgs], {
       cwd,
       encoding: 'utf-8',
       maxBuffer: 5 * 1024 * 1024,
@@ -147,7 +158,7 @@ export const gitStageTool: ToolDefinition = {
     { name: 'files', type: 'string[]', description: 'Array of file paths to stage (e.g. ["src/main.ts", "README.md"])', required: true },
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
-    const cwd = resolveCwd(args, ctx);
+    const cwd = resolveCwd(args, ctx, 'write');
 
     let files: string[];
     if (Array.isArray(args.files)) {
@@ -191,7 +202,7 @@ export const gitCommitTool: ToolDefinition = {
     { name: 'message', type: 'string', description: 'Commit message', required: true },
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
-    const cwd = resolveCwd(args, ctx);
+    const cwd = resolveCwd(args, ctx, 'write');
     const message = args.message as string | undefined;
 
     if (!message) {
@@ -230,7 +241,7 @@ export const gitFetchTool: ToolDefinition = {
     { name: 'cwd', type: 'string', description: 'Repository directory (default: session cwd)', required: false },
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
-    const cwd = resolveCwd(args, ctx);
+    const cwd = resolveCwd(args, ctx, 'read');
     const result = runGit(['fetch', '--all', '--prune'], cwd);
     return result.success
       ? { success: true, output: result.output || 'Fetched.' }
@@ -246,7 +257,7 @@ export const gitPullTool: ToolDefinition = {
     { name: 'cwd', type: 'string', description: 'Repository directory (default: session cwd)', required: false },
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
-    const cwd = resolveCwd(args, ctx);
+    const cwd = resolveCwd(args, ctx, 'write');
     if (!hasUpstream(cwd)) {
       return { success: false, output: 'No upstream configured for the current branch. Set one with: git branch --set-upstream-to=<remote>/<branch>.' };
     }
@@ -273,7 +284,7 @@ export const gitPushTool: ToolDefinition = {
     { name: 'cwd', type: 'string', description: 'Repository directory (default: session cwd)', required: false },
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
-    const cwd = resolveCwd(args, ctx);
+    const cwd = resolveCwd(args, ctx, 'write');
     if (!hasUpstream(cwd)) {
       return { success: false, output: 'No upstream configured for the current branch. Push explicitly first with: git push -u <remote> <branch>.' };
     }

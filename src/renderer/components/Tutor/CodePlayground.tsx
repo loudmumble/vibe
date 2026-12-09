@@ -40,7 +40,7 @@ export const CodePlayground: React.FC<CodePlaygroundProps> = ({ code, language }
       // Use tutor:run-tests with a single "capture output" test
       const res = await window.electronAPI.tutorRunTests({
         code: editedCode,
-        language,
+        language: language.toLowerCase(),
         testCases: [{
           name: 'output',
           input: '',

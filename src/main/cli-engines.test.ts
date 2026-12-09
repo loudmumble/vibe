@@ -71,10 +71,11 @@ for (const [name, Engine, toolId] of [['Claude Code', ClaudeCodeEngine, 't1'], [
   describe(`the ${name} engine`, () => {
     it('reports a run from start to one finish, with its tool call and the tool\'s result', async () => {
       const sent = await run(Engine, 'do the work');
-      expect(sent.map((e) => e.type)).toEqual(['run_start', 'text', 'tool_calls', 'tool_call_end', 'done']);
-      expect(sent[3].toolCallId).toBe(toolId);
-      expect((sent[3].result as { output: string }).output).toBe('seen');
-      expect(sent[4].doneReason).toBe('stop');
+      // run_start is emitted once by orchestrator:prompt IPC before engine.run() (D-59).
+      expect(sent.map((e) => e.type)).toEqual(['text', 'tool_calls', 'tool_call_end', 'done']);
+      expect(sent[2].toolCallId).toBe(toolId);
+      expect((sent[2].result as { output: string }).output).toBe('seen');
+      expect(sent[3].doneReason).toBe('stop');
     });
 
     it('runs under the strictest approval setting and still ends exactly once', async () => {

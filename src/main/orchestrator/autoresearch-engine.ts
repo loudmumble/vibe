@@ -39,15 +39,44 @@ export interface AutoResearchDeps {
 
 type ProgressCallback = (p: AutoResearchProgress) => void;
 
-function extractMetric(output: string): number | null {
-  const lines = output.split('\n').reverse();
+export function stripAnsi(text: string): string {
+  return text
+    .replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1B\][^\x07]*(?:\x07|\x1B\\)/g, '');
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function extractMetric(output: string, metricName?: string): number | null {
+  const cleaned = stripAnsi(output);
+  const lines = cleaned.split('\n').reverse();
+
+  // Pass 1: honor explicit metricName when present in output (e.g. "val_bpb: 1.234", "accuracy = 0.95").
+  const trimmedName = metricName?.trim();
+  if (trimmedName) {
+    const namedRe = new RegExp(
+      `\\b${escapeRegExp(trimmedName)}\\s*(?:[:=]|is)?\\s*([-+]?\\d+(?:\\.\\d+)?(?:[eE][-+]?\\d+)?)`,
+      'i',
+    );
+    for (const line of lines) {
+      const m = namedRe.exec(line);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (Number.isFinite(v)) return v;
+      }
+    }
+  }
+
+  // Pass 2: fallback to the last numeric value on the last non-empty line containing a number.
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const m = trimmed.match(/[-+]?\d+(\.\d+)?([eE][-+]?\d+)?/);
-    if (m) {
-      const v = parseFloat(m[0]);
-      if (!isNaN(v)) return v;
+    const matches = trimmed.match(/[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g);
+    if (matches && matches.length > 0) {
+      const v = parseFloat(matches[matches.length - 1]);
+      if (Number.isFinite(v)) return v;
     }
   }
   return null;
@@ -59,6 +88,15 @@ function isBetter(next: number, current: number, dir: 'lower' | 'higher'): boole
 
 function gitRun(args: string[], cwd: string): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8' });
+}
+
+function revertWorkingTree(cwd: string): void {
+  try {
+    gitRun(['checkout', '--', '.'], cwd);
+    gitRun(['clean', '-fd'], cwd);
+  } catch (err: unknown) {
+    log.warn('[AutoResearch] git revert failed:', err);
+  }
 }
 
 /**
@@ -79,7 +117,7 @@ function assertCleanGitRepo(cwd: string): void {
   }
 }
 
-async function runEval(
+export async function runEval(
   command: string,
   cwd: string,
   timeLimitMs: number,
@@ -90,25 +128,47 @@ async function runEval(
     let timedOut = false;
     let aborted = false;
     let settled = false;
-    const child = spawn(command, [], { cwd, shell: true });
+    let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+    const useProcessGroup = process.platform !== 'win32';
+
+    const child = spawn(command, [], { cwd, shell: true, detached: useProcessGroup });
     processRegistry.register(child);
 
     const finish = (result: { output: string; timedOut: boolean; aborted: boolean }): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (sigkillTimer) {
+        clearTimeout(sigkillTimer);
+        sigkillTimer = null;
+      }
       processRegistry.unregister(child);
       signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
 
-    const killChild = (): void => {
-      try { child.kill('SIGTERM'); } catch { /* already exited */ }
-      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already exited */ } }, 2000);
+    const killGroup = (sig: NodeJS.Signals): void => {
+      if (useProcessGroup && typeof child.pid === 'number') {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch { /* fallback to direct kill */ }
+      }
+      try { child.kill(sig); } catch { /* already exited */ }
     };
 
-    child.stdout.on('data', (d: Buffer) => parts.push(d.toString()));
-    child.stderr.on('data', (d: Buffer) => parts.push(d.toString()));
+    const killChild = (): void => {
+      killGroup('SIGTERM');
+      if (!sigkillTimer) {
+        sigkillTimer = setTimeout(() => {
+          killGroup('SIGKILL');
+        }, 2000);
+        sigkillTimer.unref?.();
+      }
+    };
+
+    child.stdout?.on('data', (d: Buffer) => parts.push(d.toString()));
+    child.stderr?.on('data', (d: Buffer) => parts.push(d.toString()));
 
     const timer = setTimeout(() => { timedOut = true; killChild(); }, timeLimitMs);
 
@@ -173,10 +233,10 @@ export class AutoResearchEngine {
       experiment.metricBefore ?? 'N/A',
       experiment.metricAfter ?? 'N/A',
       experiment.kept ? 'kept' : 'reverted',
-      experiment.agentProposal.slice(0, 120).replace(/\t/g, ' '),
+      experiment.agentProposal.slice(0, 120).replace(/[\t\r\n]+/g, ' '),
     ].join('\t');
     fs.appendFileSync(
-      path.join(this.state.config.workspacePath, 'results.tsv'),
+      path.join(this.logDir, 'results.tsv'),
       row + '\n',
     );
   }
@@ -223,8 +283,9 @@ export class AutoResearchEngine {
       // Fail fast if the workspace can't safely keep/revert experiments.
       assertCleanGitRepo(config.workspacePath);
 
+      // Keep results.tsv outside the git working tree so keep/revert never commits or deletes it.
       fs.writeFileSync(
-        path.join(config.workspacePath, 'results.tsv'),
+        path.join(this.logDir, 'results.tsv'),
         'iteration\tmetric_before\tmetric_after\tkept\tproposal\n',
       );
 
@@ -239,7 +300,7 @@ export class AutoResearchEngine {
       if (signal.aborted) { this.finalize('stopped', onProgress); return; }
       if (btOut) log.warn('[AutoResearch] Baseline eval timed out');
 
-      const baselineMetric = extractMetric(baselineOut);
+      const baselineMetric = extractMetric(baselineOut, config.metricName);
       this.state.baselineMetric = baselineMetric;
       this.state.bestMetric = baselineMetric;
       emit('baseline', `Baseline ${config.metricName}: ${baselineMetric ?? 'could not parse metric from output'}`);
@@ -314,11 +375,22 @@ Then output a single sentence describing what you changed and why, then stop.`;
           agentProposal = `Agent error: ${err instanceof Error ? err.message : String(err)}`;
         }
 
-        if (signal.aborted) { this.finalize('stopped', onProgress); return; }
+        if (signal.aborted) {
+          revertWorkingTree(config.workspacePath);
+          this.finalize('stopped', onProgress);
+          return;
+        }
 
         let diff = '';
+        let porcelain = '';
         try { diff = gitRun(['diff', 'HEAD'], config.workspacePath); }
         catch { /* nothing changed */ }
+        try { porcelain = gitRun(['status', '--porcelain'], config.workspacePath).trim(); }
+        catch { /* ignore */ }
+        const hasChanges = diff.length > 0 || porcelain.length > 0;
+        if (!diff && porcelain) {
+          diff = porcelain;
+        }
 
         // ── Evaluate ───────────────────────────────────────────────────────
         emit('evaluating', `[${iteration}] Running eval…`);
@@ -331,16 +403,20 @@ Then output a single sentence describing what you changed and why, then stop.`;
         );
         const durationMs = Date.now() - evalStart;
 
-        if (signal.aborted) { this.finalize('stopped', onProgress); return; }
+        if (signal.aborted) {
+          revertWorkingTree(config.workspacePath);
+          this.finalize('stopped', onProgress);
+          return;
+        }
 
-        const metricAfter = extractMetric(evalOut);
+        const metricAfter = extractMetric(evalOut, config.metricName);
         const metricBefore = this.state.bestMetric;
         const improved =
           metricAfter !== null && metricBefore !== null
             ? isBetter(metricAfter, metricBefore, config.metricDirection)
             : metricAfter !== null;
 
-        const kept = improved && diff.length > 0;
+        const kept = improved && hasChanges;
 
         const experiment: Experiment = {
           id: crypto.randomUUID(),
@@ -359,9 +435,9 @@ Then output a single sentence describing what you changed and why, then stop.`;
         if (kept) {
           emit('committing', `[${iteration}] Improved: ${metricBefore} → ${metricAfter}. Committing.`);
           try {
-            // Commit ALL workspace changes (matches the `git diff HEAD` scope used
-            // for the keep/revert decision) so an improving edit outside targetFiles
-            // is not silently dropped.
+            // Commit ALL workspace changes (matches the `git status --porcelain` scope used
+            // for the keep/revert decision) so an improving edit outside targetFiles or a
+            // newly created file is not silently dropped.
             gitRun(['add', '-A'], config.workspacePath);
             gitRun(
               ['commit', '-m', `experiment #${iteration}: ${agentProposal.slice(0, 72)}`],
@@ -373,14 +449,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
           this.state.bestMetric = metricAfter;
         } else {
           emit('reverting', `[${iteration}] No improvement (${metricBefore} → ${metricAfter}). Reverting.`);
-          try {
-            // Restore the ENTIRE working tree to HEAD (tracked + untracked) so no
-            // stray edit from this iteration leaks into the next baseline.
-            gitRun(['checkout', '--', '.'], config.workspacePath);
-            gitRun(['clean', '-fd'], config.workspacePath);
-          } catch (err: unknown) {
-            log.warn('[AutoResearch] git revert failed:', err);
-          }
+          revertWorkingTree(config.workspacePath);
         }
 
         this.state.experiments.push(experiment);

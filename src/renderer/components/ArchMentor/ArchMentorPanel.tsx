@@ -74,8 +74,15 @@ export const ArchMentorPanel: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    refreshStatus();
-  }, [refreshStatus]);
+    setGodNodes([]);
+    setStats(null);
+    setExplainNode(null);
+    setExplainNeighbors([]);
+    setPathResult(null);
+    setQueryResult('');
+    void refreshStatus();
+    if (cwd) void refreshStats();
+  }, [cwd, refreshStatus, refreshStats]);
 
   const handleBuild = async () => {
     if (!cwd) {
@@ -240,14 +247,14 @@ export const ArchMentorPanel: React.FC = () => {
           )}
         </div>
         <div className="flex gap-1.5">
-          {!isReady && (
+          {status?.installed && (
             <button
               onClick={handleBuild}
               disabled={loading || !cwd}
               title={!cwd ? 'Open a project folder in the Explorer first' : undefined}
               className="text-[10px] px-2 py-1 bg-blue/20 text-blue border border-blue/40 rounded hover:bg-blue/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              {status?.graphBuilt ? 'Rebuild Graph' : 'Build Graph'}
+              {loading ? 'Building…' : status.graphBuilt ? 'Rebuild Graph' : 'Build Graph'}
             </button>
           )}
         </div>
@@ -280,7 +287,7 @@ export const ArchMentorPanel: React.FC = () => {
       {error && (
         <div className="px-3 py-1.5 bg-red/10 text-red text-[10px] flex justify-between">
           <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-red/60 hover:text-red">\u2715</button>
+          <button onClick={() => setError(null)} className="text-red/60 hover:text-red">✕</button>
         </div>
       )}
 
@@ -288,7 +295,7 @@ export const ArchMentorPanel: React.FC = () => {
       <div className="flex-1 overflow-auto p-3">
         {!status?.installed ? (
           <div className="text-center text-subtext0 text-xs mt-8">
-            <div className="text-lg mb-2">\uD83D\uDCC3</div>
+            <div className="text-lg mb-2">📃</div>
             <p className="font-medium text-text mb-1">Graphify not installed</p>
             <p className="mb-3">Install the knowledge graph engine to explore your codebase architecture.</p>
             <code className="text-[10px] bg-surface1 px-2 py-1 rounded">uv tool install graphifyy</code>
@@ -336,7 +343,7 @@ export const ArchMentorPanel: React.FC = () => {
               </div>
             ) : (
               <div className="text-center text-subtext0 mt-8">
-                <div className="text-lg mb-2">\uD83D\uDD27</div>
+                <div className="text-lg mb-2">🔧</div>
                 <p className="font-medium text-text mb-1">Knowledge graph not built</p>
                 <p className="mb-3">Build the graph to start exploring your codebase architecture.</p>
                 <button
@@ -379,7 +386,7 @@ export const ArchMentorPanel: React.FC = () => {
             {godNodes.length > 0 && (
               <div>
                 <h3 className="text-[10px] font-semibold text-subtext0 uppercase tracking-wider mb-2">Architectural Focal Points</h3>
-                <p className="text-[9px] text-subtext0 mb-2">These are the most connected entities in your codebase \u2014 the core modules everything depends on.</p>
+                <p className="text-[9px] text-subtext0 mb-2">These are the most connected entities in your codebase — the core modules everything depends on.</p>
                 {godNodes.map((node, i) => (
                   <button
                     key={node.id}

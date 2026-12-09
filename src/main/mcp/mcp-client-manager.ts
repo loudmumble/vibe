@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import * as dns from 'dns';
 import log from 'electron-log';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -67,8 +68,25 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'metadata.google.internal',
   'metadata.goog',
   '169.254.170.2',
+  '100.100.100.200',
   'fd00:ec2::254',
 ]);
+
+function isBlockedMetadataIp(ip: string): boolean {
+  const norm = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (BLOCKED_METADATA_HOSTS.has(norm)) return true;
+  if (norm.startsWith('169.254.') || norm === '100.100.100.200') return true;
+  const v4MappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(norm);
+  if (v4MappedDotted) return isBlockedMetadataIp(v4MappedDotted[1]);
+  const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(norm);
+  if (v4MappedHex) {
+    const hi = parseInt(v4MappedHex[1], 16);
+    const lo = parseInt(v4MappedHex[2], 16);
+    const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedMetadataIp(dotted);
+  }
+  return false;
+}
 
 const SENSITIVE_ENV_PATTERN =
   /(key|secret|token|password|passwd|auth|credential|cookie|private|aws_|anthropic_|openai_|google_|github_|gh_|slack_|stripe_|azure_|gcp_)/i;
@@ -133,11 +151,28 @@ export function validateMcpHttpUrl(rawUrl: string): URL {
     .replace(/\]$/, '')
     .replace(/\.+$/, '');
 
-  if (BLOCKED_METADATA_HOSTS.has(normalizedHost)) {
+  if (isBlockedMetadataIp(normalizedHost)) {
     throw new Error(`Blocked MCP HTTP host "${parsed.hostname}" (cloud metadata endpoint)`);
   }
 
   return parsed;
+}
+
+async function assertMcpHttpDnsSafe(parsed: URL): Promise<void> {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  try {
+    const records = await dns.promises.lookup(host, { all: true });
+    for (const rec of records) {
+      if (isBlockedMetadataIp(rec.address)) {
+        throw new Error(`Blocked MCP HTTP host "${parsed.hostname}" (resolves to cloud metadata IP ${rec.address})`);
+      }
+    }
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.startsWith('Blocked MCP HTTP host')) {
+      throw err;
+    }
+    // Non-blocking on offline/unresolvable unit test hostnames when transport itself handles connectivity
+  }
 }
 
 function scrubParentEnv(): Record<string, string> {
@@ -256,6 +291,9 @@ export class McpClientManager {
     if (!cfg) {
       throw new Error(`MCP server "${id}" not found`);
     }
+    if (cfg.trusted === false) {
+      throw new Error(`MCP server "${id}" is marked untrusted; mark it trusted before connecting`);
+    }
 
     if (this.connections.has(id)) {
       await this.disconnectServer(id);
@@ -280,6 +318,7 @@ export class McpClientManager {
         });
       } else if (cfg.transport === 'http') {
         const parsedUrl = validateMcpHttpUrl(cfg.url ?? '');
+        await assertMcpHttpDnsSafe(parsedUrl);
         const opts =
           cfg.headers && Object.keys(cfg.headers).length > 0
             ? { requestInit: { headers: cfg.headers } }

@@ -13,11 +13,14 @@ import {
 import { lspManager, fileUri } from '../lsp-manager';
 import { getSandboxConfig, setSandboxConfig, type SandboxConfig } from '../sandbox/sandbox-config';
 import { detectSandboxBackends, resolveSandboxBackend } from '../sandbox/execution-backend';
-import { STATS_PATH, errMsg } from './shared';
+import { STATS_PATH, errMsg, setActiveWindow, getActiveWindow } from './shared';
 
 export function registerSystemHandlers(mainWindow: BrowserWindow): void {
+  if (mainWindow) {
+    setActiveWindow(mainWindow);
+    lspManager.setWindow(mainWindow);
+  }
   // ─── Real LSP (roadmap L1) ────────────────────────────────────────────────
-  if (mainWindow) lspManager.setWindow(mainWindow);
   ipcMain.handle('lsp:available', async (_e, language: string) => ({ available: lspManager.available(language) }));
   ipcMain.handle('lsp:ensure', async (_e, language: string, absPath: string) => ({ ok: await lspManager.ensure(language, absPath) }));
   ipcMain.handle('lsp:sync', async (_e, language: string, absPath: string, text: string) => {
@@ -60,10 +63,15 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
 
   // ─── Window controls ──────────────────────────────────────────────────────
 
-  ipcMain.handle('window:minimize',     () => mainWindow?.minimize());
-  ipcMain.handle('window:maximize',     () => mainWindow?.isMaximized() ? mainWindow.unmaximize() : mainWindow?.maximize());
-  ipcMain.handle('window:close',        () => mainWindow?.close());
-  ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
+  ipcMain.handle('window:minimize',     () => getActiveWindow()?.minimize());
+  ipcMain.handle('window:maximize',     () => {
+    const win = getActiveWindow();
+    if (!win) return;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+  });
+  ipcMain.handle('window:close',        () => getActiveWindow()?.close());
+  ipcMain.handle('window:is-maximized', () => getActiveWindow()?.isMaximized() ?? false);
   ipcMain.handle('shell:open-external', async (_e, url: string) => {
     if (!/^https?:\/\//i.test(url)) return;
     return shell.openExternal(url);
@@ -87,8 +95,8 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
       // Never expose on LAN without a token — auto-generate one if missing.
       if (c.exposeLan && !c.token) c.token = generateToken();
       saveMobileServerConfig(c);
-      if (c.enabled) restartApiServer({ host: resolveBindHost(c), apiPort: c.apiPort, wsPort: c.wsPort, token: c.token });
-      else stopApiServer();
+      if (c.enabled) await restartApiServer({ host: resolveBindHost(c), apiPort: c.apiPort, wsPort: c.wsPort, token: c.token });
+      else await stopApiServer();
       return { success: true, ...mobileStatusPayload(c) };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
@@ -143,7 +151,7 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
         return { success: false, error: 'Whisper not available — install whisper-cpp and download a model' };
       }
       const result = await whisperManager.transcribe(audioPath);
-      return { success: true, text: result.text, error: result.error };
+      return { success: !result.error, text: result.text, error: result.error };
     } catch (err: unknown) {
       return { success: false, error: String(err) };
     }

@@ -341,8 +341,18 @@ export class ToolRegistry {
 
     try {
       // ── Safety: sensitive path blocklist for read operations ──
-      if (normalizedId === 'read_file' || normalizedId === 'list_dir' || normalizedId === 'binary_analyze' || normalizedId === 'decompile' || normalizedId === 'search_code' || normalizedId === 'glob') {
-        const filePath = String(args.path ?? args.file_path ?? args.directory ?? '');
+      if (
+        normalizedId === 'read_file' ||
+        normalizedId === 'list_dir' ||
+        normalizedId === 'binary_analyze' ||
+        normalizedId === 'decompile' ||
+        normalizedId === 'search_code' ||
+        normalizedId === 'glob' ||
+        normalizedId === 'get_diagnostics' ||
+        normalizedId === 'find_references' ||
+        normalizedId === 'go_to_definition'
+      ) {
+        const filePath = String(args.path ?? args.file_path ?? args.file ?? args.directory ?? '');
         if (filePath) {
           const blocked = this._isSensitivePath(filePath, ctx.cwd);
           if (blocked) {
@@ -369,22 +379,24 @@ export class ToolRegistry {
         }
       }
 
-      // ── Safety: browser_navigate file:// URL blocklist ──
-      if (normalizedId === 'browser_navigate') {
+      // ── Safety: browser_navigate & computer_use file:// URL blocklist ──
+      if (normalizedId === 'browser_navigate' || normalizedId === 'computer_use') {
         let targetUrl = String(args.url ?? '').trim();
-        if (targetUrl && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) {
-          targetUrl = pathToFileURL(path.resolve(ctx.cwd, expandHomePath(targetUrl))).href;
-        }
-        if (targetUrl.toLowerCase().startsWith('file:')) {
-          let filePath: string;
-          try {
-            filePath = fileURLToPath(new URL(targetUrl));
-          } catch {
-            return { success: false, output: `Blocked browser navigation to malformed file URL: ${targetUrl}` };
+        if (targetUrl) {
+          if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) {
+            targetUrl = pathToFileURL(path.resolve(ctx.cwd, expandHomePath(targetUrl))).href;
           }
-          const blocked = this._isSensitivePath(filePath, ctx.cwd);
-          if (blocked) {
-            return { success: false, output: `Blocked browser navigation to sensitive path: ${blocked}` };
+          if (targetUrl.toLowerCase().startsWith('file:')) {
+            let filePath: string;
+            try {
+              filePath = fileURLToPath(new URL(targetUrl));
+            } catch {
+              return { success: false, output: `Blocked browser navigation to malformed file URL: ${targetUrl}` };
+            }
+            const blocked = this._isSensitivePath(filePath, ctx.cwd);
+            if (blocked) {
+              return { success: false, output: `Blocked browser navigation to sensitive path: ${blocked}` };
+            }
           }
         }
       }

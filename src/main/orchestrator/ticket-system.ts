@@ -356,7 +356,7 @@ export class TicketSystem {
 
     if (status === 'succeeded') {
       ticket.status = 'review';
-    } else if (status === 'failed' || status === 'timed_out') {
+    } else if (status === 'failed' || status === 'timed_out' || status === 'cancelled') {
       ticket.status = 'open';
     }
 

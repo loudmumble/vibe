@@ -77,8 +77,7 @@ export class ClaudeCodeEngine {
     // Create bridge with config derived from options
     const agent = getAgent(agentId);
     const permissionMode = options.approvalMode === 'autoApproveAll' ? 'bypassPermissions'
-      : options.approvalMode === 'allReqApproval' ? 'default'
-      : 'auto';
+      : 'default';
 
     // The agent's tools are Vibe's own names (read_file, bash, …) and its model may belong
     // to another provider. The CLI is given its own tool names for the same abilities, and
@@ -114,7 +113,7 @@ export class ClaudeCodeEngine {
       this.emit({ type: 'error', requestId, error: err.message });
     });
 
-    this.emit({ type: 'run_start', requestId, agentId, model: model ?? 'claude (the CLI\'s default model)' });
+    // NOTE: run_start is already emitted by orchestrator:prompt IPC before calling run() (D-59).
 
     const bridge = this.bridge;
     await new Promise<void>((resolve) => {
@@ -191,6 +190,7 @@ export class ClaudeCodeEngine {
               this._doomRecoveries++;
               if (this._doomRecoveries > MAX_DOOM_RECOVERIES) {
                 log.warn('[ClaudeCodeEngine] Doom loop hard-stop');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Doom loop detected' });
                 return;
@@ -205,6 +205,7 @@ export class ClaudeCodeEngine {
               this._consecutiveReadOnlyIters++;
               if (this._consecutiveReadOnlyIters >= READ_ONLY_LOOP_THRESHOLD) {
                 log.warn('[ClaudeCodeEngine] Read-only loop detected');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Read-only loop detected' });
                 return;

@@ -39,7 +39,7 @@ export interface TMCaptureResult {
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
-const TMUX_SOCKET = 'vibe-subagent';
+export const TMUX_SOCKET = 'vibe-subagent';
 const DEFAULT_TIMEOUT_MS = 600_000; // 10 minutes
 const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -101,12 +101,13 @@ export class TMuxManager {
    */
   createSession(config: TMSessionConfig): string {
     const name = sanitizeName(config.name);
+    const effectiveTimeout = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
     if (!this._available) {
       log.info('[TMUX Manager] Creating virtual session (no tmux):', name);
       this.sessions.set(name, { config, createdAt: Date.now() });
-      if (config.timeoutMs ?? DEFAULT_TIMEOUT_MS > 0) {
-        this.setTimeout(name, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      if (effectiveTimeout > 0) {
+        this.setTimeout(name, effectiveTimeout);
       }
       return name;
     }
@@ -132,8 +133,8 @@ export class TMuxManager {
     this.sessions.set(name, { config, createdAt: Date.now() });
     this.lastBufferSizes.set(name, 0);
 
-    if (config.timeoutMs ?? DEFAULT_TIMEOUT_MS > 0) {
-      this.setTimeout(name, config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    if (effectiveTimeout > 0) {
+      this.setTimeout(name, effectiveTimeout);
     }
 
     log.info('[TMUX Manager] Created session:', name);

@@ -1,5 +1,5 @@
 import { app, ipcMain, BrowserWindow } from 'electron';
-import { spawn, exec, execFileSync, spawnSync } from 'child_process';
+import { spawn, exec, execFile, execFileSync, spawnSync } from 'child_process';
 import * as pty from 'node-pty';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -8,11 +8,20 @@ import * as crypto from 'crypto';
 import log from 'electron-log';
 import { muxManager } from '../mux-manager';
 import { startGdbSession, sendGdbCommand, stopGdbSession } from '../gdb-session';
+import { TMUX_SOCKET } from '../tmux-manager';
+import { isPathAllowed, pathDeniedMessage } from '../orchestrator/tools/path-jail';
+import { loadProviderSettings } from '../orchestrator/settings-persistence';
+import { buildSandboxCommand, resolveSandboxBackend } from '../sandbox/execution-backend';
+import { getSandboxConfig } from '../sandbox/sandbox-config';
+import { checkAgentSensitivePath } from './files';
 import {
   ptyMap,
   errMsg,
   buildSafePtyEnv,
   ensureVibeDir,
+  setActiveWindow,
+  getActiveWindow,
+  sendToActiveWindow,
   TMUX_CONFIG_PATH,
   TERMINAL_PREFS_PATH,
   TMUX_CONF_PATH,
@@ -23,6 +32,54 @@ export function teardownTerminalHandlers(): void {
   ptyMap.forEach((p) => { try { p.kill(); } catch { /* best-effort cleanup */ } });
   ptyMap.clear();
   try { stopGdbSession(); } catch { /* ignore */ }
+}
+
+/** Patterns for sensitive files/directories that agent:run-command must never access. */
+const SENSITIVE_COMMAND_RE = /(?:~\/|\$HOME\/|\$\{HOME\}\/|\/home\/[^/\s]+\/)\.(?:ssh|gnupg|aws|vibe_config\.json|vibe(?:\/|$|\s))|\/etc\/(?:shadow|gshadow|sudoers|ssh(?:\/|$|\s))/i;
+
+function splitCommandArgs(command: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        cur += command[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+    } else if (ch === '\\' && i + 1 < command.length) {
+      cur += command[++i];
+      hasToken = true;
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (hasToken) args.push(cur);
+  return args;
+}
+
+function unwrapMuxField<T>(result: unknown, field: string): T {
+  if (result && typeof result === 'object' && field in (result as Record<string, unknown>)) {
+    return (result as Record<string, unknown>)[field] as T;
+  }
+  return result as T;
 }
 
 function findTerminalExecutable(term: string): boolean {
@@ -53,9 +110,14 @@ function spawnDetachedTerminal(term: string, args: string[]): boolean {
 }
 
 export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
+  if (mainWindow) setActiveWindow(mainWindow);
+
   // ─── GDB persistent session ───────────────────────────────────────────────
-  ipcMain.handle('gdb:start', async (_e, binaryPath: string, args: string, cwd?: string) =>
-    startGdbSession(mainWindow!, binaryPath, args, cwd));
+  ipcMain.handle('gdb:start', async (_e, binaryPath: string, args: string, cwd?: string) => {
+    const win = getActiveWindow();
+    if (!win) return { success: false, error: 'No active window' };
+    return startGdbSession(win, binaryPath, args, cwd);
+  });
   ipcMain.handle('gdb:send', async (_e, cmd: string) => sendGdbCommand(cmd));
   ipcMain.handle('gdb:stop', async () => { stopGdbSession(); return { success: true }; });
   app.on('before-quit', () => stopGdbSession());
@@ -75,23 +137,67 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     new Promise<object>((resolve) => {
       const proc = spawn(command, args, { ...opts, shell: true });
       let stdout = '', stderr = '';
-      proc.stdout?.on('data', (d) => { stdout += d; mainWindow?.webContents.send('terminal:output', d.toString()); });
-      proc.stderr?.on('data', (d) => { stderr += d; mainWindow?.webContents.send('terminal:output', d.toString()); });
+      proc.stdout?.on('data', (d) => { stdout += d; sendToActiveWindow('terminal:output', d.toString()); });
+      proc.stderr?.on('data', (d) => { stderr += d; sendToActiveWindow('terminal:output', d.toString()); });
       proc.on('close', (code) => resolve({ success: code === 0, code, stdout, stderr }));
       proc.on('error', (e) => resolve({ success: false, error: errMsg(e) }));
     })
   );
 
-  ipcMain.handle('agent:run-command', (_e, command: string, cwd?: string) =>
-    new Promise<object>((resolve) => {
-      exec(command, { cwd: cwd ?? process.cwd(), timeout: 30000, maxBuffer: 5 * 1024 * 1024 },
+  ipcMain.handle('agent:run-command', async (_e, command: string, cwd?: string) => {
+    if (typeof command !== 'string' || !command.trim()) {
+      return { success: false, error: 'Missing command', stdout: '', stderr: '' };
+    }
+    const baseCwd = process.cwd();
+    const targetCwd = cwd ? path.resolve(baseCwd, cwd) : baseCwd;
+    let pathJailOverride = false;
+    try {
+      pathJailOverride = loadProviderSettings().pathJailOverride === true;
+    } catch {
+      pathJailOverride = false;
+    }
+    const blockedCwd = checkAgentSensitivePath(targetCwd, baseCwd);
+    if (blockedCwd) {
+      return { success: false, error: `Access denied: running commands in sensitive path ${blockedCwd} is blocked.`, stdout: '', stderr: '' };
+    }
+    if (!isPathAllowed(targetCwd, { cwd: baseCwd, pathJailOverride }, 'write')) {
+      return { success: false, error: pathDeniedMessage(targetCwd, { cwd: baseCwd, pathJailOverride }, 'directory'), stdout: '', stderr: '' };
+    }
+    if (SENSITIVE_COMMAND_RE.test(command)) {
+      return { success: false, error: 'Access denied: command references a hard-blocked sensitive path.', stdout: '', stderr: '' };
+    }
+
+    const sandboxCfg = getSandboxConfig();
+    const backend = resolveSandboxBackend(sandboxCfg.backend);
+    const useSandbox = backend === 'bwrap' || backend === 'podman' || backend === 'docker';
+
+    let execBin = 'bash';
+    let execArgs = ['-c', command];
+    let execEnv: NodeJS.ProcessEnv = buildSafePtyEnv();
+    if (useSandbox) {
+      const built = buildSandboxCommand('bash', ['-c', command], {
+        profile: 'agent-workspace',
+        cwd: targetCwd,
+        backend,
+        allowNetwork: sandboxCfg.allowNetworkInAgent,
+      });
+      execBin = built.executable;
+      execArgs = built.args;
+      execEnv = built.env;
+    }
+
+    return new Promise<object>((resolve) => {
+      execFile(
+        execBin,
+        execArgs,
+        { cwd: targetCwd, env: execEnv, timeout: 30000, maxBuffer: 5 * 1024 * 1024 },
         (err, stdout, stderr) => {
           if (err) resolve({ success: false, error: errMsg(err), stdout, stderr });
           else     resolve({ success: true, stdout, stderr });
-        }
+        },
       );
-    })
-  );
+    });
+  });
 
   // ─── PTY (real interactive terminal) ─────────────────────────────────────
 
@@ -145,14 +251,10 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         env: buildSafePtyEnv(),
       });
       ptyProc.onData((data) => {
-        if (!mainWindow?.isDestroyed()) {
-          mainWindow?.webContents.send('pty:data', id, data);
-        }
+        sendToActiveWindow('pty:data', id, data);
       });
       ptyProc.onExit(({ exitCode }) => {
-        if (!mainWindow?.isDestroyed()) {
-          mainWindow?.webContents.send('pty:exit', id, exitCode);
-        }
+        sendToActiveWindow('pty:exit', id, exitCode);
         ptyMap.delete(id);
       });
       ptyMap.set(id, ptyProc);
@@ -183,34 +285,67 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
   });
 
   // --- VibeMux TUI Management ---
+  let attachedTuiPty: pty.IPty | null = null;
+  let autoCreatedForPty: pty.IPty | null = null;
+
+  const waitForMuxSocket = async (maxWaitMs = 4000): Promise<boolean> => {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      if (muxManager.socketClient.isConnected()) return true;
+      try {
+        await muxManager.socketClient.connect();
+        if (muxManager.socketClient.isConnected()) return true;
+      } catch {
+        // Socket may not be ready yet while vibe-mux boots
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return muxManager.socketClient.isConnected();
+  };
+
   ipcMain.handle('orchestrator:tui:start', async (_e, cols: number, rows: number, cwd?: string) => {
     try {
       const tuiPty = muxManager.spawnMasterTUI(cols, rows, cwd);
-      tuiPty.onData((data: string) => {
-        if (!mainWindow?.isDestroyed()) {
-          mainWindow?.webContents.send('orchestrator:tui:data', data);
-        }
-      });
-      // Connect the socket client for the backend
-      await muxManager.socketClient.connect();
-      // Auto-create an orchestrator pane in the first workspace after a short delay
-      // to allow VibeMux to initialize its first workspace
-      setTimeout(async () => {
-        try {
-          const workspaces = await muxManager.socketClient.request<{ workspaces: Array<{ workspace_id: string }> }>('workspace.list', {});
-          if (workspaces?.workspaces?.[0]) {
-            await muxManager.createOrchestrator({
-              workspaceId: workspaces.workspaces[0].workspace_id,
-              focus: true,
-              agentId: 'sisyphus',
-              cwd,
-            });
-            log.info('[IPC] Auto-created orchestrator pane in VibeMux');
+      if (attachedTuiPty !== tuiPty) {
+        attachedTuiPty = tuiPty;
+        tuiPty.onData((data: string) => {
+          sendToActiveWindow('orchestrator:tui:data', data);
+        });
+        tuiPty.onExit(() => {
+          if (attachedTuiPty === tuiPty) attachedTuiPty = null;
+          if (autoCreatedForPty === tuiPty) autoCreatedForPty = null;
+        });
+      }
+
+      // Wait for socket readiness before issuing RPCs
+      const ready = await waitForMuxSocket(4000);
+      if (ready && autoCreatedForPty !== tuiPty) {
+        autoCreatedForPty = tuiPty;
+        // Auto-create an orchestrator pane in the first workspace once per TUI process
+        void (async () => {
+          try {
+            // Brief yield to let VibeMux finish initializing its first workspace
+            await new Promise((r) => setTimeout(r, 500));
+            const existingOrchRaw = await muxManager.orchestratorList().catch(() => null);
+            const existingOrchs = unwrapMuxField<unknown[]>(existingOrchRaw, 'orchestrators');
+            if (Array.isArray(existingOrchs) && existingOrchs.length > 0) return;
+
+            const wsRaw = await muxManager.socketClient.request<unknown>('workspace.list', {});
+            const workspaces = unwrapMuxField<Array<{ workspace_id: string }>>(wsRaw, 'workspaces');
+            if (Array.isArray(workspaces) && workspaces[0]?.workspace_id) {
+              await muxManager.createOrchestrator({
+                workspaceId: workspaces[0].workspace_id,
+                focus: true,
+                agentId: 'sisyphus',
+                cwd,
+              });
+              log.info('[IPC] Auto-created orchestrator pane in VibeMux');
+            }
+          } catch (err: unknown) {
+            log.warn('[IPC] Failed to auto-create orchestrator pane:', err);
           }
-        } catch (err: unknown) {
-          log.warn('[IPC] Failed to auto-create orchestrator pane:', err);
-        }
-      }, 3000);
+        })();
+      }
       return true;
     } catch (err: unknown) {
       log.error('[IPC] Failed to start VibeMux TUI:', err);
@@ -232,7 +367,8 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
       const result = await muxManager.socketClient.request('workspace.list', {});
-      return { success: true, workspaces: result };
+      const workspaces = unwrapMuxField<unknown[]>(result, 'workspaces');
+      return { success: true, workspaces: Array.isArray(workspaces) ? workspaces : [] };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -240,7 +376,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
       const result = await muxManager.socketClient.request('workspace.create', opts);
-      return { success: true, workspace: result };
+      return { success: true, workspace: unwrapMuxField(result, 'workspace') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -256,7 +392,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
       const result = await muxManager.socketClient.request('tab.create', opts);
-      return { success: true, tab: result };
+      return { success: true, tab: unwrapMuxField(result, 'tab') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -268,11 +404,18 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
-  ipcMain.handle('mux:pane-split', async (_e, opts: { pane_id: string; direction?: string }) => {
+  ipcMain.handle('mux:pane-split', async (_e, opts: { pane_id?: string; target_pane_id?: string; direction?: string; workspace_id?: string; cwd?: string; focus?: boolean }) => {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
-      const result = await muxManager.socketClient.request('pane.split', { pane_id: opts.pane_id, direction: opts.direction ?? 'right' });
-      return { success: true, pane: result };
+      const targetPaneId = opts.target_pane_id ?? opts.pane_id;
+      const result = await muxManager.socketClient.request('pane.split', {
+        target_pane_id: targetPaneId,
+        direction: opts.direction ?? 'right',
+        ...(opts.workspace_id ? { workspace_id: opts.workspace_id } : {}),
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.focus !== undefined ? { focus: opts.focus } : {}),
+      });
+      return { success: true, pane: unwrapMuxField(result, 'pane') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -292,7 +435,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         source: opts.source ?? 'recent',
         lines: opts.lines ?? 50,
       });
-      return { success: true, read: result };
+      return { success: true, read: unwrapMuxField(result, 'read') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -304,15 +447,21 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
-  ipcMain.handle('mux:agent-start', async (_e, opts: { name: string; command: string; workspace_id?: string }) => {
+  ipcMain.handle('mux:agent-start', async (_e, opts: { name: string; command?: string; argv?: string[]; workspace_id?: string; cwd?: string; tab_id?: string; focus?: boolean }) => {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
+      const argv = Array.isArray(opts.argv) && opts.argv.length > 0
+        ? opts.argv
+        : splitCommandArgs(String(opts.command ?? ''));
       const result = await muxManager.socketClient.request('agent.start', {
         name: opts.name,
-        command: opts.command,
-        workspace_id: opts.workspace_id,
+        argv,
+        ...(opts.workspace_id ? { workspace_id: opts.workspace_id } : {}),
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.tab_id ? { tab_id: opts.tab_id } : {}),
+        ...(opts.focus !== undefined ? { focus: opts.focus } : {}),
       });
-      return { success: true, agent: result };
+      return { success: true, agent: unwrapMuxField(result, 'agent') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -320,14 +469,16 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
       const result = await muxManager.socketClient.request('agent.list', {});
-      return { success: true, agents: result };
+      const agents = unwrapMuxField<unknown[]>(result, 'agents');
+      return { success: true, agents: Array.isArray(agents) ? agents : [] };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
-  ipcMain.handle('mux:agent-send', async (_e, opts: { agent_name: string; text: string }) => {
+  ipcMain.handle('mux:agent-send', async (_e, opts: { agent_name?: string; target?: string; text: string }) => {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
-      await muxManager.socketClient.request('agent.send', { name: opts.agent_name, text: opts.text });
+      const target = opts.target ?? opts.agent_name;
+      await muxManager.socketClient.request('agent.send', { target, text: opts.text });
       return { success: true };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
@@ -342,11 +493,35 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
 
   // ── VibeMux Orchestrator Socket API ────────────────────────────────────────────
 
-  ipcMain.handle('mux:orchestrator-create', async (_e, opts: { workspace_id?: string; tab_id?: string; split_pane_id?: string; split_direction?: string; focus?: boolean; agent_id?: string; cwd?: string } = {}) => {
+  ipcMain.handle('mux:orchestrator-create', async (_e, opts: {
+    workspace_id?: string;
+    workspaceId?: string;
+    tab_id?: string;
+    tabId?: string;
+    split_pane_id?: string;
+    splitPaneId?: string;
+    split_direction?: 'right' | 'down' | string;
+    splitDirection?: 'right' | 'down';
+    focus?: boolean;
+    agent_id?: string;
+    agentId?: string;
+    cwd?: string;
+  } = {}) => {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
-      const result = await muxManager.createOrchestrator(opts);
-      return { success: true, orchestrator: result };
+      const rawDir = opts.splitDirection ?? opts.split_direction;
+      const splitDirection: 'right' | 'down' | undefined =
+        rawDir === 'right' || rawDir === 'down' ? rawDir : undefined;
+      const result = await muxManager.createOrchestrator({
+        workspaceId: opts.workspaceId ?? opts.workspace_id,
+        tabId: opts.tabId ?? opts.tab_id,
+        splitPaneId: opts.splitPaneId ?? opts.split_pane_id,
+        splitDirection,
+        focus: opts.focus,
+        agentId: opts.agentId ?? opts.agent_id,
+        cwd: opts.cwd,
+      });
+      return { success: true, orchestrator: unwrapMuxField(result, 'orchestrator') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -394,7 +569,8 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
       const result = await muxManager.orchestratorList();
-      return { success: true, orchestrators: result };
+      const orchestrators = unwrapMuxField<unknown[]>(result, 'orchestrators');
+      return { success: true, orchestrators: Array.isArray(orchestrators) ? orchestrators : [] };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -402,7 +578,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       if (!muxManager.socketClient.isConnected()) await muxManager.socketClient.connect();
       const result = await muxManager.orchestratorGet(orchestratorId);
-      return { success: true, orchestrator: result };
+      return { success: true, orchestrator: unwrapMuxField(result, 'orchestrator') };
     } catch (err: unknown) { return { success: false, error: err instanceof Error ? err.message : String(err) }; }
   });
 
@@ -410,16 +586,12 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
 
   // Forward orchestrator status change events from the socket to the renderer
   muxManager.socketClient.on('orchestrator.status_changed', (data: unknown) => {
-    if (!mainWindow?.isDestroyed()) {
-      mainWindow?.webContents.send('mux:orchestrator-status-changed', data);
-    }
+    sendToActiveWindow('mux:orchestrator-status-changed', data);
   });
 
   // Forward orchestrator message events from the socket to the renderer
   muxManager.socketClient.on('orchestrator.message', (data: unknown) => {
-    if (!mainWindow?.isDestroyed()) {
-      mainWindow?.webContents.send('mux:orchestrator-message', data);
-    }
+    sendToActiveWindow('mux:orchestrator-message', data);
   });
 
   // ─── TMUX Sessions ─────────────────────────────────────────────────────────
@@ -443,8 +615,18 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
       if (!tmux.isAvailable) {
         const distDir = path.resolve(__dirname, '..', '..');
         const cliPath = path.join(distDir, 'cli', 'vibe-cli.js');
-        const proc = spawn(process.execPath, [cliPath, ...options.command.split(' ').filter(Boolean)], {
+        const rawArgs = splitCommandArgs(String(options.command ?? ''));
+        // Strip leading binary/script token(s) if options.command was a full shell invocation
+        let cliArgs = rawArgs;
+        if (cliArgs.length > 0 && /^(?:node|vibe|vibe-cli)$/i.test(path.basename(cliArgs[0]))) {
+          cliArgs = cliArgs.slice(1);
+        }
+        if (cliArgs.length > 0 && /vibe(?:-cli)?\.js$/i.test(cliArgs[0])) {
+          cliArgs = cliArgs.slice(1);
+        }
+        const proc = spawn(process.execPath, [cliPath, ...cliArgs], {
           cwd: options.cwd,
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
           stdio: 'inherit',
           detached: true,
         });
@@ -452,18 +634,18 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         return { success: true, sessionName: options.sessionName, method: 'spawn' };
       }
 
-      // Create TMUX session for CLI agent
-      tmux.createSession({
+      // Create TMUX session for CLI agent and use the sanitized session name returned
+      const sanitizedSessionName = tmux.createSession({
         name: options.sessionName,
         cwd: options.cwd,
         timeoutMs: 3600000, // 1 hour
       });
 
       // Send the command to start the CLI
-      tmux.sendKeys(options.sessionName, options.command + ' || read -p "Press Enter to exit..."');
+      tmux.sendKeys(sanitizedSessionName, options.command + ' || read -p "Press Enter to exit..."');
 
-      log.info('[IPC] CLI agent launched in TMUX session: ' + options.sessionName);
-      return { success: true, sessionName: options.sessionName, method: 'tmux' };
+      log.info('[IPC] CLI agent launched in TMUX session: ' + sanitizedSessionName);
+      return { success: true, sessionName: sanitizedSessionName, method: 'tmux' };
     } catch (err: unknown) {
       log.error('[IPC] CLI launch failed:', err);
       return { success: false, error: errMsg(err) };
@@ -474,7 +656,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
     try {
       const terminalEmulator = process.env.TERM_PROGRAM || process.env.TERM || 'xterm';
       const terminals = [terminalEmulator, 'konsole', 'gnome-terminal', 'xfce4-terminal', 'xterm', 'st'];
-      const args = ['-e', 'tmux', 'attach-session', '-t', sessionName];
+      const args = ['-e', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', sessionName];
       let launched = false;
 
       for (const term of terminals) {
@@ -514,26 +696,26 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         return { success: false, error: 'tmux is not installed' };
       }
 
-      const name = sessionName || `vibe-terminal-${Date.now()}`;
+      const requestedName = sessionName || `vibe-terminal-${Date.now()}`;
       const existingSessions = tmux.listSessions().map(s => s.name);
-      if (!existingSessions.includes(name)) {
-        tmux.createSession({ name, cwd: process.cwd(), timeoutMs: 86400000 });
-      }
+      const name = existingSessions.includes(requestedName)
+        ? requestedName
+        : tmux.createSession({ name: requestedName, cwd: process.cwd(), timeoutMs: 86400000 });
 
       const ALLOWED_TERMINALS: Record<string, (targetSession: string) => string[]> = {
-        ghostty: (targetSession) => ['-e', 'tmux', 'attach-session', '-t', targetSession],
-        kitty: (targetSession) => ['tmux', 'attach-session', '-t', targetSession],
-        alacritty: (targetSession) => ['-e', 'tmux', 'attach-session', '-t', targetSession],
-        wezterm: (targetSession) => ['start', '--', 'tmux', 'attach-session', '-t', targetSession],
-        konsole: (targetSession) => ['-e', 'tmux', 'attach-session', '-t', targetSession],
-        'gnome-terminal': (targetSession) => ['--', 'tmux', 'attach-session', '-t', targetSession],
-        xterm: (targetSession) => ['-e', 'tmux', 'attach-session', '-t', targetSession],
+        ghostty: (targetSession) => ['-e', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
+        kitty: (targetSession) => ['tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
+        alacritty: (targetSession) => ['-e', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
+        wezterm: (targetSession) => ['start', '--', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
+        konsole: (targetSession) => ['-e', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
+        'gnome-terminal': (targetSession) => ['--', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
+        xterm: (targetSession) => ['-e', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession],
       };
       const buildAttachArgs = (term: string, targetSession: string): string[] => {
         if (Object.prototype.hasOwnProperty.call(ALLOWED_TERMINALS, term)) {
           return ALLOWED_TERMINALS[term](targetSession);
         }
-        return ['-e', 'tmux', 'attach-session', '-t', targetSession];
+        return ['-e', 'tmux', '-L', TMUX_SOCKET, 'attach-session', '-t', targetSession];
       };
 
       const terminalEmulator = process.env.TERM_PROGRAM || process.env.TERM || 'xterm';
@@ -670,20 +852,24 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         try {
           if (!fs.existsSync(ghosttyDir)) fs.mkdirSync(ghosttyDir, { recursive: true });
           const existing = fs.existsSync(ghosttyConf) ? fs.readFileSync(ghosttyConf, 'utf-8') : '';
-          // Strip previously Vibe-managed lines (between markers), then append new ones
+          // Replace only the Vibe-managed section between markers, preserving content before AND after
           const MARKER_START = '# -- Vibe managed start --';
           const MARKER_END   = '# -- Vibe managed end --';
           const markerStart  = existing.indexOf(MARKER_START);
-          const markerEnd    = existing.indexOf(MARKER_END);
-          const preamble = markerStart >= 0 ? existing.slice(0, markerStart) : existing;
+          const markerEnd    = markerStart >= 0 ? existing.indexOf(MARKER_END, markerStart) : -1;
+          const preamble = markerStart >= 0 ? existing.slice(0, markerStart).trimEnd() : existing.trimEnd();
+          const suffix = markerEnd >= 0 ? existing.slice(markerEnd + MARKER_END.length).replace(/^\r?\n/, '') : '';
           const vibeBlock = [
             MARKER_START,
             ...Object.entries(prefs.ghosttyConfig).map(([k, v]) => `${k} = ${v}`),
             MARKER_END,
-          ].join('\n') + '\n';
-          fs.writeFileSync(ghosttyConf, preamble.trimEnd() + '\n' + vibeBlock, 'utf-8');
+          ].join('\n');
+          const parts: string[] = [];
+          if (preamble) parts.push(preamble);
+          parts.push(vibeBlock);
+          if (suffix.trim().length > 0) parts.push(suffix.trimEnd());
+          fs.writeFileSync(ghosttyConf, parts.join('\n') + '\n', 'utf-8');
           log.info('[IPC] Ghostty config written to', ghosttyConf);
-          void markerEnd;
         } catch (_ghosttyErr: unknown) {
           // Non-fatal — Ghostty not installed or config dir not writable
           void _ghosttyErr;

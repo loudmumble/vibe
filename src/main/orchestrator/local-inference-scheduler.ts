@@ -185,27 +185,38 @@ export class LocalInferenceScheduler {
   }
 
   private drainQueue(): void {
-    let i = 0;
-    while (i < this.queue.length) {
-      const waiter = this.queue[i];
+    // First purge any aborted waiters anywhere in the queue so they never block FIFO head.
+    for (let j = this.queue.length - 1; j >= 0; j--) {
+      const w = this.queue[j];
+      if (w.req.signal?.aborted) {
+        this.queue.splice(j, 1);
+        w.cleanupAbort?.();
+        w.reject(new Error('Aborted while waiting for local GPU slot'));
+      }
+    }
+
+    // Strict FIFO at the head of the queue: grant consecutive runnable waiters
+    // from index 0, and stop at the first blocked waiter so a model-switch waiter
+    // cannot be starved indefinitely by arriving same-model requests.
+    while (this.queue.length > 0) {
+      const waiter = this.queue[0];
       if (waiter.req.signal?.aborted) {
-        this.queue.splice(i, 1);
+        this.queue.shift();
         waiter.cleanupAbort?.();
         waiter.reject(new Error('Aborted while waiting for local GPU slot'));
         continue;
       }
 
       if (this.canRunNow(waiter.req)) {
-        this.queue.splice(i, 1);
+        this.queue.shift();
         waiter.cleanupAbort?.();
         const waitedMs = Math.max(0, Date.now() - waiter.enqueuedAt);
         const permit = this.grantPermit(waiter.req, waitedMs, true);
         waiter.resolve(permit);
-        // Do not increment i; check next waiter from the same index.
         continue;
       }
 
-      i++;
+      break;
     }
   }
 }

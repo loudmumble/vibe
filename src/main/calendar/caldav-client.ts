@@ -35,21 +35,24 @@ export class CaldavClient {
         await new Promise(r => setTimeout(r, delay));
       }
 
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), this.FETCH_TIMEOUT_MS);
       try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), this.FETCH_TIMEOUT_MS);
         const response = await fetch(safeUrl, { ...options, signal: controller.signal });
-        clearTimeout(timeoutId);
 
-        // Don't retry on non-retryable status codes (4xx client errors)
-        if (!response.ok && response.status < 500 && response.status !== 207) {
-          return response; // Return immediately — won't succeed on retry
+        // Retry on 5xx server errors when retries remain
+        if (response.status >= 500 && attempt < retries) {
+          lastError = new Error(`CalDAV server returned ${response.status} ${response.statusText}`);
+          log.debug(`[CaldavClient] Retryable status ${response.status} on attempt ${attempt + 1}`);
+          continue;
         }
 
         return response;
       } catch (err: unknown) {
         lastError = err instanceof Error ? err : new Error(String(err));
         log.debug(`[CaldavClient] Attempt ${attempt + 1} failed: ${lastError.message}`);
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
 
@@ -99,7 +102,24 @@ export class CaldavClient {
         throw new Error(`CalDAV server returned ${response.status} ${response.statusText} when listing calendars.`);
       }
       const text = await response.text();
-      return this.parseCalendarList(text);
+      const calendars = this.parseCalendarList(text);
+      if (calendars.length > 0) return calendars;
+
+      // Follow calendar-home-set href once if the principal URL returned a home-set reference.
+      const homeSetUrl = this.extractCalendarHomeSetUrl(text);
+      if (homeSetUrl && homeSetUrl !== principalUrl) {
+        const homeResp = await this.fetchWithRetry(homeSetUrl, {
+          method: 'PROPFIND',
+          headers: this.getHeaders('1'),
+          body: this.calendarHomeSetBody(),
+        });
+        if (homeResp.ok || homeResp.status === 207) {
+          const homeText = await homeResp.text();
+          return this.parseCalendarList(homeText);
+        }
+      }
+
+      return calendars;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.warn(`[CaldavClient] listCalendars failed: ${msg}`);
@@ -157,6 +177,10 @@ export class CaldavClient {
   }
 
   async deleteEvent(calendarUrl: string, eventId: string): Promise<boolean> {
+    if (!this.isSafeEventId(eventId)) {
+      log.warn(`[CaldavClient] Refused deleteEvent with invalid eventId: ${String(eventId)}`);
+      return false;
+    }
     try {
       const eventUrl = `${calendarUrl.replace(/\/$/, '')}/${eventId}.ics`;
       const response = await this.fetchWithRetry(eventUrl, {
@@ -169,6 +193,12 @@ export class CaldavClient {
       log.warn(`[CaldavClient] deleteEvent failed: ${msg}`);
       return false;
     }
+  }
+
+  private isSafeEventId(eventId: string): boolean {
+    if (typeof eventId !== 'string' || !eventId) return false;
+    if (eventId === '.' || eventId === '..' || eventId.includes('..')) return false;
+    return /^[A-Za-z0-9._@+-]+$/.test(eventId);
   }
 
   private getHeaders(depth: string): Record<string, string> {
@@ -212,11 +242,12 @@ export class CaldavClient {
 
   private calendarHomeSetBody(): string {
     return `<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/">
   <d:prop>
     <d:resourcetype/>
     <d:displayname/>
     <c:calendar-home-set/>
+    <a:calendar-color/>
   </d:prop>
 </d:propfind>`;
   }
@@ -240,60 +271,142 @@ export class CaldavClient {
 </c:calendar-query>`;
   }
 
+  private unescapeXml(text: string): string {
+    const withoutCdata = text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+    return withoutCdata
+      .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp < 0x110000 ? String.fromCodePoint(cp) : _m;
+      })
+      .replace(/&#(\d+);/g, (_m, dec: string) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp < 0x110000 ? String.fromCodePoint(cp) : _m;
+      })
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+
+  private extractCalendarHomeSetUrl(xml: string): string | null {
+    const baseOrigin = new URL(this.config.url).origin;
+    const match = /<(?:[A-Za-z0-9_-]+:)?calendar-home-set\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?calendar-home-set>/i.exec(xml);
+    if (!match) return null;
+    const hrefMatch = /<(?:[A-Za-z0-9_-]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?href>/i.exec(match[1]);
+    if (!hrefMatch) return null;
+    const href = this.unescapeXml(hrefMatch[1]).trim();
+    if (!href) return null;
+    try {
+      const resolved = new URL(href, this.config.url);
+      return resolved.origin === baseOrigin ? resolved.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+
   private parseCalendarList(xml: string): CalendarInfo[] {
     const calendars: CalendarInfo[] = [];
     const baseOrigin = new URL(this.config.url).origin;
-    const hrefRegex = /<d:href>([^<]+)<\/d:href>/gi;
-    const nameRegex = /<d:displayname>([^<]+)<\/d:displayname>/gi;
-    const colorRegex = /<x1:calendar-color>([^<]+)<\/x1:calendar-color>/gi;
+    const responseRegex = /<(?:[A-Za-z0-9_-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?response>/gi;
+    const hrefRegex = /<(?:[A-Za-z0-9_-]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?href>/i;
+    const resourceTypeRegex = /<(?:[A-Za-z0-9_-]+:)?resourcetype\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?resourcetype>/i;
+    const calendarTagRegex = /<(?:[A-Za-z0-9_-]+:)?calendar(?:\s[^>]*)?(?:\/>|>)/i;
+    const nameRegex = /<(?:[A-Za-z0-9_-]+:)?displayname\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?displayname>/i;
+    const colorRegex = /<(?:[A-Za-z0-9_-]+:)?calendar-color\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?calendar-color>/i;
 
-    const hrefs = [...xml.matchAll(hrefRegex)].map(m => m[1]);
-    const names = [...xml.matchAll(nameRegex)].map(m => m[1]);
-    const colors = [...xml.matchAll(colorRegex)].map(m => m[1]);
+    for (const respMatch of xml.matchAll(responseRegex)) {
+      const block = respMatch[1];
+      const rtMatch = resourceTypeRegex.exec(block);
+      if (!rtMatch || !calendarTagRegex.test(rtMatch[1])) {
+        continue;
+      }
 
-    for (let i = 0; i < hrefs.length; i++) {
+      const hrefMatch = hrefRegex.exec(block);
+      if (!hrefMatch) continue;
+      const rawHref = this.unescapeXml(hrefMatch[1]).trim();
+      if (!rawHref) continue;
+
       let resolvedUrl: URL;
       try {
-        resolvedUrl = new URL(hrefs[i], this.config.url);
+        resolvedUrl = new URL(rawHref, this.config.url);
       } catch {
-        log.warn(`[CaldavClient] Skipping malformed calendar href: ${hrefs[i]}`);
+        log.warn(`[CaldavClient] Skipping malformed calendar href: ${rawHref}`);
         continue;
       }
       if (resolvedUrl.origin !== baseOrigin) {
         log.warn(`[CaldavClient] Skipping cross-origin calendar href: ${resolvedUrl.origin} (expected ${baseOrigin})`);
         continue;
       }
+
+      const nameMatch = nameRegex.exec(block);
+      const colorMatch = colorRegex.exec(block);
+      const displayName = nameMatch ? this.unescapeXml(nameMatch[1]).trim() : '';
+      const color = colorMatch ? this.unescapeXml(colorMatch[1]).trim() : '';
+
       calendars.push({
         url: resolvedUrl.toString(),
-        name: names[i] || `Calendar ${i + 1}`,
-        color: colors[i] || undefined,
+        name: displayName || `Calendar ${calendars.length + 1}`,
+        color: color || undefined,
       });
     }
 
     return calendars;
   }
 
+  private unfoldIcsLines(ics: string): string {
+    // RFC 5545 Section 3.1: CRLF/LF followed by a single space or tab is a line fold.
+    return ics.replace(/\r?\n[ \t]/g, '');
+  }
+
+  private unescapeIcsText(value: string): string {
+    return value
+      .replace(/\\n/gi, '\n')
+      .replace(/\\,/g, ',')
+      .replace(/\\;/g, ';')
+      .replace(/\\\\/g, '\\');
+  }
+
+  private escapeIcsText(value: string): string {
+    return value
+      .replace(/\\/g, '\\\\')
+      .replace(/\r\n|\r|\n/g, '\\n')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,');
+  }
+
+  private sanitizeIcsSingleLine(value: string): string {
+    return value.replace(/[\r\n]+/g, '').trim();
+  }
+
   private parseEvents(xml: string, calendarUrl: string): CalendarEvent[] {
     const events: CalendarEvent[] = [];
-    const veventRegex = /BEGIN:VEVENT\r?\n([\s\S]*?)END:VEVENT/gi;
-    const matches = [...xml.matchAll(veventRegex)];
+    // Prefer extracting individual <calendar-data> blocks so XML escaping is cleanly decoded per event;
+    // fall back to unescaping the full XML payload if calendar-data tags are absent.
+    const calDataRegex = /<(?:[A-Za-z0-9_-]+:)?calendar-data\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?calendar-data>/gi;
+    const calDataMatches = [...xml.matchAll(calDataRegex)];
+    const payloads = calDataMatches.length > 0
+      ? calDataMatches.map(m => this.unfoldIcsLines(this.unescapeXml(m[1])))
+      : [this.unfoldIcsLines(this.unescapeXml(xml))];
 
-    for (const match of matches) {
-      const block = match[1];
-      const event = this.parseVeventBlock(block, calendarUrl);
-      if (event) events.push(event);
+    const veventRegex = /BEGIN:VEVENT\r?\n([\s\S]*?)END:VEVENT/gi;
+    for (const payload of payloads) {
+      for (const match of payload.matchAll(veventRegex)) {
+        const event = this.parseVeventBlock(match[1], calendarUrl);
+        if (event) events.push(event);
+      }
     }
 
     return events;
   }
 
   private parseVeventBlock(block: string, calendarUrl: string): CalendarEvent | null {
-    const summary = this.extractIcsProp(block, 'SUMMARY');
+    const summaryRaw = this.extractIcsProp(block, 'SUMMARY');
     const uid = this.extractIcsProp(block, 'UID');
     const dtstart = this.extractIcsProp(block, 'DTSTART');
     const dtend = this.extractIcsProp(block, 'DTEND');
-    const description = this.extractIcsProp(block, 'DESCRIPTION');
-    const location = this.extractIcsProp(block, 'LOCATION');
+    const descriptionRaw = this.extractIcsProp(block, 'DESCRIPTION');
+    const locationRaw = this.extractIcsProp(block, 'LOCATION');
     const organizer = this.extractIcsProp(block, 'ORGANIZER');
     const rrule = this.extractIcsProp(block, 'RRULE');
     const status = this.extractIcsProp(block, 'STATUS')?.toUpperCase();
@@ -301,6 +414,9 @@ export class CaldavClient {
     if (!uid || !dtstart) return null;
 
     const allDay = dtstart.length === 8;
+    const summary = summaryRaw ? this.unescapeIcsText(summaryRaw) : null;
+    const description = descriptionRaw ? this.unescapeIcsText(descriptionRaw) : null;
+    const location = locationRaw ? this.unescapeIcsText(locationRaw) : null;
 
     return {
       id: uid,
@@ -319,7 +435,7 @@ export class CaldavClient {
   }
 
   private extractIcsProp(block: string, prop: string): string | null {
-    const regex = new RegExp(`^${prop}[^:]*:(.+)$`, 'mi');
+    const regex = new RegExp(`^${prop}(?:;[^:]*)?:(.*)$`, 'mi');
     const match = regex.exec(block);
     return match ? match[1].trim() : null;
   }
@@ -341,28 +457,30 @@ export class CaldavClient {
   }
 
   private generateICS(event: CalendarEvent, uid: string): string {
+    const safeStart = this.sanitizeIcsSingleLine(event.start);
+    const safeEnd = this.sanitizeIcsSingleLine(event.end);
     const dtStart = event.allDay
-      ? `DTSTART;VALUE=DATE:${event.start.slice(0, 10).replace(/-/g, '')}`
-      : `DTSTART:${event.start.replace(/[-:]/g, '').replace(/\.\d{3}/, '')}`;
+      ? `DTSTART;VALUE=DATE:${safeStart.slice(0, 10).replace(/-/g, '')}`
+      : `DTSTART:${safeStart.replace(/[-:]/g, '').replace(/\.\d{3}/, '')}`;
     const dtEnd = event.allDay
-      ? `DTEND;VALUE=DATE:${event.end.slice(0, 10).replace(/-/g, '')}`
-      : `DTEND:${event.end.replace(/[-:]/g, '').replace(/\.\d{3}/, '')}`;
+      ? `DTEND;VALUE=DATE:${safeEnd.slice(0, 10).replace(/-/g, '')}`
+      : `DTEND:${safeEnd.replace(/[-:]/g, '').replace(/\.\d{3}/, '')}`;
 
     const lines = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
       'PRODID:-//Vibe//Calendar//EN',
       'BEGIN:VEVENT',
-      `UID:${uid}`,
+      `UID:${this.sanitizeIcsSingleLine(uid)}`,
       dtStart,
       dtEnd,
-      `SUMMARY:${event.title || '(no title)'}`,
+      `SUMMARY:${this.escapeIcsText(event.title || '(no title)')}`,
     ];
 
-    if (event.description) lines.push(`DESCRIPTION:${event.description}`);
-    if (event.location) lines.push(`LOCATION:${event.location}`);
-    if (event.organizer) lines.push(`ORGANIZER:${event.organizer}`);
-    if (event.recurrenceRule) lines.push(`RRULE:${event.recurrenceRule}`);
+    if (event.description) lines.push(`DESCRIPTION:${this.escapeIcsText(event.description)}`);
+    if (event.location) lines.push(`LOCATION:${this.escapeIcsText(event.location)}`);
+    if (event.organizer) lines.push(`ORGANIZER:${this.sanitizeIcsSingleLine(event.organizer)}`);
+    if (event.recurrenceRule) lines.push(`RRULE:${this.sanitizeIcsSingleLine(event.recurrenceRule)}`);
 
     lines.push('END:VEVENT', 'END:VCALENDAR');
     return lines.join('\r\n');

@@ -19,26 +19,7 @@ import { extractPastedImages, toImagePayload, type PastedImage } from './sharedA
 import { ArenaCheckpointBar } from './ArenaCheckpointBar';
 import { ParallelSessionsBar } from './ParallelSessionsBar';
 
-// ─── Orchestrator Scope Drawer ──────────────────────────────────────────────────
-/** An approval card as the main process describes it (approval-gate.ts). */
-interface ApprovalCardRequest {
-  approvalId: string;
-  toolName: string;
-  args: Record<string, unknown>;
-  /** 'path' = folder access outside the working directory and /tmp. */
-  kind: 'tool' | 'path';
-  path?: string;
-  access: 'read' | 'write';
-  reason?: string;
-  warning?: string;
-  /** Rules "Allow for this run" / "Always allow" can keep. */
-  options: Array<{ id: string; label: string }>;
-  /** The sender understands Allow once / for this run / always (Pi, Pi-Legacy, OpenMythos). */
-  supportsScopes: boolean;
-  /** Switching Auto-approve on approves this card (not folder or data-leak cards). */
-  autoReleasable: boolean;
-}
-
+// ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
   const { graphifyStatus, isGraphifyBuilding, graphifyRebuild, fetchGraphifyStatus, getProviderSettings, saveProviderSettings, cwd } = useOrchestratorStore();
   const [rebuilding, setRebuilding] = React.useState(false);
@@ -150,7 +131,7 @@ const KnowledgeGraphSection: React.FC = () => {
         {building ? 'Building\u2026' : 'Rebuild Knowledge Graph'}
       </button>
       {!cwd && (
-        <p className="text-red/70 text-[9px]">No project loaded \u2014 open a folder in the Explorer first.</p>
+        <p className="text-red/70 text-[9px]">No project loaded — open a folder in the Explorer first.</p>
       )}
       <p className="text-overlay0 text-[9px]">
         Extracts code structure (imports, calls, uses) into a queryable knowledge graph. Agents use it for architectural awareness.
@@ -571,11 +552,21 @@ export const OrchestratorPanel: React.FC<{
   const [showTaskList,          setShowTaskList]          = useState(false);
   const [autoGitCommit,         setAutoGitCommit]         = useState(false);
   const [customMaxIter,         setCustomMaxIter]         = useState<number | ''>(0);
-  const [pendingMessages,       setPendingMessages]       = useState<string[]>([]);
+  const pendingMessages            = useOrchestratorStore(s => s.pendingMessages);
+  const restoredInputDraft         = useOrchestratorStore(s => s.restoredInputDraft);
+  const enqueuePendingMessage      = useOrchestratorStore(s => s.enqueuePendingMessage);
+  const shiftPendingMessage        = useOrchestratorStore(s => s.shiftPendingMessage);
+  const clearPendingMessages       = useOrchestratorStore(s => s.clearPendingMessages);
+  const consumeRestoredInputDraft  = useOrchestratorStore(s => s.consumeRestoredInputDraft);
+  const pendingApprovals           = useOrchestratorStore(s => s.pendingApprovals);
+  const respondApproval            = useOrchestratorStore(s => s.respondApproval);
   const [showScope,             setShowScope]             = useState(false);
-  const [approvalRequest,       setApprovalRequest]       = useState<ApprovalCardRequest | null>(null);
+  const approvalRequest = pendingApprovals[0] ?? null;
   /** Which offered rule "Allow for this run" / "Always allow" keeps. */
   const [approvalOptionId,      setApprovalOptionId]      = useState<string>('');
+  useEffect(() => {
+    setApprovalOptionId(approvalRequest?.options[0]?.id ?? '');
+  }, [approvalRequest?.approvalId]);
   const [debugFilterCategory,   setDebugFilterCategory]   = useState<string>('all');
   const [debugFilterText,       setDebugFilterText]       = useState('');
   const [showTimeline,          setShowTimeline]          = useState(false);
@@ -950,52 +941,8 @@ useEffect(() => {
   }, [tasks.length]);
 
 
-  // ── Tool approval listener — receives custom stream events with subType='approval_request' ──
-  useEffect(() => {
-    const unsubStream = window.electronAPI.onOrchestratorStream((event) => {
-      if (event.type === 'custom') {
-        const data = (event as Record<string, unknown>).data as Record<string, unknown> | undefined;
-        if (data?.subType === 'approval_request') {
-          const options = Array.isArray(data.options)
-            ? (data.options as unknown[]).filter((o): o is { id: string; label: string } =>
-                !!o && typeof (o as { id?: unknown }).id === 'string' && typeof (o as { label?: unknown }).label === 'string')
-            : [];
-          setApprovalRequest({
-            approvalId: data.approvalId as string,
-            toolName: data.toolName as string,
-            args: (data.args as Record<string, unknown>) ?? {},
-            kind: data.kind === 'path' ? 'path' : 'tool',
-            path: typeof data.path === 'string' ? data.path : undefined,
-            access: data.access === 'write' ? 'write' : 'read',
-            reason: typeof data.reason === 'string' ? data.reason : undefined,
-            warning: typeof data.warning === 'string' ? data.warning : undefined,
-            options,
-            supportsScopes: data.supportsScopes === true,
-            // Older senders (the native AgentLoop) do not say; their cards follow the toggle.
-            autoReleasable: data.autoReleasable !== false,
-          });
-          setApprovalOptionId(options[0]?.id ?? '');
-        }
-        // The run stopped (or timed out) while the card was open — nothing is
-        // waiting for this answer any more.
-        if (data?.subType === 'approval_cancelled') {
-          const cancelledId = data.approvalId as string;
-          setApprovalRequest(prev => (prev && prev.approvalId === cancelledId ? null : prev));
-        }
-        if (data?.subType === 'queued_message_injected' && typeof data.message === 'string') {
-          // The agent loop consumed this queued message mid-run — drop it from the
-          // local fallback list so it isn't re-sent when the run finishes.
-          const injected = data.message;
-          setPendingMessages(prev => {
-            const idx = prev.indexOf(injected);
-            if (idx === -1) return prev;
-            return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
-          });
-        }
-      }
-    });
-    return () => { unsubStream(); };
-  }, []);
+  // Tool approval requests & queued_message_injected are handled persistently in
+  // orchestratorStore (via OrchestratorBackground) so panel switches never drop approvals.
 
   // ── Orchestrator submit ──────────────────────────────────────────────────
   const orchSendMessage = useCallback(async (msg: string, images: PastedImage[] = [], attachments: MultimodalAttachment[] = []) => {
@@ -1029,11 +976,11 @@ useEffect(() => {
     if (!trimmed) return;
 
     if (orchIsRunning) {
-      // Track locally as the fallback (drained when the run finishes), AND hand
+      // Track in store as the fallback (drained when the run finishes), AND hand
       // the message to the main process so the agent loop can inject it at its
       // next iteration. On injection the engine emits queued_message_injected,
-      // which removes the message from the local pending list below.
-      setPendingMessages(prev => [...prev, trimmed]);
+      // which removes the message from the pending list.
+      enqueuePendingMessage(trimmed);
       setOrchInput('');
       window.electronAPI.orchestratorQueueMessage(trimmed).catch((err: unknown) => {
         log.error('Queue mid-run message failed (will send when agent finishes):', err);
@@ -1059,32 +1006,82 @@ useEffect(() => {
     orchSendMessage(msg, imagesToSend, attachmentsToSend).catch((err: unknown) => {
       log.error('Send orchestrator message failed:', err);
     });
-  }, [orchInput, orchImages, orchAttachments, orchIsRunning, orchSendMessage, promptHistory]);
+  }, [orchInput, orchImages, orchAttachments, orchIsRunning, orchSendMessage, promptHistory, enqueuePendingMessage]);
 
   // ── Stop ─────────────────────────────────────────────────────────────────
-  // Messages typed while the run was going are queued and normally sent as the
-  // next prompt when the run ends. After a Stop that would start a new run at
-  // once — Stop would look like it did nothing — so the queued text goes back
-  // into the input box instead, for the user to send (or not).
+  // orchAbort() atomically clears both store & main queued messages and stores
+  // any cancelled queued text in restoredInputDraft so neither this Stop button
+  // nor App.tsx's Emergency Stop can restart the agent with stale queued text.
   const handleStop = useCallback(() => {
-    if (pendingMessages.length > 0) {
-      const queued = pendingMessages.join('\n\n');
-      setPendingMessages([]);
-      setOrchInput(prev => (prev.trim() ? queued + '\n\n' + prev : queued));
-    }
     orchAbort().catch((err: unknown) => log.error('Abort failed:', err));
-  }, [pendingMessages, orchAbort]);
+  }, [orchAbort]);
+
+  // Restore any queued messages cleared by Stop back into the input box.
+  useEffect(() => {
+    if (!restoredInputDraft) return;
+    const draft = consumeRestoredInputDraft();
+    if (draft) {
+      setOrchInput(prev => (prev.trim() ? draft + '\n\n' + prev : draft));
+    }
+  }, [restoredInputDraft, consumeRestoredInputDraft]);
+
+  // Escape stops the active orchestrator run when no modal/dropdown is open.
+  useEffect(() => {
+    if (!orchIsRunning) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (
+        showPersonaEditor ||
+        showModelAssignments ||
+        showAgentDropdown ||
+        showExportDropdown ||
+        showMemoryPanel ||
+        showTreeView ||
+        showScope ||
+        showTemplates ||
+        showTimeline ||
+        showComparison ||
+        showDiagnostic ||
+        showPerformance
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+        return;
+      }
+      e.preventDefault();
+      handleStop();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    orchIsRunning,
+    handleStop,
+    showPersonaEditor,
+    showModelAssignments,
+    showAgentDropdown,
+    showExportDropdown,
+    showMemoryPanel,
+    showTreeView,
+    showScope,
+    showTemplates,
+    showTimeline,
+    showComparison,
+    showDiagnostic,
+    showPerformance,
+  ]);
 
   // ── Drain pending message queue when agent finishes ──────────────────────
   useEffect(() => {
     if (!orchIsRunning && pendingMessages.length > 0) {
-      const [next, ...rest] = pendingMessages;
-      setPendingMessages(rest);
-      orchSendMessage(next).catch((err: unknown) => {
-        log.error('Send queued message failed:', err);
-      });
+      const next = shiftPendingMessage();
+      if (next) {
+        orchSendMessage(next).catch((err: unknown) => {
+          log.error('Send queued message failed:', err);
+        });
+      }
     }
-  }, [orchIsRunning, pendingMessages, orchSendMessage]);
+  }, [orchIsRunning, pendingMessages.length, shiftPendingMessage, orchSendMessage]);
 
   // ── Orchestrator export ──────────────────────────────────────────────────
   const handleOrchExport = async (format: 'md' | 'txt' | 'html') => {
@@ -1734,7 +1731,7 @@ useEffect(() => {
                       className="input text-xs py-0.5 w-full"
                     />
                     <textarea
-                      placeholder="System prompt\u2026"
+                      placeholder="System prompt…"
                       value={personaSystemPrompt}
                       onChange={(e) => setPersonaSystemPrompt(e.target.value)}
                       rows={4}
@@ -2682,7 +2679,7 @@ useEffect(() => {
                 <span className="w-1.5 h-1.5 bg-yellow rounded-full animate-pulse" />
                 <span>{pendingMessages.length} message{pendingMessages.length > 1 ? 's' : ''} queued — agent picks up at next iteration</span>
                 <button onClick={() => {
-                  setPendingMessages([]);
+                  clearPendingMessages();
                   window.electronAPI.orchestratorClearQueuedMessages().catch((err: unknown) => {
                     log.error('Clear queued messages failed:', err);
                   });
@@ -2933,9 +2930,12 @@ useEffect(() => {
                     // Switched on while a tool is waiting for approval: approve it, as the
                     // toggle now says. (The running agent also re-reads the toggle for
                     // its later tool calls.)
-                    if (enabled && approvalRequest?.autoReleasable) {
-                      window.electronAPI.orchestratorApprovalResponse(approvalRequest.approvalId, true);
-                      setApprovalRequest(null);
+                    if (enabled && pendingApprovals.length > 0) {
+                      for (const req of pendingApprovals) {
+                        if (req.autoReleasable) {
+                          respondApproval(req.approvalId, true);
+                        }
+                      }
                     }
                     await window.electronAPI.orchestratorSetAutoApprove(enabled);
                   }}
@@ -3047,6 +3047,11 @@ useEffect(() => {
                   : approvalRequest.reason === 'exfiltration' ? 'Possible Data Leak'
                   : 'Tool Approval Required'}
               </span>
+              {pendingApprovals.length > 1 && (
+                <span className="ml-auto text-[10px] font-mono px-1.5 py-0.5 rounded bg-yellow/20 text-yellow border border-yellow/30">
+                  1 of {pendingApprovals.length} pending
+                </span>
+              )}
             </div>
             <div className="px-4 py-3 space-y-2">
               {approvalRequest.kind === 'path' ? (
@@ -3093,19 +3098,13 @@ useEffect(() => {
             <div className="flex flex-wrap justify-end gap-2 px-4 py-3 border-t border-surface0 bg-crust">
               <button
                 className="px-4 py-1.5 text-xs rounded bg-surface1 text-text hover:bg-red/80 hover:text-base transition-colors font-medium"
-                onClick={() => {
-                  window.electronAPI.orchestratorApprovalResponse(approvalRequest.approvalId, false);
-                  setApprovalRequest(null);
-                }}
+                onClick={() => respondApproval(approvalRequest.approvalId, false)}
               >
                 Deny
               </button>
               <button
                 className="px-4 py-1.5 text-xs rounded bg-green/20 text-green hover:bg-green/40 transition-colors font-medium border border-green/30"
-                onClick={() => {
-                  window.electronAPI.orchestratorApprovalResponse(approvalRequest.approvalId, true, 'once');
-                  setApprovalRequest(null);
-                }}
+                onClick={() => respondApproval(approvalRequest.approvalId, true, 'once')}
               >
                 {approvalRequest.supportsScopes ? 'Allow once' : 'Approve'}
               </button>
@@ -3114,20 +3113,14 @@ useEffect(() => {
                   <button
                     className="px-4 py-1.5 text-xs rounded bg-blue/20 text-blue hover:bg-blue/40 transition-colors font-medium border border-blue/30"
                     title="Allow the selected rule until this agent run ends"
-                    onClick={() => {
-                      window.electronAPI.orchestratorApprovalResponse(approvalRequest.approvalId, true, 'run', approvalOptionId);
-                      setApprovalRequest(null);
-                    }}
+                    onClick={() => respondApproval(approvalRequest.approvalId, true, 'run', approvalOptionId)}
                   >
                     Allow for this run
                   </button>
                   <button
                     className="px-4 py-1.5 text-xs rounded bg-mauve/20 text-mauve hover:bg-mauve/40 transition-colors font-medium border border-mauve/30"
                     title="Save the selected rule. Review or revoke saved rules in Settings ▸ Permissions."
-                    onClick={() => {
-                      window.electronAPI.orchestratorApprovalResponse(approvalRequest.approvalId, true, 'always', approvalOptionId);
-                      setApprovalRequest(null);
-                    }}
+                    onClick={() => respondApproval(approvalRequest.approvalId, true, 'always', approvalOptionId)}
                   >
                     Always allow
                   </button>

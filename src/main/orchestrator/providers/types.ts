@@ -293,6 +293,9 @@ export interface ProviderSettings {
   /** Custom max iterations override (0 = use agent default). */
   maxIterOverride?: number;
 
+  /** Hard per-session USD spend cap (0 or undefined = unlimited) (D-13). */
+  maxSessionSpendUsd?: number;
+
   /** Global temperature override for orchestrator agents. undefined = use agent default. */
   temperatureOverride?: number;
 

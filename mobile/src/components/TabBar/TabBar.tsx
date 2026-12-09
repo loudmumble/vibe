@@ -2,10 +2,32 @@ import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet } from 'react-native';
 import { useEditorStore } from '../../stores/editorStore';
 import { saveFileToDevice } from '../../services/fileSaver';
+import { rpc } from '../../services/transport';
 import { colors } from '../../theme/colors';
+import type { FileTab } from '../../types/editor';
+
+export function isRemoteFile(file: Pick<FileTab, 'path' | 'isRemote'>): boolean {
+  if (file.isRemote === true) return true;
+  if (file.isRemote === false) return false;
+  return Boolean(file.path && file.path.startsWith('/') && !file.path.startsWith('//'));
+}
+
+export async function saveActiveTabFile(
+  file: Pick<FileTab, 'id' | 'name' | 'path' | 'content' | 'isRemote'>,
+): Promise<{ success: boolean; error?: string }> {
+  if (isRemoteFile(file)) {
+    const res = await rpc<{ success: boolean; error?: string }>('file:write', [file.path, file.content]);
+    if (res.success && res.result?.success) {
+      return { success: true };
+    }
+    return { success: false, error: res.error ?? res.result?.error ?? 'Failed to save remote file' };
+  }
+  const result = await saveFileToDevice(file.name, file.content);
+  return { success: result.success, error: result.error };
+}
 
 export function TabBar() {
-  const { files, activeFileId, setActiveFile, removeFile, addFile, getActiveFile } = useEditorStore();
+  const { files, activeFileId, setActiveFile, removeFile, addFile, getActiveFile, setFileModified } = useEditorStore();
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
 
   return (
@@ -34,13 +56,24 @@ export function TabBar() {
           const file = getActiveFile();
           if (!file) return;
           setSaveStatus('saving');
-          const result = await saveFileToDevice(file.name, file.content);
-          setSaveStatus(result.success ? 'saved' : 'error');
+          const result = await saveActiveTabFile(file);
+          if (result.success) {
+            setFileModified(file.id, false);
+            setSaveStatus('saved');
+          } else {
+            setSaveStatus('error');
+          }
           setTimeout(() => setSaveStatus(null), 2000);
         }}
       >
-        <Text style={[styles.actionText, saveStatus === 'saved' && { color: colors.green }]}>
-          {saveStatus === 'saving' ? '...' : saveStatus === 'saved' ? '✓' : '💾'}
+        <Text
+          style={[
+            styles.actionText,
+            saveStatus === 'saved' && { color: colors.green },
+            saveStatus === 'error' && { color: colors.red },
+          ]}
+        >
+          {saveStatus === 'saving' ? '...' : saveStatus === 'saved' ? '✓' : saveStatus === 'error' ? '!' : '💾'}
         </Text>
       </TouchableOpacity>
       <TouchableOpacity

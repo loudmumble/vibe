@@ -46,8 +46,8 @@ beforeAll(async () => {
   await new Promise((r) => setTimeout(r, 200));
 });
 
-afterAll(() => {
-  api.stopApiServer();
+afterAll(async () => {
+  await api.stopApiServer();
 });
 
 describe('api-server optional-module seams', () => {
@@ -100,11 +100,14 @@ describe('api-server security hardening', () => {
     expect(badTokenRes.status).toBe(401);
   });
 
-  it('blocks desktop-only sensitive channels on POST /api/rpc', async () => {
+  it('blocks desktop-only sensitive channels including git:publish-* on POST /api/rpc (D-06)', async () => {
     const blockedChannels = [
       'library:list',
       'library:fetch',
       'publish:run',
+      'git:publish-run',
+      'git:publish-load-config',
+      'git:publish-preview',
       'ai:get-provider-key',
       'config:export',
       'config:import',
@@ -118,6 +121,92 @@ describe('api-server security hardening', () => {
       expect(res.status).toBe(403);
       const body = await res.json() as { success?: boolean; error?: string };
       expect(body.success).toBe(false);
+    }
+  });
+
+  it('blocks sensitive and out-of-home paths on file:* RPC channels (D-06)', async () => {
+    const os = await import('os');
+    const path = await import('path');
+    const home = os.homedir();
+    const blockedPaths = [
+      path.join(home, '.ssh', 'id_rsa'),
+      path.join(home, '.vibe_config.json'),
+      path.join(home, '.vibe', 'provider_settings.json'),
+      path.join(home, '.gnupg', 'secring.gpg'),
+      path.join(home, '.aws', 'credentials'),
+      '/etc/passwd',
+    ];
+    for (const target of blockedPaths) {
+      for (const channel of ['file:read', 'file:write', 'file:stat', 'file:list-dir']) {
+        const res = await fetch(`${base}/api/rpc`, {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ channel, args: [target] }),
+        });
+        expect(res.status).toBe(403);
+      }
+    }
+  });
+
+  it('dispatches ipcMain.on approval responses over /api/send and /api/rpc (D-37)', async () => {
+    const bridge = await import('./ipc-bridge');
+    const { ipcMain } = await import('electron');
+    bridge.__resetIpcBridgeForTests();
+    bridge.installIpcCapture();
+
+    const received: unknown[] = [];
+    ipcMain.on('orchestrator:approval_response', (_e: unknown, payload: unknown) => {
+      received.push(payload);
+    });
+
+    const resSend = await fetch(`${base}/api/send`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        channel: 'orchestrator:approval_response',
+        args: [{ approvalId: 'abc123', approved: true }],
+      }),
+    });
+    expect(resSend.status).toBe(200);
+    expect(received).toHaveLength(1);
+    expect(received[0]).toEqual({ approvalId: 'abc123', approved: true });
+
+    const resRpc = await fetch(`${base}/api/rpc`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        channel: 'orchestrator:approval_response',
+        args: [{ approvalId: 'def456', approved: false }],
+      }),
+    });
+    expect(resRpc.status).toBe(200);
+    expect(received).toHaveLength(2);
+    expect(received[1]).toEqual({ approvalId: 'def456', approved: false });
+  });
+
+  it('restarts cleanly on the same port without EADDRINUSE and tracks running status (D-37)', async () => {
+    expect(api.apiServerStatus().running).toBe(true);
+    await api.restartApiServer({ host: '127.0.0.1', apiPort: API_PORT, wsPort: 39188, token });
+    expect(api.apiServerStatus().running).toBe(true);
+    // Allow undici to notice closed keep-alive sockets from the previous listener, and force a fresh socket
+    await new Promise((r) => setTimeout(r, 20));
+    const res = await fetch(`${base}/api/health`, {
+      headers: authHeaders({ Connection: 'close' }),
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it('preserves custom VIBE_API_HOST bind IP in mobile-server-config (D-37)', async () => {
+    const prevHost = process.env.VIBE_API_HOST;
+    try {
+      process.env.VIBE_API_HOST = '192.168.1.42';
+      const mod = await import('./mobile-server-config');
+      const loaded = mod.loadMobileServerConfig();
+      expect(loaded.exposeLan).toBe(true);
+      expect(mod.resolveBindHost(loaded)).toBe('192.168.1.42');
+    } finally {
+      if (prevHost === undefined) delete process.env.VIBE_API_HOST;
+      else process.env.VIBE_API_HOST = prevHost;
     }
   });
 

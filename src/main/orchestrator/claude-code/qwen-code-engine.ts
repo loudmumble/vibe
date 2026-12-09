@@ -65,8 +65,7 @@ export class QwenCodeEngine {
 
     const agent = getAgent(agentId);
     const permissionMode = options.approvalMode === 'autoApproveAll' ? 'yolo'
-      : options.approvalMode === 'allReqApproval' ? 'default'
-      : 'auto-edit';
+      : 'default';
 
     // The same local model the Qwen Code panel uses (Vibe's Ollama settings), when there
     // is one; otherwise qwen's own account. The agent's tools are Vibe's own names, so the
@@ -104,7 +103,7 @@ export class QwenCodeEngine {
       this.emit({ type: 'error', requestId, error: err.message });
     });
 
-    this.emit({ type: 'run_start', requestId, agentId, model: model ?? 'qwen (the CLI\'s default model)' });
+    // NOTE: run_start is already emitted by orchestrator:prompt IPC before calling run() (D-59).
 
     const bridge = this.bridge;
     await new Promise<void>((resolve) => {
@@ -184,6 +183,7 @@ export class QwenCodeEngine {
               this._doomRecoveries++;
               if (this._doomRecoveries > MAX_DOOM_RECOVERIES) {
                 log.warn('[QwenCodeEngine] Doom loop hard-stop');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Doom loop detected' });
                 return;
@@ -196,6 +196,7 @@ export class QwenCodeEngine {
               this._consecutiveReadOnlyIters++;
               if (this._consecutiveReadOnlyIters >= READ_ONLY_LOOP_THRESHOLD) {
                 log.warn('[QwenCodeEngine] Read-only loop detected');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Read-only loop detected' });
                 return;

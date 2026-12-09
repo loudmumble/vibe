@@ -1,5 +1,14 @@
 import React, { useRef, useState } from 'react';
 import { useGameStore } from '../../stores/gameStore';
+import { shellQuote } from '../../utils/shellQuote';
+
+/**
+ * Strip trailing prose annotations (e.g. "   (MySQL/MSSQL)", "   (true)") from built-in payloads
+ * before sending over HTTP or copying executable payloads.
+ */
+export function stripPayloadAnnotation(raw: string): string {
+  return raw.replace(/\s{2,}\([^)]*\)\s*$/, '').trim();
+}
 
 const PAYLOADS: Record<string, string[]> = {
   'Auth bypass': [
@@ -112,17 +121,20 @@ const SQLInjectionHelper: React.FC = () => {
   const opSeqRef                  = useRef(0);
   const { addXP }                 = useGameStore();
 
-  const testPayload = async (payload: string) => {
+  const testPayload = async (rawPayload: string) => {
     if (!url) return;
+    const payload = stripPayloadAnnotation(rawPayload);
     const seq = ++opSeqRef.current;
     setIsLoading(true);
     setOutput(`[*] Testing payload: ${payload}\n[*] Target: ${url}\n\n`);
+    const encodedParam = encodeURIComponent(param);
+    const encodedPayload = encodeURIComponent(payload);
     const testUrl = url.includes('?')
-      ? `${url}&${param}=${encodeURIComponent(payload)}`
-      : `${url}?${param}=${encodeURIComponent(payload)}`;
+      ? `${url}&${encodedParam}=${encodedPayload}`
+      : `${url}?${encodedParam}=${encodedPayload}`;
     try {
       const r = await window.electronAPI.execute(
-        `curl -sk -m 10 -A "Mozilla/5.0" '${testUrl}' 2>&1 | head -100`,
+        `curl -sk -m 10 -A "Mozilla/5.0" -- ${shellQuote(testUrl)} 2>&1 | head -n 100`,
         '/tmp'
       );
       if (seq !== opSeqRef.current) return;
@@ -137,7 +149,7 @@ const SQLInjectionHelper: React.FC = () => {
   };
 
   const sqlmapCommand = () => {
-    return `sqlmap -u "${url}" -p ${param} --dbs --batch --level=3 --risk=2 2>/dev/null`;
+    return `sqlmap -u ${shellQuote(url)} -p ${shellQuote(param)} --dbs --batch --level=3 --risk=2 2>/dev/null`;
   };
 
   const runSqlmap = async () => {
@@ -155,8 +167,19 @@ const SQLInjectionHelper: React.FC = () => {
     }
   };
 
+  const copySqlmapCommand = async () => {
+    if (!url) return;
+    const cmd = sqlmapCommand();
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setOutput(`[*] Copied sqlmap command to clipboard:\n\n${cmd}`);
+    } catch {
+      setOutput(`[*] sqlmap command:\n\n${cmd}`);
+    }
+  };
+
   const copyAll = () => navigator.clipboard.writeText(
-    PAYLOADS[category]?.join('\n') || customPayload
+    PAYLOADS[category]?.map(stripPayloadAnnotation).join('\n') || stripPayloadAnnotation(customPayload)
   );
 
   return (
@@ -178,28 +201,10 @@ const SQLInjectionHelper: React.FC = () => {
             {isLoading ? '⏳' : '🚀'} sqlmap auto
           </button>
           <button
-            onClick={() => {
-              const seq = ++opSeqRef.current;
-              const cmd = sqlmapCommand();
-              setIsLoading(true);
-              setOutput(`[*] Running: ${cmd}\n\n`);
-              window.electronAPI
-                .execute(cmd, '/tmp')
-                .then(r => {
-                  if (seq !== opSeqRef.current) return;
-                  const text = r.stdout || r.stderr || (r.success ? '(no output)' : 'Command failed');
-                  setOutput(`[*] Running: ${cmd}\n\n${text}`);
-                })
-                .catch((err: unknown) => {
-                  if (seq !== opSeqRef.current) return;
-                  const msg = err instanceof Error ? err.message : String(err);
-                  setOutput(`[!] Failed to run sqlmap: ${msg}`);
-                })
-                .finally(() => {
-                  if (seq === opSeqRef.current) setIsLoading(false);
-                });
-            }}
+            onClick={() => void copySqlmapCommand()}
+            disabled={!url}
             className="btn-secondary text-xs"
+            title="Copy sqlmap command to clipboard without running it"
           >📋 sqlmap cmd</button>
         </div>
       </div>
@@ -217,16 +222,19 @@ const SQLInjectionHelper: React.FC = () => {
             <button onClick={copyAll} className="text-xs text-blue hover:underline ml-auto">📋 Copy all</button>
           </div>
           <div className="flex-1 overflow-y-auto">
-            {(PAYLOADS[category] || []).map((p: string, i: number) => (
-              <div key={i} className="flex items-center gap-2 px-2 py-1.5 border-b border-surface0/50 hover:bg-surface0 group">
-                <code className="text-xs text-green flex-1 font-mono break-all">{p}</code>
-                <div className="flex gap-1 flex-shrink-0 opacity-0 group-hover:opacity-100">
-                  <button onClick={() => { setCustomPayload(p); testPayload(p); }}
-                    disabled={!url} className="text-xs text-blue hover:underline" title="Test this payload">▶</button>
-                  <button onClick={() => navigator.clipboard.writeText(p)} className="text-xs text-subtext0 hover:text-text">📋</button>
+            {(PAYLOADS[category] || []).map((p: string, i: number) => {
+              const clean = stripPayloadAnnotation(p);
+              return (
+                <div key={i} className="flex items-center gap-2 px-2 py-1.5 border-b border-surface0/50 hover:bg-surface0 group">
+                  <code className="text-xs text-green flex-1 font-mono break-all">{p}</code>
+                  <div className="flex gap-1 flex-shrink-0 opacity-0 group-hover:opacity-100">
+                    <button onClick={() => { setCustomPayload(clean); void testPayload(clean); }}
+                      disabled={!url} className="text-xs text-blue hover:underline" title="Test this payload">▶</button>
+                    <button onClick={() => navigator.clipboard.writeText(clean)} className="text-xs text-subtext0 hover:text-text">📋</button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 

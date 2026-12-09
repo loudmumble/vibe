@@ -103,94 +103,37 @@ function summarizeOutput(output: string, maxChars = MAX_SUMMARY_CHARS): string {
   return `${trimmed.slice(0, headLen)}${marker}${trimmed.slice(trimmed.length - tailLen)}`;
 }
 
-/** Execute a command locally via `bash -lc` with timeout and AbortSignal handling. */
-function spawnLocalCommand(
+/** Execute a command via the configured sandbox execution backend with timeout and AbortSignal handling. */
+async function spawnLocalCommand(
   command: string,
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ exitCode: number; output: string }> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve({ exitCode: -1, output: 'Verification gate aborted' });
-      return;
-    }
-
-    const child = childProcess.spawn('bash', ['-lc', command], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let output = '';
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-
-    const killChild = (): void => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Process already exited
-      }
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process already exited
-        }
-      }, 1000).unref();
-    };
-
-    const finish = (exitCode: number): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      resolve({ exitCode, output });
-    };
-
-    const onAbort = (): void => {
-      aborted = true;
-      killChild();
-    };
-
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killChild();
-    }, timeoutMs);
-
-    const appendChunk = (chunk: Buffer): void => {
-      if (output.length < MAX_CAPTURED_OUTPUT_BYTES) {
-        output += chunk.toString('utf-8').slice(0, MAX_CAPTURED_OUTPUT_BYTES - output.length);
-      }
-    };
-
-    child.stdout?.on('data', appendChunk);
-    child.stderr?.on('data', appendChunk);
-
-    child.on('error', (err) => {
-      output = output ? `${output}\n${err.message}` : err.message;
-      finish(1);
-    });
-
-    child.on('close', (code) => {
-      if (aborted) {
-        output = output ? `${output}\nVerification gate aborted` : 'Verification gate aborted';
-        finish(-1);
-        return;
-      }
-      if (timedOut) {
-        output = output
-          ? `${output}\nVerification command timed out after ${timeoutMs}ms`
-          : `Verification command timed out after ${timeoutMs}ms`;
-        finish(-1);
-        return;
-      }
-      finish(code ?? 1);
-    });
+  if (signal?.aborted) {
+    return { exitCode: -1, output: 'Verification gate aborted' };
+  }
+  const { execSandboxed } = await import('../sandbox/execution-backend');
+  const res = await execSandboxed('bash', ['-lc', command], {
+    profile: 'agent-workspace',
+    cwd,
+    allowNetwork: false,
+    timeoutMs,
+    maxBuffer: MAX_CAPTURED_OUTPUT_BYTES,
+    signal,
   });
+  let output = [res.stdout, res.stderr].filter(Boolean).join('\n');
+  if (signal?.aborted) {
+    output = output ? `${output}\nVerification gate aborted` : 'Verification gate aborted';
+    return { exitCode: -1, output };
+  }
+  if (res.timedOut) {
+    output = output
+      ? `${output}\nVerification command timed out after ${timeoutMs}ms`
+      : `Verification command timed out after ${timeoutMs}ms`;
+    return { exitCode: -1, output };
+  }
+  return { exitCode: res.exitCode ?? 1, output };
 }
 
 /**

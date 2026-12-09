@@ -1,9 +1,31 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { BrowserWindow } from 'electron';
 import type * as pty from 'node-pty';
 import log from 'electron-log';
 import { resolveOllamaUrl } from '../ollama-client';
+
+// Shared active BrowserWindow reference (rebound on macOS activate when window is recreated)
+let activeMainWindow: BrowserWindow | null = null;
+
+export function setActiveWindow(win: BrowserWindow | null): void {
+  activeMainWindow = win;
+}
+
+export function getActiveWindow(): BrowserWindow | null {
+  if (activeMainWindow && !activeMainWindow.isDestroyed()) {
+    return activeMainWindow;
+  }
+  return null;
+}
+
+export function sendToActiveWindow(channel: string, ...args: unknown[]): void {
+  const win = getActiveWindow();
+  if (win && !win.webContents.isDestroyed()) {
+    win.webContents.send(channel, ...args);
+  }
+}
 
 // Map of active PTY processes
 export const ptyMap = new Map<string, pty.IPty>();
@@ -11,7 +33,7 @@ export const ptyMap = new Map<string, pty.IPty>();
 // Map of active Ollama abort controllers (keyed by request ID)
 export const ollamaAbortMap = new Map<string, AbortController>();
 
-// Config file path (stores API keys encrypted)
+// Legacy config file path (written with mode 0o600; provider secrets are sealed in ~/.vibe/provider_settings.json)
 export const CONFIG_PATH = path.join(os.homedir(), '.vibe_config.json');
 export const STATS_PATH = path.join(os.homedir(), '.vibe_stats.json');
 export const TMUX_CONFIG_PATH = path.join(os.homedir(), '.vibe', 'terminal-config.json');
@@ -47,7 +69,7 @@ export function getOllamaUrl(override?: string): string {
 
 export function ensureVibeDir(): void {
   const vibeDir = path.join(os.homedir(), '.vibe');
-  if (!fs.existsSync(vibeDir)) fs.mkdirSync(vibeDir, { recursive: true });
+  if (!fs.existsSync(vibeDir)) fs.mkdirSync(vibeDir, { recursive: true, mode: 0o700 });
 }
 
 /**

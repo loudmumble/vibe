@@ -1,12 +1,97 @@
 import { ipcMain, BrowserWindow, dialog } from 'electron';
-import { execSync, execFileSync, spawnSync } from 'child_process';
+import { execSync, execFileSync, execFile, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import log from 'electron-log';
 import * as publishEngine from '../publish/publish-engine';
 import type { PublishConfig } from '../publish/publish-types';
-import { errMsg } from './shared';
+import { isPathAllowed, pathDeniedMessage, realpathOfTarget } from '../orchestrator/tools/path-jail';
+import { loadProviderSettings } from '../orchestrator/settings-persistence';
+import { errMsg, setActiveWindow, getActiveWindow, sendToActiveWindow } from './shared';
+
+function expandHome(filePath: string): string {
+  const home = os.homedir();
+  if (filePath === '~') return home;
+  if (filePath.startsWith('~/') || filePath.startsWith('~\\')) {
+    return path.join(home, filePath.slice(2));
+  }
+  return filePath;
+}
+
+/** Check if a path targets a hard-blocked sensitive location (follows symlinks). */
+export function checkAgentSensitivePath(filePath: string, cwd?: string): string | null {
+  const expanded = expandHome(filePath);
+  const resolved = cwd ? path.resolve(cwd, expanded) : path.resolve(expanded);
+  const real = realpathOfTarget(resolved);
+  const candidates = real !== resolved ? [resolved, real] : [resolved];
+
+  const home = os.homedir();
+  const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const realHome = realpathOfTarget(home);
+  const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
+
+  const sensitivePatterns: Array<{ pattern: RegExp; label: string }> = [
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.ssh(?:[/\\\\]|$)`), label: '~/.ssh' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.gnupg(?:[/\\\\]|$)`), label: '~/.gnupg' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.aws(?:[/\\\\]|$)`), label: '~/.aws' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe_config\\.json$`), label: '~/.vibe_config.json' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe(?:[/\\\\]|$)`), label: '~/.vibe' },
+    { pattern: /^\/etc\/shadow(?:\/|$)/, label: '/etc/shadow' },
+    { pattern: /^\/etc\/gshadow(?:\/|$)/, label: '/etc/gshadow' },
+    { pattern: /^\/etc\/passwd(?:\/|$)/, label: '/etc/passwd' },
+    { pattern: /^\/etc\/sudoers(?:\/|$)/, label: '/etc/sudoers' },
+    { pattern: /^\/etc\/ssh(?:\/|$)/, label: '/etc/ssh' },
+  ];
+
+  for (const candidate of candidates) {
+    for (const { pattern, label } of sensitivePatterns) {
+      if (pattern.test(candidate)) return label;
+    }
+  }
+  return null;
+}
+
+function getAgentJailContext(cwd?: string): { cwd: string; pathJailOverride: boolean } {
+  let pathJailOverride = false;
+  try {
+    pathJailOverride = loadProviderSettings().pathJailOverride === true;
+  } catch {
+    pathJailOverride = false;
+  }
+  return { cwd: cwd || process.cwd(), pathJailOverride };
+}
+
+function execGitAsync(
+  args: string[],
+  cwd: string,
+  timeoutMs = 60_000,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      args,
+      {
+        cwd,
+        encoding: 'utf-8',
+        timeout: timeoutMs,
+        maxBuffer: 5 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const e = err as Error & { stdout?: string; stderr?: string };
+          e.stdout = stdout;
+          e.stderr = stderr;
+          reject(e);
+        } else {
+          resolve({ stdout: stdout || '', stderr: stderr || '' });
+        }
+      },
+    );
+  });
+}
 
 /**
  * Check if buffer contains binary data by looking for null bytes in first 8KB
@@ -42,6 +127,8 @@ function hexDump(buf: Buffer, maxBytes: number = 1024 * 1024): string {
 }
 
 export function registerFileHandlers(mainWindow: BrowserWindow): void {
+  if (mainWindow) setActiveWindow(mainWindow);
+
   // ─── File operations ─────────────────────────────────────────────────────
 
   ipcMain.handle('file:read', async (_e, filePath: string) => {
@@ -94,11 +181,20 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
       const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
       const files = await Promise.all(entries.map(async e => {
         const fullPath = path.join(dirPath, e.name);
+        let size = 0;
+        if (e.isFile()) {
+          try {
+            size = (await fs.promises.stat(fullPath)).size;
+          } catch {
+            // Skip stat failures on broken symlinks or inaccessible entries
+            size = 0;
+          }
+        }
         return {
           name: e.name,
           isDirectory: e.isDirectory(),
           path: fullPath,
-          size: e.isFile() ? (await fs.promises.stat(fullPath)).size : 0,
+          size,
         };
       }));
       return { success: true, files };
@@ -153,19 +249,31 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   // ─── Dialogs ──────────────────────────────────────────────────────────────
 
-  ipcMain.handle('dialog:open-file',  async (_e, opts: Electron.OpenDialogOptions) => dialog.showOpenDialog(mainWindow!, opts));
-  ipcMain.handle('dialog:save-file',  async (_e, opts: Electron.SaveDialogOptions) => dialog.showSaveDialog(mainWindow!, opts));
+  ipcMain.handle('dialog:open-file', async (_e, opts: Electron.OpenDialogOptions) => {
+    const win = getActiveWindow();
+    return win ? dialog.showOpenDialog(win, opts) : dialog.showOpenDialog(opts);
+  });
+  ipcMain.handle('dialog:save-file', async (_e, opts: Electron.SaveDialogOptions) => {
+    const win = getActiveWindow();
+    return win ? dialog.showSaveDialog(win, opts) : dialog.showSaveDialog(opts);
+  });
 
   // Show a directory picker and broadcast it as a project open (file-tree root + orchestrator cwd).
   ipcMain.handle('dialog:open-project', async () => {
-    const r = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory'] });
-    if (!r.canceled && r.filePaths.length > 0) mainWindow?.webContents.send('folder:open', r.filePaths[0]);
+    const win = getActiveWindow();
+    const r = win
+      ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
+      : await dialog.showOpenDialog({ properties: ['openDirectory'] });
+    if (!r.canceled && r.filePaths.length > 0) sendToActiveWindow('folder:open', r.filePaths[0]);
     return r;
   });
   // Show a file picker and broadcast it through the same file-open path the menu uses.
   ipcMain.handle('dialog:open-file-emit', async () => {
-    const r = await dialog.showOpenDialog(mainWindow!, { properties: ['openFile'] });
-    if (!r.canceled && r.filePaths.length > 0) mainWindow?.webContents.send('file:open', r.filePaths[0]);
+    const win = getActiveWindow();
+    const r = win
+      ? await dialog.showOpenDialog(win, { properties: ['openFile'] })
+      : await dialog.showOpenDialog({ properties: ['openFile'] });
+    if (!r.canceled && r.filePaths.length > 0) sendToActiveWindow('file:open', r.filePaths[0]);
     return r;
   });
 
@@ -173,7 +281,16 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('agent:read-file', async (_e, filePath: string) => {
     try {
-      const content = await fs.promises.readFile(filePath, 'utf-8');
+      const ctx = getAgentJailContext();
+      const expanded = expandHome(filePath);
+      const blocked = checkAgentSensitivePath(expanded, ctx.cwd);
+      if (blocked) {
+        return { success: false, error: `Access denied: reading sensitive path ${blocked} is blocked.` };
+      }
+      if (!isPathAllowed(expanded, ctx, 'read')) {
+        return { success: false, error: pathDeniedMessage(filePath, ctx, 'path') };
+      }
+      const content = await fs.promises.readFile(path.resolve(ctx.cwd, expanded), 'utf-8');
       return { success: true, content };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
@@ -182,8 +299,18 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('agent:write-file', async (_e, filePath: string, content: string) => {
     try {
-      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-      await fs.promises.writeFile(filePath, content, 'utf-8');
+      const ctx = getAgentJailContext();
+      const expanded = expandHome(filePath);
+      const blocked = checkAgentSensitivePath(expanded, ctx.cwd);
+      if (blocked) {
+        return { success: false, error: `Access denied: writing sensitive path ${blocked} is blocked.` };
+      }
+      if (!isPathAllowed(expanded, ctx, 'write')) {
+        return { success: false, error: pathDeniedMessage(filePath, ctx, 'path') };
+      }
+      const target = path.resolve(ctx.cwd, expanded);
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      await fs.promises.writeFile(target, content, 'utf-8');
       return { success: true };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
@@ -192,7 +319,17 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('agent:search-code', async (_e, query: string, directory?: string, filePattern?: string) => {
     try {
-      const dir = directory ?? process.cwd();
+      const ctx = getAgentJailContext();
+      const rawDir = directory ?? ctx.cwd;
+      const expandedDir = expandHome(rawDir);
+      const blocked = checkAgentSensitivePath(expandedDir, ctx.cwd);
+      if (blocked) {
+        return { success: false, error: `Access denied: searching sensitive path ${blocked} is blocked.`, result: '' };
+      }
+      if (!isPathAllowed(expandedDir, ctx, 'read')) {
+        return { success: false, error: pathDeniedMessage(rawDir, ctx, 'directory'), result: '' };
+      }
+      const dir = path.resolve(ctx.cwd, expandedDir);
       const args = ['-rn'];
       if (filePattern) args.push('--include=' + filePattern);
       args.push('--', query, dir);
@@ -251,7 +388,18 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('git:unstage', async (_e, cwd: string, files: string[]) => {
     try {
-      execFileSync('git', ['reset', '-q', 'HEAD', '--', ...files], { cwd });
+      let hasHead = true;
+      try {
+        execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd, stdio: 'ignore' });
+      } catch {
+        hasHead = false;
+      }
+      if (hasHead) {
+        execFileSync('git', ['reset', '-q', 'HEAD', '--', ...files], { cwd });
+      } else {
+        // 0-commit repo: HEAD does not exist yet — remove from index via git rm --cached
+        execFileSync('git', ['rm', '--cached', '-q', '-r', '--', ...files], { cwd });
+      }
       return { success: true };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
@@ -279,7 +427,10 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('git:checkout', async (_e, cwd: string, branch: string) => {
     try {
-      const output = execFileSync('git', ['checkout', branch], { cwd, encoding: 'utf-8' });
+      if (typeof branch !== 'string' || !branch.trim() || branch.trim().startsWith('-')) {
+        return { success: false, error: `Invalid branch name: ${String(branch)}` };
+      }
+      const output = execFileSync('git', ['checkout', branch.trim()], { cwd, encoding: 'utf-8' });
       return { success: true, output };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
@@ -366,8 +517,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('git:fetch', async (_e, cwd: string) => {
     try {
-      const output = execFileSync('git', ['fetch', '--all', '--prune'], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return { success: true, output: (output || '').trim() || 'Fetched.' };
+      const { stdout, stderr } = await execGitAsync(['fetch', '--all', '--prune'], cwd);
+      const output = (stdout || stderr).trim();
+      return { success: true, output: output || 'Fetched.' };
     } catch (err: unknown) {
       return { success: false, error: gitErr(err) };
     }
@@ -378,8 +530,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
       return { success: false, error: 'No upstream configured for the current branch. Set one with: git branch --set-upstream-to=<remote>/<branch>' };
     }
     try {
-      const output = execFileSync('git', ['pull', '--ff-only'], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return { success: true, output: (output || '').trim() || 'Already up to date.' };
+      const { stdout, stderr } = await execGitAsync(['pull', '--ff-only'], cwd);
+      const output = (stdout || stderr).trim();
+      return { success: true, output: output || 'Already up to date.' };
     } catch (err: unknown) {
       return { success: false, error: gitErr(err) };
     }
@@ -390,8 +543,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
       return { success: false, error: 'No upstream configured for the current branch. Push explicitly first with: git push -u <remote> <branch>' };
     }
     try {
-      const output = execFileSync('git', ['push'], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return { success: true, output: (output || '').trim() || 'Pushed.' };
+      const { stdout, stderr } = await execGitAsync(['push'], cwd);
+      const output = (stdout || stderr).trim();
+      return { success: true, output: output || 'Pushed.' };
     } catch (err: unknown) {
       return { success: false, error: gitErr(err) };
     }

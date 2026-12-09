@@ -51,7 +51,11 @@ export function resolveRoot(absPath: string): string {
 
 export function fileUri(absPath: string): string { return pathToFileURL(absPath).href; }
 
-type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+type Pending = {
+  resolve: (v: unknown) => void;
+  reject: (e: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 
 class LspServer {
   private proc: ChildProcess;
@@ -60,14 +64,44 @@ class LspServer {
   private pending = new Map<number, Pending>();
   private opened = new Map<string, number>(); // uri → version
   private initialized = false;
+  private disposed = false;
 
-  constructor(private language: string, def: ServerDef, private root: string, private window: BrowserWindow) {
+  constructor(
+    private language: string,
+    def: ServerDef,
+    private root: string,
+    private getWindow: () => BrowserWindow | null,
+    private onExit?: () => void,
+  ) {
     this.proc = spawn(def.cmd, def.args, { cwd: root });
     processRegistry.register(this.proc);
     this.proc.stdout?.on('data', (d: Buffer) => this.onData(d));
     this.proc.stderr?.on('data', () => { /* server logs — ignore */ });
-    this.proc.on('exit', () => { processRegistry.unregister(this.proc); for (const p of this.pending.values()) p.reject(new Error('lsp server exited')); this.pending.clear(); });
-    this.proc.on('error', (e) => log.warn(`[lsp:${this.language}] spawn error`, e.message));
+    this.proc.on('exit', () => {
+      this.disposed = true;
+      processRegistry.unregister(this.proc);
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error('lsp server exited'));
+      }
+      this.pending.clear();
+      this.onExit?.();
+    });
+    this.proc.on('error', (e) => {
+      log.warn(`[lsp:${this.language}] spawn error`, e.message);
+      this.disposed = true;
+      processRegistry.unregister(this.proc);
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(e);
+      }
+      this.pending.clear();
+      this.onExit?.();
+    });
+  }
+
+  get isAlive(): boolean {
+    return !this.disposed && !this.proc.killed && this.proc.exitCode === null;
   }
 
   private write(obj: unknown): void {
@@ -77,11 +111,19 @@ class LspServer {
   }
 
   request(method: string, params: unknown, timeoutMs = 8000): Promise<unknown> {
+    if (!this.isAlive) {
+      return Promise.reject(new Error('lsp server is not running'));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error('lsp request timeout'));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       this.write({ jsonrpc: '2.0', id, method, params });
-      setTimeout(() => { if (this.pending.has(id)) { this.pending.delete(id); reject(new Error('lsp request timeout')); } }, timeoutMs);
     });
   }
 
@@ -107,13 +149,19 @@ class LspServer {
     // Response to one of our requests.
     if (msg.id !== undefined && msg.method === undefined) {
       const p = this.pending.get(msg.id);
-      if (p) { this.pending.delete(msg.id); if (msg.error) p.reject(msg.error); else p.resolve(msg.result); }
+      if (p) {
+        clearTimeout(p.timer);
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(msg.error);
+        else p.resolve(msg.result);
+      }
       return;
     }
     // Server → client notification.
     if (msg.method === 'textDocument/publishDiagnostics' && msg.params) {
-      if (!this.window.isDestroyed()) {
-        this.window.webContents.send('lsp:diagnostics', { language: this.language, uri: msg.params.uri, diagnostics: msg.params.diagnostics });
+      const win = this.getWindow();
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('lsp:diagnostics', { language: this.language, uri: msg.params.uri, diagnostics: msg.params.diagnostics });
       }
       return;
     }
@@ -155,11 +203,21 @@ class LspServer {
     }
   }
 
-  dispose(): void { processRegistry.unregister(this.proc); try { this.notify('exit', null); this.proc.kill(); } catch { /* already gone */ } }
+  dispose(): void {
+    this.disposed = true;
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('lsp server disposed'));
+    }
+    this.pending.clear();
+    processRegistry.unregister(this.proc);
+    try { this.notify('exit', null); this.proc.kill(); } catch { /* already gone */ }
+  }
 }
 
-class LspManager {
+export class LspManager {
   private servers = new Map<string, LspServer>();
+  private starting = new Map<string, Promise<boolean>>();
   private window: BrowserWindow | null = null;
 
   setWindow(w: BrowserWindow): void { this.window = w; }
@@ -170,22 +228,62 @@ class LspManager {
     if (!def || !this.window || !absPath) return false;
     const root = resolveRoot(absPath);
     const key = `${language}:${root}`;
-    if (this.servers.has(key)) return true;
-    if (!binExists(def.cmd)) return false;
-    try {
-      const srv = new LspServer(language, def, root, this.window);
-      await srv.initialize();
-      this.servers.set(key, srv);
-      log.info(`[lsp] started ${def.cmd} for ${language} @ ${root}`);
-      return true;
-    } catch (e) {
-      log.warn(`[lsp] failed to start ${def.cmd}:`, e);
-      return false;
+    const existing = this.servers.get(key);
+    if (existing) {
+      if (existing.isAlive) return true;
+      this.servers.delete(key);
     }
+    const inflight = this.starting.get(key);
+    if (inflight) return inflight;
+    if (!binExists(def.cmd)) return false;
+
+    const startPromise = (async (): Promise<boolean> => {
+      let srv: LspServer | null = null;
+      try {
+        srv = new LspServer(language, def, root, () => this.window, () => {
+          if (this.servers.get(key) === srv) {
+            this.servers.delete(key);
+          }
+        });
+        await srv.initialize();
+        if (!srv.isAlive) {
+          srv.dispose();
+          return false;
+        }
+        this.servers.set(key, srv);
+        log.info(`[lsp] started ${def.cmd} for ${language} @ ${root}`);
+        return true;
+      } catch (e) {
+        log.warn(`[lsp] failed to start ${def.cmd}:`, e);
+        srv?.dispose();
+        if (this.servers.get(key) === srv) {
+          this.servers.delete(key);
+        }
+        return false;
+      } finally {
+        this.starting.delete(key);
+      }
+    })();
+
+    this.starting.set(key, startPromise);
+    return startPromise;
   }
 
-  get(language: string, absPath: string): LspServer | undefined { return this.servers.get(`${language}:${resolveRoot(absPath)}`); }
-  disposeAll(): void { for (const s of this.servers.values()) s.dispose(); this.servers.clear(); }
+  get(language: string, absPath: string): LspServer | undefined {
+    const key = `${language}:${resolveRoot(absPath)}`;
+    const srv = this.servers.get(key);
+    if (srv && !srv.isAlive) {
+      this.servers.delete(key);
+      return undefined;
+    }
+    return srv;
+  }
+
+  disposeAll(): void {
+    for (const s of this.servers.values()) s.dispose();
+    this.servers.clear();
+    this.starting.clear();
+  }
 }
 
 export const lspManager = new LspManager();

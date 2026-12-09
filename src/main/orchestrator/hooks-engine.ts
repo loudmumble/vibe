@@ -276,79 +276,32 @@ function buildRunnerHeredocCommand(command: string, stdinJson: string): string {
   return `{\n${command}\n} <<'${delimiter}'\n${stdinJson}\n${delimiter}`;
 }
 
-function spawnHostHookCommand(
+async function spawnHostHookCommand(
   command: string,
   stdinJson: string,
   cwd: string,
   timeoutMs: number,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = childProcess.spawn('bash', ['-lc', command], {
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    let timedOut = false;
-
-    const finish = (exitCode: number): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ exitCode, stdout, stderr });
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Process already exited
-      }
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process already exited
-        }
-      }, 1000);
-    }, timeoutMs);
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdout.length < MAX_HOOK_OUTPUT_BYTES) {
-        stdout += chunk.toString('utf-8').slice(0, MAX_HOOK_OUTPUT_BYTES - stdout.length);
-      }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < MAX_HOOK_OUTPUT_BYTES) {
-        stderr += chunk.toString('utf-8').slice(0, MAX_HOOK_OUTPUT_BYTES - stderr.length);
-      }
-    });
-
-    child.on('error', (err) => {
-      stderr = stderr ? `${stderr}\n${err.message}` : err.message;
-      finish(1);
-    });
-
-    child.on('close', (code) => {
-      if (timedOut) {
-        stderr = stderr ? `${stderr}\nHook timed out after ${timeoutMs}ms` : `Hook timed out after ${timeoutMs}ms`;
-        finish(-1);
-        return;
-      }
-      finish(code ?? 1);
-    });
-
-    if (child.stdin) {
-      child.stdin.on('error', () => {
-        // Ignore EPIPE when the hook exits before reading stdin
-      });
-      child.stdin.end(stdinJson, 'utf-8');
-    }
+  const { execSandboxed } = await import('../sandbox/execution-backend');
+  const res = await execSandboxed('bash', ['-lc', command], {
+    profile: 'agent-workspace',
+    cwd,
+    allowNetwork: false,
+    timeoutMs,
+    maxBuffer: MAX_HOOK_OUTPUT_BYTES,
+    input: stdinJson,
   });
+  if (res.timedOut) {
+    const stderr = res.stderr
+      ? `${res.stderr}\nHook timed out after ${timeoutMs}ms`
+      : `Hook timed out after ${timeoutMs}ms`;
+    return { exitCode: -1, stdout: res.stdout, stderr };
+  }
+  return {
+    exitCode: res.exitCode ?? 1,
+    stdout: res.stdout,
+    stderr: res.stderr,
+  };
 }
 
 // ─── HooksEngine ─────────────────────────────────────────────────────────────

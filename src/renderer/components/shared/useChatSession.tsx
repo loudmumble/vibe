@@ -34,8 +34,17 @@ interface RawEvent {
   toolId?: string;
   name?: string;
   args?: unknown;
+  input?: unknown;
   result?: unknown;
-  toolCalls?: Array<{ name?: string; toolId?: string; args?: unknown }>;
+  toolCall?: {
+    id?: string;
+    toolCallId?: string;
+    toolId?: string;
+    name?: string;
+    input?: unknown;
+    args?: unknown;
+  };
+  toolCalls?: Array<{ id?: string; name?: string; toolId?: string; input?: unknown; args?: unknown }>;
   tasks?: Array<{ id?: string; content?: string; title?: string; status?: string }>;
 }
 
@@ -91,15 +100,19 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
         }
         case 'tool_call_start': {
           commitCurrent();
-          const id = ev.toolCallId ?? genId();
-          setEntries(prev => [...prev, { id, role: 'tool', tool: { id, name: ev.toolId ?? ev.name ?? 'tool', args: ev.args, status: 'running' } }]);
+          const tc = ev.toolCall;
+          const id = tc?.id ?? tc?.toolCallId ?? ev.toolCallId ?? genId();
+          const name = tc?.toolId ?? tc?.name ?? ev.toolId ?? ev.name ?? 'tool';
+          const args = tc?.input ?? tc?.args ?? ev.input ?? ev.args;
+          setEntries(prev => [...prev, { id, role: 'tool', tool: { id, name, args, status: 'running' } }]);
           break;
         }
         case 'tool_call_end': {
+          const endId = ev.toolCallId ?? ev.toolCall?.id ?? ev.toolCall?.toolCallId;
           setEntries(prev => {
             // Prefer matching by id; fall back to the last still-running tool so a tool
             // never gets stuck on "running…" when ids don't line up.
-            let idx = prev.findIndex(e => e.tool && e.tool.id === ev.toolCallId && e.tool.status === 'running');
+            let idx = endId ? prev.findIndex(e => e.tool && e.tool.id === endId && e.tool.status === 'running') : -1;
             if (idx === -1) {
               for (let k = prev.length - 1; k >= 0; k--) { const tk = prev[k].tool; if (tk && tk.status === 'running') { idx = k; break; } }
             }
@@ -115,8 +128,8 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
           commitCurrent();
           const calls = ev.toolCalls ?? [];
           setEntries(prev => [...prev, ...calls.map(tc => {
-            const id = genId();
-            return { id, role: 'tool' as const, tool: { id, name: tc.name ?? tc.toolId ?? 'tool', args: tc.args, status: 'done' as const } };
+            const id = tc.id ?? genId();
+            return { id, role: 'tool' as const, tool: { id, name: tc.toolId ?? tc.name ?? 'tool', args: tc.input ?? tc.args, status: 'done' as const } };
           })]);
           break;
         }

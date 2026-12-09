@@ -95,6 +95,124 @@ export async function saveToken(token: string | null): Promise<void> {
   else await SecureStore.deleteItemAsync(K_TOKEN);
 }
 
+/**
+ * React Native's built-in `fetch` and `react-native-sse` do not attach client
+ * certificates from JS; mTLS requires a custom native HTTP client module.
+ * Exposed so settings/fleet services can gate or surface clear guidance.
+ */
+export const NATIVE_MTLS_SUPPORTED = false;
+
+/** Decode a base64 string into bytes without relying on Node Buffer. */
+function decodeBase64(b64: string): Uint8Array | null {
+  const cleaned = b64.replace(/[^A-Za-z0-9+/=]/g, '');
+  if (!cleaned || cleaned.length % 4 !== 0) return null;
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((cleaned.length / 4) * 3 - padding);
+  let outIdx = 0;
+  for (let i = 0; i < cleaned.length; i += 4) {
+    const a = alphabet.indexOf(cleaned[i]);
+    const b = alphabet.indexOf(cleaned[i + 1]);
+    const c = cleaned[i + 2] === '=' ? 0 : alphabet.indexOf(cleaned[i + 2]);
+    const d = cleaned[i + 3] === '=' ? 0 : alphabet.indexOf(cleaned[i + 3]);
+    if (a < 0 || b < 0 || c < 0 || d < 0) return null;
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    if (outIdx < out.length) out[outIdx++] = (triple >> 16) & 0xff;
+    if (outIdx < out.length) out[outIdx++] = (triple >> 8) & 0xff;
+    if (outIdx < out.length) out[outIdx++] = triple & 0xff;
+  }
+  return out;
+}
+
+interface DerNode {
+  tag: number;
+  headerLen: number;
+  length: number;
+  valueStart: number;
+  end: number;
+}
+
+function readDerNode(bytes: Uint8Array, offset: number): DerNode | null {
+  if (offset + 2 > bytes.length) return null;
+  const tag = bytes[offset];
+  let lenByte = bytes[offset + 1];
+  let headerLen = 2;
+  let length = 0;
+  if ((lenByte & 0x80) === 0) {
+    length = lenByte;
+  } else {
+    const numOctets = lenByte & 0x7f;
+    if (numOctets === 0 || numOctets > 4 || offset + 2 + numOctets > bytes.length) return null;
+    for (let i = 0; i < numOctets; i++) {
+      length = (length << 8) | bytes[offset + 2 + i];
+    }
+    headerLen = 2 + numOctets;
+  }
+  const valueStart = offset + headerLen;
+  const end = valueStart + length;
+  if (end > bytes.length) return null;
+  return { tag, headerLen, length, valueStart, end };
+}
+
+function parseAsn1Time(tag: number, bytes: Uint8Array, start: number, end: number): number | undefined {
+  let str = '';
+  for (let i = start; i < end; i++) str += String.fromCharCode(bytes[i]);
+  if (tag === 0x17) {
+    // UTCTime: YYMMDDHHMMSSZ
+    const m = str.match(/^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/);
+    if (!m) return undefined;
+    const yy = Number(m[1]);
+    const year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    return Date.UTC(year, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  }
+  if (tag === 0x18) {
+    // GeneralizedTime: YYYYMMDDHHMMSSZ
+    const m = str.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/);
+    if (!m) return undefined;
+    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  }
+  return undefined;
+}
+
+/**
+ * Extract the `notAfter` expiry timestamp (epoch ms) from a PEM-encoded X.509 certificate.
+ * Returns `undefined` if the PEM cannot be parsed.
+ */
+export function parseCertNotAfter(certPEM: string): number | undefined {
+  const match = certPEM.match(/-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/);
+  if (!match) return undefined;
+  const der = decodeBase64(match[1]);
+  if (!der) return undefined;
+
+  // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
+  const certSeq = readDerNode(der, 0);
+  if (!certSeq || certSeq.tag !== 0x30) return undefined;
+  const tbs = readDerNode(der, certSeq.valueStart);
+  if (!tbs || tbs.tag !== 0x30) return undefined;
+
+  let pos = tbs.valueStart;
+  // Optional [0] EXPLICIT version
+  const first = readDerNode(der, pos);
+  if (!first) return undefined;
+  if (first.tag === 0xa0) {
+    pos = first.end;
+  }
+  // Skip serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE)
+  for (let i = 0; i < 3; i++) {
+    const node = readDerNode(der, pos);
+    if (!node) return undefined;
+    pos = node.end;
+  }
+  // validity ::= SEQUENCE { notBefore Time, notAfter Time }
+  const validity = readDerNode(der, pos);
+  if (!validity || validity.tag !== 0x30) return undefined;
+  const notBefore = readDerNode(der, validity.valueStart);
+  if (!notBefore) return undefined;
+  const notAfter = readDerNode(der, notBefore.end);
+  if (!notAfter) return undefined;
+  return parseAsn1Time(notAfter.tag, der, notAfter.valueStart, notAfter.end);
+}
+
 /** Remove the client identity (cert/key/ca) — e.g. on logout or revocation. */
 export async function clearIdentity(): Promise<void> {
   memIdentity = null;

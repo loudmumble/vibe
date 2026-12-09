@@ -51,6 +51,7 @@ import {
   apiBase,
   wsBase,
   wsUrl,
+  wsDisplayUrl,
   eventsUrl,
   rpc,
   health,
@@ -79,10 +80,19 @@ describe('URL construction', () => {
     expect(eventsUrl()).toBe('http://127.0.0.1:3101/api/events');
   });
 
-  it('switches to https/wss when TLS is enabled', () => {
+  it('switches to https/wss on apiPort when TLS is enabled (matches api-server.ts upgrade)', () => {
     setConn({ host: 'desktop.lan', apiPort: 8443, wsPort: 8444, useSSL: true });
     expect(apiBase()).toBe('https://desktop.lan:8443');
-    expect(wsBase()).toBe('wss://desktop.lan:8444');
+    expect(wsBase()).toBe('wss://desktop.lan:8443');
+    expect(wsUrl()).toBe('wss://desktop.lan:8443/');
+  });
+
+  it('appends ?token= query param on wsUrl while keeping wsDisplayUrl redacted', () => {
+    setConn({ host: 'desktop.lan', apiPort: 3101, wsPort: 3100, useSSL: false, token: 'secret+tok/1' });
+    expect(wsUrl()).toBe('ws://desktop.lan:3100/?token=secret%2Btok%2F1');
+    expect(wsUrl('/pty?foo=1')).toBe('ws://desktop.lan:3100/pty?foo=1&token=secret%2Btok%2F1');
+    expect(wsDisplayUrl()).toBe('ws://desktop.lan:3100');
+    expect(wsDisplayUrl('/pty')).toBe('ws://desktop.lan:3100/pty');
   });
 });
 

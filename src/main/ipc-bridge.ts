@@ -13,23 +13,72 @@
  * Both are additive and reversible: the original calls always run, so desktop
  * behaviour is unchanged. Must be installed BEFORE handlers register / events fire.
  */
-import { ipcMain, type IpcMainInvokeEvent, type BrowserWindow } from 'electron';
+import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent, type BrowserWindow, type WebContents } from 'electron';
 import log from 'electron-log';
 
 type InvokeHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
+type SendHandler = (event: IpcMainEvent, ...args: unknown[]) => void;
 
 const registry = new Map<string, InvokeHandler>();
+const sendRegistry = new Map<string, Set<SendHandler>>();
 let captureInstalled = false;
 
-/** Wrap ipcMain.handle once so all subsequently-registered handlers are captured. */
+/** Wrap ipcMain.handle and ipcMain.on once so all subsequently-registered handlers are captured. */
 export function installIpcCapture(): void {
   if (captureInstalled) return;
   captureInstalled = true;
-  const original = ipcMain.handle.bind(ipcMain);
+
+  const originalHandle = ipcMain.handle.bind(ipcMain);
   ipcMain.handle = ((channel: string, listener: InvokeHandler): void => {
     registry.set(channel, listener);
-    original(channel, listener);
+    originalHandle(channel, listener);
   }) as typeof ipcMain.handle;
+
+  if (typeof ipcMain.removeHandler === 'function') {
+    const originalRemoveHandler = ipcMain.removeHandler.bind(ipcMain);
+    ipcMain.removeHandler = ((channel: string): void => {
+      registry.delete(channel);
+      originalRemoveHandler(channel);
+    }) as typeof ipcMain.removeHandler;
+  }
+
+  if (typeof ipcMain.on === 'function') {
+    const originalOn = ipcMain.on.bind(ipcMain);
+    ipcMain.on = ((channel: string, listener: SendHandler) => {
+      let set = sendRegistry.get(channel);
+      if (!set) {
+        set = new Set();
+        sendRegistry.set(channel, set);
+      }
+      set.add(listener);
+      return originalOn(channel, listener);
+    }) as typeof ipcMain.on;
+  }
+
+  if (typeof ipcMain.removeListener === 'function') {
+    const originalRemoveListener = ipcMain.removeListener.bind(ipcMain);
+    ipcMain.removeListener = ((channel: string, listener: SendHandler) => {
+      const set = sendRegistry.get(channel);
+      if (set) {
+        set.delete(listener);
+        if (set.size === 0) sendRegistry.delete(channel);
+      }
+      return originalRemoveListener(channel, listener);
+    }) as typeof ipcMain.removeListener;
+  }
+
+  if (typeof ipcMain.off === 'function') {
+    const originalOff = ipcMain.off.bind(ipcMain);
+    ipcMain.off = ((channel: string, listener: SendHandler) => {
+      const set = sendRegistry.get(channel);
+      if (set) {
+        set.delete(listener);
+        if (set.size === 0) sendRegistry.delete(channel);
+      }
+      return originalOff(channel, listener);
+    }) as typeof ipcMain.off;
+  }
+
   log.info('[ipc-bridge] IPC capture installed');
 }
 
@@ -38,8 +87,20 @@ export function listChannels(): string[] {
   return [...registry.keys()].sort();
 }
 
+/** Sorted list of all currently registered ipcMain.on channel names. */
+export function listSendChannels(): string[] {
+  return [...sendRegistry.keys()].sort();
+}
+
 export function hasChannel(channel: string): boolean {
   return registry.has(channel);
+}
+
+export function hasSendChannel(channel: string): boolean {
+  const set = sendRegistry.get(channel);
+  if (set && set.size > 0) return true;
+  const emitter = ipcMain as unknown as { listenerCount?: (ch: string) => number };
+  return typeof emitter.listenerCount === 'function' && emitter.listenerCount(channel) > 0;
 }
 
 // ─── Event fan-out bus ───────────────────────────────────────────────────────
@@ -64,13 +125,16 @@ export function emitToClients(channel: string, args: unknown[]): void {
   }
 }
 
-let emitTapInstalled = false;
+let tappedWebContents = new WeakSet<WebContents>();
 
-/** Wrap the window's webContents.send so push events also reach network subscribers. */
+/**
+ * Wrap the window's webContents.send so push events also reach network subscribers.
+ * Safe to call again when a new BrowserWindow is created (e.g. macOS activate).
+ */
 export function installEmitTap(window: BrowserWindow): void {
-  if (emitTapInstalled) return;
-  emitTapInstalled = true;
   const wc = window.webContents;
+  if (!wc || tappedWebContents.has(wc)) return;
+  tappedWebContents.add(wc);
   const originalSend = wc.send.bind(wc);
   wc.send = ((channel: string, ...args: unknown[]): void => {
     originalSend(channel, ...args);
@@ -97,6 +161,14 @@ function makeApiEvent(): IpcMainInvokeEvent {
   return { sender } as unknown as IpcMainInvokeEvent;
 }
 
+function makeApiSendEvent(): IpcMainEvent {
+  const sender = {
+    send: (channel: string, ...args: unknown[]): void => emitToClients(channel, args),
+    isDestroyed: (): boolean => false,
+  };
+  return { sender } as unknown as IpcMainEvent;
+}
+
 /** Invoke a captured handler by channel name. Throws if the channel is unknown. */
 export async function dispatchInvoke(channel: string, args: unknown[]): Promise<unknown> {
   const handler = registry.get(channel);
@@ -104,10 +176,35 @@ export async function dispatchInvoke(channel: string, args: unknown[]): Promise<
   return await handler(makeApiEvent(), ...args);
 }
 
+/**
+ * Dispatch a fire-and-forget ipcMain.on event (e.g. orchestrator:approval_response)
+ * from a network client. Returns true if at least one listener was invoked.
+ */
+export function dispatchSend(channel: string, args: unknown[]): boolean {
+  const set = sendRegistry.get(channel);
+  if (set && set.size > 0) {
+    const evt = makeApiSendEvent();
+    for (const listener of [...set]) {
+      listener(evt, ...args);
+    }
+    return true;
+  }
+  const emitter = ipcMain as unknown as {
+    listenerCount?: (ch: string) => number;
+    emit?: (ch: string, ...a: unknown[]) => boolean;
+  };
+  if (typeof emitter.listenerCount === 'function' && emitter.listenerCount(channel) > 0 && typeof emitter.emit === 'function') {
+    emitter.emit(channel, makeApiSendEvent(), ...args);
+    return true;
+  }
+  return false;
+}
+
 /** Test-only: clear registry/listeners and re-arm install guards. */
 export function __resetIpcBridgeForTests(): void {
   registry.clear();
+  sendRegistry.clear();
   emitListeners.clear();
   captureInstalled = false;
-  emitTapInstalled = false;
+  tappedWebContents = new WeakSet<WebContents>();
 }

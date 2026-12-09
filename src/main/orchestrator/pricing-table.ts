@@ -64,14 +64,17 @@ export function estimateCost(model: string, usage: UsageLike, provider?: string)
   const cacheRead = Math.max(0, usage.cacheReadTokens ?? 0);
   const cacheWrite = Math.max(0, usage.cacheCreationTokens ?? 0);
 
-  const totalInput = prompt + cacheRead + cacheWrite;
+  // Providers emit promptTokens inclusive of cached input tokens (D-13).
+  // Subtract cacheRead + cacheWrite (clamped at 0) so cached tokens are billed only at cache rates.
+  const uncachedPrompt = Math.max(0, prompt - cacheRead - cacheWrite);
+  const totalInput = Math.max(prompt, cacheRead + cacheWrite);
   const cacheHitRate = totalInput > 0 ? cacheRead / totalInput : 0;
 
   if (!pricing) {
     return { costUsd: 0, cacheSavingsUsd: 0, cacheHitRate, isLocal: true };
   }
 
-  const uncachedInputCost = (prompt / 1_000_000) * pricing.inputPerMillion;
+  const uncachedInputCost = (uncachedPrompt / 1_000_000) * pricing.inputPerMillion;
   const cacheReadCost = (cacheRead / 1_000_000) * pricing.cacheReadPerMillion;
   const cacheWriteCost = (cacheWrite / 1_000_000) * pricing.cacheWritePerMillion;
   const outputCost = (completion / 1_000_000) * pricing.outputPerMillion;
@@ -113,7 +116,7 @@ export class SessionSpendTracker {
     cacheWriteTokens: number;
     cacheHitRate: number;
   } {
-    const totalInput = this.totalPromptTokens + this.totalCacheReadTokens + this.totalCacheWriteTokens;
+    const totalInput = Math.max(this.totalPromptTokens, this.totalCacheReadTokens + this.totalCacheWriteTokens);
     return {
       costUsd: this.totalCostUsd,
       cacheSavingsUsd: this.totalCacheSavingsUsd,

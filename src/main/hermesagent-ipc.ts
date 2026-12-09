@@ -59,6 +59,30 @@ function readProviderConfig(): Partial<HermesAgentConfig> {
   return {};
 }
 
+function sendToWindow(channel: string, ...args: unknown[]): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args);
+  }
+}
+
+export function setHermesAgentWindow(window: BrowserWindow | null): void {
+  mainWindow = window;
+}
+
+const VALID_SESSION_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function isValidHermesSessionId(sessionId: unknown): sessionId is string {
+  return (
+    typeof sessionId === 'string' &&
+    sessionId.length > 0 &&
+    sessionId.length <= 128 &&
+    VALID_SESSION_ID_RE.test(sessionId) &&
+    sessionId !== '.' &&
+    sessionId !== '..' &&
+    !sessionId.includes('..')
+  );
+}
+
 // ─── Bridge lifecycle ──────────────────────────────────────────────────────────
 
 function getOrCreateBridge(): HermesAgentBridge {
@@ -75,28 +99,28 @@ function wireBridgeToWindow(): void {
   if (!bridge) return;
 
   bridge.on('event', (event: unknown) => {
-    mainWindow?.webContents.send('hermesagent:event', event);
+    sendToWindow('hermesagent:event', event);
   });
 
   bridge.on('raw', (text: string) => {
-    mainWindow?.webContents.send('hermesagent:raw', text);
+    sendToWindow('hermesagent:raw', text);
   });
 
   bridge.on('stderr', (text: string) => {
-    mainWindow?.webContents.send('hermesagent:stderr', text);
+    sendToWindow('hermesagent:stderr', text);
   });
 
   bridge.on('status', (status: unknown) => {
-    mainWindow?.webContents.send('hermesagent:status', status);
+    sendToWindow('hermesagent:status', status);
   });
 
   bridge.on('session-cleared', () => {
-    mainWindow?.webContents.send('hermesagent:session-cleared');
+    sendToWindow('hermesagent:session-cleared');
   });
 
   bridge.on('error', (err: Error) => {
     log.error('HermesAgent IPC error:', err);
-    mainWindow?.webContents.send('hermesagent:error', { message: err.message });
+    sendToWindow('hermesagent:error', { message: err.message });
   });
 }
 
@@ -283,15 +307,22 @@ export function setupHermesAgentIPC(window: BrowserWindow): void {
   // B7: Session persistence — save/load/list for Vibe session manager
   ipcMain.handle('hermesagent:save-session', async (_e, payload: { sessionId: string; entries: unknown[] }) => {
     try {
-      if (!fs.existsSync(HA_SESSIONS_DIR)) {
-        fs.mkdirSync(HA_SESSIONS_DIR, { recursive: true });
+      if (!isValidHermesSessionId(payload?.sessionId)) {
+        return { success: false, error: 'Invalid sessionId' };
       }
-      const filePath = path.join(HA_SESSIONS_DIR, `${payload.sessionId}.json`);
+      if (!fs.existsSync(HA_SESSIONS_DIR)) {
+        fs.mkdirSync(HA_SESSIONS_DIR, { recursive: true, mode: 0o700 });
+      }
+      const rootDir = path.resolve(HA_SESSIONS_DIR);
+      const filePath = path.resolve(rootDir, `${payload.sessionId}.json`);
+      if (!filePath.startsWith(rootDir + path.sep)) {
+        return { success: false, error: 'Invalid sessionId' };
+      }
       fs.writeFileSync(filePath, JSON.stringify({
         sessionId: payload.sessionId,
         updatedAt: new Date().toISOString(),
         entries: payload.entries,
-      }, null, 2), 'utf-8');
+      }, null, 2), { encoding: 'utf-8', mode: 0o600 });
       return { success: true };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -300,7 +331,14 @@ export function setupHermesAgentIPC(window: BrowserWindow): void {
 
   ipcMain.handle('hermesagent:load-session', async (_e, sessionId: string) => {
     try {
-      const filePath = path.join(HA_SESSIONS_DIR, `${sessionId}.json`);
+      if (!isValidHermesSessionId(sessionId)) {
+        return { success: false, error: 'Invalid sessionId' };
+      }
+      const rootDir = path.resolve(HA_SESSIONS_DIR);
+      const filePath = path.resolve(rootDir, `${sessionId}.json`);
+      if (!filePath.startsWith(rootDir + path.sep)) {
+        return { success: false, error: 'Invalid sessionId' };
+      }
       if (!fs.existsSync(filePath)) {
         return { success: false, error: 'Session not found' };
       }

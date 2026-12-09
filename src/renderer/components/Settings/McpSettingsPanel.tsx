@@ -94,7 +94,11 @@ export const McpSettingsPanel: React.FC = () => {
             }
           : { url: url.trim() }),
       };
-      await window.electronAPI.mcpUpsertServer(cfg as unknown as Record<string, unknown>);
+      const res = await window.electronAPI.mcpUpsertServer(cfg as unknown as Record<string, unknown>) as { success?: boolean; error?: string } | undefined;
+      if (res && res.success === false) {
+        setError(res.error || 'Failed to save MCP server.');
+        return;
+      }
       setId('');
       setName('');
       setCommand('');
@@ -113,8 +117,9 @@ export const McpSettingsPanel: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      const res = await window.electronAPI.mcpConnect(serverId) as McpServerStatusView;
+      const res = await window.electronAPI.mcpConnect(serverId) as (McpServerStatusView & { success?: boolean }) | undefined;
       if (res?.error) setError(res.error);
+      else if (res && res.success === false) setError('Failed to connect to MCP server.');
       await refresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -127,7 +132,10 @@ export const McpSettingsPanel: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      await window.electronAPI.mcpDisconnect(serverId);
+      const res = await window.electronAPI.mcpDisconnect(serverId) as { success?: boolean; error?: string } | undefined;
+      if (res && res.success === false) {
+        setError(res.error || 'Failed to disconnect MCP server.');
+      }
       await refresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -140,7 +148,10 @@ export const McpSettingsPanel: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      await window.electronAPI.mcpRemoveServer(serverId);
+      const res = await window.electronAPI.mcpRemoveServer(serverId) as { success?: boolean; error?: string } | undefined;
+      if (res && res.success === false) {
+        setError(res.error || 'Failed to remove MCP server.');
+      }
       await refresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -153,7 +164,10 @@ export const McpSettingsPanel: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      await window.electronAPI.mcpApprovePin(serverId, toolName);
+      const res = await window.electronAPI.mcpApprovePin(serverId, toolName) as { success?: boolean; error?: string } | undefined;
+      if (res && res.success === false) {
+        setError(res.error || 'Failed to approve tool schema pin.');
+      }
       await refresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));

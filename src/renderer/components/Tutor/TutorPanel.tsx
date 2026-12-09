@@ -1365,7 +1365,11 @@ export const TutorPanel: React.FC = () => {
                   >
                     {currentLesson.codeExample}
                   </SyntaxHighlighter>
-                  <CodePlayground code={currentLesson.codeExample} language={currentLesson.codeLanguage || 'text'} />
+                  <CodePlayground
+                    key={currentLesson.id}
+                    code={currentLesson.codeExample}
+                    language={(currentLesson.codeLanguage || 'text').toLowerCase()}
+                  />
                 </div>
               )}
 

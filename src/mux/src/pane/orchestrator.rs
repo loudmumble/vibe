@@ -120,6 +120,40 @@ impl OrchestratorRuntime {
         self.mark_dirty();
     }
 
+    /// Compact the orchestrator pane's message history by collapsing older entries
+    /// beyond the recent window into a single system summary entry.
+    /// Returns `(compacted_count, summary_message)`.
+    pub fn compact(&mut self) -> (usize, OrchestratorMessage) {
+        const KEEP_RECENT: usize = 6;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let compacted_count = self.messages.len().saturating_sub(KEEP_RECENT);
+        let summary_text = if compacted_count > 0 {
+            self.messages.drain(0..compacted_count);
+            format!("compacted {compacted_count} earlier messages")
+        } else {
+            "compacted context".to_string()
+        };
+
+        let summary = OrchestratorMessage {
+            role: "system".to_string(),
+            text: summary_text,
+            timestamp,
+        };
+        if compacted_count > 0 {
+            self.messages.insert(0, summary.clone());
+        } else {
+            self.messages.push(summary.clone());
+        }
+        self.scroll_to_bottom();
+        self.mark_dirty();
+        (compacted_count, summary)
+    }
+
     pub fn submit_input(&mut self) -> String {
         let text = std::mem::take(&mut self.input_buffer);
         if !text.is_empty() {
@@ -302,5 +336,47 @@ impl OrchestratorRuntime {
         } else if focused {
             frame.set_cursor_position((inner_input.x, inner_input.y));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_collapses_older_messages_beyond_recent_window() {
+        let notify = Arc::new(Notify::new());
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut runtime = OrchestratorRuntime::new(Some("sisyphus".into()), notify, dirty);
+
+        for i in 0..10 {
+            runtime.push_message("user", format!("msg {i}"));
+        }
+        assert_eq!(runtime.messages.len(), 10);
+
+        let (compacted, summary) = runtime.compact();
+        assert_eq!(compacted, 4);
+        assert_eq!(summary.role, "system");
+        assert!(summary.text.contains("compacted 4 earlier messages"));
+        // 1 summary + 6 recent messages
+        assert_eq!(runtime.messages.len(), 7);
+        assert_eq!(runtime.messages[0].text, summary.text);
+        assert_eq!(runtime.messages[1].text, "msg 4");
+        assert_eq!(runtime.messages[6].text, "msg 9");
+    }
+
+    #[test]
+    fn compact_preserves_short_history_and_appends_notice() {
+        let notify = Arc::new(Notify::new());
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut runtime = OrchestratorRuntime::new(None, notify, dirty);
+
+        runtime.push_message("user", "hello");
+        let (compacted, summary) = runtime.compact();
+        assert_eq!(compacted, 0);
+        assert_eq!(summary.role, "system");
+        assert_eq!(runtime.messages.len(), 2);
+        assert_eq!(runtime.messages[0].text, "hello");
+        assert_eq!(runtime.messages[1].text, "compacted context");
     }
 }

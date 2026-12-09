@@ -60,14 +60,20 @@ export function deriveAllowedTools(caps: string[]): string[] {
   return [...tools];
 }
 
+const MAX_TERMINAL_LOOPS = 100;
+
 export class LoopManager {
   private readonly loops = new Map<string, LoopRecord>();
+  private readonly maxTerminalLoops: number;
 
   constructor(
     private readonly cfg: FleetConfig,
     /** Accessor for vibe's current SVID (rotates on renewal). */
     private readonly getSVID: () => dw.SVID | null,
-  ) {}
+    options?: { maxTerminalLoops?: number },
+  ) {
+    this.maxTerminalLoops = options?.maxTerminalLoops ?? MAX_TERMINAL_LOOPS;
+  }
 
   /** Identity name of the parent (this agent), used by the reaper for whole-agent revoke. */
   parentName(): string | null {
@@ -132,6 +138,7 @@ export class LoopManager {
     };
     this.loops.set(loopId, rec);
     this.wire(rec);
+    this.pruneTerminalLoops();
 
     log.info(`[fleet] launching loop ${loopId} caps=[${grant.capabilities.join(',')}] tools=[${allowedTools.join(',')}]`);
     this.ingest(rec, 'loop.started', `Loop ${loopId} started in ${params.workspace}`);
@@ -162,6 +169,14 @@ export class LoopManager {
       log.debug(`[fleet] loop ${rec.loopId} stderr: ${text.trim()}`);
     });
 
+    // Always attach an error listener so EventEmitter never throws an unhandled
+    // 'error' exception and crashes the Electron main process (D-33).
+    rec.bridge.on('error', (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error(`[fleet] loop ${rec.loopId} bridge error: ${msg}`);
+      if (!rec.error) rec.error = msg;
+    });
+
     rec.bridge.on('status', (status: { running: boolean; exitCode?: number | null; error?: string; aborted?: boolean }) => {
       if (status.running) return;
       // Terminal: finalize once.
@@ -171,9 +186,9 @@ export class LoopManager {
       if (status.aborted) {
         rec.status = 'aborted';
         rec.error = rec.error || 'aborted';
-      } else if (status.error || (status.exitCode != null && status.exitCode !== 0)) {
+      } else if (status.error || rec.error || (status.exitCode != null && status.exitCode !== 0)) {
         rec.status = 'failed';
-        rec.error = status.error || `claude exited with code ${status.exitCode}`;
+        rec.error = status.error || rec.error || `claude exited with code ${status.exitCode}`;
       } else {
         rec.status = 'completed';
       }
@@ -183,7 +198,22 @@ export class LoopManager {
         `loop.${rec.status}`,
         rec.error ? `Loop ${rec.loopId} ${rec.status}: ${rec.error}` : `Loop ${rec.loopId} completed`,
       );
+      this.pruneTerminalLoops();
     });
+  }
+
+  /** Evict oldest finished (non-running) loop records so memory stays bounded. */
+  private pruneTerminalLoops(): void {
+    const terminal: LoopRecord[] = [];
+    for (const rec of this.loops.values()) {
+      if (rec.status !== 'running') terminal.push(rec);
+    }
+    if (terminal.length <= this.maxTerminalLoops) return;
+    terminal.sort((a, b) => (a.endedAt ?? a.startedAt) - (b.endedAt ?? b.startedAt));
+    const toEvict = terminal.length - this.maxTerminalLoops;
+    for (let i = 0; i < toEvict; i++) {
+      this.loops.delete(terminal[i].loopId);
+    }
   }
 
   status(loopId: string): LoopSnapshot | null {

@@ -74,7 +74,11 @@ async function handleLoopLaunch(req: http.IncomingMessage, res: http.ServerRespo
   }
 }
 
-function handleLoopStatus(res: http.ServerResponse, loopId: string): void {
+function handleLoopStatus(res: http.ServerResponse, loopId: string, caller: string | null): void {
+  if (!loopDispatchAuthorized(caller)) {
+    jsonResponse(res, 403, { success: false, error: 'channel-bound identity required to query loop status' });
+    return;
+  }
   if (!fleet) {
     jsonResponse(res, 503, { success: false, error: 'fleet not initialized' });
     return;
@@ -126,7 +130,7 @@ async function handleFleetRoutes({ req, res, pathname, method, caller }: RouteHa
   }
   const statusMatch = /^\/marshal\/task\/([^/]+)$/.exec(pathname);
   if (statusMatch && method === 'GET') {
-    handleLoopStatus(res, decodeURIComponent(statusMatch[1]));
+    handleLoopStatus(res, decodeURIComponent(statusMatch[1]), caller);
     return true;
   }
   const abortMatch = /^\/marshal\/task\/([^/]+)\/abort$/.exec(pathname);

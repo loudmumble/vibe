@@ -23,6 +23,7 @@ interface CommandPaletteProps {
 function getContextSuggestions(
   activeFileLang: string | null,
   activeFileName: string | null,
+  activeFilePath: string | null,
   onSwitchBottomPanel: (p: string) => void,
   onSwitchRightPanel: (p: string) => void,
   onShowBottom: () => void,
@@ -34,6 +35,18 @@ function getContextSuggestions(
   const lang = activeFileLang?.toLowerCase() ?? '';
   const name = activeFileName?.toLowerCase() ?? '';
 
+  const runCurrentInTerminal = (command?: string) => {
+    onShowBottom();
+    onSwitchBottomPanel('terminal');
+    if (activeFilePath || command) {
+      window.dispatchEvent(
+        new CustomEvent('vibe:run-in-terminal', {
+          detail: command ? { command, filePath: activeFilePath ?? undefined } : { filePath: activeFilePath ?? undefined },
+        }),
+      );
+    }
+  };
+
   // Python exploit / pwntools
   if (lang === 'python' || name.endsWith('.py')) {
     suggestions.push({
@@ -42,7 +55,7 @@ function getContextSuggestions(
       label: 'Run Python Script',
       description: 'Execute current file in terminal',
       category: 'ai-suggested',
-      action: () => { onShowBottom(); onSwitchBottomPanel('terminal'); },
+      action: () => runCurrentInTerminal(),
     });
     if (name.includes('exploit') || name.includes('pwn') || name.includes('solve')) {
       suggestions.push(
@@ -124,7 +137,7 @@ function getContextSuggestions(
       label: 'Run Shell Script',
       description: 'Execute in terminal',
       category: 'ai-suggested',
-      action: () => { onShowBottom(); onSwitchBottomPanel('terminal'); },
+      action: () => runCurrentInTerminal(),
     });
   }
 
@@ -134,9 +147,9 @@ function getContextSuggestions(
       id: 'ctx-cargo',
       icon: '\u{1F980}',
       label: 'Cargo Build & Run',
-      description: 'Open terminal for cargo commands',
+      description: 'Run cargo run in terminal',
       category: 'ai-suggested',
-      action: () => { onShowBottom(); onSwitchBottomPanel('terminal'); },
+      action: () => runCurrentInTerminal('cargo run'),
     });
   }
 
@@ -152,14 +165,24 @@ function getContextSuggestions(
     });
   }
 
-  // Always suggest AI assistance
+  // Always suggest AI assistance — pre-populate prompt with active file
   suggestions.push({
     id: 'ctx-ai-explain',
     icon: '\u{1F916}',
     label: 'Explain Current File',
     description: 'Ask AI to explain this code',
     category: 'ai-suggested',
-    action: () => onSwitchRightPanel('ai'),
+    action: () => {
+      const af = useEditorStore.getState().getActiveFile();
+      onSwitchRightPanel('agent');
+      if (af) {
+        const prompt = `Explain what \`${af.path || af.name}\` does:\n\n\`\`\`${af.language}\n${af.content.slice(0, 4000)}\n\`\`\``;
+        window.dispatchEvent(new CustomEvent('vibe:agent-prompt', { detail: { prompt } }));
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('vibe:agent-prompt', { detail: { prompt } }));
+        }, 120);
+      }
+    },
   });
 
   return suggestions;
@@ -177,21 +200,21 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Get active file info for context-aware suggestions
-  const activeFile = useEditorStore(s => {
-    const file = s.files.find(f => f.id === s.activeFileId);
-    return file ? { language: file.language, name: file.name } : null;
-  });
+  // Primitive selectors prevent re-rendering CommandPalette on every editor keystroke
+  const activeFileLang = useEditorStore(s => s.files.find(f => f.id === s.activeFileId)?.language ?? null);
+  const activeFileName = useEditorStore(s => s.files.find(f => f.id === s.activeFileId)?.name ?? null);
+  const activeFilePath = useEditorStore(s => s.files.find(f => f.id === s.activeFileId)?.path ?? null);
 
   const contextSuggestions = useMemo(() =>
     getContextSuggestions(
-      activeFile?.language ?? null,
-      activeFile?.name ?? null,
+      activeFileLang,
+      activeFileName,
+      activeFilePath,
       onSwitchBottomPanel,
       onSwitchRightPanel,
       onShowBottom,
     ),
-    [activeFile?.language, activeFile?.name, onSwitchBottomPanel, onSwitchRightPanel, onShowBottom],
+    [activeFileLang, activeFileName, activeFilePath, onSwitchBottomPanel, onSwitchRightPanel, onShowBottom],
   );
 
   const commands: CommandItem[] = useMemo(() => [

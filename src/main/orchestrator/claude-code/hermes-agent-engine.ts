@@ -82,7 +82,7 @@ export class HermesAgentEngine {
       this.emit({ type: 'error', requestId, error: err.message });
     });
 
-    this.emit({ type: 'run_start', requestId, agentId, model: 'hermes (the model set up in Hermes)' });
+    // NOTE: run_start is already emitted by orchestrator:prompt IPC before calling run() (D-59).
 
     const bridge = this.bridge;
     await new Promise<void>((resolve) => {
@@ -164,6 +164,7 @@ export class HermesAgentEngine {
               this._doomRecoveries++;
               if (this._doomRecoveries > MAX_DOOM_RECOVERIES) {
                 log.warn('[HermesAgentEngine] Doom loop hard-stop');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Doom loop detected' });
                 return;
@@ -176,6 +177,7 @@ export class HermesAgentEngine {
               this._consecutiveReadOnlyIters++;
               if (this._consecutiveReadOnlyIters >= READ_ONLY_LOOP_THRESHOLD) {
                 log.warn('[HermesAgentEngine] Read-only loop detected');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Read-only loop detected' });
                 return;

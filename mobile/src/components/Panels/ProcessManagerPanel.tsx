@@ -3,12 +3,11 @@ import {
   View, Text, TouchableOpacity, FlatList,
   StyleSheet, ActivityIndicator, Platform,
 } from 'react-native';
-import { useTerminalStore } from '../../stores/terminalStore';
 import { apiFetch } from '../../services/transport';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
 
-interface ProcessInfo {
+export interface ProcessInfo {
   pid: number;
   name: string;
   cpu: number;
@@ -17,7 +16,7 @@ interface ProcessInfo {
   command: string;
 }
 
-async function remoteProcessAPI(
+export async function remoteProcessAPI(
   action: string,
   pid?: number,
 ): Promise<{ success: boolean; data?: unknown; error?: string }> {
@@ -25,10 +24,18 @@ async function remoteProcessAPI(
     const res = await apiFetch(`/api/processes/${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: pid ? JSON.stringify({ pid }) : undefined,
+      body: pid !== undefined ? JSON.stringify({ pid }) : undefined,
     });
-    if (!res.ok) return { success: false, error: `HTTP ${res.status}` };
-    return { success: true, data: await res.json() };
+    const body = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      data?: unknown;
+      error?: string;
+    };
+    if (!res.ok) return { success: false, error: body.error || `HTTP ${res.status}` };
+    if (body.success === false) {
+      return { success: false, error: body.error || `Process ${action} failed` };
+    }
+    return { success: true, data: body.data };
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -37,7 +44,6 @@ async function remoteProcessAPI(
 type SortKey = 'cpu' | 'mem' | 'pid' | 'name';
 
 export function ProcessManagerPanel() {
-  const { connection } = useTerminalStore();
   const { host, apiPort } = useConnectionStore((s) => s.connection);
   const [processes, setProcesses] = useState<ProcessInfo[]>([]);
   const [loading, setLoading] = useState(false);

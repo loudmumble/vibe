@@ -1,8 +1,17 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type AIProvider = 'anthropic' | 'openai' | 'ollama' | 'openrouter' | 'llamacpp';
+export type AIProvider = 'anthropic' | 'openai' | 'ollama' | 'openrouter' | 'llamacpp' | 'google';
 export type AIMessageRole = 'user' | 'assistant' | 'system';
+
+export const PROVIDER_LABELS: Record<AIProvider, string> = {
+  ollama: 'Ollama',
+  llamacpp: 'llama.cpp',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  openrouter: 'OpenRouter',
+  google: 'Google Gemini',
+};
 
 /** Category for grouping system prompt presets */
 export type PromptCategory = 'general' | 'coding' | 'security' | 'planning' | 'research' | 'custom';
@@ -121,7 +130,7 @@ export interface AIState {
   getHistoryCharBudget: () => number;
 }
 
-const DEFAULT_SYSTEM_PROMPT = `You are Vibe, an expert AI coding assistant with deep specialization in:
+export const DEFAULT_SYSTEM_PROMPT = `You are Vibe, an expert AI coding assistant with deep specialization in:
 - Binary exploitation, reverse engineering, and security research
 - CTF challenges and penetration testing
 - Systems programming (C, C++, Rust, Assembly)
@@ -180,7 +189,7 @@ export const useAIStore = create<AIState>()(
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
       temperature: 0.30,
       model: 'qwen3-coder',
-      availableModels: { anthropic: [], openai: [], ollama: [], openrouter: [], llamacpp: [] },
+      availableModels: { anthropic: [], openai: [], ollama: [], openrouter: [], llamacpp: [], google: [] },
       maxTokens: 4096,
       localModelMode: false,
       contextBudget: CLOUD_CONTEXT_BUDGET,
@@ -329,8 +338,8 @@ export const useAIStore = create<AIState>()(
       togglePanel: () => set((s) => ({ isPanelOpen: !s.isPanelOpen })),
       setPanelOpen: (open) => set({ isPanelOpen: open }),
       setProvider: (provider) => {
-        // Auto-enable localModelMode for ollama
-        const isLocal = provider === 'ollama';
+        // Auto-enable localModelMode for local providers (ollama & llamacpp)
+        const isLocal = provider === 'ollama' || provider === 'llamacpp';
         set({
           provider,
           localModelMode: isLocal,
@@ -405,13 +414,15 @@ export const useAIStore = create<AIState>()(
       },
 
       setActivePreset: (id) => {
-        if (id === null) {
+        if (!id) {
           set({ activePresetId: null, systemPrompt: DEFAULT_SYSTEM_PROMPT });
           return;
         }
         const preset = get().systemPromptPresets.find((p) => p.id === id);
         if (preset) {
           set({ activePresetId: id, systemPrompt: preset.prompt });
+        } else {
+          set({ activePresetId: null, systemPrompt: DEFAULT_SYSTEM_PROMPT });
         }
       },
 
@@ -440,6 +451,7 @@ export const useAIStore = create<AIState>()(
       name: 'vibe-ai',
       partialize: (state) => ({
         sessions: state.sessions,
+        activeSessionId: state.activeSessionId,
         systemPrompt: state.systemPrompt,
         provider: state.provider,
         model: state.model,
@@ -452,6 +464,10 @@ export const useAIStore = create<AIState>()(
       onRehydrateStorage: () => (state) => {
         if (state) {
           state.sessions = state.sessions.map(s => ({ ...s, isLoading: false }));
+          const hasActive = state.activeSessionId && state.sessions.some(s => s.id === state.activeSessionId);
+          if (!hasActive) {
+            state.activeSessionId = state.sessions[state.sessions.length - 1]?.id ?? null;
+          }
         }
       },
     }

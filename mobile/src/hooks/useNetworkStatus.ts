@@ -15,7 +15,7 @@ const FETCH_TIMEOUT = 5_000; // 5 second timeout per check
  */
 export function useNetworkStatus(): NetworkState {
   const [state, setState] = useState<NetworkState>('checking');
-  const { host, apiPort } = useConnectionStore((s) => s.connection);
+  const { host, apiPort, useSSL, token } = useConnectionStore((s) => s.connection);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const check = useCallback(async () => {
@@ -24,7 +24,7 @@ export function useNetworkStatus(): NetworkState {
     const ok = await health(controller.signal);
     clearTimeout(timeout);
     setState(ok ? 'online' : 'offline');
-  }, [host, apiPort]);
+  }, [host, apiPort, useSSL, token]);
 
   useEffect(() => {
     check();

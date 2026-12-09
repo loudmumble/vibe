@@ -313,7 +313,12 @@ export class Library {
   forAgent(id: string): string {
     const entry = this.store.entries().find(e => e.id === id);
     if (!entry) throw new Error('That entry is no longer in the Library.');
-    return forAgent(this.store.view(entry));
+    const history = this.store.history();
+    const unaccounted = this.store.unaccounted();
+    return forAgent(this.store.view(entry), {
+      historyBrokenAt: history.brokenAt,
+      unaccounted: unaccounted.includes(entry.id),
+    });
   }
 }
 

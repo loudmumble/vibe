@@ -15,9 +15,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, mkdtempSync, rmSync,
-  copyFileSync, readdirSync, statSync,
+  copyFileSync, readdirSync, statSync, lstatSync, realpathSync,
 } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, resolve, sep } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import type {
   PublishConfig, PreviewResult, DetectResult, PublishRunResult,
@@ -187,10 +187,40 @@ export async function detect(repo: string): Promise<DetectResult> {
   };
 }
 
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export function isValidGitHubRepo(githubRepo: string): boolean {
+  if (typeof githubRepo !== 'string' || !GITHUB_REPO_RE.test(githubRepo)) return false;
+  const [owner, name] = githubRepo.split('/');
+  if (!owner || !name || owner === '.' || owner === '..' || name === '.' || name === '..') return false;
+  return true;
+}
+
+/**
+ * Resolves a repo-relative path and returns its real path ONLY if it stays inside `realRepo`.
+ * Returns null if the file is missing, is a broken symlink, or is a symlink escaping `realRepo`.
+ */
+export function resolveSafeRepoFile(realRepo: string, relFile: string): string | null {
+  const abs = join(realRepo, relFile);
+  let lst: ReturnType<typeof lstatSync>;
+  try { lst = lstatSync(abs); } catch { return null; }
+  let target: string;
+  try { target = realpathSync(abs); } catch { return null; }
+  if (target !== realRepo && !target.startsWith(realRepo + sep)) {
+    return null;
+  }
+  if (!lst.isFile() && !lst.isSymbolicLink()) return null;
+  return target;
+}
+
 function scanSecrets(repo: string, files: string[]): SecretWarning[] {
   const out: SecretWarning[] = [];
+  let realRepo: string;
+  try { realRepo = realpathSync(repo); } catch { realRepo = resolve(repo); }
   for (const f of files) {
-    const text = readTextOrNull(join(repo, f));
+    const safeAbs = resolveSafeRepoFile(realRepo, f);
+    if (!safeAbs) continue;
+    const text = readTextOrNull(safeAbs);
     if (text === null) continue;
     const lines = text.split('\n');
     for (let i = 0; i < lines.length; i++) {
@@ -207,20 +237,31 @@ export async function preview(repo: string, cfg: PublishConfig): Promise<Preview
   const files = await trackedFiles(repo);
   const selected = files.filter((f) => matches(f, cfg.include) && !matches(f, cfg.exclude));
   const markers = cfg.forbiddenMarkers.map((m) => m.toLowerCase()).filter(Boolean);
+  let realRepo: string;
+  try { realRepo = realpathSync(repo); } catch { realRepo = resolve(repo); }
 
   const violations: MarkerViolation[] = [];
   let totalBytes = 0;
   const byDir = new Map<string, { count: number; bytes: number }>();
   for (const f of selected) {
-    const abs = join(repo, f);
+    const safeAbs = resolveSafeRepoFile(realRepo, f);
+    if (!safeAbs) {
+      // Detect symlink escaping the repository root as a gate violation.
+      try {
+        if (lstatSync(join(realRepo, f)).isSymbolicLink()) {
+          violations.push({ file: f, marker: 'symlink-escape' });
+        }
+      } catch { /* missing file */ }
+      continue;
+    }
     let bytes = 0;
-    try { bytes = statSync(abs).size; } catch { /* ignore */ }
+    try { bytes = statSync(safeAbs).size; } catch { /* ignore */ }
     totalBytes += bytes;
     const top = f.includes('/') ? f.split('/').slice(0, 2).join('/') : f;
     const cur = byDir.get(top) ?? { count: 0, bytes: 0 };
     byDir.set(top, { count: cur.count + 1, bytes: cur.bytes + bytes });
 
-    const text = readTextOrNull(abs);
+    const text = readTextOrNull(safeAbs);
     if (text !== null && markers.length) {
       const lc = text.toLowerCase();
       for (const m of markers) if (lc.includes(m)) violations.push({ file: f, marker: m });
@@ -243,6 +284,9 @@ export async function preview(repo: string, cfg: PublishConfig): Promise<Preview
 export async function publish(repo: string, cfg: PublishConfig, token: string): Promise<PublishRunResult> {
   if (!isImported(repo)) return { success: false, error: 'Repo is not imported into the publish pipeline. Import it first (explicit opt-in).' };
   if (!cfg.githubRepo) return { success: false, error: 'No target GitHub repo configured (owner/name).' };
+  if (!isValidGitHubRepo(cfg.githubRepo)) {
+    return { success: false, error: `Invalid GitHub repository "${cfg.githubRepo}" — expected "owner/name".` };
+  }
   if (!token) return { success: false, error: 'A GitHub token is required for every publish (not persisted).' };
 
   const pv = await preview(repo, cfg);
@@ -252,6 +296,15 @@ export async function publish(repo: string, cfg: PublishConfig, token: string): 
   if (pv.fileCount === 0) return { success: false, error: 'Allowlist selected 0 files — refusing to publish.', preview: pv };
 
   const files = (await trackedFiles(repo)).filter((f) => matches(f, cfg.include) && !matches(f, cfg.exclude));
+  const realRepo = realpathSync(repo);
+
+  // Pre-verify no selected file is a symlink escaping the repository root before touching the remote.
+  for (const f of files) {
+    const safeAbs = resolveSafeRepoFile(realRepo, f);
+    if (!safeAbs) {
+      return { success: false, error: `Refusing to publish "${f}": symlink escapes repository root or file is unreadable.`, preview: pv };
+    }
+  }
 
   // Auth is supplied per-invocation via GIT_CONFIG_* ENV, NOT the URL and NOT argv.
   // → the token is never written to disk (the temp clone's .git/config holds a
@@ -284,9 +337,13 @@ export async function publish(repo: string, cfg: PublishConfig, token: string): 
       for (const e of readdirSync(work)) { if (e !== '.git') rmSync(join(work, e), { recursive: true, force: true }); }
     }
     for (const f of files) {
+      const safeAbs = resolveSafeRepoFile(realRepo, f);
+      if (!safeAbs) {
+        throw new Error(`Refusing to copy "${f}": symlink escapes repository root.`);
+      }
       const dest = join(work, f);
       mkdirSync(dirname(dest), { recursive: true });
-      copyFileSync(join(repo, f), dest);
+      copyFileSync(safeAbs, dest);
     }
 
     await git(work, ['config', 'user.name', 'vibe-publish']);
@@ -306,7 +363,10 @@ export async function publish(repo: string, cfg: PublishConfig, token: string): 
   }
 }
 
-async function createGitHubRelease(repo: string, token: string, tag: string): Promise<void> {
+export async function createGitHubRelease(repo: string, token: string, tag: string): Promise<void> {
+  if (!isValidGitHubRepo(repo)) {
+    throw new Error(`Invalid GitHub repository "${repo}" — expected "owner/name".`);
+  }
   const api = `https://api.github.com/repos/${repo}`;
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -316,7 +376,11 @@ async function createGitHubRelease(repo: string, token: string, tag: string): Pr
   };
   const exists = await fetch(`${api}/releases/tags/${encodeURIComponent(tag)}`, { headers });
   if (exists.ok) return;
-  await fetch(`${api}/releases`, {
+  if (exists.status !== 404) {
+    const detail = await exists.text().catch(() => '');
+    throw new Error(`GitHub release lookup failed (${exists.status} ${exists.statusText})${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+  }
+  const created = await fetch(`${api}/releases`, {
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -325,4 +389,8 @@ async function createGitHubRelease(repo: string, token: string, tag: string): Pr
       draft: false, prerelease: /-(rc|alpha|beta)\./i.test(tag),
     }),
   });
+  if (!created.ok) {
+    const detail = await created.text().catch(() => '');
+    throw new Error(`GitHub release creation failed (${created.status} ${created.statusText})${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+  }
 }

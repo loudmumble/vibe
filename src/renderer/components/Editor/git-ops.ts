@@ -59,7 +59,7 @@ export function findHunkAtLine(diff: string, line: number): number {
     const h = hunks[k];
     if (line >= h.newStart && line < h.newStart + Math.max(1, h.newCount)) return k;
   }
-  return hunks.length > 0 ? 0 : -1;
+  return -1;
 }
 
 /** Build a valid one-hunk patch (file header + a single hunk) for `git apply`. */

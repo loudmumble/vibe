@@ -96,16 +96,18 @@ export class OrchestratorManager {
       memoryStore: this.options.memoryStore,
     };
 
+    const inProcessOpts = {
+      ...engineOpts,
+      undoManager: this.options.undoManager,
+      passiveOptimizer: this.options.passiveOptimizer,
+    };
+
     // CLI bridge engines — these spawn external CLIs instead of using ProviderRegistry
     const cliBridgeOptions = { window: this.options.window, cwd: this.options.cwd };
     this.engines = {
-      legacy: new LegacyAgentLoop(engineOpts),
-      pi: new PiAgentLoop({
-        ...engineOpts,
-        undoManager: this.options.undoManager,
-        passiveOptimizer: this.options.passiveOptimizer,
-      }),
-      mythos: new MythosAgentLoop(engineOpts),
+      legacy: new LegacyAgentLoop(inProcessOpts),
+      pi: new PiAgentLoop(inProcessOpts),
+      mythos: new MythosAgentLoop(inProcessOpts),
       claude_code: new ClaudeCodeEngine(cliBridgeOptions),
       qwen_code: new QwenCodeEngine(cliBridgeOptions),
       hermes_agent: new HermesAgentEngine(cliBridgeOptions),

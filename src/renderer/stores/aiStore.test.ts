@@ -107,32 +107,32 @@ describe('Context budget design', () => {
 
 // ─── AIProvider type coverage ────────────────────────────────────────────────
 
-describe('AIProvider type', () => {
-  // Google/Gemini removed — hard project rule "No Gemini — ever".
-  const ALL_PROVIDERS: AIProvider[] = ['anthropic', 'openai', 'ollama', 'openrouter', 'llamacpp'];
+describe('AIProvider type & store behavior', () => {
+  const ALL_PROVIDERS: AIProvider[] = ['anthropic', 'openai', 'ollama', 'openrouter', 'llamacpp', 'google'];
 
-  it('includes all 5 providers', () => {
-    expect(ALL_PROVIDERS).toHaveLength(5);
-  });
-
-  it('does NOT include google/gemini (hard project rule)', () => {
-    expect(ALL_PROVIDERS).not.toContain('google' as AIProvider);
-  });
-
-  it('includes openrouter + llamacpp', () => {
+  it('includes all 6 providers including google', () => {
+    expect(ALL_PROVIDERS).toHaveLength(6);
+    expect(ALL_PROVIDERS).toContain('google');
     expect(ALL_PROVIDERS).toContain('openrouter');
     expect(ALL_PROVIDERS).toContain('llamacpp');
-  });
-
-  it('retains the three original providers', () => {
     expect(ALL_PROVIDERS).toContain('anthropic');
     expect(ALL_PROVIDERS).toContain('openai');
     expect(ALL_PROVIDERS).toContain('ollama');
   });
 
-  it('local providers are ollama and llamacpp', () => {
-    const localProviders: AIProvider[] = ['ollama', 'llamacpp'];
-    const cloudProviders: AIProvider[] = ['anthropic', 'openai', 'openrouter'];
-    expect([...localProviders, ...cloudProviders].sort()).toEqual([...ALL_PROVIDERS].sort());
+  it('local providers are ollama and llamacpp', async () => {
+    const { useAIStore, PROVIDER_LABELS } = await import('./aiStore');
+    expect(PROVIDER_LABELS.google).toBeTruthy();
+    useAIStore.getState().setProvider('llamacpp');
+    expect(useAIStore.getState().localModelMode).toBe(true);
+    useAIStore.getState().setProvider('google');
+    expect(useAIStore.getState().localModelMode).toBe(false);
+  });
+
+  it('restores default system prompt when active preset is cleared', async () => {
+    const { useAIStore, DEFAULT_SYSTEM_PROMPT } = await import('./aiStore');
+    useAIStore.getState().setSystemPrompt('Custom prompt');
+    useAIStore.getState().setActivePreset(null);
+    expect(useAIStore.getState().systemPrompt).toBe(DEFAULT_SYSTEM_PROMPT);
   });
 });

@@ -14,35 +14,41 @@
  */
 
 class UserMessageQueue {
-  private queue: string[] = [];
+  private queues = new Map<string, string[]>();
 
-  /** Add a message; returns its 1-based position in the queue. */
-  enqueue(message: string): number {
-    this.queue.push(message);
-    return this.queue.length;
+  /** Add a message; returns its 1-based position in the scoped queue. */
+  enqueue(message: string, scope = 'main'): number {
+    let q = this.queues.get(scope);
+    if (!q) {
+      q = [];
+      this.queues.set(scope, q);
+    }
+    q.push(message);
+    return q.length;
   }
 
-  /** Remove and return all queued messages (FIFO order). */
-  drain(): string[] {
-    if (this.queue.length === 0) return [];
-    const items = this.queue;
-    this.queue = [];
-    return items;
+  /** Remove and return all queued messages for the given scope (FIFO order). */
+  drain(scope = 'main'): string[] {
+    const q = this.queues.get(scope);
+    if (!q || q.length === 0) return [];
+    this.queues.delete(scope);
+    return q;
   }
 
-  /** Non-destructive snapshot of the queue. */
-  list(): string[] {
-    return [...this.queue];
+  /** Non-destructive snapshot of the scoped queue. */
+  list(scope = 'main'): string[] {
+    const q = this.queues.get(scope);
+    return q ? [...q] : [];
   }
 
   get size(): number {
-    return this.queue.length;
+    return this.queues.get('main')?.length ?? 0;
   }
 
-  clear(): void {
-    this.queue = [];
+  clear(scope = 'main'): void {
+    this.queues.delete(scope);
   }
 }
 
-/** Singleton — one orchestrator run is active at a time (enforced by runLock in ipc.ts). */
+/** Singleton — scoped by slot/session ('main' for primary run, slotId for parallel slots). */
 export const userMessageQueue = new UserMessageQueue();

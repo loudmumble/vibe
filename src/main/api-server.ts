@@ -20,8 +20,9 @@ import { WebSocketServer, WebSocket } from 'ws';
 import * as pty from 'node-pty';
 import log from 'electron-log';
 import type { OrchestratorStreamEvent } from './orchestrator/types';
-import { dispatchInvoke, listChannels, onClientEmit } from './ipc-bridge';
+import { dispatchInvoke, dispatchSend, hasChannel, hasSendChannel, listChannels, onClientEmit } from './ipc-bridge';
 import { resolveOllamaUrl } from './ollama-client';
+import { realpathOfTarget } from './orchestrator/tools/path-jail';
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
@@ -277,6 +278,45 @@ export async function parseJsonBody(req: http.IncomingMessage): Promise<Record<s
 
 // ─── Git Handler ────────────────────────────────────────────────────────────
 
+/** Split a command string into argv respecting single/double quotes without shell eval. */
+function tokenizeCommandArgs(input: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < input.length) {
+        cur += input[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+    } else if (ch === '\\' && i + 1 < input.length) {
+      cur += input[++i];
+      hasToken = true;
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (hasToken) args.push(cur);
+  return args;
+}
+
 async function handleGit(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const body = await parseJsonBody(req);
   const command = String(body.command || '');
@@ -296,11 +336,11 @@ async function handleGit(req: http.IncomingMessage, res: http.ServerResponse): P
   }
 
   // Security: allowlist subcommand (first token) and deny dangerous flags
-  const args = command.trim().split(/\s+/);
+  const args = tokenizeCommandArgs(command.trim());
   const subcommand = args[0];
   const ALLOWED_SUBCOMMANDS = new Set([
     'status', 'diff', 'log', 'add', 'commit', 'branch', 'stash',
-    'remote', 'fetch', 'pull', 'push', 'rev-parse', 'show',
+    'remote', 'fetch', 'pull', 'push', 'rev-parse', 'show', 'reset',
   ]);
   const DENIED_FLAGS = new Set([
     '--force', '-f', '--hard', '--no-verify', '--delete', '-D',
@@ -470,12 +510,82 @@ function handleSSEStream(req: http.IncomingMessage, res: http.ServerResponse): v
 
 const BLOCKED_RPC_EXACT = new Set(['ai:get-provider-key', 'config:export', 'config:import']);
 
+const RPC_FILE_PATH_CHANNELS = new Set([
+  'file:read',
+  'file:write',
+  'file:list-dir',
+  'file:list-all',
+  'file:stat',
+  'file:exists',
+  'agent:read-file',
+  'agent:write-file',
+]);
+
 function isBlockedRpcChannel(channel: string): boolean {
   return (
     channel.startsWith('library:') ||
     channel.startsWith('publish:') ||
+    channel.startsWith('git:publish-') ||
     BLOCKED_RPC_EXACT.has(channel)
   );
+}
+
+function isWithinDir(target: string, root: string): boolean {
+  return target === root || target.startsWith(root.endsWith(pathSep) ? root : root + pathSep);
+}
+
+/**
+ * Validate file paths invoked over /api/rpc:
+ * - Must stay within the user's home directory (both resolved and realpath)
+ * - Must never target hard-blocked sensitive paths (~/.vibe, ~/.vibe_config.json, ~/.ssh, ~/.gnupg, ~/.aws, /etc/*)
+ */
+function validateRpcFilePath(rawPath: unknown): string | null {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return 'Missing or invalid file path';
+  }
+  const home = resolvePath(os.homedir());
+  const realHome = realpathOfTarget(home);
+  let expanded = rawPath.trim();
+  if (expanded === '~') {
+    expanded = home;
+  } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+    expanded = resolvePath(home, expanded.slice(2));
+  }
+  const resolved = resolvePath(expanded);
+  const real = realpathOfTarget(resolved);
+
+  const inHome =
+    (isWithinDir(resolved, home) || isWithinDir(resolved, realHome)) &&
+    (isWithinDir(real, home) || isWithinDir(real, realHome));
+  if (!inHome) {
+    return 'Path must be within the user home directory';
+  }
+
+  const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
+  const sensitivePatterns: Array<{ pattern: RegExp; label: string }> = [
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.ssh(?:[/\\\\]|$)`), label: '~/.ssh' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.gnupg(?:[/\\\\]|$)`), label: '~/.gnupg' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.aws(?:[/\\\\]|$)`), label: '~/.aws' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe_config\\.json$`), label: '~/.vibe_config.json' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe(?:[/\\\\]|$)`), label: '~/.vibe' },
+    { pattern: /^\/etc\/shadow(?:\/|$)/, label: '/etc/shadow' },
+    { pattern: /^\/etc\/gshadow(?:\/|$)/, label: '/etc/gshadow' },
+    { pattern: /^\/etc\/passwd(?:\/|$)/, label: '/etc/passwd' },
+    { pattern: /^\/etc\/sudoers(?:\/|$)/, label: '/etc/sudoers' },
+    { pattern: /^\/etc\/ssh(?:\/|$)/, label: '/etc/ssh' },
+  ];
+
+  const candidates = real !== resolved ? [resolved, real] : [resolved];
+  for (const candidate of candidates) {
+    for (const { pattern, label } of sensitivePatterns) {
+      if (pattern.test(candidate)) {
+        return `Access to sensitive path ${label} is blocked over HTTP RPC`;
+      }
+    }
+  }
+  return null;
 }
 
 /** GET /api/channels → the list of invokable channel names. */
@@ -483,7 +593,7 @@ function handleChannels(res: http.ServerResponse): void {
   jsonResponse(res, 200, { success: true, channels: listChannels().filter((c) => !isBlockedRpcChannel(c)) });
 }
 
-/** POST /api/rpc { channel, args? } → invoke any captured ipcMain.handle handler. */
+/** POST /api/rpc { channel, args? } → invoke any captured ipcMain.handle (or ipcMain.on) handler. */
 async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const body = await parseJsonBody(req);
   const channel = typeof body.channel === 'string' ? body.channel : '';
@@ -496,7 +606,19 @@ async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): P
     jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is restricted to the desktop app` });
     return;
   }
+  if (RPC_FILE_PATH_CHANNELS.has(channel)) {
+    const deniedReason = validateRpcFilePath(args[0]);
+    if (deniedReason) {
+      jsonResponse(res, 403, { success: false, error: deniedReason });
+      return;
+    }
+  }
   try {
+    if (!hasChannel(channel) && hasSendChannel(channel)) {
+      const delivered = dispatchSend(channel, args);
+      jsonResponse(res, 200, { success: true, result: { delivered } });
+      return;
+    }
     const result = await dispatchInvoke(channel, args);
     jsonResponse(res, 200, { success: true, result });
   } catch (err: unknown) {
@@ -505,6 +627,27 @@ async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): P
     const status = msg.startsWith('No IPC handler registered') ? 404 : 500;
     jsonResponse(res, status, { success: false, error: msg });
   }
+}
+
+/** POST /api/send { channel, args? } → dispatch a fire-and-forget ipcMain.on channel (e.g. orchestrator:approval_response). */
+async function handleSend(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const body = await parseJsonBody(req);
+  const channel = typeof body.channel === 'string' ? body.channel : '';
+  const args = Array.isArray(body.args) ? (body.args as unknown[]) : [];
+  if (!channel) {
+    jsonResponse(res, 400, { success: false, error: 'Missing "channel"' });
+    return;
+  }
+  if (isBlockedRpcChannel(channel)) {
+    jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is restricted to the desktop app` });
+    return;
+  }
+  const delivered = dispatchSend(channel, args);
+  if (!delivered) {
+    jsonResponse(res, 404, { success: false, error: `No IPC send listener registered for channel: ${channel}` });
+    return;
+  }
+  jsonResponse(res, 200, { success: true, delivered: true });
 }
 
 /** GET /api/events → SSE stream of ALL push events as { channel, args } envelopes. */
@@ -622,13 +765,17 @@ function startHTTPServer(): void {
       }
 
       // Generic IPC bridge — invoke any of the ~371 captured channels, list them,
-      // and stream all push events. This is the full-surface mobile transport.
+      // send one-way ipcMain.on messages, and stream all push events.
       if (pathname === '/api/channels' && method === 'GET') {
         handleChannels(res);
         return;
       }
       if (pathname === '/api/rpc' && method === 'POST') {
         await handleRpc(req, res);
+        return;
+      }
+      if (pathname === '/api/send' && method === 'POST') {
+        await handleSend(req, res);
         return;
       }
       if (pathname === '/api/events' && method === 'GET') {
@@ -661,7 +808,11 @@ function startHTTPServer(): void {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[api-server] Request error:', msg);
-      jsonResponse(res, 500, { success: false, error: msg });
+      if (!res.headersSent) {
+        jsonResponse(res, 500, { success: false, error: msg });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   };
 
@@ -677,11 +828,18 @@ function startHTTPServer(): void {
     tlsEnabled = false;
   }
 
-  httpServer.listen(cfg.apiPort, cfg.host, () => {
+  const srv = httpServer;
+  srv.listen(cfg.apiPort, cfg.host, () => {
+    if (httpServer === srv) {
+      serverRunning = true;
+    }
     log.info(`[api-server] ${tlsEnabled ? 'HTTPS (mTLS, TLS 1.3)' : 'HTTP'} API listening on ${cfg.host}:${cfg.apiPort}`);
   });
 
-  httpServer.on('error', (err) => {
+  srv.on('error', (err) => {
+    if (httpServer === srv) {
+      serverRunning = false;
+    }
     log.error('[api-server] HTTP server error:', err.message);
   });
 }
@@ -730,8 +888,16 @@ function startWSServer(): void {
     if (!caller) {
       const authHeader = req.headers.authorization || '';
       const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-      const urlParams = new URL(req.url || '', 'http://localhost').searchParams;
-      const queryToken = urlParams.get('token') || '';
+      let queryToken = '';
+      try {
+        const urlParams = new URL(req.url || '/', 'http://localhost').searchParams;
+        queryToken = urlParams.get('token') || '';
+      } catch (urlErr: unknown) {
+        log.warn('[api-server] Malformed WebSocket URL:', req.url, urlErr instanceof Error ? urlErr.message : String(urlErr));
+        ws.send(JSON.stringify({ type: 'error', data: 'Malformed WebSocket URL' }));
+        ws.close(4001, 'Unauthorized');
+        return;
+      }
       const token = headerToken || queryToken;
       if (!cfg.token || !safeTokenCompare(token, cfg.token)) {
         ws.send(JSON.stringify({ type: 'error', data: 'Unauthorized — pass token via Authorization: Bearer header or ?token= query param' }));
@@ -873,8 +1039,7 @@ export function startApiServer(config?: Partial<ApiServerRuntimeConfig>): void {
   wireEventBus();
   startHTTPServer();
   startWSServer();
-  serverRunning = true;
-  log.info(`[api-server] Mobile API layer started on ${cfg.host}:${cfg.apiPort}`);
+  log.info(`[api-server] Mobile API layer starting on ${cfg.host}:${cfg.apiPort}`);
 }
 
 /** Current active bearer token (for internal callers/tests). */
@@ -882,10 +1047,23 @@ export function getApiToken(): string {
   return cfg.token;
 }
 
-/** Apply new config and rebind (used when Settings → Mobile changes). */
-export function restartApiServer(config?: Partial<ApiServerRuntimeConfig>): void {
-  stopApiServer();
+/** Apply new config and rebind after awaiting clean socket shutdown (used when Settings → Mobile changes). */
+export async function restartApiServer(config?: Partial<ApiServerRuntimeConfig>): Promise<void> {
+  await stopApiServer();
   startApiServer(config);
+  // Wait briefly for the new listener to bind (or error) so callers see accurate status.
+  const srv = httpServer;
+  if (srv && !srv.listening) {
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        srv.off('listening', done);
+        srv.off('error', done);
+        resolve();
+      };
+      srv.once('listening', done);
+      srv.once('error', done);
+    });
+  }
 }
 
 /** Current runtime status for the Settings → Mobile UI. */
@@ -894,9 +1072,9 @@ export function apiServerStatus(): { running: boolean; host: string; apiPort: nu
 }
 
 /**
- * Gracefully shut down both servers.
+ * Gracefully shut down both servers and await socket release.
  */
-export function stopApiServer(): void {
+export async function stopApiServer(): Promise<void> {
   // Close SSE connections
   for (const client of [...sseClients, ...eventClients]) {
     try { client.end(); } catch (err: unknown) {
@@ -917,15 +1095,39 @@ export function stopApiServer(): void {
   }
   wsPtyMap.clear();
 
-  if (httpServer) {
-    httpServer.close();
-    httpServer = null;
-  }
+  const closeTasks: Promise<void>[] = [];
+
   if (wsServer) {
-    wsServer.close();
+    const wsSrv = wsServer;
     wsServer = null;
+    for (const client of wsSrv.clients) {
+      try { client.terminate(); } catch { /* ignore */ }
+    }
+    closeTasks.push(new Promise<void>((resolve) => {
+      try {
+        wsSrv.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    }));
   }
 
+  if (httpServer) {
+    const srv = httpServer;
+    httpServer = null;
+    closeTasks.push(new Promise<void>((resolve) => {
+      try {
+        if (typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections();
+        }
+        srv.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    }));
+  }
+
+  await Promise.all(closeTasks);
   serverRunning = false;
   log.info('[api-server] Servers stopped');
 }

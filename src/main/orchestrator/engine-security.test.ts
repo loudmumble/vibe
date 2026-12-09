@@ -8,6 +8,8 @@ import { DESTRUCTIVE_TOOLS } from './providers/types';
 import { AGENT_DEFINITIONS } from './agents';
 import { browserNavigate } from './tools/browser';
 import { bashTool } from './tools/bash';
+import { isPlanModeAllowedTool, executeSingleToolCall } from './tool-pipeline';
+import { assertUserOwnedConfig } from '../security/config-trust';
 import type { ToolContext } from './types';
 
 describe('Engine & ToolRegistry security hardening', () => {
@@ -155,6 +157,67 @@ describe('Engine & ToolRegistry security hardening', () => {
       ]) {
         expect(tools.has(expected), `Expected ${expected} in sisyphus tools`).toBe(true);
       }
+    });
+  });
+
+  describe('Phase 2 security regression tests (D-02, D-04, D-24, D-61)', () => {
+    it('D-02: blocks delegate tool in Plan Mode', () => {
+      expect(isPlanModeAllowedTool('delegate')).toBe(false);
+      expect(isPlanModeAllowedTool('read_file')).toBe(true);
+    });
+
+    it('D-04: enforces sensitive path checks on get_diagnostics and computer_use', async () => {
+      registry.register({
+        id: 'get_diagnostics',
+        description: 'mock diag',
+        parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+        execute: async () => ({ success: true, output: 'diag-ok' }),
+      });
+      registry.register({
+        id: 'computer_use',
+        description: 'mock cu',
+        parameters: [{ name: 'url', type: 'string', description: 'url', required: false }],
+        execute: async () => ({ success: true, output: 'cu-ok' }),
+      });
+
+      const diagRes = await registry.execute('get_diagnostics', { path: '/etc/shadow' }, makeCtx(tmpDir));
+      expect(diagRes.success).toBe(false);
+      expect(diagRes.output).toMatch(/Blocked/i);
+
+      const cuRes = await registry.execute('computer_use', { url: 'file:///etc/passwd' }, makeCtx(tmpDir));
+      expect(cuRes.success).toBe(false);
+      expect(cuRes.output).toMatch(/Blocked/i);
+    });
+
+    it('D-24: re-authorizes PreToolUse modifiedInput before execution', async () => {
+      const seenAuthArgs: Array<Record<string, unknown>> = [];
+      const outcome = await executeSingleToolCall({
+        toolCall: { id: 'tc-pre-1', function: { name: 'read_file', arguments: { path: 'safe.txt' } } },
+        toolRegistry: registry,
+        toolCtx: makeCtx(tmpDir),
+        requestId: 'req-pre-1',
+        cwd: tmpDir,
+        onPreToolUse: async () => ({
+          deny: false,
+          modifiedInput: { path: '/etc/passwd' },
+        }),
+        authorize: async (_req) => {
+          seenAuthArgs.push({ ..._req.args });
+          return { allowed: false, outcome: 'blocked', message: 'Blocked modified input', release: () => {} };
+        },
+      });
+      expect(seenAuthArgs.length).toBe(1);
+      expect(seenAuthArgs[0].path).toBe('/etc/passwd');
+      expect(outcome.result.success).toBe(false);
+    });
+
+    it('D-61: assertUserOwnedConfig strictMode rejects group-readable secret files (0o640)', () => {
+      if (process.platform === 'win32') return;
+      const secretFile = path.join(tmpDir, 'secret.json');
+      fs.writeFileSync(secretFile, '{}', { mode: 0o640 });
+      fs.chmodSync(secretFile, 0o640);
+      const result = assertUserOwnedConfig(secretFile, { baseDir: tmpDir, strictMode: true });
+      expect(result.trusted).toBe(false);
     });
   });
 });

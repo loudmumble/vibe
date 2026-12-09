@@ -196,121 +196,132 @@ const SettingsPanel: React.FC = () => {
     setSaveMsg('');
     const errors: string[] = [];
 
-    // Save provider configs via orchestrator IPC directly (refresh once after loop
-    // so mid-loop loadProviders() never overwrites unsaved local providerState).
-    for (const pid of PROVIDER_IDS) {
-      const local = providerState[pid];
-      const update: Record<string, unknown> = { enabled: local.enabled };
+    try {
+      // Save provider configs via orchestrator IPC directly (refresh once after loop
+      // so mid-loop loadProviders() never overwrites unsaved local providerState).
+      for (const pid of PROVIDER_IDS) {
+        const local = providerState[pid];
+        const update: Record<string, unknown> = { enabled: local.enabled };
 
-      if (pid === 'ollama') {
-        update.baseUrl = local.baseUrl;
-      } else if (pid === 'llamacpp') {
-        const typedKey = local.apiKey.trim();
-        const llamacppApiKey: string | undefined = typedKey
-          ? typedKey
-          : local.clearApiKey
-            ? ''
-            : undefined;
-        const effectiveMode = local.mode === 'binary' ? 'binary' : 'server';
+        if (pid === 'ollama') {
+          update.baseUrl = local.baseUrl;
+        } else if (pid === 'llamacpp') {
+          const typedKey = local.apiKey.trim();
+          const llamacppApiKey: string | undefined = typedKey
+            ? typedKey
+            : local.clearApiKey
+              ? ''
+              : undefined;
+          const effectiveMode = local.mode === 'binary' ? 'binary' : 'server';
 
-        if (local.enabled) {
-          if (effectiveMode === 'server' && local.baseUrl) {
-            const llamacppResult = await window.electronAPI.setLlamaCppConfig({
-              mode: 'server',
-              baseUrl: local.baseUrl,
-              apiKey: llamacppApiKey,
-              binaryPath: '',
-              contextSize: local.contextSize || 32768,
-              modelsDir: local.modelsDir,
-              flashAttention: local.flashAttention ?? true,
-            });
-            if (!llamacppResult.success && llamacppResult.error) {
-              errors.push(`llama.cpp: ${llamacppResult.error}`);
+          if (local.enabled) {
+            if (effectiveMode === 'server' && local.baseUrl) {
+              const llamacppResult = await window.electronAPI.setLlamaCppConfig({
+                mode: 'server',
+                baseUrl: local.baseUrl,
+                apiKey: llamacppApiKey,
+                binaryPath: '',
+                contextSize: local.contextSize || 32768,
+                modelsDir: local.modelsDir,
+                flashAttention: local.flashAttention ?? true,
+              });
+              if (!llamacppResult.success && llamacppResult.error) {
+                errors.push(`llama.cpp: ${llamacppResult.error}`);
+              }
+            } else if (effectiveMode === 'binary' && local.binaryPath) {
+              const llamacppResult = await window.electronAPI.setLlamaCppConfig({
+                mode: 'binary',
+                binaryPath: local.binaryPath,
+                args: [],
+                contextSize: local.contextSize || 32768,
+                modelsDir: local.modelsDir,
+                flashAttention: local.flashAttention ?? true,
+              });
+              if (!llamacppResult.success && llamacppResult.error) {
+                errors.push(`llama.cpp: ${llamacppResult.error}`);
+              }
             }
-          } else if (effectiveMode === 'binary' && local.binaryPath) {
-            const llamacppResult = await window.electronAPI.setLlamaCppConfig({
-              mode: 'binary',
-              binaryPath: local.binaryPath,
-              args: [],
-              contextSize: local.contextSize || 32768,
-              modelsDir: local.modelsDir,
-              flashAttention: local.flashAttention ?? true,
-            });
-            if (!llamacppResult.success && llamacppResult.error) {
-              errors.push(`llama.cpp: ${llamacppResult.error}`);
-            }
+          } else if (llamacppApiKey !== undefined) {
+            update.apiKey = llamacppApiKey;
           }
-        } else if (llamacppApiKey !== undefined) {
-          update.apiKey = llamacppApiKey;
+          update.enabled = local.enabled;
+        } else if (pid === 'google') {
+          const typedGemini = local.geminiApiKey.trim();
+          const googlePatch: Record<string, unknown> = {
+            useAntigravity: local.googleUseAntigravity,
+          };
+          if (typedGemini) {
+            googlePatch.geminiApiKey = typedGemini;
+          } else if (local.clearApiKey) {
+            googlePatch.geminiApiKey = '';
+          }
+          update.google = googlePatch;
+        } else {
+          const typedKey = local.apiKey.trim();
+          if (typedKey) {
+            update.apiKey = typedKey;
+          } else if (local.clearApiKey) {
+            update.apiKey = '';
+          }
         }
-        update.enabled = local.enabled;
-      } else if (pid === 'google') {
-        const typedGemini = local.geminiApiKey.trim();
-        const googlePatch: Record<string, unknown> = {
-          useAntigravity: local.googleUseAntigravity,
-        };
-        if (typedGemini) {
-          googlePatch.geminiApiKey = typedGemini;
-        } else if (local.clearApiKey) {
-          googlePatch.geminiApiKey = '';
+
+        const res = await window.electronAPI.orchestratorConfigureProvider(pid, update);
+        if (res && res.success === false && res.error) {
+          errors.push(`${pid}: ${res.error}`);
         }
-        update.google = googlePatch;
+      }
+
+      // Save ghidraHome (always pass value so clearing it persists)
+      await window.electronAPI.saveConfig({ ghidraHome: apiKeys.ghidraHome.trim() });
+
+      // Re-check Ollama
+      const ollamaUrlToCheck = providerState.ollama.baseUrl || apiKeys.ollamaUrl || undefined;
+      const check = await window.electronAPI.checkOllama(ollamaUrlToCheck);
+      if (check.running) { setOllamaStatus('connected'); setAvailableModels('ollama', check.models ?? []); }
+      else setOllamaStatus('disconnected');
+
+      // Refresh providers and models once after all saves settle
+      await loadProviders();
+      await loadProviderModels();
+      await refreshModels();
+
+      if (errors.length > 0) {
+        setSaveError(errors.join(' · '));
       } else {
-        const typedKey = local.apiKey.trim();
-        if (typedKey) {
-          update.apiKey = typedKey;
-        } else if (local.clearApiKey) {
-          update.apiKey = '';
-        }
+        setSaveMsg('Saved!');
+        setTimeout(() => setSaveMsg(''), 2000);
       }
-
-      const res = await window.electronAPI.orchestratorConfigureProvider(pid, update);
-      if (res && res.success === false && res.error) {
-        errors.push(`${pid}: ${res.error}`);
-      }
-    }
-
-    // Save ghidraHome (always pass value so clearing it persists)
-    await window.electronAPI.saveConfig({ ghidraHome: apiKeys.ghidraHome.trim() });
-
-    // Re-check Ollama
-    const ollamaUrlToCheck = providerState.ollama.baseUrl || apiKeys.ollamaUrl || undefined;
-    const check = await window.electronAPI.checkOllama(ollamaUrlToCheck);
-    if (check.running) { setOllamaStatus('connected'); setAvailableModels('ollama', check.models ?? []); }
-    else setOllamaStatus('disconnected');
-
-    // Refresh providers and models once after all saves settle
-    await loadProviders();
-    await loadProviderModels();
-    await refreshModels();
-
-    setIsSaving(false);
-    if (errors.length > 0) {
-      setSaveError(errors.join(' · '));
-    } else {
-      setSaveMsg('Saved!');
-      setTimeout(() => setSaveMsg(''), 2000);
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save configuration');
+    } finally {
+      setIsSaving(false);
     }
   };
 
   const handleGoogleAuthStart = useCallback(async () => {
     setGoogleAuthLoading(true);
-    const result = await startGoogleAuth();
-    if (result?.state) {
-      setGoogleAuthState(result.state);
+    try {
+      const result = await startGoogleAuth();
+      if (result?.state) {
+        setGoogleAuthState(result.state);
+      }
+    } finally {
+      setGoogleAuthLoading(false);
     }
-    setGoogleAuthLoading(false);
   }, [startGoogleAuth]);
 
   const handleGoogleAuthComplete = useCallback(async () => {
     if (!googleAuthCode || !googleAuthState) return;
     setGoogleAuthLoading(true);
-    await completeGoogleAuth(googleAuthCode, googleAuthState);
-    setGoogleAuthCode('');
-    setGoogleAuthState('');
-    setGoogleAuthLoading(false);
-    await loadGoogleAccounts();
-    await loadProviders();
+    try {
+      await completeGoogleAuth(googleAuthCode, googleAuthState);
+      setGoogleAuthCode('');
+      setGoogleAuthState('');
+      await loadGoogleAccounts();
+      await loadProviders();
+    } finally {
+      setGoogleAuthLoading(false);
+    }
   }, [googleAuthCode, googleAuthState, completeGoogleAuth, loadGoogleAccounts, loadProviders]);
 
   const updateProviderField = (pid: ProviderId, field: keyof ProviderLocalState, value: string | boolean | number | undefined) => {
@@ -339,7 +350,7 @@ const SettingsPanel: React.FC = () => {
         setMobileStatus(r.status ?? null);
         setMobileLanUrls(r.lanUrls ?? []);
       }
-    });
+    }).catch(() => { /* ignore */ });
   }, []);
 
   const applyMobile = async (partial: Partial<MobileServerConfig>) => {
@@ -376,17 +387,17 @@ const SettingsPanel: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col bg-mantle">
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-surface0">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-surface0 flex-shrink-0">
         <span>{'\u2699\uFE0F'}</span>
         <span className="font-semibold text-sm">Settings</span>
         {saveMsg && <span className="text-green text-xs ml-auto">{saveMsg}</span>}
         {saveError && <span className="text-red text-xs ml-auto" role="alert">{saveError}</span>}
       </div>
 
-      <div className="flex items-center gap-1 px-3 py-1.5 border-b border-surface0">
+      <div className="flex items-center flex-wrap gap-1 px-3 py-1.5 border-b border-surface0 overflow-x-auto flex-shrink-0">
         {TABS.map(t => (
           <button key={t.id} onClick={() => setActiveTab(t.id)}
-            className={'tab-button ' + (activeTab === t.id ? 'tab-button-active' : 'tab-button-inactive')}>
+            className={'tab-button whitespace-nowrap ' + (activeTab === t.id ? 'tab-button-active' : 'tab-button-inactive')}>
             {t.icon} {t.label}
           </button>
         ))}

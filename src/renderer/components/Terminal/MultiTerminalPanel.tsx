@@ -32,31 +32,37 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
   const [termCounter, setTermCounter]   = useState(1);
   const containerRef                    = useRef<HTMLDivElement>(null);
   const instancesRef                    = useRef<TermInstance[]>([]);
+  const mountedRef                      = useRef(true);
   const { incrementAction }              = useGameStore();
 
   // Keep instancesRef in sync with state
   useEffect(() => { instancesRef.current = instances; }, [instances]);
 
-  // Register PTY data listener once
+  // Register PTY data listener once and clean up all PTYs/xterm instances on unmount
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
 
     const unsubData = window.electronAPI.onPtyData((ptyId: string, data: string) => {
-      if (!mounted) return;
+      if (!mountedRef.current) return;
       const inst = instancesRef.current.find(i => i.ptyId === ptyId);
       inst?.terminal.write(data);
     });
 
     const unsubExit = window.electronAPI.onPtyExit((ptyId: string, _code: number) => {
-      if (!mounted) return;
+      if (!mountedRef.current) return;
       const inst = instancesRef.current.find(i => i.ptyId === ptyId);
       if (inst) inst.terminal.writeln('\r\n\x1b[31m[Process exited]\x1b[0m');
     });
 
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       unsubData();
       unsubExit();
+      for (const inst of instancesRef.current) {
+        if (inst.ptyId) window.electronAPI.ptyKill(inst.ptyId);
+        try { inst.terminal.dispose(); } catch { /* ignore */ }
+      }
+      instancesRef.current = [];
     };
   }, []);
 
@@ -82,13 +88,22 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
     // Create PTY
     const customSessionName = customCommand ? `vibe-custom-${Date.now()}` : undefined;
     const ptyResult = await window.electronAPI.ptyCreate(initialCwd, customCommand, customSessionName);
+    if (!mountedRef.current) {
+      if (ptyResult.success && ptyResult.id) {
+        window.electronAPI.ptyKill(ptyResult.id);
+      }
+      try { terminal.dispose(); } catch { /* ignore */ }
+      return id;
+    }
     if (ptyResult.success && ptyResult.id) {
       const ptyId = ptyResult.id;
       setInstances(prev => prev.map(i => i.id === id ? { ...i, ptyId } : i));
-      // Wire input
+      // Wire input — count commands on Enter (CR/LF), not every keystroke
       terminal.onData((data) => {
         window.electronAPI.ptyWrite(ptyId, data);
-        incrementAction('terminalCommands');
+        if (data.includes('\r') || data.includes('\n')) {
+          incrementAction('terminalCommands');
+        }
       });
       // Wire resize
       terminal.onResize(({ cols, rows }) => window.electronAPI.ptyResize(ptyId, cols, rows));
@@ -99,7 +114,7 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
 
   // Auto-create first terminal
   useEffect(() => {
-    if (instances.length === 0) createTerminal();
+    if (instances.length === 0) void createTerminal();
   }, []);
 
   // Listen for launch events
@@ -107,12 +122,12 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
     const handleLaunchCustom = (e: Event) => {
       const detail = (e as CustomEvent).detail as { command: string; name: string };
       if (detail?.command) {
-        createTerminal(detail.command, detail.name || 'Terminal');
+        void createTerminal(detail.command, detail.name || 'Terminal');
       }
     };
 
     const handleLaunchNormal = () => {
-      createTerminal();
+      void createTerminal();
     };
 
     window.addEventListener('launch-custom-terminal-tab', handleLaunchCustom);
@@ -152,14 +167,13 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
   }, [instances]);
 
   const closeTerminal = (id: string) => {
-    setInstances(prev => {
-      const inst = prev.find(i => i.id === id);
-      if (inst?.ptyId) window.electronAPI.ptyKill(inst.ptyId);
-      inst?.terminal.dispose();
-      const remaining = prev.filter(i => i.id !== id);
-      setActiveId(remaining.length > 0 ? remaining[remaining.length - 1].id : null);
-      return remaining;
-    });
+    const current = instancesRef.current;
+    const inst = current.find(i => i.id === id);
+    if (inst?.ptyId) window.electronAPI.ptyKill(inst.ptyId);
+    try { inst?.terminal.dispose(); } catch { /* ignore */ }
+    const remaining = current.filter(i => i.id !== id);
+    setInstances(prev => prev.filter(i => i.id !== id));
+    setActiveId(prev => (prev === id ? (remaining.length > 0 ? remaining[remaining.length - 1].id : null) : prev));
   };
 
   return (

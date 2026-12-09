@@ -22,6 +22,7 @@ import { PiAgentLoop } from '../pi/pi-agent-loop';
 import { LegacyAgentLoop } from '../pi/legacy-agent-loop';
 import { MythosAgentLoop } from '../mythos/mythos-agent-loop';
 import { localInferenceScheduler } from '../local-inference-scheduler';
+import { permissionStore } from '../permission-store';
 import {
   sessionSlotManager,
   type CreateSlotOptions,
@@ -211,18 +212,23 @@ export function registerParallelSessionsIpc(deps: ParallelSessionsIpcDeps): void
                   : 'sisyphus'
             ) as AgentId;
 
-            await loop.run({
-              requestId: runRequestId,
-              agentId: resolvedAgentId,
-              userMessage: prompt,
-              signal,
-              approvalMode: getAutoApprove()
-                ? 'autoApproveAll'
-                : 'destructiveReqConfirm',
-              approvalFollowsToggle: true,
-              planMode: options?.planMode ?? false,
-              autoAudit: options?.autoAudit ?? false,
-            });
+            permissionStore.beginRun();
+            try {
+              await loop.run({
+                requestId: runRequestId,
+                agentId: resolvedAgentId,
+                userMessage: prompt,
+                signal,
+                approvalMode: getAutoApprove()
+                  ? 'autoApproveAll'
+                  : 'destructiveReqConfirm',
+                approvalFollowsToggle: true,
+                planMode: options?.planMode ?? false,
+                autoAudit: options?.autoAudit ?? false,
+              });
+            } finally {
+              permissionStore.endRun();
+            }
           },
           (ev) => forwardSlotEvent(slotId, ev),
         );

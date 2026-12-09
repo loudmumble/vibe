@@ -406,12 +406,39 @@ export class SessionManager {
 
     this.newSession({ parentSession: parentSessionId });
 
+    const idMap = new Map<string, string>();
     for (const entry of toCopy) {
-      const cloned: SessionEntry = {
-        ...entry,
-        id: this._nextEntryId(),
-        parentId: this.leafId,
-      };
+      const newId = this._nextEntryId();
+      idMap.set(entry.id, newId);
+      let cloned: SessionEntry;
+      if (entry.type === 'compaction') {
+        cloned = {
+          ...entry,
+          id: newId,
+          parentId: this.leafId,
+          firstKeptEntryId: idMap.get(entry.firstKeptEntryId) ?? entry.firstKeptEntryId,
+        };
+      } else if (entry.type === 'branch_summary') {
+        cloned = {
+          ...entry,
+          id: newId,
+          parentId: this.leafId,
+          fromId: idMap.get(entry.fromId) ?? entry.fromId,
+        };
+      } else if (entry.type === 'label') {
+        cloned = {
+          ...entry,
+          id: newId,
+          parentId: this.leafId,
+          targetId: idMap.get(entry.targetId) ?? entry.targetId,
+        };
+      } else {
+        cloned = {
+          ...entry,
+          id: newId,
+          parentId: this.leafId,
+        };
+      }
       this._appendEntry(cloned);
     }
 
@@ -966,40 +993,53 @@ export class SessionManager {
 
     // Re-append all entries from the branch into the new session.
     // Each entry becomes a child of the previous one, recreating the linear path.
+    // Track oldId -> newId so compaction/branch_summary pointers remain valid (D-26).
+    const idMap = new Map<string, string>();
     for (const entry of branch) {
+      let created: SessionEntry | undefined;
       switch (entry.type) {
         case 'message':
-          this.appendMessage(entry.message);
+          created = this.appendMessage(entry.message);
           break;
         case 'tool_call':
-          this.appendToolCall(entry.toolCall);
+          created = this.appendToolCall(entry.toolCall);
           break;
         case 'tool_result':
-          this.appendToolResult(entry.toolCallId, entry.output, entry.metadata);
+          created = this.appendToolResult(entry.toolCallId, entry.output, entry.metadata);
           break;
         case 'model_change':
-          this.appendModelChange(entry.provider, entry.modelId);
+          created = this.appendModelChange(entry.provider, entry.modelId);
           break;
         case 'agent_change':
-          this.appendAgentChange(entry.agentId);
+          created = this.appendAgentChange(entry.agentId);
           break;
         case 'compaction':
-          this.appendCompaction(entry.summary, entry.firstKeptEntryId, entry.tokensBefore);
+          created = this.appendCompaction(
+            entry.summary,
+            idMap.get(entry.firstKeptEntryId) ?? entry.firstKeptEntryId,
+            entry.tokensBefore,
+          );
           break;
         case 'branch_summary':
-          this.appendBranchSummary(entry.fromId, entry.summary);
+          created = this.appendBranchSummary(
+            idMap.get(entry.fromId) ?? entry.fromId,
+            entry.summary,
+          );
           break;
         case 'label':
           // Labels reference entry IDs from the old session — skip them
           break;
         case 'custom':
-          this.appendCustom(entry.customType, entry.data);
+          created = this.appendCustom(entry.customType, entry.data);
           break;
         case 'thinking_level':
           // thinking_level entries — skip, non-content
           break;
         default:
           break;
+      }
+      if (created) {
+        idMap.set(entry.id, created.id);
       }
     }
 
@@ -1043,7 +1083,8 @@ export class SessionManager {
    * Get entries eligible for summarization/compaction.
    * Returns the oldest ~40% of message/tool entries in the current branch
    * that appear after the most recent compaction (or from the start if none).
-   * The newest entries are kept intact to preserve recent context.
+   * The newest entries are kept intact to preserve recent context, and the cut
+   * boundary is aligned to atomic assistant.toolCalls + tool_result rounds (D-26).
    */
   getCompactionCandidates(): SessionEntry[] {
     const branch = this.getBranch();
@@ -1071,8 +1112,46 @@ export class SessionManager {
     // Take the oldest ~40% as compaction candidates, keep the rest for context.
     // Previously 60% which was too aggressive — user messages and instructions
     // were being lost, causing context loss mid-conversation.
-    const compactCount = Math.floor(contentEntries.length * 0.4);
-    return contentEntries.slice(0, compactCount);
+    let compactCount = Math.floor(contentEntries.length * 0.4);
+    if (compactCount <= 0) return [];
+
+    const isUnsafeBoundary = (idx: number): boolean => {
+      if (idx <= 0 || idx >= contentEntries.length) return false;
+      const next = contentEntries[idx];
+      const prev = contentEntries[idx - 1];
+      // Do not start the kept suffix with an orphaned tool_result or tool_call
+      if (next.type === 'tool_result' || next.type === 'tool_call') return true;
+      if (next.type === 'message' && next.message.role === 'tool') return true;
+      // Do not end the compacted prefix on an assistant message with toolCalls
+      if (
+        prev.type === 'message' &&
+        prev.message.role === 'assistant' &&
+        prev.message.toolCalls &&
+        prev.message.toolCalls.length > 0
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    // Walk backward first to keep the entire in-progress tool round intact in kept context
+    let adjusted = compactCount;
+    while (adjusted > 0 && isUnsafeBoundary(adjusted)) {
+      adjusted--;
+    }
+    // If walking backward reached 0, try walking forward past the single tool round
+    // while keeping at least the most recent entry uncompacted.
+    if (adjusted === 0 && compactCount > 0) {
+      adjusted = compactCount;
+      while (adjusted < contentEntries.length - 1 && isUnsafeBoundary(adjusted)) {
+        adjusted++;
+      }
+      if (isUnsafeBoundary(adjusted)) {
+        return [];
+      }
+    }
+
+    return contentEntries.slice(0, adjusted);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1382,12 +1461,14 @@ export class SessionManager {
 
     // Replay messages from DB into the session entries
     for (const msg of dbSession.messages) {
+      const dbToolCallId = (msg as { tool_call_id?: string | null }).tool_call_id ?? undefined;
       const orchMsg: OrchestratorMessage = {
         id: `db-${msg.id}`,
         role: msg.role as OrchestratorMessage['role'],
         content: msg.content,
         timestamp: msg.timestamp,
         toolName: msg.tool_name ?? undefined,
+        ...(dbToolCallId ? { toolCallId: dbToolCallId } : {}),
       };
 
       if (msg.tool_calls) {
@@ -1575,12 +1656,25 @@ export class SessionManager {
     entry: SessionToolResultEntry,
     attachScreenshot = false,
   ): OrchestratorMessage {
-    // Look up the corresponding tool call to resolve the tool name
+    // Look up the corresponding tool call to resolve the tool name — check both legacy
+    // tool_call entries and assistant message.toolCalls (D-09).
     let toolName: string | undefined;
     for (const e of this.byId.values()) {
       if (e.type === 'tool_call' && e.toolCall.id === entry.toolCallId) {
         toolName = e.toolCall.toolId;
         break;
+      }
+      if (
+        e.type === 'message' &&
+        e.message.role === 'assistant' &&
+        e.message.toolCalls &&
+        e.message.toolCalls.length > 0
+      ) {
+        const matched = e.message.toolCalls.find((tc) => tc.id === entry.toolCallId);
+        if (matched?.function?.name) {
+          toolName = matched.function.name;
+          break;
+        }
       }
     }
 
@@ -1658,10 +1752,15 @@ export class SessionManager {
    */
   clearTaskState(): void {
     const branch = this.getBranch();
+    let changed = false;
     for (const entry of branch) {
       if (entry.type === 'custom' && (entry as { customType?: string }).customType === 'task_state') {
         (entry as { customType: string }).customType = 'task_state_cleared';
+        changed = true;
       }
+    }
+    if (changed) {
+      this._rewriteFile();
     }
   }
 }

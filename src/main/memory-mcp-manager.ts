@@ -10,6 +10,7 @@
  * real entry via resolveMemoryMcpLaunch().
  */
 import { spawn, type ChildProcess } from 'child_process';
+import { existsSync } from 'fs';
 import { join } from 'path';
 import log from 'electron-log';
 import { processRegistry } from './process-registry';
@@ -22,25 +23,35 @@ export interface McpLaunchSpec {
 }
 
 /**
- * Resolve how to launch the OpenBrain MCP server: under a packaged app, run the
- * compiled JS through Electron-as-node; in dev, run the TS entry via tsx.
+ * Resolve how to launch the OpenBrain MCP server: run the compiled JS bundle
+ * (`dist/main/memory-mcp-server.js`) through Electron-as-node (or plain Node).
  * Electron is required lazily so this module stays importable under plain node.
  */
 export function resolveMemoryMcpLaunch(): McpLaunchSpec {
   let packaged = false;
-  try {
-    const electron = require('electron') as { app?: { isPackaged?: boolean } };
-    packaged = !!electron.app?.isPackaged;
-  } catch { /* not running inside Electron — treat as dev */ }
+  if (process.versions?.electron) {
+    try {
+      const electron = require('electron') as { app?: { isPackaged?: boolean } };
+      packaged = !!electron.app?.isPackaged;
+    } catch { /* not running inside Electron — treat as dev */ }
+  }
 
+  const sameDirJs = join(__dirname, 'memory-mcp-server.js');
   if (packaged) {
     return {
       command: process.execPath,
-      args: [join(__dirname, 'memory-mcp-server.js')],
+      args: [sameDirJs],
       env: { ELECTRON_RUN_AS_NODE: '1' },
     };
   }
-  return { command: 'npx', args: ['tsx', join(__dirname, 'memory-mcp-server.ts')] };
+  const entryJs = existsSync(sameDirJs)
+    ? sameDirJs
+    : join(process.cwd(), 'dist', 'main', 'memory-mcp-server.js');
+  return {
+    command: process.execPath,
+    args: [entryJs],
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+  };
 }
 
 class MemoryMcpManager {

@@ -84,14 +84,15 @@ export class EmailService {
   private connections: Map<string, ImapFlow> = new Map();
   private accounts: Map<string, EmailAccountConfig> = new Map();
   private pollingTimers: Map<string, ReturnType<typeof setInterval>> = new Map();
+  private seenPollingUids: Map<string, Set<string>> = new Map();
   private smtpTransports: Map<string, NodemailerTransporter> = new Map();
-  private providers: Record<string, unknown> | null = null;
+  private providers: unknown = null;
 
-  setProviders(providers: Record<string, unknown>): void {
+  setProviders(providers: unknown): void {
     this.providers = providers;
   }
 
-  getProviders(): Record<string, unknown> | null {
+  getProviders(): unknown {
     return this.providers;
   }
 
@@ -109,7 +110,16 @@ export class EmailService {
 
   async addAccount(config: EmailAccountConfig): Promise<void> {
     this.accounts.set(config.id, config);
-    this.smtpTransports.delete(config.id);
+    const existingConn = this.connections.get(config.id);
+    if (existingConn) {
+      await existingConn.logout().catch(() => {});
+      this.connections.delete(config.id);
+    }
+    const existingTransport = this.smtpTransports.get(config.id);
+    if (existingTransport) {
+      try { existingTransport.close(); } catch { /* ignore */ }
+      this.smtpTransports.delete(config.id);
+    }
     await this.saveAccounts();
     log.info(`[EmailService] Account added: ${config.id} (${config.fromAddress})`);
   }
@@ -120,9 +130,14 @@ export class EmailService {
       await conn.logout().catch(() => {});
       this.connections.delete(accountId);
     }
-    this.smtpTransports.delete(accountId);
+    const transport = this.smtpTransports.get(accountId);
+    if (transport) {
+      try { transport.close(); } catch { /* ignore */ }
+      this.smtpTransports.delete(accountId);
+    }
     this.accounts.delete(accountId);
     this.stopPolling(accountId);
+    this.seenPollingUids.delete(accountId);
     await this.saveAccounts();
     log.info(`[EmailService] Account removed: ${accountId}`);
   }
@@ -250,13 +265,13 @@ logger: false as const,
 
   async listFolders(accountId: string): Promise<EmailFolder[]> {
     const conn = await this.getImapConnection(accountId);
-    const mailboxes = await conn.list();
-    return mailboxes.map((m: { path: string; name: string; delimiter: string; specialUse?: string }) => ({
+    const mailboxes = await conn.list({ statusQuery: { messages: true, unseen: true } });
+    return mailboxes.map((m) => ({
       path: m.path,
       name: m.name,
       delimiter: m.delimiter,
-      totalCount: 0,
-      unreadCount: 0,
+      totalCount: m.status?.messages ?? 0,
+      unreadCount: m.status?.unseen ?? 0,
       specialUse: m.specialUse || undefined,
     }));
   }
@@ -265,36 +280,58 @@ logger: false as const,
     const conn = await this.getImapConnection(accountId);
     const lock = await conn.getMailboxLock(folder);
     try {
-      const limit = options?.limit ?? 20;
-      const offset = options?.offset ?? 0;
+      const limit = Math.max(1, options?.limit ?? 20);
+      const offset = Math.max(0, options?.offset ?? 0);
 
-      const fetchQuery: FetchQueryObject = { envelope: true, flags: true, size: true, bodyStructure: true };
+      const mbox = conn.mailbox;
+      const total = (mbox && typeof mbox === 'object' && typeof mbox.exists === 'number') ? mbox.exists : 0;
+      if (total <= 0) {
+        return [];
+      }
+
+      const fetchQuery: FetchQueryObject = { uid: true, envelope: true, flags: true, size: true, bodyStructure: true };
       if (options?.since) {
         fetchQuery.internalDate = true;
       }
 
       const messages: EmailSummary[] = [];
+      const hasSearchFilter = Boolean(options?.unreadOnly || options?.since || options?.from || options?.subject);
 
-      // IMAP sequence numbers run oldest→newest, so fetching "1:*" and stopping early
-      // returns the OLDEST messages. To show the most recent first, fetch the tail of the
-      // sequence (newest `limit`, honouring `offset`) and sort date-descending afterwards.
-      const mbox = conn.mailbox;
-      const total = (mbox && typeof mbox === 'object') ? mbox.exists : 0;
+      let range: string | Record<string, unknown>;
+      let useUidMode: boolean;
 
-      let range: string | { seen: boolean };
-      if (options?.unreadOnly) {
-        range = { seen: false };           // search → discrete UIDs; sorted/sliced below
-      } else if (total > 0) {
-        const end = Math.max(1, total - offset);
+      if (hasSearchFilter) {
+        const criteria: Record<string, unknown> = {};
+        if (options?.unreadOnly) criteria.seen = false;
+        if (options?.since) criteria.since = options.since;
+        if (options?.from) criteria.from = options.from;
+        if (options?.subject) criteria.subject = options.subject;
+        range = criteria;
+        useUidMode = true;
+      } else {
+        // IMAP sequence numbers run 1..exists (oldest→newest). Fetch the newest slice
+        // using sequence numbers (`{ uid: false }`) and sort date-descending afterwards.
+        const end = total - offset;
+        if (end < 1) {
+          return [];
+        }
         const start = Math.max(1, end - limit + 1);
         range = `${start}:${end}`;
-      } else {
-        range = '1:*';
+        useUidMode = false;
       }
 
-      for await (const msg of conn.fetch(range, fetchQuery, { uid: true })) {
+      const sinceMs = options?.since ? options.since.getTime() : null;
+
+      for await (const msg of conn.fetch(range, fetchQuery, { uid: useUidMode })) {
         const envelope = msg.envelope;
         if (!envelope) continue;
+
+        if (sinceMs !== null) {
+          const msgTime = envelope.date instanceof Date
+            ? envelope.date.getTime()
+            : (msg.internalDate instanceof Date ? msg.internalDate.getTime() : null);
+          if (msgTime !== null && msgTime < sinceMs) continue;
+        }
 
         const fromAddr = envelope.from?.[0]
           ? formatAddress(envelope.from[0])
@@ -316,8 +353,8 @@ logger: false as const,
       // Newest first (ISO date strings compare chronologically; blanks fall to the end).
       messages.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
-      // The unread search returns all matches; apply the window after sorting.
-      return options?.unreadOnly ? messages.slice(offset, offset + limit) : messages;
+      // Search queries return all matches; apply the requested window after sorting.
+      return hasSearchFilter ? messages.slice(offset, offset + limit) : messages;
     } finally {
       lock.release();
     }
@@ -335,7 +372,7 @@ logger: false as const,
       if (!sourceBuffer) throw new Error(`Email source not available: UID ${uid}`);
 
       const parsed = await simpleParser(sourceBuffer, {
-        keepCcidLinks: true,
+        keepCidLinks: true,
       });
 
       const fromAddr = parsed.from?.value?.[0]
@@ -464,12 +501,34 @@ logger: false as const,
 
   startPolling(accountId: string, intervalMs: number = 300000, onNewMail?: (accountId: string, newUids: string[]) => void): void {
     this.stopPolling(accountId);
+    if (!this.seenPollingUids.has(accountId)) {
+      this.seenPollingUids.set(accountId, new Set<string>());
+    }
 
     const timer = setInterval(async () => {
       try {
         const emails = await this.listEmails(accountId, 'INBOX', { unreadOnly: true, limit: 10 });
         if (emails.length > 0) {
-          onNewMail?.(accountId, emails.map(e => e.uid));
+          let seen = this.seenPollingUids.get(accountId);
+          if (!seen) {
+            seen = new Set<string>();
+            this.seenPollingUids.set(accountId, seen);
+          }
+          const newUids: string[] = [];
+          for (const email of emails) {
+            if (!seen.has(email.uid)) {
+              seen.add(email.uid);
+              newUids.push(email.uid);
+            }
+          }
+          // Cap tracked set size to avoid unbounded memory growth over long sessions.
+          if (seen.size > 5000) {
+            const recent = Array.from(seen).slice(-2500);
+            this.seenPollingUids.set(accountId, new Set(recent));
+          }
+          if (newUids.length > 0) {
+            onNewMail?.(accountId, newUids);
+          }
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -498,6 +557,7 @@ logger: false as const,
 
   async dispose(): Promise<void> {
     this.stopPolling();
+    this.seenPollingUids.clear();
     for (const [accountId, conn] of this.connections.entries()) {
       await conn.logout().catch(() => {});
     }

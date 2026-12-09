@@ -12,14 +12,17 @@ import {
   resolveOllamaChatHints,
   type OllamaChatLine,
 } from '../ollama-client';
-import { openSecret, sealSecret } from '../orchestrator/settings-persistence';
+import { loadProviderSettings, openSecret, sealSecret } from '../orchestrator/settings-persistence';
 import { fetchLlamaCppStatus, loadLlamaCppServer } from '../llamacpp-client';
+import { dispatchInvoke, hasChannel } from '../ipc-bridge';
 import {
   ollamaAbortMap,
   errMsg,
   loadConfig,
   saveConfig,
   getOllamaUrl,
+  setActiveWindow,
+  getActiveWindow,
 } from './shared';
 
 /** Current-turn image payloads attached to a chat send (base64, no data: prefix). */
@@ -92,6 +95,7 @@ interface OllamaStreamChunk {
 }
 
 export function registerAIHandlers(mainWindow: BrowserWindow): void {
+  if (mainWindow) setActiveWindow(mainWindow);
   // ─── AI: Ollama ──────────────────────────────────────────────────────────
 
   ipcMain.handle('ai:chat-ollama', async (_e, messages: Array<{ role: string; content: string }>, model: string, ollamaUrl?: string, temperature?: number, maxTokens?: number, images?: ChatImagePayload[]) => {
@@ -215,24 +219,25 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
     };
   });
 
-  // Return provider API key on demand — reads from orchestrator settings first, legacy fallback
+  // Report whether a provider API key is configured (keys stay in main process; never return raw secret)
   ipcMain.handle('ai:get-provider-key', async (_e, provider: string) => {
-    // Primary: orchestrator provider settings (~/.vibe/provider_settings.json)
+    let configured = false;
     try {
       const provSettingsPath = path.join(os.homedir(), '.vibe', 'provider_settings.json');
       if (fs.existsSync(provSettingsPath)) {
         const provSettings = JSON.parse(fs.readFileSync(provSettingsPath, 'utf-8')) as Record<string, unknown>;
         const providers = provSettings.providers as Record<string, Record<string, unknown>> | undefined;
-        if (providers?.[provider]?.apiKey) {
-          return { key: openSecret(providers[provider].apiKey as string) };
+        if (providers?.[provider]?.apiKey && openSecret(providers[provider].apiKey as string)) {
+          configured = true;
         }
       }
     } catch (_e2: unknown) { void _e2; }
-    // Fallback: legacy config (~/.vibe_config.json)
-    const cfg = loadConfig();
-    if (provider === 'anthropic') return { key: cfg.anthropicApiKey || '' };
-    if (provider === 'openai') return { key: cfg.openaiApiKey || '' };
-    return { key: '' };
+    if (!configured) {
+      const cfg = loadConfig();
+      if (provider === 'anthropic' && cfg.anthropicApiKey) configured = true;
+      else if (provider === 'openai' && cfg.openaiApiKey) configured = true;
+    }
+    return { configured };
   });
 
   ipcMain.handle('config:save', async (_e, update: Record<string, string>) => {
@@ -311,8 +316,17 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           }
           const provSettingsPath = path.join(os.homedir(), '.vibe', 'provider_settings.json');
           const dir = path.dirname(provSettingsPath);
-          if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+          if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
           fs.writeFileSync(provSettingsPath, JSON.stringify(data.providerSettings, null, 2), { mode: 0o600 });
+          // Reload live ProviderRegistry so imported keys/settings take effect immediately without restart.
+          if (hasChannel('orchestrator:provider-settings')) {
+            try {
+              const liveSettings = loadProviderSettings();
+              await dispatchInvoke('orchestrator:provider-settings', ['save', liveSettings]);
+            } catch (reloadErr: unknown) {
+              log.warn('[config:import] Failed to reload live ProviderRegistry:', errMsg(reloadErr));
+            }
+          }
         }
         return { success: true };
       }
@@ -368,9 +382,16 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       return { success: false, error: `No API key configured for ${provider}` };
     }
 
+    const CLOUD_STREAM_TIMEOUT_MS = 300_000;
+    const safeSend = (channel: string, ...args: unknown[]) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send(channel, ...args);
+      }
+    };
+
     try {
       if (provider === 'anthropic') {
-        const systemMsg = messages.find(m => m.role === 'system');
+        const systemMsgs = messages.filter(m => m.role === 'system');
         const chatMsgs = messages.filter(m => m.role !== 'system');
         const body: Record<string, unknown> = {
           model,
@@ -379,9 +400,16 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           stream: true,
         };
         if (temperature !== undefined) body.temperature = temperature;
-        if (systemMsg) body.system = systemMsg.content;
+        if (systemMsgs.length > 0) body.system = systemMsgs.map(m => m.content).join('\n\n');
 
-        const res = await fetch('https://api.anthropic.com/v1/messages', {
+        const base = (providerBaseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+        const anthropicUrl = /\/v1\/messages$/.test(base)
+          ? base
+          : /\/v1$/.test(base)
+            ? `${base}/messages`
+            : `${base}/v1/messages`;
+
+        const res = await fetch(anthropicUrl, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -389,6 +417,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
             'anthropic-version': '2023-06-01',
           },
           body: JSON.stringify(body),
+          signal: AbortSignal.timeout(CLOUD_STREAM_TIMEOUT_MS),
         });
 
         if (!res.ok) {
@@ -417,7 +446,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
                 const delta = parsed.delta as Record<string, unknown> | undefined;
                 if (delta?.text) {
                   accumulated += delta.text as string;
-                  event.sender.send('ai:cloud-stream-chunk', accumulated);
+                  safeSend('ai:cloud-stream-chunk', accumulated);
                 }
               }
             } catch (_e: unknown) { void _e; }
@@ -426,7 +455,8 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         return { success: true, text: accumulated };
       } else if (provider === 'google') {
         // Gemini streaming via SSE
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+        const base = (providerBaseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
+        const endpoint = `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
         const systemMsgs = messages.filter(m => m.role === 'system');
         const chatMsgs = messages.filter(m => m.role !== 'system');
         const gLastUser = chatMsgs.map(m => m.role).lastIndexOf('user');
@@ -453,6 +483,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
             'x-goog-api-key': apiKey ?? '',
           },
           body: JSON.stringify(body),
+          signal: AbortSignal.timeout(CLOUD_STREAM_TIMEOUT_MS),
         });
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
@@ -474,11 +505,18 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
             const data = trimmed.slice(6);
             if (data === '[DONE]') continue;
             try {
-              const parsed = JSON.parse(data) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
-              const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
-              if (text) {
-                accumulated += text;
-                event.sender.send('ai:cloud-stream-chunk', accumulated);
+              const parsed = JSON.parse(data) as {
+                candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+              };
+              const parts = parsed.candidates?.[0]?.content?.parts;
+              if (Array.isArray(parts)) {
+                for (const part of parts) {
+                  if (part?.thought === true) continue;
+                  if (typeof part?.text === 'string' && part.text.length > 0) {
+                    accumulated += part.text;
+                    safeSend('ai:cloud-stream-chunk', accumulated);
+                  }
+                }
               }
             } catch (_e: unknown) { void _e; }
           }
@@ -486,11 +524,17 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         return { success: true, text: accumulated };
       } else {
         // OpenAI-compatible: openai, openrouter, llamacpp
+        const buildOpenAiUrl = (customBase: string | undefined, defaultBase: string): string => {
+          const b = (customBase || defaultBase).replace(/\/+$/, '');
+          if (/\/chat\/completions$/.test(b)) return b;
+          if (/\/v1$/.test(b)) return `${b}/chat/completions`;
+          return `${b}/v1/chat/completions`;
+        };
         const apiUrl = provider === 'openai'
-          ? 'https://api.openai.com/v1/chat/completions'
+          ? buildOpenAiUrl(providerBaseUrl, 'https://api.openai.com')
           : provider === 'openrouter'
-          ? 'https://openrouter.ai/api/v1/chat/completions'
-          : `${providerBaseUrl ?? loadLlamaCppServer().baseUrl}/v1/chat/completions`;
+          ? buildOpenAiUrl(providerBaseUrl, 'https://openrouter.ai/api')
+          : buildOpenAiUrl(providerBaseUrl ?? loadLlamaCppServer().baseUrl, 'http://localhost:11435');
 
         const reqHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
         if (apiKey) reqHeaders['Authorization'] = `Bearer ${apiKey}`;
@@ -499,12 +543,21 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           reqHeaders['X-Title'] = 'Vibe AI';
         }
 
+        const isOpenAiReasoning = provider === 'openai' && (/^o\d(?:[-.]|$)/i.test(model) || /^gpt-5(?:[-.]|$)/i.test(model));
         const body: Record<string, unknown> = { model, messages: images && images.length ? injectImagesOpenAI(messages, images) : messages, stream: true };
         if (provider === 'openai') body.stream_options = { include_usage: true };
-        if (temperature !== undefined) body.temperature = temperature;
-        if (maxTokens !== undefined) body.max_tokens = maxTokens;
+        if (temperature !== undefined && !isOpenAiReasoning) body.temperature = temperature;
+        if (maxTokens !== undefined) {
+          if (isOpenAiReasoning) body.max_completion_tokens = maxTokens;
+          else body.max_tokens = maxTokens;
+        }
 
-        const res = await fetch(apiUrl, { method: 'POST', headers: reqHeaders, body: JSON.stringify(body) });
+        const res = await fetch(apiUrl, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(provider === 'llamacpp' ? OLLAMA_CHAT_TIMEOUT_MS : CLOUD_STREAM_TIMEOUT_MS),
+        });
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
           return { success: false, error: `${provider} HTTP ${res.status}: ${errText}` };
@@ -529,7 +582,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
               const choices = parsed.choices as Array<{ delta: { content?: string } }> | undefined;
               if (choices?.[0]?.delta?.content) {
                 accumulated += choices[0].delta.content;
-                event.sender.send('ai:cloud-stream-chunk', accumulated);
+                safeSend('ai:cloud-stream-chunk', accumulated);
               }
             } catch (_e: unknown) { void _e; }
           }
@@ -553,14 +606,16 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
     maxTokens?: number;
     requestId: string;
   }) => {
-    // Read API key from orchestrator settings (primary) → legacy config (fallback)
+    // Read API key + optional baseUrl from orchestrator settings (primary) → legacy config (fallback)
     let apiKey: string | undefined;
+    let anthropicBaseUrl: string | undefined;
     try {
       const provSettingsPath = path.join(os.homedir(), '.vibe', 'provider_settings.json');
       if (fs.existsSync(provSettingsPath)) {
         const provSettings = JSON.parse(fs.readFileSync(provSettingsPath, 'utf-8')) as Record<string, unknown>;
         const providers = provSettings.providers as Record<string, Record<string, unknown>> | undefined;
         if (providers?.anthropic?.apiKey) apiKey = openSecret(providers.anthropic.apiKey as string);
+        if (providers?.anthropic?.baseUrl) anthropicBaseUrl = providers.anthropic.baseUrl as string;
       }
     } catch (_e: unknown) { void _e; }
     if (!apiKey) apiKey = loadConfig().anthropicApiKey;
@@ -578,8 +633,15 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
     };
     if (params.temperature !== undefined) body.temperature = params.temperature;
 
+    const base = (anthropicBaseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+    const anthropicUrl = /\/v1\/messages$/.test(base)
+      ? base
+      : /\/v1$/.test(base)
+        ? `${base}/messages`
+        : `${base}/v1/messages`;
+
     try {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
+      const res = await fetch(anthropicUrl, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -587,6 +649,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(300_000),
       });
 
       if (!res.ok) {
@@ -609,7 +672,9 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           const data = trimmed.slice(6);
           if (data === '[DONE]') continue;
           // Forward raw SSE event JSON to the renderer for parsing
-          event.sender.send('classic:stream-event', params.requestId, data);
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('classic:stream-event', params.requestId, data);
+          }
         }
       }
       return { success: true };
@@ -644,11 +709,15 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       if (pairs.length === 0) {
         return { success: false, error: 'No valid human+gpt pairs found' };
       }
-      const result = await dialog.showSaveDialog(mainWindow!, {
+      const win = getActiveWindow();
+      const dialogOpts = {
         title: 'Export Training Data',
         defaultPath: `vibe-training-${Date.now()}.jsonl`,
         filters: [{ name: 'JSONL', extensions: ['jsonl'] }],
-      });
+      };
+      const result = win
+        ? await dialog.showSaveDialog(win, dialogOpts)
+        : await dialog.showSaveDialog(dialogOpts);
       if (result.canceled || !result.filePath) {
         return { success: false, error: 'Cancelled' };
       }
@@ -900,22 +969,26 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         if (parsed.message?.content) {
           accumulatedText += parsed.message.content;
           // Send incremental text update to renderer
-          event.sender.send('ollama:agent-stream', requestId, {
-            type: 'text',
-            accumulated: accumulatedText,
-          });
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('ollama:agent-stream', requestId, {
+              type: 'text',
+              accumulated: accumulatedText,
+            });
+          }
         }
 
         // Collect tool calls (Ollama sends them in a single chunk when done)
         if (parsed.message?.tool_calls && parsed.message.tool_calls.length > 0) {
           toolCalls = parsed.message.tool_calls;
-          event.sender.send('ollama:agent-stream', requestId, {
-            type: 'tool_calls',
-            toolCalls: toolCalls.map(tc => ({
-              name: tc.function.name,
-              arguments: tc.function.arguments,
-            })),
-          });
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('ollama:agent-stream', requestId, {
+              type: 'tool_calls',
+              toolCalls: toolCalls.map(tc => ({
+                name: tc.function.name,
+                arguments: tc.function.arguments,
+              })),
+            });
+          }
         }
 
         // Stream is done
@@ -924,15 +997,19 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           // instead of finishing the turn with nothing.
           if (accumulatedText.trim().length === 0 && toolCalls.length === 0 && thinkingText.trim().length > 0) {
             accumulatedText = thinkingText.trim();
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('ollama:agent-stream', requestId, {
+                type: 'text',
+                accumulated: accumulatedText,
+              });
+            }
+          }
+          if (!event.sender.isDestroyed()) {
             event.sender.send('ollama:agent-stream', requestId, {
-              type: 'text',
-              accumulated: accumulatedText,
+              type: 'done',
+              doneReason: parsed.done_reason || 'stop',
             });
           }
-          event.sender.send('ollama:agent-stream', requestId, {
-            type: 'done',
-            doneReason: parsed.done_reason || 'stop',
-          });
         }
       }
 

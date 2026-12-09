@@ -1,8 +1,9 @@
-import React, { useRef, useCallback, useState } from 'react';
+import React, { useRef, useCallback, useState, useMemo } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { useTerminalStore } from '../../stores/terminalStore';
-import { wsUrl as transportWsUrl } from '../../services/transport';
+import { useConnectionStore } from '../../stores/connectionStore';
+import { wsUrl as transportWsUrl, wsDisplayUrl as transportWsDisplayUrl } from '../../services/transport';
 import { colors } from '../../theme/colors';
 
 /**
@@ -46,7 +47,14 @@ const XTERM_THEME = JSON.stringify({
   brightWhite: colors.text,
 });
 
-function buildTerminalHTML(wsUrl: string): string {
+/** Escape a string as a JS string literal safe inside an inline <script> tag. */
+function safeJsString(value: string): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+}
+
+export function buildTerminalHTML(wsUrl: string, displayUrl = wsUrl): string {
+  const wsUrlLiteral = safeJsString(wsUrl);
+  const displayUrlLiteral = safeJsString(displayUrl);
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -66,11 +74,14 @@ function buildTerminalHTML(wsUrl: string): string {
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0/lib/addon-web-links.min.js"><\/script>
 <script>
 (function() {
+  const WS_URL = ${wsUrlLiteral};
+  const DISPLAY_URL = ${displayUrlLiteral};
   const RECONNECT_MAX = 30000;
   const RECONNECT_BASE = 1000;
   let reconnectDelay = RECONNECT_BASE;
   let ws = null;
   let reconnectTimer = null;
+  let suppressAutoReconnect = false;
 
   const term = new Terminal({
     fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
@@ -99,11 +110,12 @@ function buildTerminalHTML(wsUrl: string): string {
   function connect() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
+    suppressAutoReconnect = false;
     sendStatus('connecting');
-    term.writeln('\\r\\n\\x1b[33mConnecting to ${wsUrl}...\\x1b[0m');
+    term.writeln('\\r\\n\\x1b[33mConnecting to ' + DISPLAY_URL + '...\\x1b[0m');
 
     try {
-      ws = new WebSocket('${wsUrl}');
+      ws = new WebSocket(WS_URL);
     } catch(e) {
       sendStatus('error', e.message);
       scheduleReconnect();
@@ -124,7 +136,16 @@ function buildTerminalHTML(wsUrl: string): string {
       if (typeof evt.data === 'string') {
         try {
           const msg = JSON.parse(evt.data);
-          if (msg.type === 'data') term.write(msg.data);
+          if (msg.type === 'data') {
+            term.write(msg.data);
+          } else if (msg.type === 'error') {
+            const errText = msg.data || 'Remote terminal error';
+            term.writeln('\\r\\n\\x1b[31mError: ' + errText + '\\x1b[0m');
+            sendStatus('error', errText);
+          } else if (msg.type === 'exit') {
+            term.writeln('\\r\\n\\x1b[33mShell session exited.\\x1b[0m');
+            sendStatus('disconnected');
+          }
         } catch(e) {
           term.write(evt.data);
         }
@@ -138,9 +159,17 @@ function buildTerminalHTML(wsUrl: string): string {
     };
 
     ws.onclose = function(evt) {
+      if (evt && evt.code === 4001) {
+        suppressAutoReconnect = true;
+        term.writeln('\\r\\n\\x1b[31mUnauthorized (4001) — check API token in Settings.\\x1b[0m');
+        sendStatus('error', 'Unauthorized (4001)');
+        return;
+      }
       term.writeln('\\r\\n\\x1b[31mDisconnected.\\x1b[0m');
       sendStatus('disconnected');
-      scheduleReconnect();
+      if (!suppressAutoReconnect) {
+        scheduleReconnect();
+      }
     };
   }
 
@@ -174,6 +203,7 @@ function buildTerminalHTML(wsUrl: string): string {
         }
         term.focus();
       } else if (msg.type === 'disconnect') {
+        suppressAutoReconnect = true;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         if (ws) ws.close();
         sendStatus('disconnected');
@@ -199,10 +229,13 @@ function buildTerminalHTML(wsUrl: string): string {
 
 export function RemoteTerminal() {
   const webViewRef = useRef<WebView>(null);
-  const { connection, status, setStatus } = useTerminalStore();
+  const { status, setStatus } = useTerminalStore();
+  const connection = useConnectionStore((s) => s.connection);
   const [ctrlMode, setCtrlMode] = useState(false);
 
-  const wsUrl = transportWsUrl();
+  const wsUrl = useMemo(() => transportWsUrl('', connection), [connection]);
+  const displayUrl = useMemo(() => transportWsDisplayUrl('', connection), [connection]);
+  const html = useMemo(() => buildTerminalHTML(wsUrl, displayUrl), [wsUrl, displayUrl]);
 
   const handleMessage = useCallback((event: WebViewMessageEvent) => {
     try {
@@ -250,7 +283,7 @@ export function RemoteTerminal() {
       <View style={styles.statusBar}>
         <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
         <Text style={[styles.statusText, { color: statusColor }]}>{statusText}</Text>
-        <Text style={styles.hostText} numberOfLines={1}>{wsUrl}</Text>
+        <Text style={styles.hostText} numberOfLines={1}>{displayUrl}</Text>
         <TouchableOpacity
           style={styles.reconnectBtn}
           onPress={() => webViewRef.current?.postMessage(JSON.stringify({ type: 'reconnect' }))}
@@ -262,8 +295,9 @@ export function RemoteTerminal() {
       {/* Terminal WebView */}
       <View style={styles.terminalContainer}>
         <WebView
+          key={wsUrl}
           ref={webViewRef}
-          source={{ html: buildTerminalHTML(wsUrl) }}
+          source={{ html }}
           style={styles.webView}
           originWhitelist={['*']}
           javaScriptEnabled

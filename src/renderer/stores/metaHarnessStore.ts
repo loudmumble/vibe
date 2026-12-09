@@ -149,7 +149,33 @@ export const useMetaHarnessStore = create<MetaHarnessState>()((set, get) => ({
         taskSuiteId: 'builtin',
       });
       if (result.success) {
-        set({ isRunning: true, error: null });
+        const runId = (result as { runId?: string }).runId;
+        set({
+          isRunning: true,
+          progress: null,
+          error: null,
+          activeRun: runId
+            ? {
+                id: runId,
+                agentId: targetAgentId,
+                status: 'running',
+                startedAt: new Date().toISOString(),
+                config: {
+                  targetAgentId,
+                  maxIterations,
+                  candidatesPerIteration,
+                  convergenceEpsilon,
+                  convergencePatience,
+                  evaluationTimeoutMs,
+                },
+                iterations: [],
+                currentIteration: 0,
+                bestVariantId: '',
+                bestScore: 0,
+                scoreHistory: [],
+              }
+            : null,
+        });
       } else {
         set({ error: result.error ?? 'Failed to start meta-harness run' });
       }
@@ -175,12 +201,22 @@ export const useMetaHarnessStore = create<MetaHarnessState>()((set, get) => ({
     try {
       const result = await window.electronAPI.metaHarnessReset();
       if (result.success) {
-        set({ history: [], activeRun: null, error: null });
+        set({
+          isRunning: false,
+          progress: null,
+          activeRun: null,
+          history: [],
+          selectedRunId: null,
+          selectedVariants: [],
+          variantDiff: null,
+          error: null,
+        });
       } else {
         set({ error: result.error ?? 'Failed to reset' });
       }
     } catch (err: unknown) {
       log.error('Failed to reset meta-harness:', err);
+      set({ error: err instanceof Error ? err.message : String(err) });
     }
   },
 
@@ -277,12 +313,12 @@ export const useMetaHarnessStore = create<MetaHarnessState>()((set, get) => ({
     if (terminal) {
       set({ isRunning: false });
       // Reload history to pick up the finished run
-      get().loadHistory();
+      void get().loadHistory();
     } else {
       set({ isRunning: true });
     }
 
-    // Keep activeRun in sync if we're tracking this run
+    // Keep activeRun in sync — create a live record if startRun did not receive runId upfront
     const active = get().activeRun;
     if (active && active.id === progress.runId) {
       set({
@@ -290,6 +326,23 @@ export const useMetaHarnessStore = create<MetaHarnessState>()((set, get) => ({
           ...active,
           status: progress.status,
           currentIteration: progress.currentIteration,
+          bestScore: progress.bestScore,
+          scoreHistory: progress.scoreHistory,
+          completedAt: terminal ? new Date().toISOString() : active.completedAt,
+        },
+      });
+    } else if (!active && progress.runId) {
+      set({
+        activeRun: {
+          id: progress.runId,
+          agentId: get().targetAgentId,
+          status: progress.status,
+          startedAt: new Date().toISOString(),
+          completedAt: terminal ? new Date().toISOString() : undefined,
+          config: {},
+          iterations: [],
+          currentIteration: progress.currentIteration,
+          bestVariantId: progress.currentVariant ?? '',
           bestScore: progress.bestScore,
           scoreHistory: progress.scoreHistory,
         },

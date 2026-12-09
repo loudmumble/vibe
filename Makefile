@@ -14,7 +14,7 @@
 #   make status     Show system status and readiness
 # ============================================================================
 
-.PHONY: install install-interactive install-minimal install-ollama dev build package clean nuke status build-runner install-service uninstall-service \
+.PHONY: install install-interactive install-minimal install-ollama dev build build-mux package clean nuke status build-runner install-service uninstall-service \
         rebuild-native typecheck test help
 
 # Default target
@@ -62,6 +62,9 @@ build-main: ## Build main process only (TypeScript)
 
 build-runner: ## Build the vibe-agent tool runner bundle
 	npm run build:runner
+
+build-mux: ## Build the Rust vibe-mux native TUI binary
+	npm run build:mux
 
 # ─── Package ─────────────────────────────────────────────────────────────────
 

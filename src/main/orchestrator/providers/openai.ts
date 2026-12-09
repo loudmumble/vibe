@@ -343,6 +343,25 @@ export class OpenAIProvider implements AIProvider {
     if (request.maxTokens !== undefined) {
       body.max_output_tokens = request.maxTokens;
     }
+    // Forward sampling parameters on non-reasoning models (D-30)
+    const isReasoning = /^(?:o[134]|gpt-5)/i.test(request.model);
+    if (!isReasoning) {
+      if (request.temperature !== undefined) body.temperature = request.temperature;
+      if (request.topP !== undefined) body.top_p = request.topP;
+    }
+    // Forward structured output format in Responses API (D-30)
+    if (request.format === 'json') {
+      body.text = { format: { type: 'json_object' } };
+    } else if (request.format && typeof request.format === 'object') {
+      body.text = {
+        format: {
+          type: 'json_schema',
+          name: 'vibe_structured',
+          strict: true,
+          schema: request.format,
+        },
+      };
+    }
 
     const responsesUrl = this.baseUrl.endsWith('/responses')
       ? this.baseUrl
@@ -692,6 +711,18 @@ export class OpenAIProvider implements AIProvider {
     request: ProviderRequest,
   ): Array<Record<string, unknown>> {
     const messages: Array<Record<string, unknown>> = [];
+    let pendingToolImages: Array<Record<string, unknown>> = [];
+    const flushPendingToolImages = (): void => {
+      if (pendingToolImages.length === 0) return;
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: '[Tool screenshot attachment]' },
+          ...pendingToolImages,
+        ],
+      });
+      pendingToolImages = [];
+    };
 
     for (const msg of request.messages) {
       if (msg.role === 'tool') {
@@ -701,8 +732,20 @@ export class OpenAIProvider implements AIProvider {
           tool_call_id: msg.toolCallId ?? '',
           content: msg.content,
         });
+        if (msg.contentParts && msg.contentParts.length > 0) {
+          for (const part of msg.contentParts) {
+            if (part.type === 'image' && part.source.data) {
+              pendingToolImages.push({
+                type: 'image_url',
+                image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` },
+              });
+            }
+          }
+        }
         continue;
       }
+
+      flushPendingToolImages();
 
       if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
         // Assistant message with tool calls
@@ -755,6 +798,8 @@ export class OpenAIProvider implements AIProvider {
         });
       }
     }
+
+    flushPendingToolImages();
 
     return messages;
   }

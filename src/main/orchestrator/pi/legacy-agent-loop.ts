@@ -72,6 +72,9 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from '../local-inference-scheduler';
+import { getGstackDirective, detectModelTier } from '../gstack-directives';
+import type { UndoManager } from '../undo-manager';
+import type { PassiveOptimizer } from '../passive-optimizer';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -101,6 +104,8 @@ export class LegacyAgentLoop {
   private readonly cwd: string;
   private readonly onEvent?: (event: OrchestratorStreamEvent) => void;
   private parallelSlotId?: string;
+  private readonly undoManager?: UndoManager;
+  private readonly passiveOptimizer?: PassiveOptimizer;
 
   private recentToolSignatures: string[] = [];
   private doomRecoveryCount = 0;
@@ -108,6 +113,7 @@ export class LegacyAgentLoop {
   private consecutiveStalledIters = 0;
   private forceFullPrompt = false;
   private currentContextLimit = 32768;
+  private currentEnableWebSearch = false;
 
   // Task persistence
   private taskPersistence: TaskPersistence;
@@ -125,6 +131,8 @@ export class LegacyAgentLoop {
     templateRegistry: PromptTemplateRegistry;
     cwd: string;
     memoryStore?: import('../memory-store').MemoryStore;
+    undoManager?: UndoManager;
+    passiveOptimizer?: PassiveOptimizer;
     parallelSlotId?: string;
     onEvent?: (event: OrchestratorStreamEvent) => void;
   }) {
@@ -137,6 +145,8 @@ export class LegacyAgentLoop {
     this.templateRegistry = options.templateRegistry;
     this.cwd = options.cwd;
     this.memoryStore = options.memoryStore ?? null;
+    this.undoManager = options.undoManager;
+    this.passiveOptimizer = options.passiveOptimizer;
     this.parallelSlotId = options.parallelSlotId;
     this.onEvent = options.onEvent;
     this.taskPersistence = new TaskPersistence(options.cwd);
@@ -152,6 +162,7 @@ export class LegacyAgentLoop {
     const autoAudit = options.autoAudit ?? false;
     let ralphIteration = 0;
     this.forceFullPrompt = forceFullPrompt ?? false;
+    this.currentEnableWebSearch = Boolean(options.enableWebSearch);
 
     // Resolve approvalMode: prefer the value passed from the IPC handler (stable for the
     // entire run) so that toggling settings mid-run doesn't affect in-flight tool calls.
@@ -219,19 +230,27 @@ export class LegacyAgentLoop {
 
     // Append user message — use requestId as the message ID so the renderer's
     // double-echo prevention in the run_start handler can match and deduplicate it.
-    this.sessionManager.appendMessage({
+    const parentLeafId = this.sessionManager.getLeafId();
+    const hasImages = Boolean(options.userImages && options.userImages.length > 0);
+    const hasAttachments = Boolean(options.attachments && options.attachments.length > 0);
+    const userContentParts = hasImages || hasAttachments
+      ? [
+          { type: 'text' as const, text: userMessage },
+          ...(options.userImages ?? []).map((im) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: im.media_type, data: im.data } })),
+          ...(options.attachments ?? []),
+        ]
+      : undefined;
+    const userEntry = this.sessionManager.appendMessage({
       id: requestId,
       role: 'user',
       content: userMessage,
-      ...(options.userImages && options.userImages.length
-        ? { contentParts: [
-            { type: 'text' as const, text: userMessage },
-            ...options.userImages.map((im) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: im.media_type, data: im.data } })),
-          ] }
-        : {}),
+      ...(userContentParts ? { contentParts: userContentParts } : {}),
       agentId,
       timestamp: Date.now(),
     });
+    if (this.undoManager) {
+      this.undoManager.startTurn(userEntry?.id ?? requestId, parentLeafId);
+    }
 
     // NOTE: run_start is emitted by the IPC handler BEFORE calling run().
     // Do NOT emit it here — that would fire it twice and corrupt the renderer's
@@ -284,7 +303,8 @@ export class LegacyAgentLoop {
       // Inject any user follow-ups queued while the run is in flight. The wrapper
       // tells the model to keep its current task list unless the follow-up
       // actually changes the requirements.
-      for (const queued of userMessageQueue.drain()) {
+      const queueScope = this.parallelSlotId ?? 'main';
+      for (const queued of userMessageQueue.drain(queueScope)) {
         log.info('[Legacy] Injecting queued user message mid-run');
         this.sessionManager.appendMessage({
           id: this.genId(),
@@ -298,7 +318,7 @@ export class LegacyAgentLoop {
 
       // Pre-compaction queue drain: ensures any message that arrived after the
       // iteration-start drain is included in the compaction summary.
-      for (const queued of userMessageQueue.drain()) {
+      for (const queued of userMessageQueue.drain(queueScope)) {
         log.info('[Legacy] Injecting queued user message before compaction');
         this.sessionManager.appendMessage({
           id: this.genId(),
@@ -326,7 +346,8 @@ export class LegacyAgentLoop {
       // Stage A: transformContext + harness prompt context + convertToLlm
       // Also resolve thinking budget here so we can conditionally clean response text below.
       setToolSearchCatalogProvider(() => this.toolRegistry.list());
-      const compactionMode = this.providerRegistry.getSettings().compactionMode ?? 'hybrid';
+      const iterSettings = this.providerRegistry.getSettings();
+      const compactionMode = iterSettings.compactionMode ?? 'hybrid';
       const baseAgentTools = this.resolveAgentTools(agent);
       const compactTool =
         compactionMode === 'model' && isToolAllowedForAgent(agent, 'compact_context', { compactionMode }).allowed
@@ -342,10 +363,17 @@ export class LegacyAgentLoop {
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
         allTools: allAgentTools,
+        agent,
         planMode,
         compactionMode,
         contextUsagePct,
       });
+      if (options.ultraworkEnabled || iterSettings.ultraworkEnabled) {
+        supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');
+      }
+      if (options.gstackEnabled || iterSettings.gstackEnabled) {
+        supplementaryBlocks.push(getGstackDirective(detectModelTier(modelName)));
+      }
       const messages = this.sessionManager.buildSessionContext().messages;
       const transformed = this.transformContext(messages);
       const providerMessages = this.convertToLlm(transformed, agent, modelName, supplementaryBlocks);
@@ -392,6 +420,10 @@ export class LegacyAgentLoop {
           this.emit({ type: 'text', requestId, accumulated: responseText });
         }
       } catch (err: unknown) {
+        if (signal?.aborted) {
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
         const msg = describeError(err);
         log.error(`[Pi] Provider error: ${msg}`);
 
@@ -426,6 +458,7 @@ export class LegacyAgentLoop {
           // can resume rather than silently dropping the whole run.
           log.warn('[Legacy] Empty response — compacting context and injecting corrective message');
           await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, 0.25);
+          if (signal?.aborted) { this.emit({ type: 'done', requestId, doneReason: 'aborted' }); return; }
           this.sessionManager.appendMessage({
             id: this.genId(), role: 'user',
             content: 'Your last response was empty. This usually means your output was cut off due to context limits. I have compacted the conversation history. Please respond with your next action — either a tool call or a text response.',
@@ -487,6 +520,9 @@ export class LegacyAgentLoop {
         // Doom-loop detection
         if (this.isDoomLoop(toolCalls)) {
           this.doomRecoveryCount++;
+          for (const tc of toolCalls) {
+            this.sessionManager.appendToolResult(tc.id, '[Blocked: doom loop detected — identical tool call repeated]');
+          }
           if (this.doomRecoveryCount > MAX_DOOM_RECOVERIES) {
             log.warn('[Pi] Doom loop max recoveries exhausted — stopping');
             this.emit({ type: 'error', requestId, error: 'Doom loop: identical tool calls repeated. Stopping.' });
@@ -496,7 +532,6 @@ export class LegacyAgentLoop {
           log.warn(`[Pi] Doom loop — recovery ${this.doomRecoveryCount}/${MAX_DOOM_RECOVERIES}`);
           this.recentToolSignatures = [];
           const lastTool = toolCalls[0]?.function.name ?? 'unknown';
-          const lastArgs = JSON.stringify(toolCalls[0]?.function.arguments ?? {}).slice(0, 200);
           const READ_ONLY_TOOLS = new Set(['list_dir', 'read_file', 'glob', 'search_code', 'git_status', 'git_log', 'git_diff']);
           const loopingOnReadOnly = toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.function.name));
           this.sessionManager.appendMessage({
@@ -518,8 +553,17 @@ export class LegacyAgentLoop {
         identicalTextOnlyCount = 0; // tool calls = real progress; reset the repetition guard
         lastTextOnlyResponse = '';
 
+        if (signal?.aborted) {
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
+
         // Compaction after tool execution
         await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        if (signal?.aborted) {
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
 
         // Guard-rail: if tool results pushed context past threshold, force aggressive compaction
         const postToolTokens = this.sessionManager.getTokenUsage();
@@ -528,6 +572,10 @@ export class LegacyAgentLoop {
         if (postToolTokens > guardThreshold) {
           log.info(`[Legacy] Post-tool context at ${Math.round(postToolTokens / contextLimit * 100)}% — guard-rail compaction`);
           await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, 0.50);
+          if (signal?.aborted) {
+            this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+            return;
+          }
         }
 
         const allTerminated = results.length > 0 && results.every(r => r.terminate);
@@ -669,13 +717,27 @@ export class LegacyAgentLoop {
         signal,
         emit: (ev) => this.emit(ev),
         logPrefix: '[Legacy]',
+        runAuthorTurn: async (remediationPrompt) => {
+          const prevTextLen = this.sessionManager.buildSessionContext().messages.length;
+          await this.run({
+            ...options,
+            requestId: `${requestId}-rem-${Date.now()}`,
+            userMessage: remediationPrompt,
+            autoAudit: false,
+            ralphLoop: false,
+            maxIterations: Math.min(8, maxIterations),
+          });
+          const msgs = this.sessionManager.buildSessionContext().messages.slice(prevTextLen);
+          const lastAsst = [...msgs].reverse().find((m) => m.role === 'assistant');
+          return lastAsst?.content ?? '';
+        },
       });
     }
 
     this.emit({
       type: 'done',
       requestId,
-      doneReason: 'stop',
+      doneReason: signal?.aborted ? 'aborted' : 'stop',
       contextUsage: this.sessionManager.getTokenUsage(),
       contextLimit,
       usage: lastResponseUsage ? {
@@ -816,6 +878,7 @@ export class LegacyAgentLoop {
     let accumulatedThoughts = '';
     let doneReason: string | undefined;
 
+    const thinkingOverride = settings.agentThinkingOverrides?.[agent.id];
     const requestObj: ProviderRequest = {
       model,
       messages,
@@ -827,6 +890,8 @@ export class LegacyAgentLoop {
         ? 8192 : 4096
     ),
       contextLength: modelInfo?.contextLength,
+      ...(thinkingOverride && thinkingOverride > 0 ? { enableThinking: true, thinkingBudget: thinkingOverride } : {}),
+      ...(this.currentEnableWebSearch ? { enableWebSearch: true } : {}),
       signal,
     };
 
@@ -878,6 +943,9 @@ export class LegacyAgentLoop {
           updateCallback?.({ type: 'text', accumulated: responseText });
         } else if (chunk.type === 'thinking') {
           accumulatedThoughts += chunk.text;
+          this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
+        } else if (chunk.type === 'citations' && chunk.citations?.length) {
+          this.emit({ type: 'citations', requestId, citations: chunk.citations });
         } else if (chunk.type === 'tool_calls') {
           const newCalls = chunk.toolCalls.map(tc => ({
             id: tc.id,
@@ -955,6 +1023,7 @@ export class LegacyAgentLoop {
         approvalMode,
         followsToggle: this.currentRunFollowsToggle,
         signal,
+        undoManager: this.undoManager,
         compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
         ...harnessCallbacks,
         logPrefix: '[Pi]',
@@ -964,9 +1033,31 @@ export class LegacyAgentLoop {
       }),
     });
 
+    const outcomeById = new Map<string, (typeof outcomes)[number]>();
     for (let i = 0; i < outcomes.length; i++) {
-      const tc = toolCalls[i];
-      const { result } = outcomes[i];
+      const id = outcomes[i].toolCallId ?? toolCalls[i]?.id;
+      if (id) outcomeById.set(id, outcomes[i]);
+    }
+
+    for (const tc of toolCalls) {
+      const outcome = outcomeById.get(tc.id);
+      if (!outcome) {
+        const abortedOutput = 'Aborted by user.';
+        results.push({
+          toolCallId: tc.id,
+          output: abortedOutput,
+          success: false,
+          terminate: false,
+        });
+        this.emit({
+          type: 'tool_call_end',
+          requestId,
+          toolCallId: tc.id,
+          result: { output: abortedOutput, error: 'Aborted' },
+        });
+        continue;
+      }
+      const { result } = outcome;
       results.push({
         toolCallId: tc.id,
         output: result.output ?? '',

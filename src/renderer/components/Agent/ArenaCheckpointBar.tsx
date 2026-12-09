@@ -151,10 +151,12 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
     }
   }, []);
 
+  const activeArenaIdRef = useRef<string | null>(null);
+  activeArenaIdRef.current = activeArena?.id ?? null;
+
   useEffect(() => {
-    if (!activeArena || !arenaRunning) return;
+    if (!activeArena && !arenaRunning) return;
     if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') return;
-    const arenaId = activeArena.id;
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       const currentRuns = arenaRunsRef.current;
       const entry = Object.entries(currentRuns).find(([, r]) => r.slotId === ev.slotId);
@@ -173,10 +175,12 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
             outputPreview: slot.outputPreview ?? currentRuns[contenderId].outputPreview,
           },
         };
+        arenaRunsRef.current = nextRuns;
         setArenaRuns(nextRuns);
 
         if (nextStatus === 'completed' || nextStatus === 'error' || nextStatus === 'aborted') {
-          void refreshArenaDiffsById(arenaId);
+          const aid = activeArenaIdRef.current;
+          if (aid) void refreshArenaDiffsById(aid);
           const allDone = Object.values(nextRuns).every(
             (r) => r.status === 'completed' || r.status === 'error' || r.status === 'aborted',
           );
@@ -194,13 +198,15 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
           const nextPreview = typeof ev.accumulated === 'string'
             ? ev.accumulated
             : (existing.outputPreview ?? '') + chunk;
-          return {
+          const updated = {
             ...prev,
             [contenderId]: {
               ...existing,
               outputPreview: nextPreview.slice(-1200),
             },
           };
+          arenaRunsRef.current = updated;
+          return updated;
         });
       }
     });
@@ -246,11 +252,15 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
     }
     setBusy(true);
     setError(null);
+    // Attach slot stream listener BEFORE creating/prompting slots to avoid missing fast completions
+    setArenaRunning(true);
     setNotice('Creating arena worktrees and launching both contenders in parallel…');
     try {
       const session = activeArena ?? (await window.electronAPI.arenaCreate(cwd, buildArenaContenders()) as ArenaSessionView);
+      activeArenaIdRef.current = session.id;
       setActiveArena(session);
       setArenaDiffs([]);
+      arenaRunsRef.current = {};
 
       const launched = await Promise.all(
         session.contenders.map(async (contender) => {
@@ -277,6 +287,11 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
               error: `Missing slotId for ${contender.label}`,
             };
           }
+          // Register slotId synchronously BEFORE dispatching prompt so stream events match immediately
+          arenaRunsRef.current = {
+            ...arenaRunsRef.current,
+            [contender.id]: { slotId, status: 'running' },
+          };
           const promptRes = await window.electronAPI.sessionsPromptSlot(slotId, promptText);
           if (!promptRes.success) {
             return {
@@ -284,6 +299,16 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
               slotId,
               status: 'error' as const,
               error: promptRes.error || `Failed to prompt ${contender.label}`,
+            };
+          }
+          const live = arenaRunsRef.current[contender.id];
+          if (live && live.status !== 'running' && live.status !== 'idle') {
+            return {
+              contenderId: contender.id,
+              slotId,
+              status: live.status,
+              error: live.error,
+              outputPreview: live.outputPreview,
             };
           }
           return {
@@ -296,18 +321,31 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
 
       const nextRuns: Record<string, ArenaContenderRunState> = {};
       for (const item of launched) {
-        nextRuns[item.contenderId] = {
-          slotId: item.slotId,
-          status: item.status,
-          error: item.error,
-        };
+        const live = arenaRunsRef.current[item.contenderId];
+        const terminalLive = live && (live.status === 'completed' || live.status === 'error' || live.status === 'aborted');
+        nextRuns[item.contenderId] = terminalLive
+          ? live
+          : {
+              slotId: item.slotId,
+              status: item.status,
+              error: item.error,
+              outputPreview: 'outputPreview' in item ? item.outputPreview : live?.outputPreview,
+            };
       }
+      arenaRunsRef.current = nextRuns;
       setArenaRuns(nextRuns);
 
-      const anyRunning = launched.some((item) => item.status === 'running');
+      const runningCount = Object.values(nextRuns).filter((item) => item.status === 'running').length;
+      const anyRunning = runningCount > 0;
+      const allCompletedOrDone = Object.values(nextRuns).every(
+        (item) => item.status === 'completed' || item.status === 'error' || item.status === 'aborted',
+      );
       setArenaRunning(anyRunning);
       if (anyRunning) {
-        setNotice(`Dispatched prompt concurrently to ${launched.filter((i) => i.status === 'running').length}/${launched.length} arena worktrees.`);
+        setNotice(`Dispatched prompt concurrently to ${runningCount}/${launched.length} arena worktrees.`);
+      } else if (allCompletedOrDone && Object.values(nextRuns).some((item) => item.status === 'completed')) {
+        setNotice('Both arena contenders finished — diffs refreshed.');
+        await refreshArenaDiffsById(session.id);
       } else {
         setError(launched.map((i) => i.error).filter(Boolean).join('; ') || 'Could not start arena contenders');
         setNotice(null);
@@ -484,6 +522,9 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
               const res = await window.electronAPI.orchestratorForkSession();
               const forkedId = res.newSessionId ?? res.sessionId;
               if (res.success && forkedId) {
+                const orchStore = useOrchestratorStore.getState();
+                await orchStore.loadSessions();
+                await orchStore.loadSession(forkedId);
                 setNotice(`Forked session → ${forkedId.slice(0, 12)}${res.copiedEntries !== undefined ? ` (${res.copiedEntries} entries)` : ''}`);
               } else {
                 setError(res.error || 'Failed to fork session');
@@ -573,40 +614,62 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
       {sessionCitations.length > 0 && (
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-surface1 pt-1.5">
           <span className="text-[10px] text-subtext0 font-medium">Sources:</span>
-          {sessionCitations.map((c) => (
-            <span
-              key={c.url}
-              className="inline-flex items-center gap-1 bg-surface0 border border-surface1 rounded px-1.5 py-0.5 text-[10px] max-w-[260px]"
-            >
-              <a
-                href={c.url}
-                target="_blank"
-                rel="noreferrer"
-                className="text-blue hover:underline truncate"
-                title={c.url}
+          {sessionCitations.map((c) => {
+            const safeUrl = (() => {
+              try {
+                const parsed = new URL(c.url);
+                return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+              } catch {
+                return false;
+              }
+            })();
+            return (
+              <span
+                key={c.url}
+                className="inline-flex items-center gap-1 bg-surface0 border border-surface1 rounded px-1.5 py-0.5 text-[10px] max-w-[260px]"
               >
-                {c.title || c.url}
-              </a>
-              <button
-                disabled={busy || savedUrls[c.url]}
-                onClick={async () => {
-                  try {
-                    if (typeof window.electronAPI?.libraryAddPage === 'function') {
-                      await window.electronAPI.libraryAddPage(c.url);
-                      setSavedUrls((prev) => ({ ...prev, [c.url]: true }));
-                      setNotice(`Saved "${c.title || c.url}" to Library.`);
-                    }
-                  } catch (err: unknown) {
-                    setError(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-                className="text-[9px] text-teal hover:underline shrink-0 disabled:opacity-50"
-                title="Save cited source to your Library"
-              >
-                {savedUrls[c.url] ? '✓ Library' : '+ Library'}
-              </button>
-            </span>
-          ))}
+                {safeUrl ? (
+                  <a
+                    href={c.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue hover:underline truncate"
+                    title={c.url}
+                  >
+                    {c.title || c.url}
+                  </a>
+                ) : (
+                  <span className="text-subtext0 truncate" title={c.url}>
+                    {c.title || c.url}
+                  </span>
+                )}
+                {safeUrl && (
+                  <button
+                    disabled={busy || savedUrls[c.url]}
+                    onClick={async () => {
+                      try {
+                        if (typeof window.electronAPI?.libraryAddPage === 'function') {
+                          const res = await window.electronAPI.libraryAddPage(c.url);
+                          if (res && res.ok === false) {
+                            setError(res.error || `Failed to save "${c.title || c.url}" to Library.`);
+                          } else {
+                            setSavedUrls((prev) => ({ ...prev, [c.url]: true }));
+                            setNotice(`Saved "${c.title || c.url}" to Library.`);
+                          }
+                        }
+                      } catch (err: unknown) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    className="text-[9px] text-teal hover:underline shrink-0 disabled:opacity-50"
+                    title="Save cited source to your Library"
+                  >
+                    {savedUrls[c.url] ? '✓ Library' : '+ Library'}
+                  </button>
+                )}
+              </span>
+            );
+          })}
         </div>
       )}
 
@@ -888,6 +951,8 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
                 </button>
                 <button
                   onClick={() => {
+                    try { sessionStorage.setItem('vibe_library_initial_tab', 'review'); } catch { /* ignore */ }
+                    window.dispatchEvent(new CustomEvent('vibe:library-open-tab', { detail: { tab: 'review' } }));
                     window.dispatchEvent(new CustomEvent('vibe:switch-panel', { detail: { panel: 'library' } }));
                   }}
                   title="Jump to Library for human-signed file review"

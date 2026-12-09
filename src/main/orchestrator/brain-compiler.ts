@@ -1,8 +1,16 @@
-import { existsSync, mkdirSync, writeFileSync, rmSync, readdirSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'fs';
+import { join, resolve, sep } from 'path';
 import log from 'electron-log';
 import { TaskPersistence, TaskItem } from './task-persistence';
 import { MemoryStore } from './memory-store';
+
+function sanitizeSessionId(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/\.\.+/g, '_')
+    .replace(/^\.+/, '');
+  return cleaned || 'session';
+}
 
 export class BrainCompiler {
   private readonly vaultDir: string;
@@ -43,16 +51,23 @@ export class BrainCompiler {
     const taskFiles = this.getTaskFiles();
     const activeTasks: TaskItem[] = [];
     const completedTasks: TaskItem[] = [];
+    const resolvedTasksDir = resolve(dirs.tasks);
 
     for (const sessionId in taskFiles) {
       const tasks = taskFiles[sessionId];
-      
+      const safeSessionId = sanitizeSessionId(sessionId);
+      const targetPath = resolve(dirs.tasks, `${safeSessionId}.md`);
+      if (!targetPath.startsWith(resolvedTasksDir + sep)) {
+        log.warn(`[BrainCompiler] Refused unsafe task output path for sessionId: ${sessionId}`);
+        continue;
+      }
+
       let sessionMd = `---
 type: session_tasks
-session_id: ${sessionId}
+session_id: ${safeSessionId}
 compiled_at: ${new Date().toISOString()}
 ---
-# 📋 Session Tasks: ${sessionId}\n\n`;
+# 📋 Session Tasks: ${safeSessionId}\n\n`;
 
       if (tasks.length > 0) {
         sessionMd += `\`\`\`mermaid
@@ -71,7 +86,7 @@ pie title Task Distribution
         else activeTasks.push(t);
       }
 
-      writeFileSync(join(dirs.tasks, `${sessionId}.md`), sessionMd, 'utf-8');
+      writeFileSync(targetPath, sessionMd, 'utf-8');
     }
 
     // Write Master Task Index
@@ -163,9 +178,11 @@ graph LR
     const files = readdirSync(taskDir).filter(f => f.endsWith('.json'));
     for (const file of files) {
       try {
-        const contents = require(join(taskDir, file));
-        if (contents.tasks && Array.isArray(contents.tasks)) {
-          result[contents.sessionId || file.replace('.json', '')] = contents.tasks;
+        const raw = readFileSync(join(taskDir, file), 'utf-8');
+        const contents = JSON.parse(raw) as { sessionId?: string; tasks?: TaskItem[] };
+        if (contents && Array.isArray(contents.tasks)) {
+          const id = sanitizeSessionId(contents.sessionId || file.replace(/\.json$/, ''));
+          result[id] = contents.tasks;
         }
       } catch {
         // Skip invalid files

@@ -249,8 +249,27 @@ describe('review', () => {
     put('token.secret', 'x\n');
     put('untracked.txt', 'new\n');
     put('.vibe/wiki/page.md', 'the agent\'s own notes\n');
+    put('packages/app/.vibe/state.json', 'nested vibe metadata\n');
     put('.git/hooks/pre-commit', '#!/bin/sh\n');
     expect((await lib.reviewLook(root, true)).changes.map(c => `${c.state} ${c.path}`)).toEqual(['added untracked.txt']);
+    // Direct .git and .vibe paths must be rejected by inside().
+    for (const bad of ['.git/config', '.vibe/notes.md', 'packages/app/.vibe/state.json', 'sub/.git/HEAD']) {
+      expect(await refused(() => lib.reviewDiff(root, bad))).toContain('not a file in this project');
+    }
+  });
+
+  withGit('detects parent git repo when reviewing a subdirectory and respects parent .gitignore (D-60)', async () => {
+    const { root, put } = project({ '.gitignore': '*.ignored\n', 'sub/keep.txt': 'ok\n', 'sub/skip.ignored': 'no\n' });
+    execFileSync('git', ['-C', root, 'init', '-q']);
+    const subRoot = path.join(root, 'sub');
+    const lib = new Library({ dir: fresh('library'), key });
+    const made = await lib.reviewStart(subRoot);
+    expect(made.via).toBe('git');
+    expect(made.watched).toBe(1); // only keep.txt
+    put('sub/new.ignored', 'still ignored\n');
+    put('sub/deep/.vibe/cache.json', 'ignored vibe dir\n');
+    put('sub/new.txt', 'watched\n');
+    expect((await lib.reviewLook(subRoot, true)).changes.map(c => `${c.state} ${c.path}`)).toEqual(['added new.txt']);
   });
 
   it('ends a review without touching the project', async () => {

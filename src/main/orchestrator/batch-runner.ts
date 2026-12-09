@@ -32,6 +32,18 @@ export interface BatchItemResult {
   error?: string;
 }
 
+function resolveAnthropicBatchBase(baseUrl?: string): string {
+  return (baseUrl || ANTHROPIC_API_URL)
+    .replace(/\/+$/, '')
+    .replace(/\/messages\/?$/, '');
+}
+
+function resolveOpenAiBatchBase(baseUrl?: string): string {
+  return (baseUrl || OPENAI_API_URL)
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|responses)\/?$/, '');
+}
+
 export async function createBatchJob(options: {
   provider: BatchProviderKind;
   apiKey: string;
@@ -42,7 +54,7 @@ export async function createBatchJob(options: {
   if (options.items.length === 0) throw new Error('Batch job requires at least one item');
 
   if (options.provider === 'anthropic') {
-    const base = (options.baseUrl || ANTHROPIC_API_URL).replace(/\/+$/, '');
+    const base = resolveAnthropicBatchBase(options.baseUrl);
     const requests = options.items.map((item) => ({
       custom_id: item.customId,
       params: {
@@ -89,7 +101,7 @@ export async function createBatchJob(options: {
   }
 
   // OpenAI Batch API: upload JSONL file -> create /v1/batches job
-  const base = (options.baseUrl || OPENAI_API_URL).replace(/\/+$/, '');
+  const base = resolveOpenAiBatchBase(options.baseUrl);
   const jsonl = options.items
     .map((item) =>
       JSON.stringify({
@@ -160,7 +172,7 @@ export async function getBatchStatus(options: {
   baseUrl?: string;
 }): Promise<BatchJobInfo> {
   if (options.provider === 'anthropic') {
-    const base = (options.baseUrl || ANTHROPIC_API_URL).replace(/\/+$/, '');
+    const base = resolveAnthropicBatchBase(options.baseUrl);
     const res = await fetch(`${base}/messages/batches/${encodeURIComponent(options.batchId)}`, {
       headers: {
         'x-api-key': options.apiKey,
@@ -190,7 +202,7 @@ export async function getBatchStatus(options: {
     };
   }
 
-  const base = (options.baseUrl || OPENAI_API_URL).replace(/\/+$/, '');
+  const base = resolveOpenAiBatchBase(options.baseUrl);
   const res = await fetch(`${base}/batches/${encodeURIComponent(options.batchId)}`, {
     headers: { Authorization: `Bearer ${options.apiKey}` },
   });

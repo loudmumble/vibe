@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 
 import * as readline from 'readline';
-import * as path from 'path';
-import * as os from 'os';
-import * as fs from 'fs';
-import { execSync } from 'child_process';
 import { EventEmitter } from 'events';
 
+import { ipcMain } from 'electron';
 import type { BrowserWindow } from 'electron';
 import type { OrchestratorStreamEvent, AgentId } from '../main/orchestrator/types';
+import type { ProviderId, ProviderSettings } from '../main/orchestrator/providers/types';
 import { ToolRegistry } from '../main/orchestrator/tool-registry';
 import { SessionManager } from '../main/orchestrator/session-manager';
 import { ModelManager } from '../main/orchestrator/model-manager';
-import { ProviderRegistry } from '../main/orchestrator/providers/registry';
+import { ProviderRegistry, createDefaultProviderSettings } from '../main/orchestrator/providers/registry';
+import { loadProviderSettings } from '../main/orchestrator/settings-persistence';
 import { SkillRegistry } from '../main/orchestrator/skills';
 import { PromptTemplateRegistry } from '../main/orchestrator/prompt-templates';
 import { PiAgentLoop } from '../main/orchestrator/pi/pi-agent-loop';
@@ -20,7 +19,7 @@ import { MemoryStore } from '../main/orchestrator/memory-store';
 
 
 export interface CLIConfig {
-  provider: 'ollama' | 'llamacpp' | 'anthropic' | 'openai' | 'openrouter';
+  provider: 'ollama' | 'llamacpp' | 'anthropic' | 'openai' | 'openrouter' | 'google';
   model: string;
   agent: string;
   baseUrl: string;
@@ -33,6 +32,20 @@ export interface CLIConfig {
   agenticMode: boolean;
 }
 
+const VALID_PROVIDERS = new Set<CLIConfig['provider']>([
+  'ollama',
+  'llamacpp',
+  'anthropic',
+  'openai',
+  'openrouter',
+  'google',
+]);
+
+const DEFAULT_PROVIDER_URLS: Partial<Record<CLIConfig['provider'], string>> = {
+  ollama: 'http://localhost:11434',
+  llamacpp: 'http://localhost:11435',
+};
+
 export interface CLISessionState {
   messages: Array<{ role: string; content: string; timestamp: number }>;
   iterationCount: number;
@@ -41,6 +54,12 @@ export interface CLISessionState {
   startedAt: number;
 }
 
+interface ApprovalRequestData {
+  approvalId: string;
+  toolName: string;
+  args: unknown;
+  reason?: string;
+}
 
 const COLORS = {
   reset: '\x1b[0m',
@@ -62,11 +81,13 @@ function createMockWindow(callbacks: {
   onToolResult: (output: string, success: boolean) => void;
   onDone: () => void;
   onError: (error: string) => void;
+  onApprovalRequest?: (req: ApprovalRequestData) => void;
 }): BrowserWindow {
   let printedLen = 0;
   return {
     isDestroyed: () => false,
     webContents: {
+      isDestroyed: () => false,
       send: (_channel: string, event: OrchestratorStreamEvent) => {
         switch (event.type) {
           case 'text':
@@ -85,6 +106,18 @@ function createMockWindow(callbacks: {
           case 'tool_result':
             callbacks.onToolResult(event.output.slice(0, 500), !event.error);
             break;
+          case 'custom': {
+            const data = event.data as Record<string, unknown> | undefined;
+            if (data?.subType === 'approval_request' && typeof data.approvalId === 'string') {
+              callbacks.onApprovalRequest?.({
+                approvalId: data.approvalId,
+                toolName: String(data.toolName ?? 'tool'),
+                args: data.args,
+                reason: typeof data.reason === 'string' ? data.reason : undefined,
+              });
+            }
+            break;
+          }
           case 'done':
             printedLen = 0;
             callbacks.onDone();
@@ -102,9 +135,13 @@ function createMockWindow(callbacks: {
 
 export class VibeCLIAgent extends EventEmitter {
   private config: CLIConfig;
+  private explicitBaseUrl: boolean;
+  private explicitTemperature: boolean;
   private state: CLISessionState;
   private rl: readline.Interface | null = null;
   private isProcessing = false;
+  private currentAbort: AbortController | null = null;
+  private baseSettings: ProviderSettings;
 
   private toolRegistry: ToolRegistry;
   private sessionManager: SessionManager;
@@ -116,13 +153,39 @@ export class VibeCLIAgent extends EventEmitter {
 
   constructor(config: Partial<CLIConfig> = {}) {
     super();
+
+    // Load persisted ~/.vibe/provider_settings.json (with sealed keys opened) as base
+    let loadedSettings: ProviderSettings;
+    try {
+      loadedSettings = loadProviderSettings();
+    } catch {
+      loadedSettings = createDefaultProviderSettings();
+    }
+    this.baseSettings = loadedSettings;
+
+    const resolvedProvider: CLIConfig['provider'] =
+      config.provider && VALID_PROVIDERS.has(config.provider)
+        ? config.provider
+        : (loadedSettings.defaultProvider && VALID_PROVIDERS.has(loadedSettings.defaultProvider)
+            ? loadedSettings.defaultProvider
+            : 'ollama');
+
+    const savedProviderConf = loadedSettings.providers?.[resolvedProvider];
+    const savedBaseUrl =
+      resolvedProvider === 'llamacpp'
+        ? (savedProviderConf?.llamacpp?.baseUrl || savedProviderConf?.baseUrl || DEFAULT_PROVIDER_URLS.llamacpp || '')
+        : (savedProviderConf?.baseUrl || DEFAULT_PROVIDER_URLS[resolvedProvider] || '');
+
+    this.explicitBaseUrl = typeof config.baseUrl === 'string' && config.baseUrl.trim().length > 0;
+    this.explicitTemperature = typeof config.temperature === 'number' && Number.isFinite(config.temperature);
+
     this.config = {
-      provider: config.provider ?? 'ollama',
-      model: config.model ?? 'qwen3-coder',
+      provider: resolvedProvider,
+      model: config.model ?? (loadedSettings.defaultModel || 'qwen3-coder'),
       agent: config.agent ?? 'sisyphus',
-      baseUrl: config.baseUrl ?? 'http://localhost:11434',
-      contextBudget: config.contextBudget ?? 32768,
-      temperature: config.temperature ?? 0.7,
+      baseUrl: this.explicitBaseUrl ? config.baseUrl!.trim() : savedBaseUrl,
+      contextBudget: config.contextBudget ?? (loadedSettings.maxContextBudget || 32768),
+      temperature: this.explicitTemperature ? config.temperature! : (loadedSettings.temperatureOverride ?? 0.7),
       enableThinking: config.enableThinking ?? true,
       autoApprove: config.autoApprove ?? false,
       projectDir: config.projectDir ?? process.cwd(),
@@ -142,12 +205,89 @@ export class VibeCLIAgent extends EventEmitter {
     this.toolRegistry = new ToolRegistry();
     this.toolRegistry.registerBuiltins();
     this.sessionManager = SessionManager.inMemory();
-    this.providerRegistry = new ProviderRegistry();
+    this.providerRegistry = new ProviderRegistry(this.buildEffectiveSettings());
     this.modelManager = new ModelManager(this.providerRegistry);
     this.modelManager.assignModelsToAgents();
     this.skillRegistry = new SkillRegistry();
     this.templateRegistry = new PromptTemplateRegistry();
     this.memoryStore = new MemoryStore(cwd);
+  }
+
+  /** Build effective ProviderSettings by layering CLI flags/slash-commands over saved settings. */
+  private buildEffectiveSettings(): ProviderSettings {
+    const settings: ProviderSettings = JSON.parse(JSON.stringify(this.baseSettings)) as ProviderSettings;
+    const pid = this.config.provider as ProviderId;
+    const providerConf = settings.providers[pid] ?? { id: pid, enabled: true };
+    providerConf.enabled = true;
+
+    if (this.config.baseUrl) {
+      providerConf.baseUrl = this.config.baseUrl;
+      if (pid === 'llamacpp') {
+        providerConf.llamacpp = {
+          mode: providerConf.llamacpp?.mode ?? 'server',
+          binaryPath: providerConf.llamacpp?.binaryPath ?? '',
+          args: providerConf.llamacpp?.args ?? [],
+          ...providerConf.llamacpp,
+          baseUrl: this.config.baseUrl,
+          contextSize: this.config.contextBudget,
+        };
+      }
+    } else if (pid === 'llamacpp' && providerConf.llamacpp) {
+      providerConf.llamacpp.contextSize = this.config.contextBudget;
+    }
+
+    settings.providers[pid] = providerConf;
+    settings.defaultProvider = pid;
+    settings.defaultModel = this.config.model;
+    settings.maxContextBudget = this.config.contextBudget;
+    if (this.explicitTemperature) {
+      settings.temperatureOverride = this.config.temperature;
+    }
+    settings.autoApprove = this.config.autoApprove;
+    settings.approvalMode = this.config.autoApprove ? 'autoApproveAll' : 'destructiveReqConfirm';
+
+    if (!settings.agentModelOverrides) settings.agentModelOverrides = {};
+    if (this.config.model) {
+      settings.agentModelOverrides[this.config.agent] = {
+        provider: pid,
+        model: this.config.model,
+      };
+    }
+
+    if (!settings.agentThinkingOverrides) settings.agentThinkingOverrides = {};
+    if (!this.config.enableThinking) {
+      settings.agentThinkingOverrides[this.config.agent] = 0;
+    }
+
+    return settings;
+  }
+
+  /** Apply current CLI config changes (flags or /model /provider /agent) to ProviderRegistry & ModelManager. */
+  applyConfigToRegistry(): void {
+    const effective = this.buildEffectiveSettings();
+    this.providerRegistry.updateSettings(effective);
+    this.modelManager.assignModelsToAgents();
+  }
+
+  /** Abort the currently running agent request, if any. */
+  abortActiveRun(): boolean {
+    if (this.currentAbort && !this.currentAbort.signal.aborted) {
+      this.currentAbort.abort();
+      return true;
+    }
+    return false;
+  }
+
+  getConfig(): CLIConfig {
+    return { ...this.config };
+  }
+
+  getProviderRegistry(): ProviderRegistry {
+    return this.providerRegistry;
+  }
+
+  getModelManager(): ModelManager {
+    return this.modelManager;
   }
 
   async startInteractive(): Promise<void> {
@@ -158,6 +298,15 @@ export class VibeCLIAgent extends EventEmitter {
       input: process.stdin,
       output: process.stdout,
       prompt: `${COLORS.green}vibe${COLORS.reset} > `,
+    });
+
+    this.rl.on('SIGINT', () => {
+      if (this.abortActiveRun()) {
+        console.log('\n' + COLORS.yellow + 'Aborted current request.' + COLORS.reset);
+        return;
+      }
+      this.printSessionSummary();
+      this.rl?.close();
     });
 
     this.rl.on('line', async (input: string) => {
@@ -190,14 +339,92 @@ export class VibeCLIAgent extends EventEmitter {
   async runOneShot(prompt: string): Promise<string> {
     this.printBanner();
 
-    this.addMessage('user', prompt);
-    const response = await this.processMessage(prompt);
+    const onSigInt = () => {
+      if (this.abortActiveRun()) {
+        console.log('\n' + COLORS.yellow + 'Aborted.' + COLORS.reset);
+      } else {
+        process.exit(130);
+      }
+    };
+    process.on('SIGINT', onSigInt);
 
-    console.log('\n' + COLORS.cyan + 'Response:' + COLORS.reset);
-    console.log(response);
+    try {
+      this.addMessage('user', prompt);
+      const response = await this.processMessage(prompt);
 
-    this.printSessionSummary();
-    return response;
+      console.log('\n' + COLORS.cyan + 'Response:' + COLORS.reset);
+      console.log(response);
+
+      this.printSessionSummary();
+      return response;
+    } finally {
+      process.off('SIGINT', onSigInt);
+    }
+  }
+
+  private respondToApproval(approvalId: string, approved: boolean): void {
+    const emitter = ipcMain as unknown as { emit?: (channel: string, ...args: unknown[]) => boolean };
+    if (typeof emitter?.emit === 'function') {
+      emitter.emit('orchestrator:approval_response', {}, { approvalId, approved, scope: 'once' });
+    }
+  }
+
+  private promptApproval(req: ApprovalRequestData, signal: AbortSignal): void {
+    if (signal.aborted) {
+      this.respondToApproval(req.approvalId, false);
+      return;
+    }
+
+    const argsPreview = (() => {
+      try {
+        const s = typeof req.args === 'string' ? req.args : JSON.stringify(req.args);
+        return s && s.length > 160 ? s.slice(0, 160) + '…' : s;
+      } catch {
+        return '';
+      }
+    })();
+
+    const reasonSuffix = req.reason ? ` (${req.reason})` : '';
+    const question =
+      `\n${COLORS.yellow}${COLORS.bright}Approve tool "${req.toolName}"${reasonSuffix}?${COLORS.reset}` +
+      (argsPreview ? `\n${COLORS.dim}  args: ${argsPreview}${COLORS.reset}` : '') +
+      `\nAllow? [y/N]: `;
+
+    const finish = (approved: boolean) => {
+      this.respondToApproval(req.approvalId, approved);
+    };
+
+    if (this.rl) {
+      const onAbort = () => finish(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.rl.question(question, (answer) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) return;
+        const normalized = answer.trim().toLowerCase();
+        finish(normalized === 'y' || normalized === 'yes');
+      });
+      return;
+    }
+
+    if (!process.stdin.isTTY) {
+      console.warn(COLORS.yellow + `[Approval] Non-interactive stdin — denying "${req.toolName}". Pass --auto-approve to allow.` + COLORS.reset);
+      finish(false);
+      return;
+    }
+
+    const tmpRl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const onAbort = () => {
+      tmpRl.close();
+      finish(false);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    tmpRl.question(question, (answer) => {
+      signal.removeEventListener('abort', onAbort);
+      tmpRl.close();
+      if (signal.aborted) return;
+      const normalized = answer.trim().toLowerCase();
+      finish(normalized === 'y' || normalized === 'yes');
+    });
   }
 
   private async handleUserMessage(input: string): Promise<void> {
@@ -227,6 +454,9 @@ export class VibeCLIAgent extends EventEmitter {
 
   private async processMessage(prompt: string): Promise<string> {
     let clearedThinking = false;
+    const abortController = new AbortController();
+    this.currentAbort = abortController;
+
     const mockWindow = createMockWindow({
       onText: (delta) => {
         if (!clearedThinking) {
@@ -248,6 +478,11 @@ export class VibeCLIAgent extends EventEmitter {
       },
       onDone: () => {},
       onError: (error) => console.error(COLORS.red + `[Error: ${error}]` + COLORS.reset),
+      onApprovalRequest: (req) => {
+        this.clearLine();
+        clearedThinking = false;
+        this.promptApproval(req, abortController.signal);
+      },
     });
 
     const loop = new PiAgentLoop({
@@ -262,12 +497,20 @@ export class VibeCLIAgent extends EventEmitter {
       memoryStore: this.memoryStore,
     });
 
-    await loop.run({
-      requestId: `cli-${Date.now().toString(36)}`,
-      agentId: this.config.agent as AgentId,
-      userMessage: prompt,
-      autoApprove: this.config.autoApprove,
-    });
+    try {
+      await loop.run({
+        requestId: `cli-${Date.now().toString(36)}`,
+        agentId: this.config.agent as AgentId,
+        userMessage: prompt,
+        autoApprove: this.config.autoApprove,
+        approvalMode: this.config.autoApprove ? 'autoApproveAll' : 'destructiveReqConfirm',
+        signal: abortController.signal,
+      });
+    } finally {
+      if (this.currentAbort === abortController) {
+        this.currentAbort = null;
+      }
+    }
 
     this.state.iterationCount++;
 
@@ -278,7 +521,7 @@ export class VibeCLIAgent extends EventEmitter {
     return lastAssistant?.content || '';
   }
 
-  private async handleCommand(cmd: string): Promise<void> {
+  async handleCommand(cmd: string): Promise<void> {
     const parts = cmd.slice(1).split(' ');
     const command = parts[0].toLowerCase();
     const args = parts.slice(1);
@@ -310,6 +553,7 @@ export class VibeCLIAgent extends EventEmitter {
       case 'model':
         if (args[0]) {
           this.config.model = args.join(' ');
+          this.applyConfigToRegistry();
           console.log(COLORS.green + 'Model set to: ' + this.config.model + COLORS.reset);
         } else {
           console.log('Current model: ' + this.config.model);
@@ -318,21 +562,34 @@ export class VibeCLIAgent extends EventEmitter {
 
       case 'provider':
         if (args[0]) {
-          this.config.provider = args[0] as CLIConfig['provider'];
-          const knownProviders: Record<string, string> = {
-            'ollama': 'http://localhost:11434',
-            'llamacpp': 'http://localhost:11435',
-          };
-          this.config.baseUrl = knownProviders[args[0]] ?? `http://localhost:${args[1] ?? '11434'}`;
-          console.log(COLORS.green + 'Provider set to: ' + this.config.provider + ' (' + this.config.baseUrl + ')' + COLORS.reset);
+          const nextProvider = args[0].toLowerCase() as CLIConfig['provider'];
+          if (!VALID_PROVIDERS.has(nextProvider)) {
+            console.log(COLORS.red + `Unknown provider "${args[0]}". Valid: ${[...VALID_PROVIDERS].join(', ')}` + COLORS.reset);
+            break;
+          }
+          this.config.provider = nextProvider;
+          if (args[1]) {
+            this.config.baseUrl = /^https?:\/\//i.test(args[1]) ? args[1] : `http://localhost:${args[1]}`;
+            this.explicitBaseUrl = true;
+          } else {
+            const savedConf = this.baseSettings.providers?.[nextProvider];
+            this.config.baseUrl =
+              nextProvider === 'llamacpp'
+                ? (savedConf?.llamacpp?.baseUrl || savedConf?.baseUrl || DEFAULT_PROVIDER_URLS.llamacpp || '')
+                : (savedConf?.baseUrl || DEFAULT_PROVIDER_URLS[nextProvider] || '');
+            this.explicitBaseUrl = false;
+          }
+          this.applyConfigToRegistry();
+          console.log(COLORS.green + 'Provider set to: ' + this.config.provider + (this.config.baseUrl ? ' (' + this.config.baseUrl + ')' : '') + COLORS.reset);
         } else {
-          console.log('Current provider: ' + this.config.provider + ' → ' + this.config.baseUrl);
+          console.log('Current provider: ' + this.config.provider + (this.config.baseUrl ? ' → ' + this.config.baseUrl : ''));
         }
         break;
 
       case 'agent':
         if (args[0]) {
           this.config.agent = args[0];
+          this.applyConfigToRegistry();
           console.log(COLORS.green + 'Agent set to: ' + this.config.agent + COLORS.reset);
         } else {
           console.log('Current agent: ' + this.config.agent);
@@ -380,7 +637,7 @@ ${COLORS.bright}Commands:${COLORS.reset}
   ${COLORS.cyan}/clear${COLORS.reset}           Clear the screen
   ${COLORS.cyan}/config${COLORS.reset}          Show current configuration
   ${COLORS.cyan}/model <name>${COLORS.reset}     Change the model
-  ${COLORS.cyan}/provider <name>${COLORS.reset}  Change provider (ollama/llamacpp)
+  ${COLORS.cyan}/provider <name>${COLORS.reset}  Change provider (ollama/llamacpp/anthropic/openai/openrouter/google)
   ${COLORS.cyan}/agent <name>${COLORS.reset}     Change agent (sisyphus/atlas/etc)
   ${COLORS.cyan}/history${COLORS.reset}          Show conversation history
   ${COLORS.cyan}/stats${COLORS.reset}            Show session statistics
@@ -397,11 +654,13 @@ ${COLORS.bright}Tips:${COLORS.reset}
     console.log(`
 ${COLORS.bright}Current Configuration:${COLORS.reset}
   Provider:    ${this.config.provider}
-  Base URL:    ${this.config.baseUrl}
+  Base URL:    ${this.config.baseUrl || '(default)'}
   Model:       ${this.config.model}
   Agent:       ${this.config.agent}
   Context:     ${this.config.contextBudget} tokens
   Temperature: ${this.config.temperature}
+  Thinking:    ${this.config.enableThinking ? 'enabled' : 'disabled'}
+  AutoApprove: ${this.config.autoApprove ? 'yes' : 'no (interactive prompt)'}
   Project Dir: ${this.config.projectDir}
 `);
   }
@@ -427,10 +686,6 @@ ${COLORS.bright}Session Statistics:${COLORS.reset}
       console.log(roleColor + `[${msg.role}]${COLORS.reset} ${msg.content.slice(0, 200)}${msg.content.length > 200 ? '...' : ''}`);
       console.log();
     }
-  }
-
-  private printAssistantMessage(content: string): void {
-    console.log(COLORS.cyan + COLORS.bright + 'Vibe:' + COLORS.reset + ' ' + content);
   }
 
   private showThinking(): void {
@@ -462,29 +717,37 @@ export function parseCLIArgs(args: string[]): Partial<CLIConfig> {
     const arg = args[i];
     switch (arg) {
       case '-p':
-      case '--provider':
-        config.provider = args[++i] as CLIConfig['provider'];
+      case '--provider': {
+        const p = args[++i]?.toLowerCase() as CLIConfig['provider'] | undefined;
+        if (p && VALID_PROVIDERS.has(p)) {
+          config.provider = p;
+        }
         break;
+      }
       case '-m':
       case '--model':
-        config.model = args[++i];
+        if (args[i + 1] !== undefined) config.model = args[++i];
         break;
       case '-a':
       case '--agent':
-        config.agent = args[++i];
+        if (args[i + 1] !== undefined) config.agent = args[++i];
         break;
       case '-u':
       case '--url':
-        config.baseUrl = args[++i];
+        if (args[i + 1] !== undefined) config.baseUrl = args[++i];
         break;
       case '-c':
-      case '--context':
-        config.contextBudget = parseInt(args[++i]) ?? 32768;
+      case '--context': {
+        const parsed = parseInt(args[++i], 10);
+        config.contextBudget = Number.isFinite(parsed) && parsed > 0 ? parsed : 32768;
         break;
+      }
       case '-t':
-      case '--temperature':
-        config.temperature = parseFloat(args[++i]) ?? 0.7;
+      case '--temperature': {
+        const parsed = parseFloat(args[++i]);
+        config.temperature = Number.isFinite(parsed) ? parsed : 0.7;
         break;
+      }
       case '--no-thinking':
         config.enableThinking = false;
         break;
@@ -493,7 +756,7 @@ export function parseCLIArgs(args: string[]): Partial<CLIConfig> {
         break;
       case '-d':
       case '--dir':
-        config.projectDir = args[++i];
+        if (args[i + 1] !== undefined) config.projectDir = args[++i];
         break;
       case '--agentic':
         config.agenticMode = true;

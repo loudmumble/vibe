@@ -18,10 +18,10 @@
  * a `migrated_from_json` marker row in the `meta` table) and kept as a backup.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes } from 'crypto';
 import { getEmbeddingService } from './embedding-service';
 import log from 'electron-log';
 // Type-only import: erased at runtime so it never triggers the native binding.
@@ -101,6 +101,8 @@ export class MemoryStore {
   private readonly dbFilePath: string;
   /** SQLite handle when the native binding loaded; null → JSON fallback. */
   private db: SqliteDb | null = null;
+  /** Last observed mtimeMs for JSON fallback external-write detection. */
+  private lastJsonMtimeMs: number = 0;
   /** In-memory cache mapping memory entry ID → unit-normalized Float32Array embedding. */
   private normalizedEmbeddingCache: Map<string, Float32Array> = new Map();
 
@@ -119,6 +121,14 @@ export class MemoryStore {
     return this.db !== null;
   }
 
+  /** Close the underlying SQLite connection if open. */
+  close(): void {
+    if (this.db) {
+      try { this.db.close(); } catch { /* ignore */ }
+      this.db = null;
+    }
+  }
+
   /**
    * Lazily load better-sqlite3 and open the thoughts DB. Returns null (→ JSON
    * fallback) when the native binding is unavailable, e.g. under a test/node
@@ -131,6 +141,7 @@ export class MemoryStore {
       const Ctor = ((mod as { default?: SqliteCtor }).default ?? mod) as SqliteCtor;
       const db = new Ctor(this.dbFilePath);
       db.pragma('journal_mode = WAL');
+      db.pragma('busy_timeout = 5000');
       db.exec(`
         CREATE TABLE IF NOT EXISTS thoughts (
           id                 TEXT PRIMARY KEY,
@@ -175,6 +186,8 @@ export class MemoryStore {
     metadata?: Record<string, unknown>;
     filePaths?: string[];
   }): Promise<MemoryEntry> {
+    this.refreshFromDisk();
+
     // Check for near-duplicate
     const existing = this.entries.find(
       (e) => e.type === entry.type && e.content.toLowerCase() === entry.content.toLowerCase(),
@@ -185,8 +198,7 @@ export class MemoryStore {
       existing.lastReferencedAt = new Date().toISOString();
       existing.updatedAt = Date.now();
       if (entry.pinned) existing.pinned = true;
-      this.dirty = true;
-      this.save();
+      this.persistUpsert([existing]);
       return existing;
     }
 
@@ -198,6 +210,23 @@ export class MemoryStore {
       } catch (err) {
         log.warn('[MemoryStore] Failed to generate embedding for new memory:', err);
       }
+    }
+
+    // Reload after async embedding call in case another process inserted concurrently.
+    this.refreshFromDisk();
+
+    // Re-check exact duplicate after async boundary.
+    const existingAfterEmbed = this.entries.find(
+      (e) => e.type === entry.type && e.content.toLowerCase() === entry.content.toLowerCase(),
+    );
+    if (existingAfterEmbed) {
+      existingAfterEmbed.referenceCount++;
+      existingAfterEmbed.relevanceScore = Math.min(2.0, existingAfterEmbed.relevanceScore + 0.1);
+      existingAfterEmbed.lastReferencedAt = new Date().toISOString();
+      existingAfterEmbed.updatedAt = Date.now();
+      if (entry.pinned) existingAfterEmbed.pinned = true;
+      this.persistUpsert([existingAfterEmbed]);
+      return existingAfterEmbed;
     }
 
     // Semantic dedup: if a near-identical memory of the same type already exists
@@ -220,8 +249,7 @@ export class MemoryStore {
         best.entry.lastReferencedAt = new Date().toISOString();
         best.entry.updatedAt = Date.now();
         if (entry.pinned) best.entry.pinned = true;
-        this.dirty = true;
-        this.save();
+        this.persistUpsert([best.entry]);
         return best.entry;
       }
     }
@@ -248,11 +276,13 @@ export class MemoryStore {
     if (normEmbedding) {
       this.normalizedEmbeddingCache.set(newEntry.id, normEmbedding);
     }
-    this.dirty = true;
 
     // Auto-prune if over limit (keep pinned entries)
-    this.prune();
-    this.save();
+    const prunedIds = this.prune();
+    this.persistUpsert([newEntry]);
+    if (prunedIds.length > 0) {
+      this.persistDelete(prunedIds);
+    }
 
     return newEntry;
   }
@@ -261,6 +291,7 @@ export class MemoryStore {
    * Update an existing memory entry.
    */
   update(id: string, updates: Partial<Pick<MemoryEntry, 'content' | 'type' | 'pinned' | 'importance' | 'metadata' | 'embedding'>>): MemoryEntry | null {
+    this.refreshFromDisk();
     const entry = this.entries.find((e) => e.id === id);
     if (!entry) return null;
 
@@ -276,8 +307,7 @@ export class MemoryStore {
     entry.lastReferencedAt = new Date().toISOString();
     entry.updatedAt = Date.now();
 
-    this.dirty = true;
-    this.save();
+    this.persistUpsert([entry]);
     return entry;
   }
 
@@ -285,13 +315,13 @@ export class MemoryStore {
    * Delete a memory entry.
    */
   delete(id: string): boolean {
+    this.refreshFromDisk();
     const idx = this.entries.findIndex((e) => e.id === id);
     if (idx === -1) return false;
 
     this.entries.splice(idx, 1);
     this.normalizedEmbeddingCache.delete(id);
-    this.dirty = true;
-    this.save();
+    this.persistDelete([id]);
     return true;
   }
 
@@ -299,6 +329,7 @@ export class MemoryStore {
    * Get all memory entries, optionally filtered by type.
    */
   list(type?: MemoryType): MemoryEntry[] {
+    this.refreshFromDisk();
     if (type) {
       return this.entries.filter((e) => e.type === type);
     }
@@ -309,6 +340,7 @@ export class MemoryStore {
    * Get a single entry by ID.
    */
   get(id: string): MemoryEntry | undefined {
+    this.refreshFromDisk();
     return this.entries.find((e) => e.id === id);
   }
 
@@ -326,6 +358,7 @@ export class MemoryStore {
     limit?: number;
     minImportance?: number
   }): Promise<MemoryEntry[]> {
+    this.refreshFromDisk();
     const { query, type, limit = 5, minImportance = 0 } = options;
 
     let filtered = this.entries.filter(e => {
@@ -451,8 +484,10 @@ export class MemoryStore {
    * Delete entries with score < 0.1 that are older than 30 days and not pinned.
    */
   decayMemories(): void {
+    this.refreshFromDisk();
     const now = Date.now();
-    let changed = false;
+    const updated: MemoryEntry[] = [];
+    const expiredIds: string[] = [];
 
     // Pass 1: Decay old entries
     for (const entry of this.entries) {
@@ -463,7 +498,7 @@ export class MemoryStore {
         if (rounded !== entry.relevanceScore) {
           entry.relevanceScore = rounded;
           entry.updatedAt = now;
-          changed = true;
+          updated.push(entry);
         }
       }
     }
@@ -474,20 +509,26 @@ export class MemoryStore {
       if (entry.pinned) return true;
       const entryAge = now - new Date(entry.createdAt).getTime();
       const keep = entry.relevanceScore >= 0.1 || entryAge <= THIRTY_DAYS_MS;
-      if (!keep) this.normalizedEmbeddingCache.delete(entry.id);
+      if (!keep) {
+        this.normalizedEmbeddingCache.delete(entry.id);
+        expiredIds.push(entry.id);
+      }
       return keep;
     });
 
-    if (this.entries.length < beforeCount) {
-      changed = true;
+    if (expiredIds.length > 0) {
       log.info(
         `[MemoryStore] Decayed ${beforeCount - this.entries.length} expired memories`,
       );
     }
 
-    if (changed) {
-      this.dirty = true;
-      this.save();
+    const expiredSet = new Set(expiredIds);
+    const survivingUpdated = updated.filter((e) => !expiredSet.has(e.id));
+    if (survivingUpdated.length > 0) {
+      this.persistUpsert(survivingUpdated);
+    }
+    if (expiredIds.length > 0) {
+      this.persistDelete(expiredIds);
     }
   }
 
@@ -501,6 +542,7 @@ export class MemoryStore {
    * Respects MAX_CONTEXT_CHARS to avoid bloating the prompt.
    */
   buildContextBlock(): string {
+    this.refreshFromDisk();
     if (this.entries.length === 0) return '';
 
     // Score and sort entries for relevance
@@ -512,6 +554,7 @@ export class MemoryStore {
 
     // Build context, respecting char limit
     const lines: string[] = [];
+    const referenced: MemoryEntry[] = [];
     let totalChars = 0;
 
     for (const { entry } of scored) {
@@ -524,13 +567,13 @@ export class MemoryStore {
       entry.lastReferencedAt = new Date().toISOString();
       entry.referenceCount++;
       entry.updatedAt = Date.now();
-      this.dirty = true;
+      referenced.push(entry);
     }
 
     if (lines.length === 0) return '';
 
-    // Save updated reference counts
-    this.save();
+    // Save updated reference counts incrementally
+    this.persistUpsert(referenced);
 
     return [
       '## User Context (persistent memory)',
@@ -624,8 +667,8 @@ export class MemoryStore {
     return score;
   }
 
-  private prune(): void {
-    if (this.entries.length <= MAX_ENTRIES) return;
+  private prune(): string[] {
+    if (this.entries.length <= MAX_ENTRIES) return [];
 
     // Remove oldest, least-referenced, non-pinned entries
     const unpinned = this.entries
@@ -633,12 +676,14 @@ export class MemoryStore {
       .sort((a, b) => this.scoreEntry(a) - this.scoreEntry(b));
 
     const toRemove = this.entries.length - MAX_ENTRIES;
-    const removeIds = new Set(unpinned.slice(0, toRemove).map((e) => e.id));
+    const prunedIds = unpinned.slice(0, toRemove).map((e) => e.id);
+    const removeIds = new Set(prunedIds);
 
     for (const id of removeIds) {
       this.normalizedEmbeddingCache.delete(id);
     }
     this.entries = this.entries.filter((e) => !removeIds.has(e.id));
+    return prunedIds;
   }
 
   /**
@@ -647,7 +692,7 @@ export class MemoryStore {
   private migrateEntry(raw: Record<string, unknown>): MemoryEntry {
     return {
       id: (raw.id as string) ?? randomUUID(),
-      type: (raw.category as MemoryType) ?? 'general', // category renamed to type
+      type: (raw.type as MemoryType) ?? (raw.category as MemoryType) ?? 'general', // category renamed to type
       content: (raw.content as string) ?? '',
       createdAt: (raw.createdAt as string) ?? new Date().toISOString(),
       lastReferencedAt: (raw.lastReferencedAt as string) ?? new Date().toISOString(),
@@ -729,11 +774,50 @@ export class MemoryStore {
     this.rebuildEmbeddingCache();
   }
 
-  private save(): void {
-    if (!this.dirty) return;
+  /**
+   * Reload latest rows from the shared store so concurrent processes (e.g. the
+   * Electron app and standalone memory-mcp-server) observe each other's writes
+   * without clobbering.
+   */
+  private refreshFromDisk(): void {
     if (this.db) {
-      this.saveToSqlite();
+      try {
+        const rows = this.db.prepare('SELECT * FROM thoughts').all() as Record<string, unknown>[];
+        this.entries = rows.map((r) => this.rowToEntry(r));
+        this.rebuildEmbeddingCache();
+      } catch (err: unknown) {
+        log.warn('[MemoryStore] Failed to refresh from SQLite:', err);
+      }
+      return;
+    }
+
+    // JSON fallback: reload only when the file changed on disk since our last read/write.
+    try {
+      if (!existsSync(this.memoryFilePath)) return;
+      const mtimeMs = statSync(this.memoryFilePath).mtimeMs;
+      if (mtimeMs > this.lastJsonMtimeMs) {
+        this.loadFromJson();
+        this.rebuildEmbeddingCache();
+      }
+    } catch { /* ignore stat race */ }
+  }
+
+  private persistUpsert(entries: MemoryEntry[]): void {
+    if (entries.length === 0) return;
+    if (this.db) {
+      this.upsertRowsSqlite(entries);
     } else {
+      this.dirty = true;
+      this.saveToJson();
+    }
+  }
+
+  private persistDelete(ids: string[]): void {
+    if (ids.length === 0) return;
+    if (this.db) {
+      this.deleteRowsSqlite(ids);
+    } else {
+      this.dirty = true;
       this.saveToJson();
     }
   }
@@ -849,26 +933,33 @@ export class MemoryStore {
     };
   }
 
-  private saveToSqlite(): void {
+  private upsertRowsSqlite(entries: MemoryEntry[]): void {
     const db = this.db;
-    if (!db) return;
+    if (!db || entries.length === 0) return;
     try {
       const upsert = db.prepare(this.upsertSql());
-      const ids = this.entries.map((e) => e.id);
-      const tx = db.transaction((entries: MemoryEntry[]) => {
-        for (const e of entries) upsert.run(this.entryToRow(e));
-        // Drop rows that were pruned/deleted from the working set.
-        if (ids.length > 0) {
-          const placeholders = ids.map(() => '?').join(',');
-          db.prepare(`DELETE FROM thoughts WHERE id NOT IN (${placeholders})`).run(...ids);
-        } else {
-          db.prepare('DELETE FROM thoughts').run();
-        }
+      const tx = db.transaction((batch: MemoryEntry[]) => {
+        for (const e of batch) upsert.run(this.entryToRow(e));
       });
-      tx(this.entries);
+      tx(entries);
       this.dirty = false;
     } catch (err: unknown) {
-      log.error('[MemoryStore] Failed to save to SQLite:', err);
+      log.error('[MemoryStore] Failed to upsert rows to SQLite:', err);
+    }
+  }
+
+  private deleteRowsSqlite(ids: string[]): void {
+    const db = this.db;
+    if (!db || ids.length === 0) return;
+    try {
+      const del = db.prepare('DELETE FROM thoughts WHERE id = ?');
+      const tx = db.transaction((batch: string[]) => {
+        for (const id of batch) del.run(id);
+      });
+      tx(ids);
+      this.dirty = false;
+    } catch (err: unknown) {
+      log.error('[MemoryStore] Failed to delete rows from SQLite:', err);
     }
   }
 
@@ -878,9 +969,11 @@ export class MemoryStore {
     try {
       if (!existsSync(this.memoryFilePath)) {
         this.entries = [];
+        this.lastJsonMtimeMs = 0;
         return;
       }
 
+      const stat = statSync(this.memoryFilePath);
       const raw = readFileSync(this.memoryFilePath, 'utf-8');
       const data = JSON.parse(raw) as { version: number; entries: Record<string, unknown>[] };
 
@@ -892,12 +985,13 @@ export class MemoryStore {
       }
 
       this.entries = data.entries.map((e) => this.migrateEntry(e));
+      this.lastJsonMtimeMs = stat.mtimeMs;
 
       // If we migrated from v1, persist the v2 format
       if (data.version === 1) {
         log.info('[MemoryStore] Migrated v1 memory data to v2');
         this.dirty = true;
-        this.save();
+        this.saveToJson();
       }
     } catch (err: unknown) {
       log.warn('[MemoryStore] Failed to load memory file:', err);
@@ -926,7 +1020,11 @@ export class MemoryStore {
         entries: serializedEntries as MemoryEntry[],
       };
 
-      writeFileSync(this.memoryFilePath, JSON.stringify(data, null, 2), 'utf-8');
+      // Atomic write via temp file + rename to prevent partial/corrupted JSON reads.
+      const tmpPath = `${this.memoryFilePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      renameSync(tmpPath, this.memoryFilePath);
+      try { this.lastJsonMtimeMs = statSync(this.memoryFilePath).mtimeMs; } catch { /* ignore */ }
       this.dirty = false;
     } catch (err: unknown) {
       log.error('[MemoryStore] Failed to save memory file:', err);
@@ -939,34 +1037,45 @@ export class MemoryStore {
    * Learn a user preference from a correction or explicit statement.
    * Adjusts confidence based on pattern repetition across sessions.
    */
-  learnPreference(key: string, value: string, confidence: number): void {
+  async learnPreference(key: string, value: string, confidence: number = 0.5): Promise<MemoryEntry> {
+    this.refreshFromDisk();
+    const safeConf = (typeof confidence === 'number' && Number.isFinite(confidence))
+      ? Math.max(0, Math.min(1, confidence))
+      : 0.5;
+
     const existing = this.entries.find(e => e.type === 'user_preference' && e.content.startsWith(`${key}:`));
     if (existing) {
       existing.content = `${key}: ${value}`;
       existing.referenceCount++;
-      existing.relevanceScore += confidence * 0.2;
+      existing.relevanceScore += safeConf * 0.2;
       existing.lastReferencedAt = new Date().toISOString();
       existing.updatedAt = Date.now();
       if (!existing.metadata) existing.metadata = {};
-      (existing.metadata as Record<string, unknown>).confidence = Math.min(1, (existing.metadata as Record<string, number>).confidence as number + confidence * 0.15);
+      const meta = existing.metadata as Record<string, unknown>;
+      const prevConf = (typeof meta.confidence === 'number' && Number.isFinite(meta.confidence))
+        ? meta.confidence
+        : 0.5;
+      meta.confidence = Math.min(1, prevConf + safeConf * 0.15);
+      this.persistUpsert([existing]);
       log.info('[MemoryStore] Updated preference:', key);
-    } else {
-      this.add({
-        type: 'user_preference',
-        content: `${key}: ${value}`,
-        importance: 5,
-        relevanceScore: confidence * 0.5,
-        pinned: false,
-        metadata: { confidence, learnedFrom: 'dialectic_modeling' },
-      });
-      log.info('[MemoryStore] Learned new preference:', key);
+      return existing;
     }
-    this.dirty = true;
-    this.save();
+
+    const created = await this.add({
+      type: 'user_preference',
+      content: `${key}: ${value}`,
+      importance: 5,
+      relevanceScore: safeConf * 0.5,
+      pinned: false,
+      metadata: { confidence: safeConf, learnedFrom: 'dialectic_modeling' },
+    });
+    log.info('[MemoryStore] Learned new preference:', key);
+    return created;
   }
 
   /** Build a user preference profile for injection into system prompts. */
   buildPreferenceProfile(): string {
+    this.refreshFromDisk();
     const prefs = this.entries
       .filter(e => e.type === 'user_preference')
       .sort((a, b) => b.relevanceScore - a.relevanceScore)
@@ -976,7 +1085,8 @@ export class MemoryStore {
 
     const lines = prefs.map(e => {
       const [key, value] = e.content.split(': ', 2);
-      const conf = ((e.metadata as Record<string, number>)?.confidence ?? 0.5) * 100;
+      const rawConf = (e.metadata as Record<string, unknown>)?.confidence;
+      const conf = ((typeof rawConf === 'number' && Number.isFinite(rawConf)) ? rawConf : 0.5) * 100;
       return `  • ${key}: ${value} (${Math.round(conf)}% confidence)`;
     });
 
@@ -985,16 +1095,23 @@ export class MemoryStore {
 
   /** Decay preferences that haven't been referenced in N days. */
   decayPreferences(maxAgeDays: number = 30): void {
+    this.refreshFromDisk();
     const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
+    const updated: MemoryEntry[] = [];
     for (const e of this.entries) {
       if (e.type === 'user_preference' && e.updatedAt < cutoff) {
         e.relevanceScore *= 0.85;
-        if (e.metadata) {
-          (e.metadata as Record<string, number>).confidence *= 0.9;
-        }
+        if (!e.metadata) e.metadata = {};
+        const meta = e.metadata as Record<string, unknown>;
+        const prevConf = (typeof meta.confidence === 'number' && Number.isFinite(meta.confidence))
+          ? meta.confidence
+          : 0.5;
+        meta.confidence = prevConf * 0.9;
+        updated.push(e);
       }
     }
-    this.dirty = true;
-    this.save();
+    if (updated.length > 0) {
+      this.persistUpsert(updated);
+    }
   }
 }

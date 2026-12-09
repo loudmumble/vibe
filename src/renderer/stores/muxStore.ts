@@ -42,6 +42,29 @@ export interface MuxOrchestratorState {
   clearError: () => void;
 }
 
+function normalizeOrchestrator(raw: unknown): MuxOrchestratorInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = ('orchestrator' in raw && raw.orchestrator && typeof raw.orchestrator === 'object')
+    ? (raw as { orchestrator: Record<string, unknown> }).orchestrator
+    : (raw as Record<string, unknown>);
+  if (typeof candidate.orchestrator_id !== 'string') return null;
+  return {
+    ...(candidate as unknown as MuxOrchestratorInfo),
+    messages: Array.isArray(candidate.messages) ? candidate.messages : [],
+  };
+}
+
+function unwrapOrchestratorList(raw: unknown): MuxOrchestratorInfo[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' && Array.isArray((raw as { orchestrators?: unknown }).orchestrators))
+      ? (raw as { orchestrators: unknown[] }).orchestrators
+      : [];
+  return list
+    .map(normalizeOrchestrator)
+    .filter((o): o is MuxOrchestratorInfo => o !== null);
+}
+
 export const useMuxStore = create<MuxOrchestratorState>()((set, get) => ({
   orchestrators: [],
   connected: false,
@@ -50,8 +73,12 @@ export const useMuxStore = create<MuxOrchestratorState>()((set, get) => ({
   fetchOrchestrators: async () => {
     try {
       const result = await window.electronAPI.muxOrchestratorList();
-      if (result.success && result.orchestrators) {
-        set({ orchestrators: result.orchestrators as MuxOrchestratorInfo[], connected: true, error: null });
+      if (result.success && result.orchestrators !== undefined) {
+        set({
+          orchestrators: unwrapOrchestratorList(result.orchestrators),
+          connected: true,
+          error: null,
+        });
       } else {
         set({ connected: false, error: result.error ?? 'Failed to list orchestrators' });
       }
@@ -64,8 +91,8 @@ export const useMuxStore = create<MuxOrchestratorState>()((set, get) => ({
   createOrchestrator: async (opts?) => {
     try {
       const result = await window.electronAPI.muxOrchestratorCreate(opts);
-      if (result.success && result.orchestrator) {
-        const orch = result.orchestrator as MuxOrchestratorInfo;
+      const orch = result.success ? normalizeOrchestrator(result.orchestrator) : null;
+      if (orch) {
         set((s) => ({
           orchestrators: [...s.orchestrators.filter((o) => o.orchestrator_id !== orch.orchestrator_id), orch],
           error: null,
@@ -154,12 +181,12 @@ export const useMuxStore = create<MuxOrchestratorState>()((set, get) => ({
   getOrchestrator: async (orchestratorId) => {
     try {
       const result = await window.electronAPI.muxOrchestratorGet(orchestratorId);
-      if (result.success && result.orchestrator) {
-        const orch = result.orchestrator as MuxOrchestratorInfo;
+      const orch = result.success ? normalizeOrchestrator(result.orchestrator) : null;
+      if (orch) {
         set((s) => ({
-          orchestrators: s.orchestrators.map((o) =>
-            o.orchestrator_id === orch.orchestrator_id ? orch : o
-          ),
+          orchestrators: s.orchestrators.some((o) => o.orchestrator_id === orch.orchestrator_id)
+            ? s.orchestrators.map((o) => (o.orchestrator_id === orch.orchestrator_id ? orch : o))
+            : [...s.orchestrators, orch],
           error: null,
         }));
         return orch;
@@ -196,7 +223,10 @@ export const useMuxStore = create<MuxOrchestratorState>()((set, get) => ({
         o.orchestrator_id === event.orchestrator_id
           ? {
               ...o,
-              messages: [...o.messages, { role: event.role, text: event.text, timestamp: event.timestamp }],
+              messages: [
+                ...(Array.isArray(o.messages) ? o.messages : []),
+                { role: event.role, text: event.text, timestamp: event.timestamp },
+              ],
             }
           : o
       ),

@@ -188,7 +188,9 @@ export class ToolRunnerClient {
       if (!isPathAllowed(raw, ctx, p.access)) return { success: false, output: pathDeniedMessage(raw, ctx, p.kind) };
     }
     if ((tool.id === 'bash' || tool.id.startsWith('git_')) && typeof args.cwd === 'string' && args.cwd.trim()) {
-      if (!isPathAllowed(args.cwd, ctx, 'read')) {
+      const readOnlyGitTools = new Set(['git_status', 'git_diff', 'git_log', 'git_fetch']);
+      const requiredAccess: PathAccess = readOnlyGitTools.has(tool.id) ? 'read' : 'write';
+      if (!isPathAllowed(args.cwd, ctx, requiredAccess)) {
         return { success: false, output: pathDeniedMessage(args.cwd, ctx, 'directory') };
       }
     }

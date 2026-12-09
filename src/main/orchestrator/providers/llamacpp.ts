@@ -678,7 +678,11 @@ export class LlamaCppProvider implements AIProvider {
           if (request.signal?.aborted || attempt === 2) throw fetchErr;
           const delay = 600 * (attempt + 1);
           log.warn(`[LlamaCppProvider] fetch attempt ${attempt + 1}/3 failed, retrying in ${delay}ms: ${fetchErr}`);
-          await new Promise(r => setTimeout(r, delay));
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, delay);
+            request.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+          });
+          if (request.signal?.aborted) throw fetchErr;
         }
       }
 
@@ -769,10 +773,19 @@ export class LlamaCppProvider implements AIProvider {
         ...(usage ? { usage } : {}),
       });
 
+      const onAbortRead = () => {
+        void reader.cancel().catch(() => {});
+      };
+      if (request.signal) {
+        if (request.signal.aborted) onAbortRead();
+        else request.signal.addEventListener('abort', onAbortRead, { once: true });
+      }
+
       try {
         while (true) {
+          if (request.signal?.aborted) break;
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || request.signal?.aborted) break;
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
@@ -852,6 +865,10 @@ export class LlamaCppProvider implements AIProvider {
             }
           }
         }
+        if (request.signal?.aborted) {
+          log.info('[LlamaCppProvider] Stream cancelled (run stopped)');
+          return;
+        }
         if (toolCallAccumulators.size > 0) {
           const toolCalls = [];
           for (const acc of toolCallAccumulators.values()) {
@@ -872,6 +889,7 @@ export class LlamaCppProvider implements AIProvider {
         // Stream ended without [DONE] — emit done so the agent loop continues
         yield doneChunk();
       } finally {
+        request.signal?.removeEventListener('abort', onAbortRead);
         reader.releaseLock();
       }
     } catch (err: unknown) {

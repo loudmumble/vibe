@@ -6,6 +6,7 @@
  * and test code can share it.
  */
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -37,13 +38,17 @@ function safeRealpath(p: string): string {
  * - Missing files are allowed by default (`allowMissing !== false`).
  * - Symlinks must resolve inside `options.baseDir` (defaulting to `path.dirname(filePath)`).
  * - On POSIX, the file (and symlink, if any) must be owned by the current UID
- *   and must not be group-writable or world-writable (`(mode & 0o022) === 0`).
+ *   and must not be group-writable or world-writable (`(mode & 0o022) === 0`),
+ *   or group/world accessible (`(mode & 0o077) === 0`) when `strictMode: true`.
+ * - Immediate parent directory (when present) must also be owned by current UID
+ *   and not group/world-writable.
  */
 export function assertUserOwnedConfig(
   filePath: string,
-  options?: { baseDir?: string; allowMissing?: boolean },
+  options?: { baseDir?: string; allowMissing?: boolean; strictMode?: boolean },
 ): ConfigTrustResult {
   const allowMissing = options?.allowMissing !== false;
+  const strictMode = options?.strictMode === true;
 
   let lstat: fs.Stats;
   try {
@@ -110,13 +115,50 @@ export function assertUserOwnedConfig(
         realPath,
       };
     }
-    if ((stat.mode & 0o022) !== 0) {
+    const modeMask = strictMode ? 0o077 : 0o022;
+    if ((stat.mode & modeMask) !== 0) {
       const octal = (stat.mode & 0o777).toString(8).padStart(4, '0');
       return {
         trusted: false,
-        reason: `File has unsafe permissions (${octal}); group/world write bits must not be set`,
+        reason: strictMode
+          ? `Secret config file has unsafe permissions (${octal}); group/world access bits must not be set`
+          : `File has unsafe permissions (${octal}); group/world write bits must not be set`,
         realPath,
       };
+    }
+
+    // Check immediate parent directory ownership and writability (skip sticky shared dirs like /tmp).
+    const parentDir = path.dirname(realPath);
+    try {
+      const parentLstat = fs.lstatSync(parentDir);
+      if (parentLstat.isSymbolicLink() && parentLstat.uid !== uid) {
+        return {
+          trusted: false,
+          reason: `Parent directory symlink owned by uid ${parentLstat.uid}, expected ${uid}`,
+          realPath,
+        };
+      }
+      const parentStat = parentLstat.isSymbolicLink() ? fs.statSync(parentDir) : parentLstat;
+      const isSticky = (parentStat.mode & 0o1000) !== 0;
+      if (!isSticky) {
+        if (parentStat.uid !== uid && parentStat.uid !== 0) {
+          return {
+            trusted: false,
+            reason: `Parent directory owned by uid ${parentStat.uid}, expected ${uid}`,
+            realPath,
+          };
+        }
+        if ((parentStat.mode & 0o022) !== 0) {
+          const octal = (parentStat.mode & 0o777).toString(8).padStart(4, '0');
+          return {
+            trusted: false,
+            reason: `Parent directory has unsafe permissions (${octal}); group/world write bits must not be set`,
+            realPath,
+          };
+        }
+      }
+    } catch {
+      // Ignore un-statable parent
     }
   }
 
@@ -126,7 +168,7 @@ export function assertUserOwnedConfig(
 /**
  * Atomically write a user configuration file with restrictive permissions.
  * Creates the parent directory with `dirMode` (default 0o700) and tightens
- * `.vibe` directories to 0o700 on POSIX, then writes to a PID-scoped temp file
+ * `.vibe` directories to 0o700 on POSIX, then writes to a randomized temp file
  * with `fileMode` (default 0o600) and renames it into place.
  */
 export function writeUserConfigAtomic(
@@ -147,7 +189,8 @@ export function writeUserConfigAtomic(
     }
   }
 
-  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  const nonce = crypto.randomBytes(6).toString('hex');
+  const tmpPath = `${filePath}.tmp.${process.pid}.${nonce}`;
   try {
     fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: fileMode });
     if (process.platform !== 'win32') {

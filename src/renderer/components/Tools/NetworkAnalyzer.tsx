@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import { useGameStore } from '../../stores/gameStore';
+import { shellQuote } from '../../utils/shellQuote';
 
 const SERVICE_MAP: Record<number, string> = {
   21:'FTP',22:'SSH',23:'Telnet',25:'SMTP',53:'DNS',80:'HTTP',110:'POP3',
   143:'IMAP',443:'HTTPS',445:'SMB',3306:'MySQL',5432:'PostgreSQL',6379:'Redis',
   27017:'MongoDB',8080:'HTTP-alt',8443:'HTTPS-alt',4444:'Metasploit',1337:'CTF',
 };
+
+const VALID_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/;
 
 const NetworkAnalyzer: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'connections' | 'scan' | 'dns' | 'whois'>('connections');
@@ -18,37 +21,80 @@ const NetworkAnalyzer: React.FC = () => {
 
   const run = async (cmd: string) => {
     setIsLoading(true);
-    const r = await window.electronAPI.execute(cmd, '/tmp');
-    setOutput(r.stdout || r.stderr || 'No output');
-    setIsLoading(false);
+    try {
+      const r = await window.electronAPI.execute(cmd, '/tmp');
+      setOutput(r.stdout || r.stderr || 'No output');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const fetchConnections = () => run('ss -tunap 2>/dev/null | head -60 || netstat -tunap 2>/dev/null | head -60');
 
   const portScan = async () => {
-    const [lo, hi] = portRange.split('-').map(Number);
-    if (!lo || !hi || hi - lo > 5000) { setOutput('Invalid range (max 5000 ports)'); return; }
+    const cleanTarget = target.trim();
+    if (!VALID_HOST_RE.test(cleanTarget)) {
+      setOutput('Invalid target hostname or IP');
+      return;
+    }
+    const parts = portRange.trim().split('-');
+    const lo = Number(parts[0]);
+    const hi = Number(parts.length > 1 ? parts[1] : parts[0]);
+    if (
+      !Number.isInteger(lo) || !Number.isInteger(hi) ||
+      lo < 1 || hi > 65535 || lo > hi || hi - lo > 5000
+    ) {
+      setOutput('Invalid range (1-65535, max 5000 ports)');
+      return;
+    }
+    const safeRange = `${lo}-${hi}`;
+    const qTarget = shellQuote(cleanTarget);
     setIsLoading(true);
-    setOutput(`[*] Scanning ${target} ports ${lo}-${hi}...\n`);
-    // Use nmap if available, else bash /dev/tcp
-    const r = await window.electronAPI.execute(
-      `nmap -T4 -p ${portRange} --open ${target} 2>/dev/null || \
-       { for p in $(seq ${lo} ${hi}); do (echo >/dev/tcp/${target}/$p) 2>/dev/null && echo "$p/tcp open ${SERVICE_MAP[hi]||'unknown'}"; done; }`,
-      '/tmp'
-    );
-    setOutput(r.stdout || r.stderr || 'Scan complete — no output');
-    addXP(30, 'Port scan');
-    setIsLoading(false);
+    setOutput(`[*] Scanning ${cleanTarget} ports ${safeRange}...\n`);
+    try {
+      // Use nmap if available, else bash /dev/tcp (passing host as positional arg)
+      const r = await window.electronAPI.execute(
+        `nmap -T4 -p ${safeRange} --open -- ${qTarget} 2>/dev/null || ` +
+        `bash -c 'host=$1; for p in $(seq "$2" "$3"); do (echo >/dev/tcp/"$host"/"$p") 2>/dev/null && echo "$p/tcp open"; done' _ ${qTarget} ${lo} ${hi}`,
+        '/tmp'
+      );
+      const rawOut = r.stdout || r.stderr || '';
+      const enriched = rawOut
+        ? rawOut
+            .split('\n')
+            .map(line => {
+              const m = line.match(/^(\d+)\/tcp open$/);
+              if (!m) return line;
+              const portNum = Number(m[1]);
+              return `${portNum}/tcp open ${SERVICE_MAP[portNum] || 'unknown'}`;
+            })
+            .join('\n')
+        : 'Scan complete — no output';
+      setOutput(enriched);
+      addXP(30, 'Port scan');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const dnsLookup = () => {
-    if (!dnsQuery) return;
-    run(`dig ${dnsQuery} 2>/dev/null || nslookup ${dnsQuery} 2>/dev/null || host ${dnsQuery} 2>/dev/null`);
+    const q = dnsQuery.trim();
+    if (!q || !VALID_HOST_RE.test(q)) {
+      setOutput('Invalid domain or IP');
+      return;
+    }
+    const quoted = shellQuote(q);
+    void run(`dig ${quoted} 2>/dev/null || nslookup ${quoted} 2>/dev/null || host ${quoted} 2>/dev/null`);
   };
 
   const whoisLookup = () => {
-    if (!dnsQuery) return;
-    run(`whois ${dnsQuery} 2>/dev/null | head -80`);
+    const q = dnsQuery.trim();
+    if (!q || !VALID_HOST_RE.test(q)) {
+      setOutput('Invalid domain or IP');
+      return;
+    }
+    const quoted = shellQuote(q);
+    void run(`whois ${quoted} 2>/dev/null | head -n 80`);
   };
 
   const TABS = [

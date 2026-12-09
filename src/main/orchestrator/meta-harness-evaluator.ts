@@ -7,7 +7,8 @@
 import * as crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import log from 'electron-log';
-import type { BenchmarkTask, BenchmarkScorer } from './types';
+import type { AgentDefinition, BenchmarkTask, BenchmarkScorer, OrchestratorStreamEvent } from './types';
+import { getAgent } from './agents';
 import type {
   HarnessVariant,
   VariantEvaluation,
@@ -147,6 +148,38 @@ export class VariantEvaluator {
     // Create ephemeral session (same pattern as AgentLoop.runSubAgent)
     const session = SessionManager.inMemory();
 
+    // Capture streaming output via emitCallback so evaluator events never leak to live chat UI.
+    let capturedText = '';
+    const emitCallback = (evt: OrchestratorStreamEvent) => {
+      const raw = evt as unknown as Record<string, unknown>;
+      if (evt.type === 'text' && typeof raw.accumulated === 'string') {
+        capturedText = raw.accumulated;
+      } else if (evt.type === 'tool_call_start') {
+        const tc = raw.toolCall as Record<string, unknown> | undefined;
+        this.traceCollector.appendEntry(tracePath, {
+          timestamp: Date.now(),
+          type: 'tool_call',
+          toolId: String(tc?.toolId ?? raw.toolId ?? ''),
+          toolArgs: (tc?.input ?? raw.args) as Record<string, unknown> | undefined,
+        });
+      } else if (evt.type === 'tool_call_end') {
+        const tc = raw.toolCall as Record<string, unknown> | undefined;
+        const output = typeof tc?.output === 'string'
+          ? tc.output
+          : (typeof raw.output === 'string' ? raw.output : '');
+        const success = tc?.status !== undefined
+          ? tc.status === 'success' || tc.status === 'completed'
+          : raw.state === 'success';
+        this.traceCollector.appendEntry(tracePath, {
+          timestamp: Date.now(),
+          type: 'tool_result',
+          toolId: String(tc?.toolId ?? raw.toolId ?? ''),
+          toolOutput: output.slice(0, 5000),
+          toolSuccess: success,
+        });
+      }
+    };
+
     // Create an isolated AgentLoop for this evaluation
     const evalLoop = new AgentLoop({
       window: this.window,
@@ -157,49 +190,36 @@ export class VariantEvaluator {
       skillRegistry: this.skillRegistry,
       templateRegistry: this.templateRegistry,
       cwd: this.cwd,
+      emitCallback,
     });
 
-    // Capture streaming output for the trace
-    const originalSend = this.window.webContents.send.bind(this.window.webContents);
-    let capturedText = '';
-    const streamInterceptor = (channel: string, ...args: unknown[]) => {
-      if (channel === 'orchestrator:stream') {
-        const evt = args[0] as Record<string, unknown>;
-        if (evt.type === 'text' && typeof evt.accumulated === 'string') {
-          capturedText = evt.accumulated;
-        }
-        if (evt.type === 'tool_call_start') {
-          this.traceCollector.appendEntry(tracePath, {
-            timestamp: Date.now(),
-            type: 'tool_call',
-            toolId: evt.toolId as string,
-            toolArgs: evt.args as Record<string, unknown>,
-          });
-        }
-        if (evt.type === 'tool_call_end') {
-          this.traceCollector.appendEntry(tracePath, {
-            timestamp: Date.now(),
-            type: 'tool_result',
-            toolId: evt.toolId as string,
-            toolOutput: typeof evt.output === 'string' ? evt.output.slice(0, 5000) : '',
-            toolSuccess: evt.state === 'success',
-          });
-        }
-      }
-      return originalSend(channel, ...args);
+    // Temporarily apply variant parameters & tool allowlist onto the target agent definition
+    // for this sequential evaluation task, restoring the original values in finally.
+    const agent = getAgent(variant.agentId);
+    const savedAgentConfig = {
+      temperature: agent.temperature,
+      topP: agent.topP,
+      maxIterations: agent.maxIterations,
+      thinkingBudget: agent.thinkingBudget,
+      maxTokens: agent.maxTokens,
+      tools: [...agent.tools],
     };
 
-    // Temporarily intercept stream events for trace capture
-    this.window.webContents.send = streamInterceptor as typeof this.window.webContents.send;
+    const taskAbort = new AbortController();
+    const timeout = setTimeout(() => taskAbort.abort(), config.evaluationTimeoutMs);
+    const onParentAbort = () => taskAbort.abort();
+    if (signal) {
+      if (signal.aborted) taskAbort.abort();
+      else signal.addEventListener('abort', onParentAbort, { once: true });
+    }
 
     try {
-      const taskAbort = new AbortController();
-      const timeout = setTimeout(() => taskAbort.abort(), config.evaluationTimeoutMs);
-
-      // Link parent signal
-      if (signal) {
-        signal.addEventListener('abort', () => taskAbort.abort(), { once: true });
-      }
+      agent.temperature = variant.temperature;
+      agent.topP = variant.topP;
+      agent.maxIterations = variant.maxIterations;
+      agent.thinkingBudget = variant.thinkingBudget;
+      agent.maxTokens = variant.maxTokens;
+      agent.tools = [...variant.tools] as AgentDefinition['tools'];
 
       const requestId = crypto.randomUUID().slice(0, 12);
 
@@ -222,8 +242,6 @@ export class VariantEvaluator {
         autoApprove: true,
       });
 
-      clearTimeout(timeout);
-
       // Extract response from the session
       const ctx = session.buildSessionContext();
       const lastAssistant = [...ctx.messages].reverse().find((m) => m.role === 'assistant');
@@ -244,8 +262,16 @@ export class VariantEvaluator {
         content: 'Error: ' + error,
       });
     } finally {
-      // Restore original send
-      this.window.webContents.send = originalSend;
+      clearTimeout(timeout);
+      if (signal) {
+        signal.removeEventListener('abort', onParentAbort);
+      }
+      agent.temperature = savedAgentConfig.temperature;
+      agent.topP = savedAgentConfig.topP;
+      agent.maxIterations = savedAgentConfig.maxIterations;
+      agent.thinkingBudget = savedAgentConfig.thinkingBudget;
+      agent.maxTokens = savedAgentConfig.maxTokens;
+      agent.tools = savedAgentConfig.tools;
     }
 
     const totalLatencyMs = Date.now() - taskStart;

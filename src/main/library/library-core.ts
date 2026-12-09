@@ -62,6 +62,8 @@ export interface LibrarySource {
   digest: string;
   /** True when the page was longer than the Library keeps, and was cut. */
   cut?: boolean;
+  /** HMAC sealing source metadata and digest with the Library's key. */
+  seal?: string;
 }
 
 export interface LibraryQuote {
@@ -240,6 +242,19 @@ export class LibraryStore {
 
   // ---- sources ----
 
+  private sourceSealOf(source: Omit<LibrarySource, 'seal' | 'text'>): string {
+    return mac(this.key, canonical({
+      id: source.id,
+      kind: source.kind,
+      title: source.title,
+      from: source.from,
+      permanent: source.permanent,
+      fetchedAt: source.fetchedAt,
+      digest: source.digest,
+      cut: source.cut,
+    }));
+  }
+
   /** Keeps a page or file as fetched. The same text from the same place is kept once. */
   addSource(input: { kind?: SourceKind; title: string; from: string; permanent?: string; text: string }): LibrarySource {
     const whole = input.text.replace(/\r\n?/g, '\n').trim();
@@ -248,7 +263,7 @@ export class LibraryStore {
     const digest = sha(text);
     const same = this.sources().find(s => s.from === input.from && s.digest === digest);
     if (same) return same;
-    const source: LibrarySource = {
+    const unsealed: Omit<LibrarySource, 'seal'> = {
       id: newId('source'),
       kind: input.kind && KIND_ORDER.includes(input.kind) ? input.kind : kindOf(input.from),
       title: settle(input.title).slice(0, 200) || input.from,
@@ -259,6 +274,7 @@ export class LibraryStore {
       digest,
       cut: whole.length > text.length || undefined,
     };
+    const source: LibrarySource = { ...unsealed, seal: this.sourceSealOf(unsealed) };
     this.write('sources', source.id, source);
     this.record('source kept', source.id, source.title, digest);
     return source;
@@ -272,9 +288,15 @@ export class LibraryStore {
     try { return JSON.parse(fs.readFileSync(this.file('sources', id), 'utf8')) as LibrarySource; } catch { return null; }
   }
 
-  /** A source's text still matches the digest taken when it was fetched. */
+  /** A source's text still matches its digest and its metadata seal matches what is in the file. */
   sourceIntact(source: LibrarySource): boolean {
-    return sha(source.text) === source.digest;
+    if (typeof source.text !== 'string' || typeof source.digest !== 'string') return false;
+    if (sha(source.text) !== source.digest) return false;
+    if (typeof source.seal !== 'string' || !/^[0-9a-f]{64}$/.test(source.seal)) return false;
+    let expected: string;
+    try { expected = this.sourceSealOf(source); } catch { return false; }
+    if (!/^[0-9a-f]{64}$/.test(expected)) return false;
+    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(source.seal, 'hex'));
   }
 
   setKind(id: string, kind: SourceKind): LibrarySource {
@@ -282,6 +304,7 @@ export class LibraryStore {
     if (!source) throw new Error('That source is no longer in the Library.');
     if (!KIND_ORDER.includes(kind)) throw new Error('That is not a kind of source.');
     source.kind = kind;
+    source.seal = this.sourceSealOf(source);
     this.write('sources', source.id, source);
     this.record(`source marked: ${KIND_LABEL[kind]}`, source.id, source.title, source.digest);
     return source;
@@ -377,10 +400,11 @@ export class LibraryStore {
 
   /** The seal on an entry matches what is in its file. */
   sealed(entry: LibraryEntry): boolean {
-    if (typeof entry.seal !== 'string' || entry.seal.length !== 64) return false;
+    if (typeof entry.seal !== 'string' || !/^[0-9a-f]{64}$/.test(entry.seal)) return false;
     let made: string;
     try { made = this.sealOf(entry); } catch { return false; }
-    return crypto.timingSafeEqual(Buffer.from(made, 'hex'), Buffer.from(entry.seal.padEnd(64, '0').slice(0, 64), 'hex')) && /^[0-9a-f]{64}$/.test(entry.seal);
+    if (!/^[0-9a-f]{64}$/.test(made)) return false;
+    return crypto.timingSafeEqual(Buffer.from(made, 'hex'), Buffer.from(entry.seal, 'hex'));
   }
 
   removeEntry(id: string): void {
@@ -478,16 +502,26 @@ export class LibraryStore {
    * this catches a whole history swapped for an older, valid one.)
    */
   unaccounted(): string[] {
-    const { lines } = this.history();
+    const { lines, brokenAt } = this.history();
+    const trusted = brokenAt === null ? lines : lines.slice(0, brokenAt - 1);
     const latest = new Map<string, HistoryLine>();
-    for (const line of lines) if (line.id.startsWith('entry-')) latest.set(line.id, line);
+    for (const line of trusted) if (line.id.startsWith('entry-')) latest.set(line.id, line);
     return this.entries().filter(e => latest.get(e.id)?.digest !== sha(canonical(e))).map(e => e.id);
   }
 }
 
 /** The text handed to an agent when the person chooses to: the entry, and where it rests. */
-export function forAgent(view: EntryView): string {
+export function forAgent(view: EntryView, integrity?: { historyBrokenAt?: number | null; unaccounted?: boolean }): string {
   if (!view.approved || !view.sealed) throw new Error('Only an approved entry, unchanged since it was approved, can be handed on.');
+  if (integrity?.historyBrokenAt !== undefined && integrity.historyBrokenAt !== null) {
+    throw new Error('The Library history was changed outside the Library, so entries cannot be handed on.');
+  }
+  if (integrity?.unaccounted) {
+    throw new Error('This entry is not accounted for in the Library history, so it cannot be handed on.');
+  }
+  if (view.quotes.some(q => !q.source || !q.sourceIntact)) {
+    throw new Error('A source quoted by this entry is missing or was changed outside the Library, so the entry cannot be handed on.');
+  }
   const entry = view.entry as LibraryEntry;
   const lines = [
     `From the Vibe Library: "${entry.title}"`,

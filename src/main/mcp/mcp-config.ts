@@ -23,23 +23,23 @@ export interface McpServerConfig {
 
 const ENC_PREFIX = 'enc:';
 const MACHINE_ID_FALLBACK = 'vibe-mcp-servers-fallback';
-const SENSITIVE_HEADER_TOKENS = ['authorization', 'x-api-key', 'api-key', 'token', 'secret'];
+const SENSITIVE_HEADER_TOKENS = ['authorization', 'x-api-key', 'api-key', 'api_key', 'token', 'secret', 'password', 'passwd', 'credential', 'key'];
 
 function getConfigPath(): string {
   return join(homedir(), '.vibe', 'mcp-servers.json');
 }
 
-function isSensitiveHeader(headerName: string): boolean {
-  const lower = headerName.toLowerCase();
+function isSensitiveKey(name: string): boolean {
+  const lower = name.toLowerCase();
   return SENSITIVE_HEADER_TOKENS.some((tok) => lower === tok || lower.includes(tok));
 }
 
-function encryptHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
-  if (!headers) return undefined;
+function encryptSecretRecord(record: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!record) return undefined;
   const machineId = getMachineId(MACHINE_ID_FALLBACK);
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (isSensitiveHeader(key) && value && !value.startsWith(ENC_PREFIX)) {
+  for (const [key, value] of Object.entries(record)) {
+    if (isSensitiveKey(key) && value && !value.startsWith(ENC_PREFIX)) {
       out[key] = `${ENC_PREFIX}${encrypt(value, machineId)}`;
     } else {
       out[key] = value;
@@ -48,17 +48,17 @@ function encryptHeaders(headers: Record<string, string> | undefined): Record<str
   return out;
 }
 
-function decryptHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
-  if (!headers) return undefined;
+function decryptSecretRecord(record: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!record) return undefined;
   const machineId = getMachineId(MACHINE_ID_FALLBACK);
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
+  for (const [key, value] of Object.entries(record)) {
     if (typeof value === 'string' && value.startsWith(ENC_PREFIX)) {
       try {
         out[key] = decrypt(value.slice(ENC_PREFIX.length), machineId);
       } catch (err: unknown) {
         log.warn(
-          `[McpConfig] Failed to decrypt header "${key}":`,
+          `[McpConfig] Failed to decrypt secret "${key}":`,
           err instanceof Error ? err.message : String(err),
         );
         out[key] = value;
@@ -75,6 +75,7 @@ function readRawServers(): McpServerConfig[] {
   const trust = assertUserOwnedConfig(configPath, {
     baseDir: dirname(configPath),
     allowMissing: true,
+    strictMode: true,
   });
   if (!trust.trusted) {
     log.warn(`[McpConfig] Refusing to load untrusted config ${configPath}: ${trust.reason}`);
@@ -104,7 +105,8 @@ function writeRawServers(servers: McpServerConfig[]): void {
   const configPath = getConfigPath();
   const serialized = servers.map((srv) => ({
     ...srv,
-    headers: encryptHeaders(srv.headers),
+    headers: encryptSecretRecord(srv.headers),
+    env: encryptSecretRecord(srv.env),
   }));
   writeUserConfigAtomic(configPath, JSON.stringify({ servers: serialized }, null, 2) + '\n');
 }
@@ -112,7 +114,8 @@ function writeRawServers(servers: McpServerConfig[]): void {
 export function listMcpServers(): McpServerConfig[] {
   return readRawServers().map((srv) => ({
     ...srv,
-    headers: decryptHeaders(srv.headers),
+    headers: decryptSecretRecord(srv.headers),
+    env: decryptSecretRecord(srv.env),
   }));
 }
 
@@ -137,6 +140,7 @@ export function upsertMcpServer(cfg: McpServerConfig): McpServerConfig {
   return {
     ...merged,
     headers: merged.headers ? { ...merged.headers } : undefined,
+    env: merged.env ? { ...merged.env } : undefined,
     pinnedToolHashes: merged.pinnedToolHashes ? { ...merged.pinnedToolHashes } : undefined,
   };
 }

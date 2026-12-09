@@ -8,7 +8,7 @@
  *   toast.error('Failed to run benchmark');
  */
 
-import React, { createContext, useContext, useState, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useCallback, useRef, useEffect, useMemo } from 'react';
 
 // --- Types ---
 
@@ -75,22 +75,43 @@ export const ToastProvider: React.FC<ToastProviderProps> = ({ children }) => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  const removeToast = useCallback((id: string) => {
+  const clearToastTimers = useCallback((id: string) => {
     const timer = timersRef.current.get(id);
     if (timer) {
       clearTimeout(timer);
       timersRef.current.delete(id);
     }
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    const removeKey = id + '_remove';
+    const removeTimer = timersRef.current.get(removeKey);
+    if (removeTimer) {
+      clearTimeout(removeTimer);
+      timersRef.current.delete(removeKey);
+    }
   }, []);
 
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const removeToast = useCallback((id: string) => {
+    clearToastTimers(id);
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, [clearToastTimers]);
+
   const startDismiss = useCallback((id: string) => {
+    clearToastTimers(id);
     setToasts((prev) =>
       prev.map((t) => (t.id === id ? { ...t, dismissing: true } : t)),
     );
     const removeTimer = setTimeout(() => removeToast(id), DISMISS_ANIMATION_MS);
     timersRef.current.set(id + '_remove', removeTimer);
-  }, [removeToast]);
+  }, [clearToastTimers, removeToast]);
 
   const addToast = useCallback(
     (variant: ToastVariant, title: string, message?: string, durationMs?: number) => {
@@ -112,11 +133,7 @@ export const ToastProvider: React.FC<ToastProviderProps> = ({ children }) => {
         if (next.length > MAX_TOASTS) {
           const removed = next.shift();
           if (removed) {
-            const timer = timersRef.current.get(removed.id);
-            if (timer) {
-              clearTimeout(timer);
-              timersRef.current.delete(removed.id);
-            }
+            clearToastTimers(removed.id);
           }
         }
         return next;
@@ -127,23 +144,25 @@ export const ToastProvider: React.FC<ToastProviderProps> = ({ children }) => {
         timersRef.current.set(id, timer);
       }
     },
-    [startDismiss],
+    [clearToastTimers, startDismiss],
   );
 
-  const api: ToastAPI = {
+  const dismissAll = useCallback(() => {
+    for (const timer of timersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    timersRef.current.clear();
+    setToasts([]);
+  }, []);
+
+  const api: ToastAPI = useMemo(() => ({
     success: (title, message, duration) => addToast('success', title, message, duration),
     error: (title, message, duration) => addToast('error', title, message, duration !== undefined ? duration : 6000),
     warning: (title, message, duration) => addToast('warning', title, message, duration),
     info: (title, message, duration) => addToast('info', title, message, duration),
     dismiss: startDismiss,
-    dismissAll: () => {
-      for (const timer of timersRef.current.values()) {
-        clearTimeout(timer);
-      }
-      timersRef.current.clear();
-      setToasts([]);
-    },
-  };
+    dismissAll,
+  }), [addToast, startDismiss, dismissAll]);
 
   return (
     <ToastContext.Provider value={api}>

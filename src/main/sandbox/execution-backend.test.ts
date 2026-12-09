@@ -399,8 +399,38 @@ describe('buildSandboxCommand - host fallback & env scrubbing', () => {
       backend: 'vibe-agent',
     });
     expect(agentCmd.backend).toBe('vibe-agent');
-    expect(agentCmd.isolated).toBe(true);
+    // Direct spawn via buildSandboxCommand does not go through the vibe-agent socket,
+    // so it accurately reports isolated: false (D-03).
+    expect(agentCmd.isolated).toBe(false);
     expect(agentCmd.env.OPENAI_API_KEY).toBeUndefined();
+  });
+
+  it('rejects forbidden sensitive directories as cwd in bwrap/container profiles (D-03)', () => {
+    const home = os.homedir();
+    expect(() =>
+      buildSandboxCommand('echo', ['ok'], {
+        profile: 'agent-workspace',
+        cwd: path.join(home, '.ssh'),
+        backend: 'bwrap',
+      }),
+    ).toThrow(/forbidden/i);
+  });
+
+  it('fails closed in execSandboxed when an explicit isolated backend is unavailable (D-03)', async () => {
+    const tmpdir = mkTempDir('vibe-failclosed-');
+    // Only test with a backend that is definitely unavailable on this host
+    const detection = detectSandboxBackends(true);
+    const unavailable = (['bwrap', 'podman', 'docker'] as const).find((b) => !detection.details[b].available);
+    if (unavailable) {
+      const res = await execSandboxed('echo', ['hello'], {
+        profile: 'agent-workspace',
+        cwd: tmpdir,
+        backend: unavailable,
+      });
+      expect(res.exitCode).toBe(-1);
+      expect(res.isolated).toBe(false);
+      expect(res.stderr).toMatch(/Sandbox refused.*unavailable/i);
+    }
   });
 });
 

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { Paths, File } from 'expo-file-system';
+import { rpc } from '../services/transport';
 import type { AIMessage, ConnectionConfig } from '../types/editor';
 
 let msgId = 1;
@@ -51,7 +52,7 @@ interface AIState {
   isStreaming: boolean;
   connection: ConnectionConfig;
   model: string;
-  provider: 'ollama' | 'anthropic' | 'openai';
+  provider: 'ollama' | 'anthropic' | 'openai' | 'openrouter' | 'google' | 'llamacpp';
   isLoaded: boolean;
   offlineQueue: QueuedMessage[];
 
@@ -63,7 +64,7 @@ interface AIState {
   setModel: (model: string) => void;
   setProvider: (provider: AIState['provider']) => void;
 
-  sendMessage: (text: string) => Promise<void>;
+  sendMessage: (text: string, options?: { skipUserMessage?: boolean }) => Promise<void>;
   queueMessage: (text: string) => void;
   flushQueue: () => Promise<void>;
 }
@@ -72,7 +73,7 @@ export const useAIStore = create<AIState>()((set, get) => ({
   messages: [],
   isStreaming: false,
   connection: {
-    host: 'localhost',
+    host: '127.0.0.1',
     port: 11434,
     useSSL: false,
   },
@@ -126,30 +127,44 @@ export const useAIStore = create<AIState>()((set, get) => ({
     set({ offlineQueue: [] });
 
     for (const item of queue) {
-      await sendMessage(item.text);
+      // queueMessage() already appended the user message when offline; do not duplicate it.
+      await sendMessage(item.text, { skipUserMessage: true });
     }
   },
 
-  sendMessage: async (text: string) => {
-    const { connection, model, provider, addMessage, setStreaming } = get();
-    addMessage('user', text);
+  sendMessage: async (text: string, options?: { skipUserMessage?: boolean }) => {
+    const { model, provider, addMessage, setStreaming } = get();
+    if (!options?.skipUserMessage) {
+      addMessage('user', text);
+    }
     setStreaming(true);
 
     try {
-      const baseUrl = `${connection.useSSL ? 'https' : 'http'}://${connection.host}:${connection.port}`;
+      // Filter out transient local system notices (e.g. "Offline — message queued")
+      const chatMessages = get().messages
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => ({ role: m.role, content: m.content }));
 
       if (provider === 'ollama') {
-        const res = await fetch(`${baseUrl}/api/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model,
-            messages: get().messages.map(m => ({ role: m.role, content: m.content })),
-            stream: false,
-          }),
-        });
-        const data = await res.json();
-        addMessage('assistant', data.message?.content || 'No response');
+        const res = await rpc<{ success: boolean; response?: string; error?: string }>(
+          'ai:chat-ollama',
+          [chatMessages, model],
+        );
+        if (!res.success || !res.result?.success) {
+          addMessage('assistant', `Error: ${res.error || res.result?.error || 'Ollama chat failed'}`);
+        } else {
+          addMessage('assistant', res.result.response || 'No response');
+        }
+      } else {
+        const res = await rpc<{ success: boolean; text?: string; error?: string }>(
+          'ai:chat-cloud-stream',
+          [provider, chatMessages, model],
+        );
+        if (!res.success || !res.result?.success) {
+          addMessage('assistant', `Error: ${res.error || res.result?.error || `${provider} chat failed`}`);
+        } else {
+          addMessage('assistant', res.result.text || 'No response');
+        }
       }
     } catch (err) {
       addMessage('assistant', `Error: ${err instanceof Error ? err.message : String(err)}`);

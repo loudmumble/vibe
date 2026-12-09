@@ -141,10 +141,18 @@ export const HermesAgentPanel: React.FC = () => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  const { availableModels } = useOrchestratorStore();
+  const { availableModels, providerModels } = useOrchestratorStore();
   const ollamaModels = availableModels
     .filter((m) => m.isAvailable)
     .map((m) => m.name);
+  const selectableModels = Array.from(new Set([
+    ...(!provider
+      ? [...ollamaModels, ...providerModels.map(m => m.id)]
+      : provider === 'ollama'
+        ? [...ollamaModels, ...providerModels.filter(m => m.provider === 'ollama').map(m => m.id)]
+        : providerModels.filter(m => m.provider === provider).map(m => m.id)),
+    ...(model ? [model] : []),
+  ]));
 
   // Auto-scroll to bottom on new entries
   useEffect(() => {
@@ -253,6 +261,15 @@ export const HermesAgentPanel: React.FC = () => {
       setRunning(false);
       setEntries(prev => [...prev, { kind: 'error', text: err.message ?? 'Unknown error', id: nextId() }]);
     }));
+
+    const apiAny = window.electronAPI as unknown as { onHermesagentSessionCleared?: (cb: () => void) => () => void };
+    if (typeof apiAny.onHermesagentSessionCleared === 'function') {
+      cleanups.push(apiAny.onHermesagentSessionCleared(() => {
+        setEntries([]);
+        setSessionId(null);
+        setTokenUsage(null);
+      }));
+    }
 
     return () => { cleanups.forEach(fn => fn()); };
   }, []);
@@ -390,7 +407,7 @@ export const HermesAgentPanel: React.FC = () => {
             disabled={running}
           >
             <option value="">default</option>
-            {ollamaModels.map((m) => (
+            {selectableModels.map((m) => (
               <option key={m} value={m}>{m}</option>
             ))}
           </select>

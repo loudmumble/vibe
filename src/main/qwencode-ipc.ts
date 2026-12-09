@@ -31,6 +31,16 @@ let mainWindow: BrowserWindow | null = null;
 
 // ─── Config helpers ────────────────────────────────────────────────────────────
 
+function sendToWindow(channel: string, ...args: unknown[]): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args);
+  }
+}
+
+export function setQwenCodeWindow(window: BrowserWindow | null): void {
+  mainWindow = window;
+}
+
 // ─── Bridge lifecycle ──────────────────────────────────────────────────────────
 
 function getOrCreateBridge(): QwenCodeBridge {
@@ -50,28 +60,28 @@ function wireBridgeToWindow(): void {
   if (!bridge) return;
 
   bridge.on('event', (event: unknown) => {
-    mainWindow?.webContents.send('qwencode:event', event);
+    sendToWindow('qwencode:event', event);
   });
 
   bridge.on('raw', (text: string) => {
-    mainWindow?.webContents.send('qwencode:raw', text);
+    sendToWindow('qwencode:raw', text);
   });
 
   bridge.on('stderr', (text: string) => {
-    mainWindow?.webContents.send('qwencode:stderr', text);
+    sendToWindow('qwencode:stderr', text);
   });
 
   bridge.on('status', (status: unknown) => {
-    mainWindow?.webContents.send('qwencode:status', status);
+    sendToWindow('qwencode:status', status);
   });
 
   bridge.on('session-cleared', () => {
-    mainWindow?.webContents.send('qwencode:session-cleared');
+    sendToWindow('qwencode:session-cleared');
   });
 
   bridge.on('error', (err: Error) => {
     log.error('QwenCode IPC error:', err);
-    mainWindow?.webContents.send('qwencode:error', { message: err.message });
+    sendToWindow('qwencode:error', { message: err.message });
   });
 }
 

@@ -155,3 +155,221 @@ describe('orchestratorStore — parallel slot state & safety toggles', () => {
     expect(useOrchestratorStore.getState().planMode).toBe(true);
   });
 });
+
+describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval queue (D-41)', () => {
+  const originalElectronAPI = window.electronAPI;
+  const mockApprovalResponse = vi.fn();
+  const mockSessionCtx = vi.fn();
+  const mockUndoTurns = vi.fn();
+  const mockPrompt = vi.fn();
+  const mockLoadSession = vi.fn();
+  const mockSessions = vi.fn();
+  const mockAgents = vi.fn();
+  const mockCustomPersonas = vi.fn();
+  const mockAddCustomPersona = vi.fn();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSessionCtx.mockResolvedValue({ success: false });
+    mockUndoTurns.mockResolvedValue({ success: false });
+    mockPrompt.mockResolvedValue({ success: true });
+    mockLoadSession.mockResolvedValue({ success: true, cwd: '/workspace/b' });
+    mockSessions.mockResolvedValue({ success: true, sessions: [] });
+    mockAgents.mockResolvedValue({ success: true, agents: [{ id: 'custom-1', name: 'Custom', description: '', mode: 'primary', tools: [], maxIterations: 10 }] });
+    mockCustomPersonas.mockResolvedValue({ success: true, personas: [] });
+    mockAddCustomPersona.mockResolvedValue({ success: true });
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      writable: true,
+      value: {
+        orchestratorApprovalResponse: mockApprovalResponse,
+        orchestratorSessionCtx: mockSessionCtx,
+        orchestratorUndoTurns: mockUndoTurns,
+        orchestratorPrompt: mockPrompt,
+        orchestratorLoadSession: mockLoadSession,
+        orchestratorSessions: mockSessions,
+        orchestratorAgents: mockAgents,
+        orchestratorCustomPersonas: mockCustomPersonas,
+        orchestratorAddCustomPersona: mockAddCustomPersona,
+      },
+    });
+    useOrchestratorStore.getState().reset();
+  });
+
+  afterEach(() => {
+    useOrchestratorStore.getState().reset();
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      writable: true,
+      value: originalElectronAPI,
+    });
+  });
+
+  it('subtracts cacheRead + cacheWrite from promptTokens so cached tokens are not double-billed', () => {
+    useOrchestratorStore.setState({
+      isRunning: true,
+      currentRequestId: 'req-1',
+      pendingModel: 'claude-sonnet-4-5',
+      sessionCostUsd: 0,
+      sessionCacheSavingsUsd: 0,
+      sessionCacheReadTokens: 0,
+    });
+
+    // Sonnet rates: inp=$3/M, out=$15/M, cr=$0.30/M, cw=$3.75/M
+    // promptTokens=100_000 includes cacheRead=90_000 and cacheWrite=5_000 => uncachedPrompt=5_000
+    useOrchestratorStore.getState().handleStreamEvent({
+      type: 'done',
+      requestId: 'req-1',
+      usage: {
+        promptTokens: 100_000,
+        completionTokens: 1_000,
+        totalTokens: 101_000,
+        cacheReadTokens: 90_000,
+        cacheCreationTokens: 5_000,
+      },
+    } as any);
+
+    const expectedCost =
+      (5_000 / 1e6) * 3 +
+      (1_000 / 1e6) * 15 +
+      (90_000 / 1e6) * 0.3 +
+      (5_000 / 1e6) * 3.75;
+    const expectedSavings = (90_000 / 1e6) * (3 - 0.3);
+
+    const s = useOrchestratorStore.getState();
+    expect(s.sessionCostUsd).toBeCloseTo(expectedCost, 8);
+    expect(s.sessionCacheSavingsUsd).toBeCloseTo(expectedSavings, 8);
+    expect(s.sessionCacheReadTokens).toBe(90_000);
+  });
+
+  it('clamps uncached prompt tokens at 0 when cacheRead + cacheWrite exceeds promptTokens', () => {
+    useOrchestratorStore.setState({
+      isRunning: true,
+      currentRequestId: 'req-2',
+      pendingModel: 'claude-sonnet-4-5',
+      sessionCostUsd: 0,
+    });
+
+    useOrchestratorStore.getState().handleStreamEvent({
+      type: 'done',
+      requestId: 'req-2',
+      usage: {
+        promptTokens: 1_000,
+        completionTokens: 0,
+        totalTokens: 1_000,
+        cacheReadTokens: 5_000,
+        cacheCreationTokens: 0,
+      },
+    } as any);
+
+    // Only cacheRead should be billed (uncachedPrompt clamped at 0)
+    expect(useOrchestratorStore.getState().sessionCostUsd).toBeCloseTo((5_000 / 1e6) * 0.3, 8);
+  });
+
+  it('queues concurrent approval_request events, responds via IPC, and removes cancelled approvals', () => {
+    const store = useOrchestratorStore.getState();
+
+    store.handleStreamEvent({
+      type: 'custom',
+      requestId: 'req-1',
+      data: {
+        subType: 'approval_request',
+        approvalId: 'appr-1',
+        toolName: 'bash',
+        args: { command: 'rm -rf tmp' },
+        kind: 'tool',
+        supportsScopes: true,
+        options: [{ id: 'opt1', label: 'Allow bash' }],
+      },
+    } as any);
+
+    store.handleStreamEvent({
+      type: 'custom',
+      requestId: 'req-1',
+      data: {
+        subType: 'approval_request',
+        approvalId: 'appr-2',
+        toolName: 'write_file',
+        args: { path: '/etc/hosts' },
+        kind: 'path',
+        path: '/etc/hosts',
+        access: 'write',
+      },
+    } as any);
+
+    expect(useOrchestratorStore.getState().pendingApprovals).toHaveLength(2);
+    expect(useOrchestratorStore.getState().pendingApprovals.map(a => a.approvalId)).toEqual(['appr-1', 'appr-2']);
+
+    useOrchestratorStore.getState().respondApproval('appr-1', true, 'once', 'opt1');
+    expect(mockApprovalResponse).toHaveBeenCalledWith('appr-1', true, 'once', 'opt1');
+    expect(useOrchestratorStore.getState().pendingApprovals.map(a => a.approvalId)).toEqual(['appr-2']);
+
+    useOrchestratorStore.getState().handleStreamEvent({
+      type: 'custom',
+      requestId: 'req-1',
+      data: { subType: 'approval_cancelled', approvalId: 'appr-2' },
+    } as any);
+    expect(useOrchestratorStore.getState().pendingApprovals).toHaveLength(0);
+  });
+
+  it('filters foreign requestId stream events and preserves <ask_user> question on reply', async () => {
+    useOrchestratorStore.setState({
+      isRunning: true,
+      currentRequestId: 'parent-1',
+      streamingText: 'parent',
+      toolCalls: [],
+      messages: [],
+    });
+
+    // Sub-agent text/tool/error events with different requestId must be ignored
+    useOrchestratorStore.getState().handleStreamEvent({ type: 'text', requestId: 'sub-1', delta: 'noise' });
+    useOrchestratorStore.getState().handleStreamEvent({
+      type: 'tool_call_start',
+      requestId: 'sub-1',
+      toolCall: { id: 'tc-sub', toolId: 'read_file', input: {}, state: 'running', collapsed: false },
+    });
+    useOrchestratorStore.getState().handleStreamEvent({ type: 'error', requestId: 'sub-1', error: 'sub error' });
+
+    expect(useOrchestratorStore.getState().streamingText).toBe('parent');
+    expect(useOrchestratorStore.getState().toolCalls).toHaveLength(0);
+    expect(useOrchestratorStore.getState().messages).toHaveLength(0);
+
+    // Simulate <ask_user> message followed by user reply via sendMessage
+    useOrchestratorStore.setState({
+      isRunning: false,
+      currentRequestId: null,
+      messages: [{ id: 'ask-1', role: 'assistant', content: 'Which database?', awaitingUser: true, timestamp: 1 }],
+    });
+
+    await useOrchestratorStore.getState().sendMessage('PostgreSQL');
+    const msgs = useOrchestratorStore.getState().messages;
+    expect(msgs.find(m => m.id === 'ask-1')?.content).toBe('Which database?');
+    expect(msgs.find(m => m.id === 'ask-1')?.awaitingUser).toBe(false);
+    expect(msgs[msgs.length - 1].content).toBe('PostgreSQL');
+  });
+
+  it('resets session metrics/citations/audit report on loadSession and refreshes agents on custom persona add', async () => {
+    useOrchestratorStore.setState({
+      initialized: true,
+      sessionCostUsd: 1.25,
+      sessionCacheSavingsUsd: 0.5,
+      sessionCacheReadTokens: 5000,
+      sessionCitations: [{ title: 'Docs', url: 'https://example.com' }],
+      latestAuditReport: { status: 'clean' } as any,
+    });
+
+    await useOrchestratorStore.getState().loadSession('sess-2');
+    const s = useOrchestratorStore.getState();
+    expect(s.sessionCostUsd).toBe(0);
+    expect(s.sessionCacheSavingsUsd).toBe(0);
+    expect(s.sessionCacheReadTokens).toBe(0);
+    expect(s.sessionCitations).toEqual([]);
+    expect(s.latestAuditReport).toBeNull();
+
+    const addRes = await useOrchestratorStore.getState().addCustomPersona({ id: 'custom-1', name: 'Custom' } as any);
+    expect(addRes.success).toBe(true);
+    expect(mockAgents).toHaveBeenCalledTimes(1);
+    expect(useOrchestratorStore.getState().agents.map(a => a.id)).toEqual(['custom-1']);
+  });
+});
+

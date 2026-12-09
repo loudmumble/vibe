@@ -47,13 +47,17 @@ function getNameFromUri(uri: string): string {
   }
 }
 
-export function FileBrowser() {
+interface FileBrowserProps {
+  onFileOpened?: () => void;
+}
+
+export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
   const [currentUri, setCurrentUri] = useState(Paths.document.uri);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const isAtRoot = currentUri === Paths.document.uri;
   const { addFile } = useEditorStore();
-  const { toggleSidebar } = useLayoutStore();
+  const { setActivePanel } = useLayoutStore();
 
   // Remote (desktop host) browse — over the bridge via rpc('file:list-dir' | 'file:read').
   const [source, setSource] = useState<FileSource>('phone');
@@ -88,6 +92,11 @@ export function FileBrowser() {
     if (parent !== remotePath) void loadRemoteDir(parent);
   }, [remotePath, loadRemoteDir]);
 
+  const notifyFileOpened = useCallback(() => {
+    setActivePanel('editor');
+    onFileOpened?.();
+  }, [setActivePanel, onFileOpened]);
+
   const openRemoteFile = useCallback(async (entry: RemoteEntry) => {
     if (entry.isDirectory) { void loadRemoteDir(entry.path); return; }
     const res = await rpc<{ success: boolean; content?: string; error?: string }>('file:read', [entry.path]);
@@ -95,13 +104,31 @@ export function FileBrowser() {
       setRemoteError(res.error ?? res.result?.error ?? 'Failed to read file');
       return;
     }
-    addFile({ name: entry.name, path: entry.path, content: res.result.content, language: '', isModified: false });
-    toggleSidebar();
-  }, [addFile, toggleSidebar, loadRemoteDir]);
+    addFile({
+      name: entry.name,
+      path: entry.path,
+      content: res.result.content,
+      language: '',
+      isModified: false,
+      isRemote: true,
+    });
+    notifyFileOpened();
+  }, [addFile, notifyFileOpened, loadRemoteDir]);
 
   const switchSource = useCallback((next: FileSource) => {
     setSource(next);
-    if (next === 'remote' && remoteEntries.length === 0 && !remoteError) void loadRemoteDir(remotePath);
+    if (next === 'remote' && remoteEntries.length === 0 && !remoteError) {
+      if (remotePath === '/') {
+        void rpc<{ success: boolean; state?: { cwd?: string } }>('orchestrator:state').then((stateRes) => {
+          const initialDir = stateRes.success && stateRes.result?.success && stateRes.result.state?.cwd
+            ? stateRes.result.state.cwd
+            : remotePath;
+          void loadRemoteDir(initialDir);
+        });
+      } else {
+        void loadRemoteDir(remotePath);
+      }
+    }
   }, [remoteEntries.length, remoteError, remotePath, loadRemoteDir]);
 
   const loadDirectory = useCallback((dirUri: string) => {
@@ -141,6 +168,7 @@ export function FileBrowser() {
 
   React.useEffect(() => {
     loadDirectory(currentUri);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load initial directory once on mount
   }, []);
 
   const navigateUp = useCallback(() => {
@@ -166,8 +194,9 @@ export function FileBrowser() {
         content,
         language: '',
         isModified: false,
+        isRemote: false,
       });
-      toggleSidebar(); // Close sidebar after opening file on mobile
+      notifyFileOpened(); // Switch to Editor tab after opening file on mobile
     } catch (err) {
       console.warn('Failed to read file:', err);
     }
@@ -186,8 +215,9 @@ export function FileBrowser() {
           content,
           language: '',
           isModified: false,
+          isRemote: false,
         });
-        toggleSidebar();
+        notifyFileOpened();
       }
     } catch (err) {
       console.warn('File picker cancelled or failed:', err);

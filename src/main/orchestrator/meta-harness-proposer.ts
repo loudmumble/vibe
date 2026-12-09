@@ -76,7 +76,11 @@ export class ProposerEngine {
 
   // ─── Public API ─────────────────────────────────────────────────────────
 
-  async propose(context: ProposerContext): Promise<ProposerOutput> {
+  async propose(context: ProposerContext, signal?: AbortSignal): Promise<ProposerOutput> {
+    if (signal?.aborted) {
+      return { diagnosis: 'Aborted before proposing.', hypotheses: [], candidates: [] };
+    }
+
     const promptText = this.buildProposerMessage(context);
 
     try {
@@ -90,15 +94,22 @@ export class ProposerEngine {
         skillRegistry: this.skillRegistry,
         templateRegistry: this.templateRegistry,
         cwd: this.cwd,
+        // Isolate proposer stream events from the live chat UI.
+        emitCallback: () => {},
       });
 
       await subLoop.run({
         requestId: crypto.randomUUID().slice(0, 12),
         agentId: 'daedalus',
         userMessage: promptText,
+        signal,
         autoApprove: true,
         maxIterOverride: 5,
       });
+
+      if (signal?.aborted) {
+        return { diagnosis: 'Aborted during proposing.', hypotheses: [], candidates: [] };
+      }
 
       // Extract the assistant response from the session
       const ctx = session.buildSessionContext();
@@ -121,6 +132,9 @@ export class ProposerEngine {
       );
       return parsed;
     } catch (err: unknown) {
+      if (signal?.aborted) {
+        return { diagnosis: 'Aborted during proposing.', hypotheses: [], candidates: [] };
+      }
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[ProposerEngine] Daedalus agent run failed: ' + msg);
       return this.buildFallbackOutput();

@@ -738,7 +738,10 @@ export class OllamaProvider implements AIProvider {
       if (attempt > 0) {
         const backoffMs = Math.min(2 ** (attempt - 1) * 2000, 8000);
         log.info(`[OllamaProvider] Retrying after HTTP 500 (attempt ${attempt + 1}/${MAX_RETRIES}, backoff ${backoffMs}ms)`);
-        await new Promise(r => setTimeout(r, backoffMs));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, backoffMs);
+          request.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+        });
       }
 
       if (request.signal?.aborted) return;

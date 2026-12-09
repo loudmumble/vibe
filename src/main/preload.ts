@@ -127,7 +127,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Cloud AI streaming (keys stay in main process)
   chatCloudStream: (provider: string, messages: Array<{ role: string; content: string }>, model: string, temperature?: number, maxTokens?: number, images?: Array<{ media_type: string; data: string }>) => ipcRenderer.invoke('ai:chat-cloud-stream', provider, messages, model, temperature, maxTokens, images),
-  getProviderKey: (provider: string) => ipcRenderer.invoke('ai:get-provider-key', provider),
   onCloudStreamChunk: (cb: (accumulated: string) => void): (() => void) => {
     const handler = (_e: unknown, data: string) => cb(data);
     ipcRenderer.on('ai:cloud-stream-chunk', handler);
@@ -162,20 +161,81 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openExternal:   (url: string)                           => ipcRenderer.invoke('shell:open-external', url),
 
   // Event listeners (menu and system events)
-  onFileOpen:           (cb: (path: string) => void) => ipcRenderer.on('file:open',                (_e, p) => cb(p)),
-  onFolderOpen:         (cb: (path: string) => void) => ipcRenderer.on('folder:open',              (_e, p) => cb(p)),
-  onAITogglePanel:      (cb: () => void)             => ipcRenderer.on('ai:toggle-panel',           cb),
-  onToggleAutocomplete: (cb: () => void)             => ipcRenderer.on('editor:toggle-autocomplete',cb),
-  onTerminalNew:        (cb: () => void)             => ipcRenderer.on('terminal:new',              cb),
-  onDecompilerOpen:     (cb: (path: string) => void) => ipcRenderer.on('decompiler:open',           (_e, p) => cb(p)),
-  onMenuSave:           (cb: () => void)             => ipcRenderer.on('menu:save',                 cb),
-  onMenuSaveAs:         (cb: () => void)             => ipcRenderer.on('menu:save-as',              cb),
-  onMenuNewFile:        (cb: () => void)             => ipcRenderer.on('menu:new-file',             cb),
-  onMenuCloseTab:       (cb: () => void)             => ipcRenderer.on('menu:close-tab',            cb),
-  onViewToggleSidebar:  (cb: () => void)             => ipcRenderer.on('view:toggle-sidebar',       cb),
-  onViewToggleTerminal: (cb: () => void)             => ipcRenderer.on('view:toggle-terminal',      cb),
-  onViewSearchPanel:    (cb: () => void)             => ipcRenderer.on('view:search-panel',         cb),
-  onViewGotoLine:       (cb: () => void)             => ipcRenderer.on('view:goto-line',            cb),
+  onFileOpen: (cb: (path: string) => void): (() => void) => {
+    const handler = (_e: unknown, p: string) => cb(p);
+    ipcRenderer.on('file:open', handler);
+    return () => { ipcRenderer.removeListener('file:open', handler); };
+  },
+  onFolderOpen: (cb: (path: string) => void): (() => void) => {
+    const handler = (_e: unknown, p: string) => cb(p);
+    ipcRenderer.on('folder:open', handler);
+    return () => { ipcRenderer.removeListener('folder:open', handler); };
+  },
+  onAITogglePanel: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('ai:toggle-panel', handler);
+    return () => { ipcRenderer.removeListener('ai:toggle-panel', handler); };
+  },
+  onToggleAutocomplete: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('editor:toggle-autocomplete', handler);
+    return () => { ipcRenderer.removeListener('editor:toggle-autocomplete', handler); };
+  },
+  onTerminalNew: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('terminal:new', handler);
+    return () => { ipcRenderer.removeListener('terminal:new', handler); };
+  },
+  onTerminalOutput: (cb: (data: string) => void): (() => void) => {
+    const handler = (_e: unknown, data: string) => cb(data);
+    ipcRenderer.on('terminal:output', handler);
+    return () => { ipcRenderer.removeListener('terminal:output', handler); };
+  },
+  onDecompilerOpen: (cb: (path: string) => void): (() => void) => {
+    const handler = (_e: unknown, p: string) => cb(p);
+    ipcRenderer.on('decompiler:open', handler);
+    return () => { ipcRenderer.removeListener('decompiler:open', handler); };
+  },
+  onMenuSave: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('menu:save', handler);
+    return () => { ipcRenderer.removeListener('menu:save', handler); };
+  },
+  onMenuSaveAs: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('menu:save-as', handler);
+    return () => { ipcRenderer.removeListener('menu:save-as', handler); };
+  },
+  onMenuNewFile: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('menu:new-file', handler);
+    return () => { ipcRenderer.removeListener('menu:new-file', handler); };
+  },
+  onMenuCloseTab: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('menu:close-tab', handler);
+    return () => { ipcRenderer.removeListener('menu:close-tab', handler); };
+  },
+  onViewToggleSidebar: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('view:toggle-sidebar', handler);
+    return () => { ipcRenderer.removeListener('view:toggle-sidebar', handler); };
+  },
+  onViewToggleTerminal: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('view:toggle-terminal', handler);
+    return () => { ipcRenderer.removeListener('view:toggle-terminal', handler); };
+  },
+  onViewSearchPanel: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('view:search-panel', handler);
+    return () => { ipcRenderer.removeListener('view:search-panel', handler); };
+  },
+  onViewGotoLine: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('view:goto-line', handler);
+    return () => { ipcRenderer.removeListener('view:goto-line', handler); };
+  },
   removeAllListeners:   (channel: string)            => ipcRenderer.removeAllListeners(channel),
 
   // Agent tools (autonomous AI loop)
@@ -435,10 +495,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   calendarCreateEvent:    (accountId: string, event: Record<string, unknown>)    => ipcRenderer.invoke('calendar:create-event', accountId, event),
 
   // ─── Graphify Knowledge Graph ────────────────────────────────────────────
-  graphifyBuild:   () => ipcRenderer.invoke('orchestrator:graphify-build'),
+  graphifyBuild:   (backend?: string) => ipcRenderer.invoke('orchestrator:graphify-build', backend),
   graphifyStatus:  () => ipcRenderer.invoke('orchestrator:graphify-status'),
   graphifyStop:    () => ipcRenderer.invoke('orchestrator:graphify-stop'),
-  graphifyRebuild: () => ipcRenderer.invoke('orchestrator:graphify-rebuild'),
+  graphifyRebuild: (backend?: string) => ipcRenderer.invoke('orchestrator:graphify-rebuild', backend),
   graphifyInstall: () => ipcRenderer.invoke('orchestrator:graphify-install'),
   graphifyQuery:   (query: string, dfs?: boolean, budget?: number) => ipcRenderer.invoke('orchestrator:graphify-query', query, dfs, budget),
   graphifyPath:    (from: string, to: string) => ipcRenderer.invoke('orchestrator:graphify-path', from, to),
@@ -525,6 +585,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const handler = (_e: unknown, text: string) => cb(text);
     ipcRenderer.on('claudecode:raw', handler);
     return () => { ipcRenderer.removeListener('claudecode:raw', handler); };
+  },
+  onClaudeCodeStderr: (cb: (text: string) => void): (() => void) => {
+    const handler = (_e: unknown, text: string) => cb(text);
+    ipcRenderer.on('claudecode:stderr', handler);
+    return () => { ipcRenderer.removeListener('claudecode:stderr', handler); };
   },
   onClaudeCodeError: (cb: (err: { message: string }) => void): (() => void) => {
     const handler = (_e: unknown, data: { message: string }) => cb(data);
@@ -628,6 +693,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('qwencode:stderr', handler);
     return () => { ipcRenderer.removeListener('qwencode:stderr', handler); };
   },
+  onQwencodeSessionCleared: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('qwencode:session-cleared', handler);
+    return () => { ipcRenderer.removeListener('qwencode:session-cleared', handler); };
+  },
 
   // ─── HermesAgent-Direct ──────────────────────────────────────────────────
   hermesagentSend: (message: string) => ipcRenderer.invoke('hermesagent:send', message),
@@ -670,6 +740,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const handler = (_e: unknown, data: string) => cb(data);
     ipcRenderer.on('hermesagent:stderr', handler);
     return () => { ipcRenderer.removeListener('hermesagent:stderr', handler); };
+  },
+  onHermesagentSessionCleared: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('hermesagent:session-cleared', handler);
+    return () => { ipcRenderer.removeListener('hermesagent:session-cleared', handler); };
   },
 
   // ─── Ollama Restart ──────────────────────────────────────────────────────

@@ -41,13 +41,15 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
       const parsed: FileStatus[] = [];
       for (const line of (r.short ?? '').split('\n')) {
         if (!line.trim()) continue;
-        const xy   = line.slice(0, 2);
-        const path = line.slice(3).trim();
-        const x    = xy[0];
-        const y    = xy[1];
-        if (x !== ' ' && x !== '?') parsed.push({ status: x, path, staged: true });
-        if (y !== ' ' && y !== '?') parsed.push({ status: y === '?' ? '?' : y, path, staged: false });
-        if (x === '?' && y === '?') parsed.push({ status: '?', path, staged: false });
+        const xy      = line.slice(0, 2);
+        const rawPath = line.slice(3).trim();
+        const renameSep = rawPath.indexOf(' -> ');
+        const cleanPath = (renameSep !== -1 ? rawPath.slice(renameSep + 4) : rawPath).replace(/^"(.*)"$/, '$1');
+        const x       = xy[0];
+        const y       = xy[1];
+        if (x !== ' ' && x !== '?') parsed.push({ status: x, path: cleanPath, staged: true });
+        if (y !== ' ' && y !== '?') parsed.push({ status: y === '?' ? '?' : y, path: cleanPath, staged: false });
+        if (x === '?' && y === '?') parsed.push({ status: '?', path: cleanPath, staged: false });
       }
       setFiles(parsed);
       setCurBranch(r.branch ?? '');
@@ -103,6 +105,15 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
     setLoading(false);
   }, []);
 
+  const refreshActiveTab = useCallback(() => {
+    if (!cwd) return;
+    if (tab === 'status') void loadStatus(cwd);
+    else if (tab === 'diff') void loadDiff(cwd);
+    else if (tab === 'log') void loadLog(cwd);
+    else if (tab === 'branches') void loadBranches(cwd);
+    else void loadStatus(cwd);
+  }, [cwd, tab, loadStatus, loadDiff, loadLog, loadBranches]);
+
   const setDirectory = async (dir: string) => {
     if (!dir.trim()) return;
     setCwd(dir.trim());
@@ -131,8 +142,8 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
     setLoading(false);
     if (r.success) {
       showMsg((r as { output?: string }).output || `${op} complete`);
-      loadStatus(cwd);
-      loadBranches(cwd);
+      void loadStatus(cwd);
+      void loadBranches(cwd);
     } else {
       setError(r.error ?? `${op} failed`);
     }
@@ -140,16 +151,16 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
 
   useEffect(() => {
     if (!cwd) return;
-    if (tab === 'status')   loadStatus(cwd);
-    if (tab === 'diff')     loadDiff(cwd);
-    if (tab === 'log')      loadLog(cwd);
-    if (tab === 'branches') loadBranches(cwd);
+    if (tab === 'status')   void loadStatus(cwd);
+    if (tab === 'diff')     void loadDiff(cwd);
+    if (tab === 'log')      void loadLog(cwd);
+    if (tab === 'branches') void loadBranches(cwd);
   }, [tab, cwd, loadStatus, loadDiff, loadLog, loadBranches]);
 
   const stageFile = async (path: string) => {
     if (!cwd) return;
     const r = await window.electronAPI.gitStage(cwd, [path]);
-    if (r.success) { showMsg(`Staged ${path}`); loadStatus(cwd); }
+    if (r.success) { showMsg(`Staged ${path}`); void loadStatus(cwd); }
     else setError(r.error ?? 'Stage failed');
   };
 
@@ -158,14 +169,14 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
     const paths = files.filter(f => !f.staged).map(f => f.path);
     if (paths.length === 0) return;
     const r = await window.electronAPI.gitStage(cwd, paths);
-    if (r.success) { showMsg(`Staged ${paths.length} file${paths.length > 1 ? 's' : ''}`); loadStatus(cwd); }
+    if (r.success) { showMsg(`Staged ${paths.length} file${paths.length > 1 ? 's' : ''}`); void loadStatus(cwd); }
     else setError(r.error ?? 'Stage all failed');
   };
 
   const unstageFile = async (path: string) => {
     if (!cwd) return;
     const r = await window.electronAPI.gitUnstage(cwd, [path]);
-    if (r.success) { showMsg(`Unstaged ${path}`); loadStatus(cwd); }
+    if (r.success) { showMsg(`Unstaged ${path}`); void loadStatus(cwd); }
     else setError(r.error ?? 'Unstage failed');
   };
 
@@ -174,21 +185,21 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
     const paths = files.filter(f => f.staged).map(f => f.path);
     if (paths.length === 0) return;
     const r = await window.electronAPI.gitUnstage(cwd, paths);
-    if (r.success) { showMsg(`Unstaged ${paths.length} file${paths.length > 1 ? 's' : ''}`); loadStatus(cwd); }
+    if (r.success) { showMsg(`Unstaged ${paths.length} file${paths.length > 1 ? 's' : ''}`); void loadStatus(cwd); }
     else setError(r.error ?? 'Unstage all failed');
   };
 
   const commit = async () => {
     if (!cwd || !commitMsg.trim()) return;
     const r = await window.electronAPI.gitCommit(cwd, commitMsg.trim());
-    if (r.success) { setCommitMsg(''); showMsg('Committed'); loadStatus(cwd); }
+    if (r.success) { setCommitMsg(''); showMsg('Committed'); void loadStatus(cwd); }
     else setError(r.error ?? 'Commit failed');
   };
 
   const checkoutBranch = async (branch: string) => {
     if (!cwd) return;
     const r = await window.electronAPI.gitCheckout(cwd, branch);
-    if (r.success) { showMsg(`Switched to ${branch}`); loadStatus(cwd); loadBranches(cwd); }
+    if (r.success) { showMsg(`Switched to ${branch}`); void loadStatus(cwd); void loadBranches(cwd); }
     else setError(r.error ?? 'Checkout failed');
   };
 
@@ -252,9 +263,9 @@ const GitPanel: React.FC<{ currentPath?: string | null }> = ({ currentPath }) =>
             </>
           )}
           <button
-            onClick={() => { if (cwd) loadStatus(cwd); }}
+            onClick={refreshActiveTab}
             className="text-xs text-subtext0 hover:text-text"
-            title="Refresh"
+            title="Refresh active tab"
           >
             ↺
           </button>

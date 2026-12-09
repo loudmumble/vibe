@@ -132,7 +132,7 @@ function theRoot(root: unknown): string {
 function inside(rel: unknown): string {
   if (typeof rel !== 'string' || !rel || rel.includes('\0')) throw new Error('That is not a file in this project.');
   const clean = rel.replace(/\\/g, '/').split('/').filter(part => part && part !== '.');
-  if (!clean.length || clean.some(part => part === '..')) throw new Error('That is not a file in this project.');
+  if (!clean.length || clean.some(part => part === '..' || part === '.git' || part === '.vibe')) throw new Error('That is not a file in this project.');
   return clean.join('/');
 }
 
@@ -174,12 +174,27 @@ function sealedRecord(dir: string, root: string, expect: string): ReviewRecord {
 
 // ---- listing a project's files ----
 
+function isInsideGitRepo(root: string): boolean {
+  try {
+    const top = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim();
+    if (!top) return false;
+    const realTop = fs.realpathSync(top);
+    return root === realTop || root.startsWith(realTop + path.sep);
+  } catch {
+    return false;
+  }
+}
+
 function listed(root: string): { paths: string[]; via: 'git' | 'walk'; tooMany: boolean } {
   let paths: string[] | null = null;
-  if (fs.existsSync(path.join(root, '.git'))) {
+  if (isInsideGitRepo(root)) {
     try {
       const out = execFileSync('git', ['-C', root, 'ls-files', '-co', '--exclude-standard', '-z'], { maxBuffer: 256 * 1024 * 1024, timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] });
-      paths = out.toString('utf8').split('\0').filter(p => p && !p.startsWith('.vibe/'));
+      paths = out.toString('utf8').split('\0').filter(p => {
+        if (!p) return false;
+        const segments = p.split('/');
+        return !segments.includes('.vibe') && !segments.includes('.git');
+      });
     } catch { paths = null; }
   }
   const via: 'git' | 'walk' = paths ? 'git' : 'walk';

@@ -1,4 +1,6 @@
+import * as dns from 'dns';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import type { Browser, Page } from 'puppeteer';
@@ -9,6 +11,7 @@ import { isPathAllowed, pathDeniedMessage } from './path-jail';
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   '169.254.170.2',
+  '100.100.100.200',
   'metadata.google.internal',
   'metadata.goog',
   'fd00:ec2::254',
@@ -16,12 +19,90 @@ const BLOCKED_METADATA_HOSTS = new Set([
   '::ffff:a9fe:a9fe',
 ]);
 
-function isCloudMetadataHost(hostname: string): boolean {
-  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+function isBlockedBrowserIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (BLOCKED_METADATA_HOSTS.has(normalized)) return true;
-  // Also catch integer/octal/hex representations of 169.254.169.254 (0xa9fea9fe = 2852039166)
-  if (normalized === '2852039166' || normalized === '0xa9fea9fe') return true;
+  // Integer/hex representations of 169.254.169.254 (0xa9fea9fe = 2852039166) or 100.100.100.200
+  if (normalized === '2852039166' || normalized === '0xa9fea9fe' || normalized === '1684300900') return true;
+  // IPv4 link-local (169.254.0.0/16) and Alibaba metadata (100.100.100.200)
+  if (normalized.startsWith('169.254.') || normalized === '100.100.100.200') return true;
+  // IPv6 link-local (fe80::/10)
+  if (/^fe[89ab][0-9a-f]:/i.test(normalized)) return true;
+  // IPv4-mapped IPv6 dotted (::ffff:169.254.x.x)
+  const v4Dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
+  if (v4Dotted) return isBlockedBrowserIp(v4Dotted[1]);
+  // IPv4-mapped IPv6 hex (::ffff:a9fe:a9fe)
+  const v4Hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(normalized);
+  if (v4Hex) {
+    const hi = parseInt(v4Hex[1], 16);
+    const lo = parseInt(v4Hex[2], 16);
+    const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedBrowserIp(dotted);
+  }
   return false;
+}
+
+function isCloudMetadataHost(hostname: string): boolean {
+  return isBlockedBrowserIp(hostname);
+}
+
+function isSensitiveFilePath(filePath: string): boolean {
+  const home = path.resolve(os.homedir());
+  const resolved = path.resolve(filePath);
+  const sensitiveRoots = [
+    path.join(home, '.ssh'),
+    path.join(home, '.gnupg'),
+    path.join(home, '.aws'),
+    path.join(home, '.vibe'),
+    path.join(home, '.vibe_config.json'),
+    '/etc/shadow',
+    '/etc/gshadow',
+    '/etc/sudoers',
+    '/etc/sudoers.d',
+  ];
+  const check = (p: string) =>
+    sensitiveRoots.some((root) => p === root || p.startsWith(root + path.sep));
+  if (check(resolved)) return true;
+  try {
+    return check(fs.realpathSync(resolved));
+  } catch {
+    return false;
+  }
+}
+
+export async function assertBrowserDnsSafe(rawUrl: string): Promise<{ ok: true } | { ok: false; output: string; error: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, output: `Invalid URL: ${rawUrl}`, error: 'InvalidURL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: true };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isBlockedBrowserIp(host)) {
+    return {
+      ok: false,
+      output: `Navigation blocked: "${parsed.hostname}" is a restricted cloud metadata host.`,
+      error: 'SSRFBlocked',
+    };
+  }
+  try {
+    const records = await dns.promises.lookup(host, { all: true });
+    for (const rec of records) {
+      if (isBlockedBrowserIp(rec.address)) {
+        return {
+          ok: false,
+          output: `Navigation blocked: "${parsed.hostname}" resolves to restricted IP ${rec.address}.`,
+          error: 'SSRFBlocked',
+        };
+      }
+    }
+  } catch {
+    // Allow DNS resolution errors to surface naturally from Puppeteer
+  }
+  return { ok: true };
 }
 
 /**
@@ -108,6 +189,38 @@ class BrowserManager {
       
       // Set a standard viewport
       await this.page.setViewport({ width: 1280, height: 800 });
+
+      // Intercept redirects and sub-requests to block SSRF to cloud metadata
+      // endpoints or sensitive local files even after HTTP 3xx redirects.
+      try {
+        await this.page.setRequestInterception(true);
+        this.page.on('request', async (req) => {
+          try {
+            const reqUrl = req.url();
+            if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || reqUrl.startsWith('about:')) {
+              await req.continue();
+              return;
+            }
+            const staticCheck = validateBrowserUrl(reqUrl);
+            if (!staticCheck.ok) {
+              log.warn(`[BrowserManager] Blocked intercepted request to ${reqUrl}: ${staticCheck.output}`);
+              await req.abort('blockedbyclient');
+              return;
+            }
+            const dnsCheck = await assertBrowserDnsSafe(staticCheck.target);
+            if (!dnsCheck.ok) {
+              log.warn(`[BrowserManager] Blocked redirected/resolved request to ${reqUrl}: ${dnsCheck.output}`);
+              await req.abort('blockedbyclient');
+              return;
+            }
+            await req.continue();
+          } catch {
+            try { await req.abort('failed'); } catch { /* already handled */ }
+          }
+        });
+      } catch (interceptErr: unknown) {
+        log.warn('[BrowserManager] Could not enable request interception:', interceptErr instanceof Error ? interceptErr.message : String(interceptErr));
+      }
     }
 
     return this.page;
@@ -168,6 +281,13 @@ export function validateBrowserUrl(
     } catch {
       return { ok: false, output: `Malformed file URL: ${trimmed}`, error: 'InvalidURL' };
     }
+    if (isSensitiveFilePath(filePath)) {
+      return {
+        ok: false,
+        output: `Navigation blocked: sensitive local path "${filePath}" is protected.`,
+        error: 'PathDenied',
+      };
+    }
     if (ctx && !isPathAllowed(filePath, ctx, 'read')) {
       return { ok: false, output: pathDeniedMessage(filePath, ctx), error: 'PathDenied' };
     }
@@ -214,6 +334,11 @@ export const browserNavigate: ToolDefinition = {
       return { success: false, output: validated.output, error: validated.error };
     }
     const { target } = validated;
+
+    const dnsCheck = await assertBrowserDnsSafe(target);
+    if (!dnsCheck.ok) {
+      return { success: false, output: dnsCheck.output, error: dnsCheck.error };
+    }
 
     try {
       const page = await manager.getPage();

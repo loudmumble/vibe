@@ -99,11 +99,13 @@ import { checkpointManager } from '../checkpoint-manager';
 import type { UndoManager } from '../undo-manager';
 import type { PassiveOptimizer, PassiveToolCall } from '../passive-optimizer';
 import { localInferenceScheduler } from '../local-inference-scheduler';
+import { SessionSpendTracker } from '../pricing-table';
 
 
 // ─── PiAgentLoop ─────────────────────────────────────────────────────────────
 
 export class PiAgentLoop {
+  private readonly spendTracker = new SessionSpendTracker();
   private readonly window: BrowserWindow;
   private readonly toolRegistry: ToolRegistry;
   private readonly sessionManager: SessionManager;
@@ -166,7 +168,14 @@ export class PiAgentLoop {
     let ralphIteration = 0;
     let truncationContinuationCount = 0;
 
-    const approvalMode: ApprovalMode = options.approvalMode ?? 'autoApproveAll';
+    const approvalMode: ApprovalMode = options.approvalMode ??
+      (options.autoApprove === true
+        ? 'autoApproveAll'
+        : options.autoApprove === false
+          ? 'destructiveReqConfirm'
+          : (this.providerRegistry.getSettings().autoApprove
+              ? 'autoApproveAll'
+              : 'destructiveReqConfirm'));
     // Delegated sub-agents follow the same setting (see runSubAgent).
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
@@ -326,7 +335,7 @@ export class PiAgentLoop {
       // user can steer without waiting for the loop to finish. The wrapper
       // tells the model to keep its current task list unless the follow-up
       // actually changes the requirements.
-      for (const queued of userMessageQueue.drain()) {
+      for (const queued of userMessageQueue.drain(this.parallelSlotId ?? 'main')) {
         log.info('[PiAgent] Injecting queued user message mid-run');
         this.sessionManager.appendMessage({
           id: crypto.randomUUID(),
@@ -407,7 +416,14 @@ export class PiAgentLoop {
       }
 
       const ctx = this.sessionManager.buildSessionContext();
-      const messages = this.sessionManager.maskObservations(ctx.messages);
+      // Preserve cloud prompt cache prefix until the 70% cache-break threshold (D-25).
+      const isLocalIterProvider = iterProviderId === 'ollama' || iterProviderId === 'llamacpp';
+      const shouldMaskNow =
+        isLocalIterProvider ||
+        currentTokenEstimate >= Math.floor(contextLimit * 0.70);
+      const messages = shouldMaskNow
+        ? this.sessionManager.maskObservations(ctx.messages)
+        : ctx.messages;
       const providerMessages: ProviderMessage[] = [];
       const thinkingOverride = iterSettings.agentThinkingOverrides?.[agent.id];
       const effectiveThinkingBudget = thinkingOverride ?? 0;
@@ -430,6 +446,7 @@ export class PiAgentLoop {
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
         allTools: allAgentTools,
+        agent,
         planMode,
         compactionMode,
         contextUsagePct,
@@ -558,6 +575,7 @@ export class PiAgentLoop {
           planMode,
         });
         return new StreamingToolExecutor({
+          signal,
           isParallelSafe: (name) => isParallelSafeTool(this.toolRegistry.normalizeToolName(name)),
           execute: (tc) =>
             executeSingleToolCall({
@@ -568,7 +586,7 @@ export class PiAgentLoop {
               window: this.window,
               agent,
               cwd: this.cwd,
-              approvalMode: approvalMode ?? 'autoApproveAll',
+              approvalMode: approvalMode ?? 'destructiveReqConfirm',
               followsToggle: this.currentRunFollowsToggle,
               signal,
               undoManager: this.undoManager,
@@ -585,6 +603,7 @@ export class PiAgentLoop {
       const callWithRetry = async (): Promise<{
         text: string;
         toolCalls: ToolCallRef[];
+        usage?: TokenUsage;
         doneReason?: string;
         streamingExecutor: StreamingToolExecutor;
       }> => {
@@ -606,6 +625,7 @@ export class PiAgentLoop {
             return { ...result, streamingExecutor: executor };
           } catch (err: unknown) {
             executor.abort();
+            await executor.finish().catch(() => {});
             // Stop cancels the request in flight; that surfaces here as an error
             // from the provider. It is not one, and must never be retried.
             if (signal?.aborted) throw err;
@@ -621,8 +641,6 @@ export class PiAgentLoop {
                 signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
               });
               if (signal?.aborted) {
-                finalDoneReason = 'aborted';
-                this.emit({ type: 'done', requestId, doneReason: 'aborted' });
                 throw new Error('Aborted during retry');
               }
               continue;
@@ -638,6 +656,21 @@ export class PiAgentLoop {
         toolCalls = result.toolCalls;
         doneReason = result.doneReason;
         activeStreamingExecutor = result.streamingExecutor;
+        if (result.usage) {
+          this.spendTracker.record(iterModelName, result.usage, iterProviderId);
+          const maxSpendUsd = iterSettings.maxSessionSpendUsd ?? 0;
+          if (maxSpendUsd > 0 && this.spendTracker.exceedsCap(maxSpendUsd)) {
+            const spent = this.spendTracker.getSummary().costUsd;
+            activeStreamingExecutor?.abort();
+            await activeStreamingExecutor?.finish().catch(() => {});
+            const capMsg = `Session spend cap reached ($${spent.toFixed(4)} >= $${maxSpendUsd.toFixed(2)}). Stopping run.`;
+            log.warn(`[PiAgent] ${capMsg}`);
+            finalDoneReason = 'error';
+            this.emit({ type: 'error', requestId, error: capMsg });
+            this.emit({ type: 'done', requestId, doneReason: 'error' });
+            return;
+          }
+        }
       } catch (err: unknown) {
         if (signal?.aborted) {
           log.info(`[PiAgent] Run ${requestId} stopped by user while the model was responding`);
@@ -658,6 +691,7 @@ export class PiAgentLoop {
       // must not be acted on.
       if (signal?.aborted) {
         activeStreamingExecutor?.abort();
+        await activeStreamingExecutor?.finish().catch(() => {});
         log.info(`[PiAgent] Run ${requestId} stopped by user while the model was responding`);
         finalDoneReason = 'aborted';
         this.emit({ type: 'done', requestId, doneReason: 'aborted' });
@@ -705,6 +739,13 @@ export class PiAgentLoop {
         identicalTextOnlyCount = 0; // real progress also resets the repetition guard
         lastTextOnlyResponse = '';
 
+        if (signal?.aborted) {
+          log.info(`[PiAgent] Run ${requestId} stopped by user during tool execution`);
+          finalDoneReason = 'aborted';
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
+
         // Definitive completion via task_complete tool — stop immediately.
         const taskCompleteResult = toolResults.find(r =>
           toolCalls.find(tc => tc.id === r.toolCallId)?.function.name === 'task_complete'
@@ -719,6 +760,12 @@ export class PiAgentLoop {
 
         // Post-tool compaction: standard check at full context limit
         await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        if (signal?.aborted) {
+          log.info(`[PiAgent] Run ${requestId} stopped by user during post-tool compaction`);
+          finalDoneReason = 'aborted';
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
 
         // Guard-rail: if tool results pushed context past threshold, force aggressive compaction
         const postToolTokens = this.sessionManager.buildSessionContext().messages.reduce(
@@ -731,6 +778,12 @@ export class PiAgentLoop {
           log.info(`[PiAgent] Post-tool context at ${Math.round(postToolTokens / contextLimit * 100)}% — guard-rail compaction`);
           const aggressiveRatio = Math.max(0.40, compactionRatio - 0.25);
           await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, aggressiveRatio);
+          if (signal?.aborted) {
+            log.info(`[PiAgent] Run ${requestId} stopped by user during guard-rail compaction`);
+            finalDoneReason = 'aborted';
+            this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+            return;
+          }
         }
       } else {
         lastIterToolNames = [];
@@ -909,10 +962,13 @@ export class PiAgentLoop {
       });
     }
 
+    if (signal?.aborted) {
+      finalDoneReason = 'aborted';
+    }
     this.emit({
       type: 'done',
       requestId,
-      doneReason: 'stop',
+      doneReason: signal?.aborted ? 'aborted' : 'stop',
       contextUsage: this.sessionManager.getTokenUsage(),
       contextLimit,
     });
@@ -1241,7 +1297,7 @@ export class PiAgentLoop {
             window: this.window,
             agent,
             cwd: this.cwd,
-            approvalMode: approvalMode ?? 'autoApproveAll',
+            approvalMode: approvalMode ?? 'destructiveReqConfirm',
             followsToggle: this.currentRunFollowsToggle,
             signal,
             undoManager: this.undoManager,
@@ -1254,9 +1310,27 @@ export class PiAgentLoop {
           }),
         });
 
+    const outcomeById = new Map<string, (typeof outcomes)[number]>();
     for (let i = 0; i < outcomes.length; i++) {
-      const tc = toolCalls[i];
-      const { normalizedId, result, denied, durationMs, startedAt } = outcomes[i];
+      const id = outcomes[i].toolCallId ?? toolCalls[i]?.id;
+      if (id) outcomeById.set(id, outcomes[i]);
+    }
+
+    for (const tc of toolCalls) {
+      const outcome = outcomeById.get(tc.id);
+      if (!outcome) {
+        const abortedOutput = 'Aborted by user.';
+        this.sessionManager.appendToolResult(tc.id, abortedOutput);
+        results.push({ toolCallId: tc.id, output: abortedOutput, terminate: false, hadError: true });
+        this.emit({
+          type: 'tool_call_end',
+          requestId,
+          toolCallId: tc.id,
+          result: { output: abortedOutput, error: 'Aborted' },
+        });
+        continue;
+      }
+      const { normalizedId, result, denied, durationMs, startedAt } = outcome;
       const terminate = result.terminate ?? false;
       const hadError = result.success === false || Boolean(result.error);
       const isExecuted =
