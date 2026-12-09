@@ -2924,8 +2924,9 @@ useEffect(() => {
                 <input
                   type="checkbox"
                   checked={autoApprove}
-                  onChange={async e => {
+                  onChange={e => {
                     const enabled = e.target.checked;
+                    // setAutoApprove updates store state and calls orchestratorSetAutoApprove(enabled).
                     setAutoApprove(enabled);
                     // Switched on while a tool is waiting for approval: approve it, as the
                     // toggle now says. (The running agent also re-reads the toggle for
@@ -2937,7 +2938,6 @@ useEffect(() => {
                         }
                       }
                     }
-                    await window.electronAPI.orchestratorSetAutoApprove(enabled);
                   }}
                   className="accent-red"
                 />

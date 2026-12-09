@@ -1,7 +1,16 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => os.tmpdir() },
+  ipcMain: {
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    handle: vi.fn(),
+  },
+}));
 import { ToolRegistry, isToolAllowedForAgent } from './tool-registry';
 import { suggestCommandPrefix } from './permission-store';
 import { DESTRUCTIVE_TOOLS } from './providers/types';
@@ -9,6 +18,12 @@ import { AGENT_DEFINITIONS } from './agents';
 import { browserNavigate } from './tools/browser';
 import { bashTool } from './tools/bash';
 import { isPlanModeAllowedTool, executeSingleToolCall } from './tool-pipeline';
+import {
+  approveAllPending,
+  currentApprovalMode,
+  setLiveAutoApproveSource,
+  waitForApprovalDecision,
+} from './approval-gate';
 import { assertUserOwnedConfig } from '../security/config-trust';
 import type { ToolContext } from './types';
 
@@ -218,6 +233,61 @@ describe('Engine & ToolRegistry security hardening', () => {
       fs.chmodSync(secretFile, 0o640);
       const result = assertUserOwnedConfig(secretFile, { baseDir: tmpDir, strictMode: true });
       expect(result.trusted).toBe(false);
+    });
+  });
+
+  describe('Live Auto-approve tools toggle', () => {
+    it('tracks mid-run toggle flips and releases waiting cards when followsToggle is true', async () => {
+      let toggleOn = false;
+      setLiveAutoApproveSource(() => toggleOn);
+      expect(currentApprovalMode('destructiveReqConfirm', true)).toBe('destructiveReqConfirm');
+
+      const sentEvents: Array<Record<string, unknown>> = [];
+      const fakeWindow = {
+        isDestroyed: () => false,
+        webContents: {
+          isDestroyed: () => false,
+          send: (_channel: string, payload: Record<string, unknown>) => {
+            sentEvents.push(payload);
+          },
+        },
+      } as unknown as import('electron').BrowserWindow;
+
+      const decisionPromise = waitForApprovalDecision(
+        fakeWindow,
+        'req-live-toggle',
+        { toolName: 'bash', args: { command: 'ls' }, reason: 'destructive' },
+        { followsToggle: true },
+      );
+
+      // Card emitted with autoReleasable=true while toggle is off
+      expect(sentEvents.length).toBe(1);
+      const data = sentEvents[0].data as Record<string, unknown>;
+      expect(data.subType).toBe('approval_request');
+      expect(data.autoReleasable).toBe(true);
+
+      // User flips Auto-approve tools ON mid-run -> waiting card is immediately released
+      toggleOn = true;
+      expect(currentApprovalMode('destructiveReqConfirm', true)).toBe('autoApproveAll');
+      expect(approveAllPending()).toBe(1);
+
+      const decision = await decisionPromise;
+      expect(decision.outcome).toBe('approved');
+
+      // Flipping back OFF mid-run re-enables confirmation on the next tool call
+      toggleOn = false;
+      expect(currentApprovalMode('autoApproveAll', true)).toBe('destructiveReqConfirm');
+    });
+
+    it('orchestrator:prompt keeps approvalFollowsToggle: true so chat runs always follow the toggle', () => {
+      const ipcSource = fs.readFileSync(path.resolve(__dirname, 'ipc.ts'), 'utf8');
+      const promptStart = ipcSource.indexOf("ipcMain.handle(\n    'orchestrator:prompt'");
+      expect(promptStart).toBeGreaterThan(-1);
+      const runCallEnd = ipcSource.indexOf('await selectedLoop.run(runOptions);', promptStart);
+      expect(runCallEnd).toBeGreaterThan(promptStart);
+      const promptChunk = ipcSource.slice(promptStart, runCallEnd);
+      expect(promptChunk).toContain('approvalFollowsToggle: true');
+      expect(promptChunk).not.toContain("approvalFollowsToggle: typeof autoApprove !== 'boolean'");
     });
   });
 });

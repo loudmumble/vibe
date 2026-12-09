@@ -129,7 +129,7 @@ const TUIPanel: React.FC<TUIPanelProps> = ({ initialCwd }) => {
         undefined,
         maxIter,
         undefined,
-        false,
+        undefined,
         'pi',
         useOrchestratorStore.getState().useFullSystemPrompt
       );
@@ -177,7 +177,7 @@ agentId: effectiveAgent,
         undefined,
         maxIter,
         undefined,
-        false,
+        undefined,
         'pi',
         useOrchestratorStore.getState().useFullSystemPrompt
       );

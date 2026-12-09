@@ -54,6 +54,7 @@ import { PromptTemplateRegistry } from './prompt-templates';
 import { UndoManager } from './undo-manager';
 import { MCPDefense } from './security/mcp-defense';
 import { permissionStore, describeRule } from './permission-store';
+import { currentApprovalMode } from './approval-gate';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
 import { getGstackDirective, detectModelTier } from './gstack-directives';
@@ -1302,15 +1303,17 @@ export class AgentLoop {
           messageId: requestId,
           abort: signal,
           onDelegate: async (subAgentId: string, task: string) => {
+            const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentApprovalFollowsToggle);
             return this.runSubAgent({
               requestId: genId(),
               agentId: subAgentId as AgentId,
               userMessage: task,
               signal,
-              // Forward autoApprove to sub-agents so delegated work doesn't
-              // block on user confirmation (e.g. bash approval in metis/junior)
-              // when the parent orchestrator is running autonomously.
-              autoApprove: this.currentRunAutoApprove,
+              // Forward live autoApprove and toggle tracking to sub-agents so
+              // toggling Auto-approve mid-delegation takes effect immediately.
+              autoApprove: liveMode === 'autoApproveAll',
+              approvalMode: liveMode,
+              approvalFollowsToggle: this.currentApprovalFollowsToggle,
             });
           },
         };

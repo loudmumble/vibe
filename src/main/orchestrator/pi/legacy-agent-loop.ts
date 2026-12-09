@@ -1146,7 +1146,16 @@ export class LegacyAgentLoop {
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
-      await subLoop.run({ requestId: this.genId(), agentId: subAgentId, userMessage: task, signal, autoApprove: currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle) === 'autoApproveAll' });
+      const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle);
+      await subLoop.run({
+        requestId: this.genId(),
+        agentId: subAgentId,
+        userMessage: task,
+        signal,
+        autoApprove: liveMode === 'autoApproveAll',
+        approvalMode: liveMode,
+        approvalFollowsToggle: this.currentRunFollowsToggle,
+      });
     } finally {
       unregisterCompactionSession(subSessionId, subSession);
     }

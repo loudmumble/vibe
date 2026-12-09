@@ -1027,9 +1027,16 @@ function registerOrchestratorHandlers(): void {
           orchestratorWindow.webContents.send('orchestrator:stream', { type: 'run_start', requestId });
         }
 
-        const effectiveAutoApprove = typeof autoApprove === 'boolean' ? autoApprove : autoApproveEnabled;
+        if (typeof autoApprove === 'boolean' && autoApprove !== autoApproveEnabled) {
+          autoApproveEnabled = autoApprove;
+          if (providerRegistry) {
+            const settings = providerRegistry.getSettings();
+            settings.autoApprove = autoApproveEnabled;
+            saveProviderSettings(settings);
+          }
+        }
         const approvalMode: import('./providers/types').ApprovalMode =
-          effectiveAutoApprove ? 'autoApproveAll' : 'destructiveReqConfirm';
+          autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
         const runOptions: EngineRunOptions = {
           userMessage: message,
@@ -1052,9 +1059,10 @@ function registerOrchestratorHandlers(): void {
           // Legacy AgentLoop reads options.autoApprove (boolean).
           // Pi/Mythos read options.approvalMode (enum). Both must be set so
           // YOLO mode is honoured across ALL engines without engine-specific branching.
-          autoApprove: effectiveAutoApprove,
+          // Always follow the live bottom-bar toggle so flipping it mid-run takes effect immediately.
+          autoApprove: autoApproveEnabled,
           approvalMode,
-          approvalFollowsToggle: typeof autoApprove !== 'boolean',
+          approvalFollowsToggle: true,
           mythosLoopCount,
         };
 
@@ -1288,7 +1296,7 @@ function registerOrchestratorHandlers(): void {
       tierProvider1: settings.tierProvider1 ?? '',
       tierModel2: settings.tierModel2 ?? '',
       tierProvider2: settings.tierProvider2 ?? '',
-      autoApprove: settings.autoApprove ?? false,
+      autoApprove: autoApproveEnabled,
       pathJailOverride: settings.pathJailOverride ?? false,
       maxIterOverride: settings.maxIterOverride ?? 0,
       agentTimeoutOverrides: settings.agentTimeoutOverrides ?? {},
@@ -2784,6 +2792,9 @@ function registerOrchestratorHandlers(): void {
         if (!settings.agentThinkingOverrides || Object.keys(settings.agentThinkingOverrides).length === 0) {
           settings.agentThinkingOverrides = existingThinking;
         }
+        // Preserve live autoApprove toggle state — managed via orchestrator:set-auto-approve
+        // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
+        settings.autoApprove = autoApproveEnabled;
 
         pr.updateSettings(settings);
         saveProviderSettings(settings);
