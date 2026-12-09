@@ -410,23 +410,17 @@ export class ContextCompactor {
 
     log.info('[ContextCompactor] Context approaching limit — applying observation masking (Layer 1)');
 
-    // Combine microcompactCacheAware savings with SessionManager observation masking (D-25).
-    const microChars = micro.messages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+    // Measure Layer 1 savings using SessionManager.maskObservations (what the engine
+    // actually sends to the provider). Do not credit unapplied microcompactCacheAware
+    // savings here, otherwise Layer 1 falsely reports "sufficient" and prevents Layer 2
+    // from ever compacting the session when raw usage reaches 100%.
     const maskedMessages = this.opts.sessionManager.maskObservations(ctx.messages);
-    const maskedChars = Math.min(
-      micro.clearedCount > 0 ? microChars : originalChars,
-      maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0),
-    );
+    const maskedChars = maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
     const maskedTokens = maskedChars / CHARS_PER_TOKEN;
     const savedPct = originalChars > 0 ? Math.round((1 - maskedChars / originalChars) * 100) : 0;
     log.info(
       `[ContextCompactor] Layer 1: ${originalChars} → ${maskedChars} chars (${savedPct}% reduction, microCleared=${micro.clearedCount})`,
     );
-
-    if (maskedTokens <= threshold) {
-      log.info(`[ContextCompactor] Layer 1 sufficient (${Math.round(maskedTokens)} vs threshold ${threshold}) — no LLM call needed`);
-      return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
-    }
 
     // Deterministic-only mode: never invoke an LLM summarization call — stop at Layer 1
     // (observation masking + round-atomic request clamping).
@@ -435,8 +429,21 @@ export class ContextCompactor {
       return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
     }
 
+    // Layer 1 masking is transient (it does not mutate SessionManager). Once raw session
+    // usage reaches >= 85% (or effectiveRatio if higher, e.g. 90% in model mode), escalate
+    // to Layer 2 so the session actually compacts instead of staying stuck at 100%.
+    const rawEscalationThreshold = Math.floor(contextLimit * Math.max(effectiveRatio, 0.85));
+    if (maskedTokens <= threshold && currentTokens < rawEscalationThreshold) {
+      log.info(`[ContextCompactor] Layer 1 sufficient (${Math.round(maskedTokens)} vs threshold ${threshold}) — no LLM call needed`);
+      return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
+    }
+
     // ── Layer 2: LLM Summarization ───────────────────────────────────────────
-    log.info('[ContextCompactor] Layer 1 insufficient — running budget-aware summarization (Layer 2)');
+    log.info(
+      maskedTokens <= threshold
+        ? `[ContextCompactor] Raw session at ${currentTokens}/${contextLimit} tokens — escalating to Layer 2 summarization`
+        : '[ContextCompactor] Layer 1 insufficient — running budget-aware summarization (Layer 2)',
+    );
     return this._runLayer2(requestId, contextLimit, signal, agentId);
   }
 
@@ -576,7 +583,25 @@ export class ContextCompactor {
       .filter(Boolean)
       .join('\n\n');
 
-    const candidateTokens = Math.ceil(candidateText.length / CHARS_PER_TOKEN);
+    // Compute raw token volume BEFORE read-tool stubbing/truncation so sessions filled
+    // with large read_file/search_code/bash outputs are not falsely skipped as "< 500 tokens".
+    let rawCandidateChars = 0;
+    for (const entry of candidates) {
+      if (entry.type === 'message') {
+        rawCandidateChars += (entry.message.content ?? '').length;
+        if (entry.message.toolCalls) {
+          rawCandidateChars += JSON.stringify(entry.message.toolCalls).length;
+        }
+      } else if (entry.type === 'tool_call') {
+        rawCandidateChars += entry.toolCall.toolId.length + JSON.stringify(entry.toolCall.input ?? {}).length;
+      } else if (entry.type === 'tool_result') {
+        rawCandidateChars += (entry.output ?? '').length;
+      }
+    }
+    const candidateTokens = Math.max(
+      Math.ceil(candidateText.length / CHARS_PER_TOKEN),
+      Math.ceil(rawCandidateChars / CHARS_PER_TOKEN),
+    );
     if (candidateText.trim().length === 0 || (!allowSmall && candidateTokens < 500)) {
       log.debug(`[ContextCompactor] Skipping Layer 2 — candidate text too small (${candidateTokens} tokens)`);
       return { compacted: false, layer: null };
@@ -599,8 +624,21 @@ export class ContextCompactor {
 
     const maxSummaryTokens = Math.min(500, Math.floor(contextLimit * 0.12));
 
+    // Carry forward any previous compaction summary so rolling compactions preserve prior context.
+    const branchSnapshot = this.opts.sessionManager.getBranch();
+    let priorSummary = '';
+    for (let i = branchSnapshot.length - 1; i >= 0; i--) {
+      const entry = branchSnapshot[i];
+      if (entry.type === 'compaction' && entry.summary) {
+        priorSummary = entry.summary;
+        break;
+      }
+    }
+
     // Safety truncate: candidate text must not exceed 75% of context limit
-    let targetText = candidateText;
+    let targetText = priorSummary
+      ? `[previous_summary] ${priorSummary}\n\n${candidateText}`
+      : candidateText;
     const maxCandidateChars = Math.floor(contextLimit * 0.75 * CHARS_PER_TOKEN);
     if (targetText.length > maxCandidateChars) {
       log.warn(`[ContextCompactor] Truncating candidateText (${targetText.length} chars) to ${maxCandidateChars}`);
@@ -627,7 +665,7 @@ export class ContextCompactor {
       },
     ]);
 
-    const tokensBefore = Math.ceil(candidateText.length / CHARS_PER_TOKEN);
+    const tokensBefore = candidateTokens;
 
     const settings = typeof this.opts.providerRegistry.getSettings === 'function'
       ? this.opts.providerRegistry.getSettings()
@@ -668,7 +706,7 @@ export class ContextCompactor {
         return { compacted: false, layer: null };
       }
 
-      // Find the first entry AFTER the last candidate (the kept boundary)
+      // Find the first non-compaction entry AFTER the last candidate (the kept boundary)
       const branch = this.opts.sessionManager.getBranch();
       const lastCandidateId = candidates[candidates.length - 1]?.id;
       let firstKeptEntryId = '';
@@ -676,7 +714,7 @@ export class ContextCompactor {
         let foundLast = false;
         for (const entry of branch) {
           if (entry.id === lastCandidateId) { foundLast = true; continue; }
-          if (foundLast) { firstKeptEntryId = entry.id; break; }
+          if (foundLast && entry.type !== 'compaction') { firstKeptEntryId = entry.id; break; }
         }
       }
 

@@ -348,7 +348,7 @@ export class PiAgentLoop {
       }
 
       // ── Proactive compaction: check BEFORE building context ──────────────
-      const currentTokenEstimate = this.sessionManager.buildSessionContext().messages.reduce(
+      let currentTokenEstimate = this.sessionManager.buildSessionContext().messages.reduce(
         (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
       );
       const compactionRatio = getCompactionThreshold(
@@ -357,9 +357,24 @@ export class PiAgentLoop {
       );
       const proactiveRatio = Math.max(0.40, compactionRatio - 0.15);
       const proactiveThreshold = Math.floor(contextLimit * proactiveRatio);
+
+      if (currentTokenEstimate > proactiveThreshold) {
+        log.info(`[PiAgent] Context at ${Math.round(currentTokenEstimate / contextLimit * 100)}% — proactive compaction before iteration ${iteration}`);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, proactiveRatio);
+        if (signal?.aborted) {
+          log.info(`[PiAgent] Run ${requestId} stopped by user during context compaction`);
+          finalDoneReason = 'aborted';
+          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
+          return;
+        }
+        currentTokenEstimate = this.sessionManager.buildSessionContext().messages.reduce(
+          (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
+        );
+      }
+
       const currentUsage = this.sessionManager.getTokenUsage();
 
-      // Emit iteration telemetry so the UI shows real-time context usage
+      // Emit iteration telemetry so the UI shows real-time (post-compaction) context usage
       this.emit({
         type: 'iteration',
         requestId,
@@ -368,17 +383,6 @@ export class PiAgentLoop {
         contextUsage: currentUsage,
         contextLimit,
       });
-
-      if (currentTokenEstimate > proactiveThreshold) {
-        log.info(`[PiAgent] Context at ${Math.round(currentTokenEstimate / contextLimit * 100)}% — proactive compaction before iteration ${iteration}`);
-        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
-        if (signal?.aborted) {
-          log.info(`[PiAgent] Run ${requestId} stopped by user during context compaction`);
-          finalDoneReason = 'aborted';
-          this.emit({ type: 'done', requestId, doneReason: 'aborted' });
-          return;
-        }
-      }
 
       // ── Dual-model / tier routing per turn ──────────────────────────────
       let iterProviderId = providerId;
@@ -960,6 +964,10 @@ export class PiAgentLoop {
         traceToolCalls,
         signal,
       });
+    }
+
+    if (!signal?.aborted) {
+      await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
     }
 
     if (signal?.aborted) {

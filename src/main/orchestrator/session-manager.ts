@@ -1098,8 +1098,20 @@ export class SessionManager {
       }
     }
 
-    // Eligible entries are those after the last compaction
-    const eligible = branch.slice(lastCompactionIdx + 1);
+    // Eligible entries are ALL currently active context entries:
+    // kept entries from before the last compaction (firstKeptEntryId..lastCompactionIdx)
+    // PLUS all entries after the last compaction. Slicing only after lastCompactionIdx
+    // stranded the kept ~60% forever and blocked subsequent compactions.
+    let startIdx = 0;
+    if (lastCompactionIdx !== -1) {
+      const lastCompaction = branch[lastCompactionIdx];
+      const firstKeptId = lastCompaction.type === 'compaction' ? lastCompaction.firstKeptEntryId : '';
+      const firstKeptIdx = firstKeptId
+        ? branch.slice(0, lastCompactionIdx).findIndex((e) => e.id === firstKeptId)
+        : -1;
+      startIdx = firstKeptIdx !== -1 ? firstKeptIdx : lastCompactionIdx + 1;
+    }
+    const eligible = branch.slice(startIdx);
 
     // Only message and tool entries contain content worth summarizing
     const contentEntries = eligible.filter(

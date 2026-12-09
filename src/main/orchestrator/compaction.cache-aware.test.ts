@@ -6,6 +6,7 @@ import {
   extractVerbatimUserRequests,
   microcompactCacheAware,
 } from './compaction';
+import { SessionManager } from './session-manager';
 import type { ProviderMessage, ProviderStreamChunk } from './providers/types';
 
 describe('groupMessagesByApiRound', () => {
@@ -329,5 +330,108 @@ describe('ContextCompactor integration', () => {
     expect(userPrompt).toContain('- Never break the public API.');
     expect(userPrompt).toContain('[image omitted]');
     expect(userPrompt).not.toContain('SUPER_LARGE_BASE64_PAYLOAD');
+  });
+
+  it('escalates to Layer 2 at >= 85% raw context even when Layer 1 masking reduces outbound tokens below threshold', async () => {
+    const streamSpy = vi.fn(async function* (): AsyncGenerator<ProviderStreamChunk> {
+      yield { type: 'text', text: 'Compacted summary of heavy tool outputs.' };
+    });
+    const mockProvider = { isConfigured: () => true, stream: streamSpy };
+
+    // Build a real in-memory session filled to ~100% of a 10,000-token window with read_file outputs
+    const sm = SessionManager.inMemory();
+    for (let i = 0; i < 6; i++) {
+      const tcId = `tc-${i}`;
+      sm.appendMessage({ id: `u-${i}`, role: 'user', content: `Inspect file ${i}`, timestamp: i * 10 });
+      sm.appendMessage({
+        id: `a-${i}`,
+        role: 'assistant',
+        content: `Reading file ${i}`,
+        toolCalls: [{ id: tcId, type: 'function', function: { name: 'read_file', arguments: { path: `f${i}.ts` } } }],
+        timestamp: i * 10 + 1,
+      });
+      sm.appendToolCall({ id: tcId, toolId: 'read_file', input: { path: `f${i}.ts` }, state: 'completed', startedAt: i * 10 + 1 });
+      sm.appendToolResult(tcId, `[read_file] f${i}.ts\n` + 'a'.repeat(5000));
+    }
+
+    const usageBefore = sm.getTokenUsage();
+    expect(usageBefore).toBeGreaterThan(10_000); // > 100% of 10k context
+
+    const compactor = new ContextCompactor({
+      sessionManager: sm,
+      modelManager: {
+        getAssignment: vi.fn(() => ({ provider: 'anthropic', modelName: 'claude-sonnet-4-20250514' })),
+        getModel: vi.fn(() => ({ provider: 'anthropic', contextLength: 10_000 })),
+      } as never,
+      providerRegistry: {
+        getProvider: vi.fn(() => mockProvider),
+        getSettings: vi.fn(() => ({ compactionMode: 'hybrid' })),
+      } as never,
+      emit: vi.fn(),
+    });
+
+    const res = await compactor.maybeCompact('req-100pct', 10_000, new AbortController().signal, 'build');
+    expect(res.compacted).toBe(true);
+    expect(res.layer).toBe(2);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    // SessionManager token usage must actually drop after Layer 2 compaction
+    expect(sm.getTokenUsage()).toBeLessThan(usageBefore);
+  });
+
+  it('supports rolling compactions across kept pre-compaction entries and carries forward prior summary', async () => {
+    const capturedPrompts: string[] = [];
+    const mockProvider = {
+      isConfigured: () => true,
+      async *stream(req: { messages: ProviderMessage[] }): AsyncGenerator<ProviderStreamChunk> {
+        capturedPrompts.push(req.messages.find((m) => m.role === 'user')?.content ?? '');
+        yield { type: 'text', text: `Rolling summary #${capturedPrompts.length}` };
+      },
+    };
+
+    const sm = SessionManager.inMemory();
+    for (let i = 0; i < 10; i++) {
+      sm.appendMessage({
+        id: `m-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `Turn ${i}: ` + 'detail '.repeat(500),
+        timestamp: i,
+      });
+    }
+
+    const compactor = new ContextCompactor({
+      sessionManager: sm,
+      modelManager: {
+        getAssignment: vi.fn(() => ({ provider: 'anthropic', modelName: 'claude-sonnet-4-20250514' })),
+        getModel: vi.fn(() => ({ provider: 'anthropic', contextLength: 10_000 })),
+      } as never,
+      providerRegistry: {
+        getProvider: vi.fn(() => mockProvider),
+        getSettings: vi.fn(() => ({ compactionMode: 'hybrid' })),
+      } as never,
+      emit: vi.fn(),
+    });
+
+    // Compaction #1
+    const first = await compactor.maybeCompact('req-roll-1', 10_000, new AbortController().signal, 'build');
+    expect(first.compacted).toBe(true);
+    expect(first.layer).toBe(2);
+    const usageAfterFirst = sm.getTokenUsage();
+
+    // Add just 1 large turn after Compaction #1 (previously stranded the kept 60% and returned [] candidates!)
+    sm.appendMessage({
+      id: 'm-10',
+      role: 'user',
+      content: 'Follow-up turn: ' + 'payload '.repeat(1500),
+      timestamp: 11,
+    });
+    const usageBeforeSecond = sm.getTokenUsage();
+    expect(usageBeforeSecond).toBeGreaterThan(usageAfterFirst);
+
+    // Compaction #2 MUST find kept candidates from before C1, carry forward summary #1, and shrink usage
+    const second = await compactor.maybeCompact('req-roll-2', 10_000, new AbortController().signal, 'build');
+    expect(second.compacted).toBe(true);
+    expect(second.layer).toBe(2);
+    expect(capturedPrompts[1]).toContain('[previous_summary] Rolling summary #1');
+    expect(sm.getTokenUsage()).toBeLessThan(usageBeforeSecond);
   });
 });
