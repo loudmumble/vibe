@@ -7,6 +7,7 @@ use super::{CommandKeybindConfig, SoundConfig, ThemeConfig, DEFAULT_SCROLLBACK_L
 pub enum ToastDelivery {
     #[default]
     Off,
+    #[serde(rename = "vibe-mux", alias = "vibemux")]
     VibeMux,
     Terminal,
     System,
