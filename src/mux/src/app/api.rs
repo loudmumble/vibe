@@ -252,10 +252,10 @@ impl App {
         }
 
         if let Some((ws_idx, pane_id)) = self.last_focus {
-            self.send_pane_focus_event(ws_idx, pane_id, crate::ghostty::FocusEvent::Lost);
+            self.send_pane_focus_event(ws_idx, pane_id, crate::vt::FocusEvent::Lost);
         }
         if let Some((ws_idx, pane_id)) = current_focus {
-            self.send_pane_focus_event(ws_idx, pane_id, crate::ghostty::FocusEvent::Gained);
+            self.send_pane_focus_event(ws_idx, pane_id, crate::vt::FocusEvent::Gained);
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::WorkspaceFocused,
                 data: crate::api::schema::EventData::WorkspaceFocused {
@@ -291,7 +291,7 @@ impl App {
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
-        event: crate::ghostty::FocusEvent,
+        event: crate::vt::FocusEvent,
     ) {
         let Some(runtime) = self
             .state
@@ -1818,10 +1818,73 @@ impl App {
                     result: ResponseResult::Ok {},
                 }
             }
-            Method::OrchestratorCompact(_) => SuccessResponse {
-                id: request.id,
-                result: ResponseResult::Ok {},
-            },
+            Method::OrchestratorCompact(params) => {
+                let Some(orch_id) = self.find_orchestrator_runtime(&params.orchestrator_id) else {
+                    return serde_json::to_string(&ErrorResponse {
+                        id: request.id,
+                        error: ErrorBody {
+                            code: "orchestrator_not_found".into(),
+                            message: format!(
+                                "orchestrator {} not found",
+                                params.orchestrator_id
+                            ),
+                        },
+                    })
+                    .unwrap();
+                };
+                let orch_id_str = orch_id.to_string();
+                let (ws_idx, _, _) = self
+                    .find_orchestrator_pane(&params.orchestrator_id)
+                    .map(|(wi, ti, pi)| (Some(wi), Some(ti), Some(pi)))
+                    .unwrap_or((None, None, None));
+                let workspace_id = ws_idx
+                    .map(|i| self.public_workspace_id(i))
+                    .unwrap_or_default();
+
+                {
+                    let runtime = self.state.orchestrator_runtimes.get_mut(&orch_id).unwrap();
+                    runtime.set_status(OrchestratorPaneStatus::Compacting);
+                }
+                self.emit_event(EventEnvelope {
+                    event: EventKind::OrchestratorStatusChanged,
+                    data: EventData::OrchestratorStatusChanged {
+                        orchestrator_id: orch_id_str.clone(),
+                        workspace_id: workspace_id.clone(),
+                        status: OrchestratorStatus::Compacting,
+                    },
+                });
+
+                let summary = {
+                    let runtime = self.state.orchestrator_runtimes.get_mut(&orch_id).unwrap();
+                    let (_compacted, summary) = runtime.compact();
+                    runtime.set_status(OrchestratorPaneStatus::Idle);
+                    summary
+                };
+
+                self.emit_event(EventEnvelope {
+                    event: EventKind::OrchestratorMessage,
+                    data: EventData::OrchestratorMessage {
+                        orchestrator_id: orch_id_str.clone(),
+                        role: summary.role,
+                        text: summary.text,
+                        timestamp: summary.timestamp,
+                    },
+                });
+                self.emit_event(EventEnvelope {
+                    event: EventKind::OrchestratorStatusChanged,
+                    data: EventData::OrchestratorStatusChanged {
+                        orchestrator_id: orch_id_str,
+                        workspace_id,
+                        status: OrchestratorStatus::Idle,
+                    },
+                });
+                self.render_dirty.store(true, Ordering::Release);
+                self.render_notify.notify_one();
+                SuccessResponse {
+                    id: request.id,
+                    result: ResponseResult::Ok {},
+                }
+            }
             Method::OrchestratorAbort(params) => {
                 let Some(orch_id) = self.find_orchestrator_runtime(&params.orchestrator_id) else {
                     return serde_json::to_string(&ErrorResponse {

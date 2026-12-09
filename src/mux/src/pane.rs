@@ -21,7 +21,7 @@ pub(crate) mod orchestrator;
 mod state;
 mod terminal;
 
-use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
+use self::terminal::{PaneTerminal, VtPaneTerminal};
 pub use self::{
     orchestrator::{OrchestratorId, OrchestratorMessage, OrchestratorPaneStatus, OrchestratorRuntime},
     state::PaneState,
@@ -397,14 +397,14 @@ impl PaneRuntime {
 
         crate::logging::pane_spawn_started(pane_id.raw(), rows, cols, scrollback_limit_bytes);
 
-        let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
+        let mut terminal = crate::vt::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         if crate::kitty_graphics::is_enabled() {
             terminal
                 .enable_kitty_graphics()
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        let pane_terminal = GhosttyPaneTerminal::new(terminal, input_tx.clone())?;
+        let pane_terminal = VtPaneTerminal::new(terminal, input_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
@@ -876,9 +876,9 @@ impl PaneRuntime {
     pub fn kitty_image_placements_with_data_filter<F>(
         &self,
         needs_data: F,
-    ) -> Vec<crate::ghostty::KittyImagePlacement>
+    ) -> Vec<crate::vt::KittyImagePlacement>
     where
-        F: FnMut(crate::ghostty::KittyImageDescriptor) -> bool,
+        F: FnMut(crate::vt::KittyImageDescriptor) -> bool,
     {
         self.terminal
             .kitty_image_placements_with_data_filter(needs_data)
@@ -917,7 +917,7 @@ impl PaneRuntime {
         self.send_bytes(Bytes::from(payload)).await
     }
 
-    pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
+    pub fn try_send_focus_event(&self, event: crate::vt::FocusEvent) -> bool {
         if !self
             .input_state()
             .map(|state| state.focus_reporting)
@@ -926,7 +926,7 @@ impl PaneRuntime {
             return false;
         }
 
-        let Ok(bytes) = crate::ghostty::encode_focus(event) else {
+        let Ok(bytes) = crate::vt::encode_focus(event) else {
             return false;
         };
         if let Err(err) = self.try_send_bytes(Bytes::from(bytes)) {
@@ -1037,14 +1037,14 @@ impl PaneRuntime {
         let (tx, rx) = mpsc::channel(channel_capacity);
         let (resize_tx, _resize_rx) = watch::channel((rows, cols, 0, 0));
         let mut terminal =
-            crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes).unwrap();
+            crate::vt::Terminal::new(cols, rows, scrollback_limit_bytes).unwrap();
         terminal.write(bytes);
 
         (
             Self {
                 pane_id: PaneId::from_raw(0),
                 terminal: Arc::new(PaneTerminal::new(
-                    GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap(),
+                    VtPaneTerminal::new(terminal, tx.clone()).unwrap(),
                 )),
                 sender: tx,
                 resize_tx,
@@ -1120,14 +1120,14 @@ mod tests {
     async fn focus_events_are_forwarded_when_enabled() {
         let (tx, mut rx) = mpsc::channel(4);
         let (resize_tx, _resize_rx) = watch::channel((80, 24, 0, 0));
-        let mut terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
+        let mut terminal = crate::vt::Terminal::new(80, 24, 0).unwrap();
         terminal
-            .mode_set(crate::ghostty::MODE_FOCUS_EVENT, true)
+            .mode_set(crate::vt::MODE_FOCUS_EVENT, true)
             .unwrap();
         let runtime = PaneRuntime {
             pane_id: PaneId::from_raw(0),
             terminal: Arc::new(PaneTerminal::new(
-                GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap(),
+                VtPaneTerminal::new(terminal, tx.clone()).unwrap(),
             )),
             sender: tx,
             resize_tx,
@@ -1139,7 +1139,7 @@ mod tests {
             detect_handle: tokio::spawn(async {}).abort_handle(),
         };
 
-        assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert!(runtime.try_send_focus_event(crate::vt::FocusEvent::Gained));
         assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"\x1b[I"));
     }
 
@@ -1147,11 +1147,11 @@ mod tests {
     async fn focus_events_are_suppressed_when_disabled() {
         let (tx, mut rx) = mpsc::channel(4);
         let (resize_tx, _resize_rx) = watch::channel((80, 24, 0, 0));
-        let terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
+        let terminal = crate::vt::Terminal::new(80, 24, 0).unwrap();
         let runtime = PaneRuntime {
             pane_id: PaneId::from_raw(0),
             terminal: Arc::new(PaneTerminal::new(
-                GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap(),
+                VtPaneTerminal::new(terminal, tx.clone()).unwrap(),
             )),
             sender: tx,
             resize_tx,
@@ -1163,7 +1163,7 @@ mod tests {
             detect_handle: tokio::spawn(async {}).abort_handle(),
         };
 
-        assert!(!runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert!(!runtime.try_send_focus_event(crate::vt::FocusEvent::Gained));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), rx.recv())
                 .await
