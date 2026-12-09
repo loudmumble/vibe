@@ -136,14 +136,25 @@ export const TOOL_OUTPUT_CONTEXT_FRACTION = 0.35;
  * @param currentUsage - Current context usage in tokens (0 if unknown)
  */
 export function capToolOutput(output: string, contextLimit: number, currentUsage: number = 0): string {
+  if (!output) return output;
   // Calculate remaining context budget
   const remainingTokens = Math.max(0, contextLimit - currentUsage);
-  // Cap at 35% of remaining context (not total) to leave room for the next prompt
-  const maxChars = Math.floor(remainingTokens * CHARS_PER_TOKEN * TOOL_OUTPUT_CONTEXT_FRACTION);
-  if (!output || output.length <= maxChars) return output;
-  // stripLoneSurrogates: slicing at maxChars can split a UTF-16 surrogate pair.
-  return stripLoneSurrogates(output.slice(0, maxChars)) +
-    `\n\n[OUTPUT CAPPED — result was ${output.length} chars (~${Math.ceil(output.length / CHARS_PER_TOKEN)} tokens), but only ${remainingTokens} tokens remain (${maxChars} chars at ${Math.round(TOOL_OUTPUT_CONTEXT_FRACTION * 100)}% of remaining). Showing the first ${maxChars}. Re-run with a narrower scope (read_file offset/limit, grep, head/sed).]`;
+  // Cap at 35% of remaining context, but NEVER drop to 0 chars when context is full —
+  // otherwise every tiny tool result (e.g. 14 chars) gets replaced with a ~200-char
+  // "Showing the first 0" warning that hides the result and triggers endless retry loops.
+  const minReadableChars = Math.min(2000, Math.max(512, Math.floor(contextLimit * CHARS_PER_TOKEN * 0.08)));
+  const maxChars = Math.max(
+    minReadableChars,
+    Math.floor(remainingTokens * CHARS_PER_TOKEN * TOOL_OUTPUT_CONTEXT_FRACTION),
+  );
+  if (output.length <= maxChars) return output;
+  const notice =
+    `\n\n[OUTPUT CAPPED — result was ${output.length} chars (~${Math.ceil(output.length / CHARS_PER_TOKEN)} tokens), ` +
+    `${remainingTokens} tokens remaining (showing first ${maxChars} chars). ` +
+    `Re-run with a narrower scope (read_file offset/limit, grep, head/sed).]`;
+  const capped = stripLoneSurrogates(output.slice(0, maxChars)) + notice;
+  // Never replace an output with a capped message that is longer than the output itself.
+  return capped.length < output.length ? capped : output;
 }
 
 // ─── Cache-aware & structural compaction helpers ──────────────────────────────
@@ -502,7 +513,11 @@ export class ContextCompactor {
       return { compacted: false, layer: null };
     }
 
-    const candidates = this.opts.sessionManager.getCompactionCandidates();
+    const rawUsage = typeof this.opts.sessionManager.getTokenUsage === 'function'
+      ? this.opts.sessionManager.getTokenUsage()
+      : 0;
+    const compactFraction = typeof rawUsage === 'number' && contextLimit > 0 && rawUsage >= contextLimit ? 0.6 : 0.4;
+    const candidates = this.opts.sessionManager.getCompactionCandidates(compactFraction);
     if (candidates.length === 0) return { compacted: false, layer: null };
 
     // Invoke PreCompact lifecycle hooks before running Layer 2 LLM summarization

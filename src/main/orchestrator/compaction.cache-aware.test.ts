@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   ContextCompactor,
+  capToolOutput,
   groupMessagesByApiRound,
   stripMediaForCompaction,
   extractVerbatimUserRequests,
@@ -433,5 +434,19 @@ describe('ContextCompactor integration', () => {
     expect(second.layer).toBe(2);
     expect(capturedPrompts[1]).toContain('[previous_summary] Rolling summary #1');
     expect(sm.getTokenUsage()).toBeLessThan(usageBeforeSecond);
+  });
+
+  it('capToolOutput never zeroes out tool results or inflates short outputs when context is at 100%', () => {
+    // 14-char output at 100% context (remainingTokens = 0) must pass through untouched
+    expect(capToolOutput('0 /tmp/r_d.txt', 32_000, 35_000)).toBe('0 /tmp/r_d.txt');
+    // 29-char output at 100% context must pass through untouched
+    expect(capToolOutput('Task list updated (3 items).', 32_000, 32_000)).toBe('Task list updated (3 items).');
+    // Large output at 100% context still keeps at least 2000 readable chars (never 0!)
+    const huge = 'line\n'.repeat(3000);
+    const capped = capToolOutput(huge, 32_000, 32_000);
+    expect(capped.startsWith('line\n')).toBe(true);
+    expect(capped).toContain('[OUTPUT CAPPED');
+    expect(capped).toContain('showing first 2000 chars');
+    expect(capped.length).toBeLessThan(huge.length);
   });
 });

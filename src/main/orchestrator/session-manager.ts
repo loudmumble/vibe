@@ -1086,7 +1086,7 @@ export class SessionManager {
    * The newest entries are kept intact to preserve recent context, and the cut
    * boundary is aligned to atomic assistant.toolCalls + tool_result rounds (D-26).
    */
-  getCompactionCandidates(): SessionEntry[] {
+  getCompactionCandidates(fraction: number = 0.4): SessionEntry[] {
     const branch = this.getBranch();
 
     // Find the most recent compaction in the branch
@@ -1121,10 +1121,10 @@ export class SessionManager {
         e.type === 'tool_result',
     );
 
-    // Take the oldest ~40% as compaction candidates, keep the rest for context.
-    // Previously 60% which was too aggressive — user messages and instructions
-    // were being lost, causing context loss mid-conversation.
-    let compactCount = Math.floor(contentEntries.length * 0.4);
+    // Take the oldest ~fraction (default 40%, up to 60% when already at >=100% overflow)
+    // as compaction candidates, keeping recent turns intact for continuity.
+    const clampedFraction = Math.max(0.2, Math.min(0.75, fraction));
+    const compactCount = Math.floor(contentEntries.length * clampedFraction);
     if (compactCount <= 0) return [];
 
     const isUnsafeBoundary = (idx: number): boolean => {

@@ -522,4 +522,50 @@ describe('PiAgentLoop', () => {
       });
     });
   });
+
+  describe('tool-call doom-loop guard', () => {
+    it('nudges and then cleanly stops when the model repeats the exact same tool call with unchanged output', async () => {
+      // Provide 15 identical turns — doom-loop guard must break out well before maxIterations (9 turns = 3x3)
+      const { provider } = makeMockProvider(
+        Array.from({ length: 15 }, (_, i) => [
+          {
+            type: 'tool_calls',
+            toolCalls: [
+              {
+                id: `tc-loop-${i}`,
+                name: 'read_file',
+                arguments: { path: 'same.txt' },
+              },
+            ],
+          },
+          { type: 'done', doneReason: 'tool_calls' },
+        ]),
+      );
+
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'read_file',
+            description: 'Read a file',
+            parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+            execute: async () => ({ success: true, output: '0 /tmp/r_d.txt' }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-tool-loop',
+        agentId: 'build',
+        userMessage: 'Inspect file',
+        maxIterOverride: 20,
+        approvalMode: 'autoApproveAll',
+      });
+
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(true);
+      const errorEvents = events.filter((e) => e.type === 'error');
+      expect(errorEvents.some((e) => e.error?.includes('repeated identical'))).toBe(true);
+    });
+  });
 });

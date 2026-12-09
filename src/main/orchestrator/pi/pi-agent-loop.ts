@@ -287,6 +287,15 @@ export class PiAgentLoop {
     let lastTextOnlyResponse = '';
     let identicalTextOnlyCount = 0;
     const IDENTICAL_TEXT_STOP_THRESHOLD = 3;
+    // Exact-match tool-call doom-loop guard: catches a model repeating the exact same
+    // tool call(s) with identical arguments and receiving the exact same output 3+ times
+    // in a row (e.g. looping on a failing/unchanged bash command). Never triggers when
+    // arguments or outputs change.
+    let lastToolIterationSignature = '';
+    let identicalToolSignatureCount = 0;
+    let toolLoopRecoveryCount = 0;
+    const IDENTICAL_TOOL_LOOP_THRESHOLD = 3;
+    const MAX_TOOL_LOOP_RECOVERIES = 2;
 
     const triggerMemoryExtraction = (text: string): void => {
       if (this.memoryStore && text.length > 0) {
@@ -570,7 +579,7 @@ export class PiAgentLoop {
           abort: signal ?? new AbortController().signal,
           cwd: this.cwd,
           pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
-          contextBudgetChars: Math.max(0, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
+          contextBudgetChars: Math.max(4000, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
           onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
         };
         const harnessCallbacks = buildHarnessToolCallbacks({
@@ -789,9 +798,63 @@ export class PiAgentLoop {
             return;
           }
         }
+
+        // Exact-match tool-call doom-loop guard: triggers ONLY when the model executes
+        // the exact same tool(s) with identical arguments AND gets identical output
+        // 3 consecutive times in a row.
+        const iterToolSignature = toolCalls
+          .map((tc) => {
+            const res = toolResults.find((r) => r.toolCallId === tc.id);
+            const argsStr = typeof tc.function.arguments === 'string'
+              ? tc.function.arguments
+              : JSON.stringify(tc.function.arguments ?? {});
+            const outStr = (res?.output ?? '').slice(0, 300);
+            return `${tc.function.name}(${argsStr})=>${outStr}`;
+          })
+          .sort()
+          .join('||');
+        if (iterToolSignature && iterToolSignature === lastToolIterationSignature) {
+          identicalToolSignatureCount++;
+        } else {
+          lastToolIterationSignature = iterToolSignature;
+          identicalToolSignatureCount = 1;
+        }
+        if (identicalToolSignatureCount >= IDENTICAL_TOOL_LOOP_THRESHOLD) {
+          toolLoopRecoveryCount++;
+          identicalToolSignatureCount = 0;
+          lastToolIterationSignature = '';
+          const repeatedTools = [...new Set(toolCalls.map((tc) => tc.function.name))].join(', ');
+          if (toolLoopRecoveryCount > MAX_TOOL_LOOP_RECOVERIES) {
+            log.warn(`[PiAgent] Tool doom loop (${repeatedTools}) persisted after ${MAX_TOOL_LOOP_RECOVERIES} recovery nudges — stopping`);
+            finalDoneReason = 'doom_loop';
+            this.emit({
+              type: 'error',
+              requestId,
+              error: `Stopped: model repeated identical \`${repeatedTools}\` call with unchanged output.`,
+            });
+            this.emit({
+              type: 'done',
+              requestId,
+              doneReason: 'doom_loop',
+              contextUsage: this.sessionManager.getTokenUsage(),
+              contextLimit,
+            });
+            return;
+          }
+          log.warn(`[PiAgent] Tool doom loop detected (${repeatedTools}) — recovery nudge ${toolLoopRecoveryCount}/${MAX_TOOL_LOOP_RECOVERIES}`);
+          this.sessionManager.appendMessage({
+            id: crypto.randomUUID(),
+            role: 'user',
+            content: `STOP REPEATING: You just ran \`${repeatedTools}\` with the exact same arguments and got the exact same output ${IDENTICAL_TOOL_LOOP_THRESHOLD} times in a row. Do NOT repeat this command again. Change your approach, use different arguments or tools, or explain what is blocking you using <ask_user>...</ask_user>.`,
+            agentId,
+            timestamp: Date.now(),
+          });
+        }
       } else {
         lastIterToolNames = [];
         lastIterToolHadErrors = false;
+        lastToolIterationSignature = '';
+        identicalToolSignatureCount = 0;
       }
 
       // ── TRUNCATION CONTINUATION ──────────────────────────────────────────────
