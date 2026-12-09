@@ -367,14 +367,14 @@ pub fn default_xterm_palette() -> [RgbColor; 256] {
         palette[idx] = RgbColor { r, g, b };
     }
     const CUBE_LEVELS: [u8; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
-    for r in 0..6 {
-        for g in 0..6 {
-            for b in 0..6 {
+    for (r, &rv) in CUBE_LEVELS.iter().enumerate() {
+        for (g, &gv) in CUBE_LEVELS.iter().enumerate() {
+            for (b, &bv) in CUBE_LEVELS.iter().enumerate() {
                 let idx = 16 + r * 36 + g * 6 + b;
                 palette[idx] = RgbColor {
-                    r: CUBE_LEVELS[r],
-                    g: CUBE_LEVELS[g],
-                    b: CUBE_LEVELS[b],
+                    r: rv,
+                    g: gv,
+                    b: bv,
                 };
             }
         }

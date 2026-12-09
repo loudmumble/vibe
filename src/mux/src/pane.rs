@@ -23,7 +23,6 @@ mod terminal;
 
 use self::terminal::{PaneTerminal, VtPaneTerminal};
 pub use self::{
-    orchestrator::{OrchestratorId, OrchestratorMessage, OrchestratorPaneStatus, OrchestratorRuntime},
     state::PaneState,
     terminal::{InputState, ScrollMetrics, TerminalCursorState},
 };

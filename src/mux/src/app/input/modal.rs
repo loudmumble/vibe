@@ -193,7 +193,7 @@ pub(super) fn open_rename_pane(state: &mut AppState, pane_id: crate::layout::Pan
     if pane.is_orchestrator() {
         return;
     }
-    let terminal = state.terminals.get(&pane.attached_terminal_id());
+    let terminal = state.terminals.get(pane.attached_terminal_id());
     state.creating_new_tab = false;
     state.requested_new_tab_name = None;
     state.rename_pane_target = Some(pane_id);

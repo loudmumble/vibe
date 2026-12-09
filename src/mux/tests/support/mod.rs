@@ -16,7 +16,7 @@ static CLEANUP_GUARD: OnceLock<CleanupGuard> = OnceLock::new();
 const WATCHDOG_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_OWNER_MARKER: &str = ".vibe-mux-test-owner-pid";
 
-pub fn register_spawned_vibe-mux_pid(pid: Option<u32>) {
+pub fn register_spawned_vibe_mux_pid(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
@@ -26,7 +26,7 @@ pub fn register_spawned_vibe-mux_pid(pid: Option<u32>) {
     registry.insert(pid);
 }
 
-pub fn unregister_spawned_vibe-mux_pid(pid: Option<u32>) {
+pub fn unregister_spawned_vibe_mux_pid(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
@@ -339,7 +339,7 @@ pub fn wait_for_disconnect(stream: &mut UnixStream, timeout: Duration) -> Result
     Ok(false)
 }
 
-pub fn cleanup_registered_vibe-mux_pids() {
+pub fn cleanup_registered_vibe_mux_pids() {
     let pids: Vec<u32> = {
         let mut registry = pid_registry_lock();
         registry.drain().collect()
@@ -367,12 +367,12 @@ fn ensure_cleanup_hooks() {
 
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
-            cleanup_registered_vibe-mux_pids();
+            cleanup_registered_vibe_mux_pids();
             previous_hook(panic_info);
         }));
 
         let _ = ctrlc::set_handler(|| {
-            cleanup_registered_vibe-mux_pids();
+            cleanup_registered_vibe_mux_pids();
             std::process::exit(130);
         });
 
@@ -496,7 +496,7 @@ fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
             continue;
         }
 
-        if is_test_vibe-mux_server_process(pid) {
+        if is_test_vibe_mux_server_process(pid) {
             pids.push(pid);
         }
     }
@@ -504,12 +504,12 @@ fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
     Ok(pids)
 }
 
-fn is_test_vibe-mux_server_process(pid: u32) -> bool {
+fn is_test_vibe_mux_server_process(pid: u32) -> bool {
     let Some(exe_path) = proc_link_target(pid, "exe") else {
         return false;
     };
 
-    if !is_test_vibe-mux_binary(&exe_path) {
+    if !is_test_vibe_mux_binary(&exe_path) {
         return false;
     }
 
@@ -573,19 +573,19 @@ fn current_checkout_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn is_test_vibe-mux_binary(path: &Path) -> bool {
+fn is_test_vibe_mux_binary(path: &Path) -> bool {
     path.ends_with("target/debug/vibe-mux") && path.starts_with(current_checkout_root())
 }
 
 extern "C" fn run_atexit_cleanup() {
-    cleanup_registered_vibe-mux_pids();
+    cleanup_registered_vibe_mux_pids();
 }
 
 struct CleanupGuard;
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        cleanup_registered_vibe-mux_pids();
+        cleanup_registered_vibe_mux_pids();
     }
 }
 
@@ -700,7 +700,7 @@ mod tests {
     fn test_binary_matcher_accepts_current_checkout_debug_binary() {
         let binary = current_checkout_root().join("target/debug/vibe-mux");
         assert!(
-            is_test_vibe-mux_binary(&binary),
+            is_test_vibe_mux_binary(&binary),
             "current checkout debug binary should be considered test-owned"
         );
     }
@@ -708,7 +708,7 @@ mod tests {
     #[test]
     fn test_binary_matcher_rejects_installed_binary() {
         assert!(
-            !is_test_vibe-mux_binary(Path::new("~/.local/bin/vibe-mux")),
+            !is_test_vibe_mux_binary(Path::new("~/.local/bin/vibe-mux")),
             "installed binaries must not be considered test-owned"
         );
     }

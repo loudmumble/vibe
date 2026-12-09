@@ -27,6 +27,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn handle_orchestrator_key_headless(&mut self, key: TerminalKey) {
         let Some(ws_idx) = self.state.active else { return };
         let Some(ws) = self.state.workspaces.get(ws_idx) else { return };

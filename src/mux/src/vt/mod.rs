@@ -6,6 +6,8 @@
 //! OSC 8 hyperlinks, OSC 4/10/11/12 color themes & queries, Kitty keyboard
 //! protocol encoding, X10/UTF-8/SGR mouse encoding, and Kitty graphics passthrough.
 
+#![allow(dead_code, unused_imports)]
+
 mod grid;
 mod input;
 mod kitty;
@@ -678,7 +680,7 @@ impl VtHandler for TerminalState {
         match byte {
             0x08 => self.buf_mut().backspace(),
             0x09 => self.buf_mut().tab(),
-            0x0A | 0x0B | 0x0C => {
+            0x0A..=0x0C => {
                 self.buf_mut().line_feed();
                 let oldest = self.primary.oldest_abs_line();
                 self.kitty_primary.prune_before_line(oldest);
@@ -1021,10 +1023,8 @@ impl VtHandler for TerminalState {
                 }
                 _ => {}
             },
-            b'c' => {
-                if p0(0) == 0 {
-                    self.send_pty(b"\x1b[?62;22c");
-                }
+            b'c' if p0(0) == 0 => {
+                self.send_pty(b"\x1b[?62;22c");
             }
             _ => {}
         }

@@ -253,6 +253,7 @@ impl Tab {
 
     /// Split the focused pane and create an orchestrator pane (no PTY).
     /// Returns the new pane ID and orchestrator runtime.
+    #[allow(dead_code)]
     pub fn split_for_orchestrator(
         &mut self,
         direction: Direction,

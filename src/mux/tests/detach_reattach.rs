@@ -15,7 +15,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde_json::Value;
 use support::{
     cleanup_test_base, client_handshake, drain_messages, read_server_message, register_runtime_dir,
-    register_spawned_vibe-mux_pid, send_detach, send_input, unregister_spawned_vibe-mux_pid,
+    register_spawned_vibe_mux_pid, send_detach, send_input, unregister_spawned_vibe_mux_pid,
     wait_for_disconnect, wait_for_file, wait_for_message_variant, wait_for_socket, wait_until,
 };
 
@@ -52,12 +52,12 @@ impl Drop for SpawnedVibeMux {
                 thread::sleep(Duration::from_millis(20));
             }
 
-            unregister_spawned_vibe-mux_pid(Some(pid));
+            unregister_spawned_vibe_mux_pid(Some(pid));
         }
     }
 }
 
-fn cleanup_spawned_vibe-mux(spawned: SpawnedVibeMux, base: PathBuf) {
+fn cleanup_spawned_vibe_mux(spawned: SpawnedVibeMux, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
 }
@@ -103,7 +103,7 @@ fn spawn_server(
     cmd.env_remove("VIBE_MUX_ENV");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child.process_id());
+    register_spawned_vibe_mux_pid(child.process_id());
     drop(pair.slave);
 
     SpawnedVibeMux {
@@ -316,7 +316,7 @@ fn navigate_q_detaches_client_and_server_persists() {
         "client should receive ServerShutdown after quit/detach key"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn explicit_detach_message_causes_clean_disconnect() {
         "client connection should be closed after explicit Detach message"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn reattach_after_detach_shows_current_state() {
         "workspace should still exist after detach/reattach: {list_response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -581,7 +581,7 @@ fn processes_survive_during_and_after_detach() {
         "reattached client should receive a Frame showing current state"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -635,7 +635,7 @@ fn server_persists_after_client_connection_drop() {
     assert_eq!(version, 6);
     assert!(error.is_none(), "reattach should succeed: {:?}", error);
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -693,7 +693,7 @@ fn detached_output_preserves_last_attached_pty_size() {
         "detached renders should not resize live pane PTYs to a fallback size"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -818,5 +818,5 @@ fn output_accumulated_while_detached_visible_on_reattach() {
         "pane should contain output produced while detached: {read_response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }

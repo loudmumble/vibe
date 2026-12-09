@@ -1,0 +1,11 @@
+{
+  "version": "0.5.10",
+  "protocol": 1,
+  "notes": "### Changed\n- Replaced libghostty-vt with an in-house pure-Rust VT terminal emulator.\n",
+  "assets": {
+    "linux-x86_64": "https://github.com/loudmumble/vibe/releases/download/v0.5.10/vibe-mux-linux-x86_64",
+    "linux-aarch64": "https://github.com/loudmumble/vibe/releases/download/v0.5.10/vibe-mux-linux-aarch64",
+    "macos-x86_64": "https://github.com/loudmumble/vibe/releases/download/v0.5.10/vibe-mux-macos-x86_64",
+    "macos-aarch64": "https://github.com/loudmumble/vibe/releases/download/v0.5.10/vibe-mux-macos-aarch64"
+  }
+}

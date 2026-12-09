@@ -270,12 +270,12 @@ fn capture_tab(
         let label = tab
             .panes
             .get(id)
-            .and_then(|pane| terminals.get(&pane.attached_terminal_id()))
+            .and_then(|pane| terminals.get(pane.attached_terminal_id()))
             .and_then(|terminal| terminal.manual_label.clone());
         let agent_name = tab
             .panes
             .get(id)
-            .and_then(|pane| terminals.get(&pane.attached_terminal_id()))
+            .and_then(|pane| terminals.get(pane.attached_terminal_id()))
             .and_then(|terminal| terminal.agent_name.clone());
         panes.insert(
             id.raw(),

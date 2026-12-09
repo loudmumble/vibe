@@ -24,7 +24,7 @@ impl Tab {
     pub fn has_working_pane(&self, terminals: &HashMap<TerminalId, TerminalState>) -> bool {
         self.panes.values().any(|pane| {
             terminals
-                .get(&pane.attached_terminal_id())
+                .get(pane.attached_terminal_id())
                 .is_some_and(|terminal| terminal.state == AgentState::Working)
         })
     }
@@ -35,7 +35,7 @@ impl Tab {
             .iter()
             .filter_map(|id| {
                 let pane = self.panes.get(id)?;
-                let terminal = terminals.get(&pane.attached_terminal_id())?;
+                let terminal = terminals.get(pane.attached_terminal_id())?;
                 let agent_label = terminal.effective_agent_label()?.to_string();
                 Some(PaneDetail {
                     pane_id: *id,
@@ -73,7 +73,7 @@ impl Workspace {
             .flat_map(|tab| tab.panes.values())
             .filter_map(|pane| {
                 terminals
-                    .get(&pane.attached_terminal_id())
+                    .get(pane.attached_terminal_id())
                     .map(|terminal| (terminal.state, pane.seen))
             })
             .max_by_key(|(state, seen)| pane_attention_priority(*state, *seen))

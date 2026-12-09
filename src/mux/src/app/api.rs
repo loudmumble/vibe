@@ -133,7 +133,7 @@ impl App {
                     let Some(agent_label) = self
                         .state
                         .terminals
-                        .get(&pane.attached_terminal_id())
+                        .get(pane.attached_terminal_id())
                         .and_then(|terminal| terminal.effective_agent_label())
                     else {
                         continue;

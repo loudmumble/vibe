@@ -76,6 +76,7 @@ pub struct OrchestratorMessage {
 }
 
 pub struct OrchestratorRuntime {
+    #[allow(dead_code)]
     pub id: OrchestratorId,
     pub agent_id: Option<String>,
     pub status: OrchestratorPaneStatus,
@@ -199,6 +200,7 @@ impl OrchestratorRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub fn resize(&mut self, _rows: u16, _cols: u16, _cell_width_px: u32, _cell_height_px: u32) {
     }
 

@@ -14,8 +14,8 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde::Deserialize;
 use serde_json::{json, Value};
 use support::{
-    cleanup_test_base, register_runtime_dir, register_spawned_vibe-mux_pid,
-    unregister_spawned_vibe-mux_pid,
+    cleanup_test_base, register_runtime_dir, register_spawned_vibe_mux_pid,
+    unregister_spawned_vibe_mux_pid,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -51,12 +51,12 @@ impl Drop for SpawnedVibeMux {
                 thread::sleep(Duration::from_millis(20));
             }
 
-            unregister_spawned_vibe-mux_pid(Some(pid));
+            unregister_spawned_vibe_mux_pid(Some(pid));
         }
     }
 }
 
-fn cleanup_spawned_vibe-mux(spawned: SpawnedVibeMux, base: PathBuf) {
+fn cleanup_spawned_vibe_mux(spawned: SpawnedVibeMux, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
 }
@@ -120,7 +120,7 @@ fn spawn_server_with_path(
     }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child.process_id());
+    register_spawned_vibe_mux_pid(child.process_id());
     drop(pair.slave);
 
     SpawnedVibeMux {
@@ -155,7 +155,7 @@ fn spawn_client_process(
     cmd.env_remove("VIBE_MUX_ENV");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child.process_id());
+    register_spawned_vibe_mux_pid(child.process_id());
     drop(pair.slave);
 
     SpawnedVibeMux {
@@ -734,7 +734,7 @@ fn cross_area_detach_and_reattach_preserves_state() {
         "pane output should include detached-period output: {readback}"
     );
 
-    cleanup_spawned_vibe-mux(server, base);
+    cleanup_spawned_vibe_mux(server, base);
 }
 
 #[test]
@@ -852,7 +852,7 @@ fn cross_area_agent_process_survives_detach_and_reattach() {
         "reattached client frame should show idle status after transition"
     );
 
-    cleanup_spawned_vibe-mux(server, base);
+    cleanup_spawned_vibe_mux(server, base);
 }
 
 #[test]
@@ -915,7 +915,7 @@ fn cross_area_client_and_api_workspace_views_are_consistent() {
         "API and client-side state should reference the same created workspace"
     );
 
-    cleanup_spawned_vibe-mux(server, base);
+    cleanup_spawned_vibe_mux(server, base);
 }
 
 #[test]
@@ -982,7 +982,7 @@ fn cross_area_two_clients_shared_view_and_single_detach_stability() {
         "server and remaining client flow should stay healthy: {ping}"
     );
 
-    cleanup_spawned_vibe-mux(server, base);
+    cleanup_spawned_vibe_mux(server, base);
 }
 
 #[test]
@@ -1112,5 +1112,5 @@ fn cross_area_server_kill_then_restart_and_reconnect() {
         "restarted server should respond over API: {ping}"
     );
 
-    cleanup_spawned_vibe-mux(server2, base);
+    cleanup_spawned_vibe_mux(server2, base);
 }

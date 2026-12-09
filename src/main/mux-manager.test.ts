@@ -76,18 +76,28 @@ describe('MuxManager & MuxSocketClient (D-16, D-67)', () => {
   });
 
   it('resolves socket path honoring XDG_CONFIG_HOME and session name', () => {
-    expect(resolveMuxSocketPath('vibe', '/custom/xdg', '/home/alice')).toBe(
-      path.join('/custom/xdg', 'vibe-mux', 'sessions', 'vibe', 'vibe-mux.sock'),
-    );
-    expect(resolveMuxSocketPath('default', '/custom/xdg', '/home/alice')).toBe(
-      path.join('/custom/xdg', 'vibe-mux', 'vibe-mux.sock'),
-    );
-    expect(resolveMuxSocketPath('vibe', undefined, '/home/alice')).toBe(
-      path.join('/home/alice', '.config', 'vibe-mux', 'sessions', 'vibe', 'vibe-mux.sock'),
-    );
-    expect(resolveMuxSocketPath('default', '', '/home/alice')).toBe(
-      path.join('/home/alice', '.config', 'vibe-mux', 'vibe-mux.sock'),
-    );
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    delete process.env.XDG_CONFIG_HOME;
+    try {
+      expect(resolveMuxSocketPath('vibe', '/custom/xdg', '/home/alice')).toBe(
+        path.join('/custom/xdg', 'vibe-mux', 'sessions', 'vibe', 'vibe-mux.sock'),
+      );
+      expect(resolveMuxSocketPath('default', '/custom/xdg', '/home/alice')).toBe(
+        path.join('/custom/xdg', 'vibe-mux', 'vibe-mux.sock'),
+      );
+      expect(resolveMuxSocketPath('vibe', undefined, '/home/alice')).toBe(
+        path.join('/home/alice', '.config', 'vibe-mux', 'sessions', 'vibe', 'vibe-mux.sock'),
+      );
+      expect(resolveMuxSocketPath('default', '', '/home/alice')).toBe(
+        path.join('/home/alice', '.config', 'vibe-mux', 'vibe-mux.sock'),
+      );
+    } finally {
+      if (prevXdg !== undefined) {
+        process.env.XDG_CONFIG_HOME = prevXdg;
+      } else {
+        delete process.env.XDG_CONFIG_HOME;
+      }
+    }
   });
 
   it('normalizes RPC params for pane.split, agent.start, agent.send, and orchestrator.create', () => {

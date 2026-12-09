@@ -16,7 +16,7 @@ pub(crate) struct Cell {
     /// Primary Unicode scalar value (`0` means empty/blank cell).
     pub primary: u32,
     /// Optional trailing combining codepoints for multi-codepoint grapheme clusters.
-    pub extra: Option<Box<Vec<u32>>>,
+    pub extra: Option<Box<[u32]>>,
     pub style: CellStyle,
     pub wide: CellWide,
     pub hyperlink_id: u32,
@@ -51,10 +51,11 @@ impl Cell {
         if self.primary == 0 {
             self.primary = ' ' as u32;
         }
-        let extra = self.extra.get_or_insert_with(|| Box::new(Vec::new()));
-        if extra.len() < 16 {
-            extra.push(cp);
+        let mut vec = self.extra.take().map(|b| b.into_vec()).unwrap_or_default();
+        if vec.len() < 16 {
+            vec.push(cp);
         }
+        self.extra = Some(vec.into_boxed_slice());
     }
 
     pub fn graphemes_into(&self, out: &mut Vec<u32>) {
@@ -838,7 +839,7 @@ impl ScreenBuffer {
         // Collect all rows into a flat list.
         let mut all_rows: Vec<Row> = Vec::with_capacity(sb_len + self.active.len());
         all_rows.extend(self.scrollback.drain(..));
-        all_rows.extend(self.active.drain(..));
+        all_rows.append(&mut self.active);
 
         // Trim trailing completely blank active rows below the cursor so shrinking/expanding
         // preserves active content cleanly at the bottom.
@@ -1137,8 +1138,7 @@ impl ScreenBuffer {
             }
 
             let mut segment = String::new();
-            for c in col_start..=effective_end {
-                let cell = &row.cells[c];
+            for cell in &row.cells[col_start..=effective_end] {
                 if matches!(cell.wide, CellWide::SpacerTail | CellWide::SpacerHead) {
                     continue;
                 }
@@ -1188,15 +1188,13 @@ fn clear_overlapping_wide(row: &mut Row, x: usize) {
         return;
     }
     match row.cells[x].wide {
-        CellWide::Wide => {
-            if x + 1 < row.cells.len() && row.cells[x + 1].wide == CellWide::SpacerTail {
-                row.cells[x + 1] = Cell::default();
-            }
+        CellWide::Wide
+            if x + 1 < row.cells.len() && row.cells[x + 1].wide == CellWide::SpacerTail =>
+        {
+            row.cells[x + 1] = Cell::default();
         }
-        CellWide::SpacerTail => {
-            if x > 0 && row.cells[x - 1].wide == CellWide::Wide {
-                row.cells[x - 1] = Cell::default();
-            }
+        CellWide::SpacerTail if x > 0 && row.cells[x - 1].wide == CellWide::Wide => {
+            row.cells[x - 1] = Cell::default();
         }
         _ => {}
     }

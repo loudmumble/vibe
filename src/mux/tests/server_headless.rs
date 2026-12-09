@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use support::{
-    cleanup_test_base, register_runtime_dir, register_spawned_vibe-mux_pid,
-    unregister_spawned_vibe-mux_pid,
+    cleanup_test_base, register_runtime_dir, register_spawned_vibe_mux_pid,
+    unregister_spawned_vibe_mux_pid,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -50,12 +50,12 @@ impl Drop for SpawnedVibeMux {
                 thread::sleep(Duration::from_millis(20));
             }
 
-            unregister_spawned_vibe-mux_pid(Some(pid));
+            unregister_spawned_vibe_mux_pid(Some(pid));
         }
     }
 }
 
-fn cleanup_spawned_vibe-mux(spawned: SpawnedVibeMux, base: PathBuf) {
+fn cleanup_spawned_vibe_mux(spawned: SpawnedVibeMux, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
 }
@@ -123,7 +123,7 @@ fn spawn_server(
     cmd.env_remove("VIBE_MUX_ENV");
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child.process_id());
+    register_spawned_vibe_mux_pid(child.process_id());
     drop(pair.slave);
 
     SpawnedVibeMux {
@@ -377,7 +377,7 @@ fn server_creates_both_sockets() {
         "ping should return pong: {response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn server_starts_without_terminal() {
         assert_eq!(result, 0, "server process should be running");
     }
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn server_api_responds_to_ping() {
         "API should respond to ping: {response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn server_cleans_up_stale_client_socket() {
         "API should respond to ping: {response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -518,7 +518,7 @@ fn server_persists_after_client_disconnect() {
         "API should still respond after client disconnect: {response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -554,17 +554,17 @@ fn duplicate_server_start_fails_gracefully() {
     cmd.env_remove("VIBE_MUX_ENV");
 
     let mut child2 = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child2.process_id());
+    register_spawned_vibe_mux_pid(child2.process_id());
     drop(pair.slave);
 
     // Wait for the second server to exit.
     let exit_status = child2.wait().unwrap();
-    unregister_spawned_vibe-mux_pid(child2.process_id());
+    unregister_spawned_vibe_mux_pid(child2.process_id());
 
     // The second server should exit with a non-zero code.
     assert!(!exit_status.success(), "duplicate server start should fail");
 
-    cleanup_spawned_vibe-mux(spawned1, base);
+    cleanup_spawned_vibe_mux(spawned1, base);
 }
 
 #[test]
@@ -594,7 +594,7 @@ fn client_handshake_succeeds() {
         error
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -622,7 +622,7 @@ fn client_handshake_rejects_incompatible_version() {
         "version 0 should be rejected with an error"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -651,7 +651,7 @@ fn client_handshake_clamps_small_terminal_size() {
         error
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }
 
 #[test]
@@ -716,5 +716,5 @@ fn no_hello_client_closed_within_five_seconds() {
         "server should still respond to ping: {response}"
     );
 
-    cleanup_spawned_vibe-mux(spawned, base);
+    cleanup_spawned_vibe_mux(spawned, base);
 }

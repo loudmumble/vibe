@@ -61,12 +61,13 @@ pub fn osc_set_default_color_sequence(kind: DefaultColorKind, color: RgbColor) -
 fn parse_rgb_color(value: &str) -> Option<RgbColor> {
     if let Some(rgb) = value.strip_prefix("rgb:") {
         let mut parts = rgb.split('/');
-        return Some(RgbColor {
-            r: parse_hex_component(parts.next()?)?,
-            g: parse_hex_component(parts.next()?)?,
-            b: parse_hex_component(parts.next()?)?,
-        })
-        .filter(|_| parts.next().is_none());
+        let r = parse_hex_component(parts.next()?)?;
+        let g = parse_hex_component(parts.next()?)?;
+        let b = parse_hex_component(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(RgbColor { r, g, b });
     }
 
     if let Some(hex) = value.strip_prefix('#') {
