@@ -9,6 +9,36 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const DEFAULT_RETAINED_LOG_FILES: usize = 0;
 
+const DEFAULT_LOG_FILTER: &str = "vibe_mux=info";
+
+fn normalize_log_directives(raw: &str) -> String {
+    raw.split(',')
+        .map(|directive| {
+            let trimmed = directive.trim();
+            match trimmed.strip_prefix("vibe-mux") {
+                Some(rest)
+                    if rest.is_empty()
+                        || rest.starts_with('=')
+                        || rest.starts_with("::")
+                        || rest.starts_with('[') =>
+                {
+                    format!("vibe_mux{rest}")
+                }
+                _ => trimmed.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn build_env_filter(raw: Option<&str>) -> EnvFilter {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_log_directives)
+        .and_then(|normalized| EnvFilter::try_new(normalized).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
 pub(crate) fn init_file_logging(file_name: &str) {
     let Ok(make_writer) = RotatingFileMakeWriter::new(
         crate::session::data_dir(),
@@ -19,8 +49,7 @@ pub(crate) fn init_file_logging(file_name: &str) {
         return;
     };
 
-    let filter =
-        EnvFilter::try_from_env("VIBE_MUX_LOG").unwrap_or_else(|_| EnvFilter::new("vibe-mux=info"));
+    let filter = build_env_filter(std::env::var("VIBE_MUX_LOG").ok().as_deref());
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -651,5 +680,28 @@ mod tests {
         assert!(!rotated_log_path(&path, 1).exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalize_log_directives_rewrites_hyphenated_crate_target() {
+        assert_eq!(normalize_log_directives("vibe-mux=debug"), "vibe_mux=debug");
+        assert_eq!(
+            normalize_log_directives("warn, vibe-mux::api=trace, vibe_mux=info"),
+            "warn,vibe_mux::api=trace,vibe_mux=info"
+        );
+        assert_eq!(
+            normalize_log_directives("vibe-mux-other=debug"),
+            "vibe-mux-other=debug"
+        );
+    }
+
+    #[test]
+    fn build_env_filter_defaults_to_vibe_mux_info() {
+        assert_eq!(build_env_filter(None).to_string(), "vibe_mux=info");
+        assert_eq!(build_env_filter(Some("")).to_string(), "vibe_mux=info");
+        assert_eq!(
+            build_env_filter(Some("vibe-mux=debug")).to_string(),
+            "vibe_mux=debug"
+        );
     }
 }
