@@ -58,9 +58,76 @@ describe('Bug 2: Context compaction overflow recovery', () => {
     const res = await compactor.maybeCompact('req-overflow', 10_000, new AbortController().signal, 'build');
     expect(capturedRequests).toHaveLength(1);
     expect(capturedRequests[0].contextLength).toBe(10_000);
+    expect(capturedRequests[0].enableThinking).toBe(false);
+    expect(capturedRequests[0].maxTokens).toBeGreaterThanOrEqual(512);
+    expect(capturedRequests[0].maxTokens).toBeLessThanOrEqual(1024);
     expect(res.compacted).toBe(true);
     expect(sm.getTokenUsage()).toBeLessThan(usageBefore);
     expect(emit).toHaveBeenCalledWith(expect.objectContaining({ type: 'compaction', requestId: 'req-overflow' }));
+  });
+
+  it('merges rolling deterministic compactions without nesting headers and preserves PiAgentLoop modified files & diagnostics', async () => {
+    const sm = SessionManager.inMemory();
+    sm.appendMessage({ id: 'u-0', role: 'user', content: 'Fix all lint errors to A+ grade', timestamp: 1 });
+    for (let i = 0; i < 6; i++) {
+      const tcId = `edit-${i}`;
+      sm.appendMessage({
+        id: `a-${i}`,
+        role: 'assistant',
+        content: `Fixed issue ${i} in module ${i}`,
+        toolCalls: [{ id: tcId, function: { name: 'edit_file', arguments: { path: `backend/mod${i}.js` } } }],
+        timestamp: 10 + i * 2,
+      });
+      sm.appendToolResult(tcId, `Successfully edited backend/mod${i}.js\n` + 'z'.repeat(6000));
+    }
+
+    const emit = vi.fn();
+    const compactor = new ContextCompactor({
+      sessionManager: sm,
+      modelManager: {
+        getAssignment: vi.fn(() => ({ provider: 'llamacpp', modelName: 'unsloth/Qwen4-35B' })),
+        getModel: vi.fn(() => ({ provider: 'llamacpp', contextLength: 10_000 })),
+      } as never,
+      providerRegistry: {
+        getProvider: vi.fn(() => ({ isConfigured: () => true, stream: vi.fn() })),
+        getSettings: vi.fn(() => ({ compactionMode: 'deterministic' })),
+      } as never,
+      emit,
+    });
+
+    // Compaction #1
+    const r1 = await compactor.maybeCompact('req-roll-1', 10_000, new AbortController().signal, 'sisyphus');
+    expect(r1.compacted).toBe(true);
+
+    // Add more turns and trigger Compaction #2
+    sm.appendMessage({ id: 'u-cont', role: 'user', content: 'continue', timestamp: 100 });
+    for (let i = 6; i < 12; i++) {
+      const tcId = `bash-${i}`;
+      sm.appendMessage({
+        id: `a-${i}`,
+        role: 'assistant',
+        content: `Checking lint errors batch ${i}`,
+        toolCalls: [{ id: tcId, function: { name: 'bash', arguments: { command: 'npm run lint' } } }],
+        timestamp: 110 + i * 2,
+      });
+      sm.appendToolResult(tcId, `✖ 81 problems (81 errors, 0 warnings)\n` + 'y'.repeat(6000));
+    }
+
+    const r2 = await compactor.maybeCompact('req-roll-2', 10_000, new AbortController().signal, 'sisyphus');
+    expect(r2.compacted).toBe(true);
+
+    const lastEmit = emit.mock.calls[emit.mock.calls.length - 1]?.[0] as { summary: string };
+    const summary = lastEmit.summary;
+    // Must NEVER nest "Prior summary: Deterministic context compaction..."
+    const headerMatches = summary.match(/Deterministic context compaction \(overflow guard\):/g) ?? [];
+    expect(headerMatches).toHaveLength(1);
+    expect(summary).not.toContain('Prior summary: Deterministic context compaction');
+    // Must preserve modified files from PiAgentLoop entry.message.toolCalls across rolling compactions
+    expect(summary).toContain('Files modified:');
+    expect(summary).toContain('backend/mod0.js');
+    // Must preserve user request and recent lint diagnostic
+    expect(summary).toContain('Fix all lint errors to A+ grade');
+    expect(summary).toContain('✖ 81 problems (81 errors, 0 warnings)');
   });
 
   it('persists deterministic overflow compaction in deterministic mode at >=100% without invoking the LLM', async () => {

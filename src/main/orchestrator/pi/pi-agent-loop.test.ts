@@ -567,5 +567,107 @@ describe('PiAgentLoop', () => {
       const errorEvents = events.filter((e) => e.type === 'error');
       expect(errorEvents.some((e) => e.error?.includes('repeated identical'))).toBe(true);
     });
+
+    it('detects multi-turn cyclic bash loops (period 2) with zero edits and stops cleanly', async () => {
+      // Alternate between two identical bash inspection commands (A, B, A, B, ...)
+      const { provider } = makeMockProvider(
+        Array.from({ length: 18 }, (_, i) => [
+          {
+            type: 'text',
+            text: "I'll continue resolving all issues systematically to bring this project to A+ grade.",
+          },
+          {
+            type: 'tool_calls',
+            toolCalls: [
+              {
+                id: `tc-cyc-${i}`,
+                name: 'bash',
+                arguments: { command: i % 2 === 0 ? 'npm run lint | wc -l' : 'npm run lint | tail -5' },
+              },
+            ],
+          },
+          { type: 'done', doneReason: 'tool_calls' },
+        ]),
+      );
+
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async (args) => ({
+              success: true,
+              output: String(args.command).includes('wc') ? '356' : '✖ 356 problems (81 errors, 275 warnings)',
+            }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-cyclic-loop',
+        agentId: 'build',
+        userMessage: 'Fix lint errors',
+        maxIterOverride: 25,
+        approvalMode: 'autoApproveAll',
+      });
+
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(true);
+    });
+
+    it('injects a non-stopping COURSE CORRECTION nudge after 6 turns of identical boilerplate text without file edits', async () => {
+      const { provider, requests } = makeMockProvider([
+        ...Array.from({ length: 6 }, (_, i) => [
+          {
+            type: 'text' as const,
+            text: "I'll continue resolving all issues systematically to bring this project to A+ grade.",
+          },
+          {
+            type: 'tool_calls' as const,
+            toolCalls: [
+              {
+                id: `tc-unique-${i}`,
+                name: 'bash',
+                arguments: { command: `echo step-${i}` },
+              },
+            ],
+          },
+          { type: 'done' as const, doneReason: 'tool_calls' as const },
+        ]),
+        [
+          { type: 'text' as const, text: 'All done <promise>DONE</promise>' },
+          { type: 'done' as const, doneReason: 'stop' as const },
+        ],
+      ]);
+
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async (args) => ({ success: true, output: `out:${args.command}` }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-boilerplate-nudge',
+        agentId: 'build',
+        userMessage: 'Fix lint errors',
+        maxIterOverride: 15,
+        approvalMode: 'autoApproveAll',
+      });
+
+      // Turn 7 should have received the COURSE CORRECTION user nudge
+      const turn7Messages = requests[6]?.messages ?? [];
+      expect(turn7Messages.some((m) => m.role === 'user' && m.content.includes('COURSE CORRECTION:'))).toBe(true);
+      // Should NOT have terminated as doom_loop
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(false);
+    });
   });
 });

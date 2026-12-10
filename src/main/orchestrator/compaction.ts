@@ -664,11 +664,12 @@ export class ContextCompactor {
       }
     }
 
-    // Safety truncate: candidate text must not exceed 75% of context limit
+    // Safety truncate: candidate text must not exceed 60% of context limit
+    // so system prompt + user prompt + output tokens fit comfortably inside n_ctx.
     let targetText = priorSummary
       ? `[previous_summary] ${priorSummary}\n\n${candidateText}`
       : candidateText;
-    const maxCandidateChars = Math.floor(contextLimit * 0.75 * CHARS_PER_TOKEN);
+    const maxCandidateChars = Math.floor(contextLimit * 0.60 * CHARS_PER_TOKEN);
     if (targetText.length > maxCandidateChars) {
       log.warn(`[ContextCompactor] Truncating candidateText (${targetText.length} chars) to ${maxCandidateChars}`);
       // slice(-N) can split a surrogate pair at the cut point; sanitize so the
@@ -712,12 +713,18 @@ export class ContextCompactor {
       : null;
 
     try {
-      // Stream silently — no events emitted to renderer during summarization
+      // Stream silently — no events emitted to renderer during summarization.
+      // Disable thinking and cap maxTokens so hybrid-thinking models (e.g. Qwen4)
+      // write the summary directly as text instead of burning tokens in <think>
+      // or overflowing n_ctx with default 8192 max_tokens.
       let summaryText = '';
       for await (const chunk of provider.stream({
         model: assignment.modelName,
         messages: compactionMessages,
         contextLength: contextLimit,
+        maxTokens: Math.min(1024, Math.max(512, maxSummaryTokens * 2)),
+        temperature: 0.2,
+        enableThinking: false,
         signal,
       })) {
         if (signal.aborted) break;
@@ -788,7 +795,8 @@ export class ContextCompactor {
    * overflow (>= 90-100% of contextLimit) and LLM summarization is unavailable,
    * disabled (deterministic mode), or tripped its circuit breaker.
    * Commits a real compaction entry to SessionManager so contextUsage drops
-   * cleanly below 100% while preserving user requests, file paths, and prior summary.
+   * cleanly below 100% while merging (never nesting) prior state, user requests,
+   * modified/inspected file paths, recent diagnostic outputs, and tool counts.
    */
   private _commitDeterministicCompaction(
     requestId: string,
@@ -808,40 +816,185 @@ export class ContextCompactor {
       }
     }
 
-    const candidateMsgs: ProviderMessage[] = [];
-    const touchedFiles = new Set<string>();
+    const MUTATION_TOOLS = new Set([
+      'edit_file', 'write_file', 'create_file', 'delete_file',
+      'patch_file', 'apply_patch', 'multi_edit', 'replace_in_file',
+    ]);
+
+    const userRequestLines: string[] = [];
+    const seenRequests = new Set<string>();
+    const addRequestLine = (line: string): void => {
+      const trimmed = line.replace(/^-\s*/, '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seenRequests.has(key)) return;
+      seenRequests.add(key);
+      userRequestLines.push(`- ${trimmed}`);
+    };
+
+    const modifiedFiles = new Set<string>();
+    const inspectedFiles = new Set<string>();
     const toolCounts = new Map<string, number>();
+    let priorLlmSummary = '';
+
+    // Merge prior deterministic summary sections instead of nesting headers repeatedly
+    if (priorSummary) {
+      if (priorSummary.startsWith('Deterministic context compaction (overflow guard):')) {
+        let currentSection = '';
+        for (const rawLine of priorSummary.split('\n')) {
+          const line = rawLine.trim();
+          if (!line || line === 'Deterministic context compaction (overflow guard):') continue;
+          if (line.startsWith('Prior LLM summary:')) {
+            currentSection = 'llm';
+            priorLlmSummary = line.slice('Prior LLM summary:'.length).trim();
+          } else if (line.startsWith('User requests:')) {
+            currentSection = 'requests';
+          } else if (line.startsWith('Files modified:')) {
+            currentSection = 'modified';
+            for (const f of line.slice('Files modified:'.length).split(',')) {
+              const t = f.trim();
+              if (t) modifiedFiles.add(t);
+            }
+          } else if (line.startsWith('Files inspected:') || line.startsWith('Files referenced:')) {
+            currentSection = 'inspected';
+            const prefix = line.startsWith('Files inspected:') ? 'Files inspected:' : 'Files referenced:';
+            for (const f of line.slice(prefix.length).split(',')) {
+              const t = f.trim();
+              if (t) inspectedFiles.add(t);
+            }
+          } else if (line.startsWith('Recent diagnostics:') || line.startsWith('Recent progress:') || line.startsWith('Compacted tool activity:')) {
+            currentSection = 'other';
+          } else if (currentSection === 'requests' && line.startsWith('-')) {
+            addRequestLine(line);
+          } else if (currentSection === 'llm' && priorLlmSummary.length < 700) {
+            priorLlmSummary += ' ' + line;
+          }
+        }
+      } else {
+        priorLlmSummary = priorSummary.replace(/\s+/g, ' ').trim().slice(0, 700);
+      }
+    }
+
+    const recordToolCall = (toolName: string, rawArgs: unknown): void => {
+      if (!toolName) return;
+      toolCounts.set(toolName, (toolCounts.get(toolName) ?? 0) + 1);
+      let argsObj: Record<string, unknown> = {};
+      if (rawArgs && typeof rawArgs === 'object') {
+        argsObj = rawArgs as Record<string, unknown>;
+      } else if (typeof rawArgs === 'string') {
+        try {
+          const parsed = JSON.parse(rawArgs);
+          if (parsed && typeof parsed === 'object') argsObj = parsed as Record<string, unknown>;
+        } catch {
+          // Non-JSON arguments string — ignore
+        }
+      }
+      const p =
+        (typeof argsObj.path === 'string' && argsObj.path) ||
+        (typeof argsObj.file_path === 'string' && argsObj.file_path) ||
+        (typeof argsObj.target === 'string' && argsObj.target) ||
+        '';
+      if (p) {
+        if (MUTATION_TOOLS.has(toolName)) {
+          modifiedFiles.add(p);
+        } else {
+          inspectedFiles.add(p);
+        }
+      }
+    };
+
+    const candidateMsgs: ProviderMessage[] = [];
+    const diagnosticLines: string[] = [];
+    const seenDiagnostics = new Set<string>();
+    const assistantNotes: string[] = [];
+    const seenAssistantNotes = new Set<string>();
     let rawChars = 0;
+
+    const recordDiagnostic = (text: string): void => {
+      if (!text) return;
+      const lines = text.split('\n');
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (line.length < 6 || line.length > 220) continue;
+        if (
+          /^(?:✖|PASS|FAIL|Test Suites:|Tests:|Successfully edited|Successfully wrote|Error:|FATAL:|Command failed|Command timed out|\d+\s+problems\s*\()/.test(line)
+        ) {
+          const clipped = line.slice(0, 160);
+          if (!seenDiagnostics.has(clipped)) {
+            seenDiagnostics.add(clipped);
+            diagnosticLines.push(clipped);
+          }
+        }
+      }
+    };
 
     for (const entry of candidates) {
       if (entry.type === 'message') {
-        rawChars += (entry.message.content ?? '').length;
+        const content = entry.message.content ?? '';
+        rawChars += content.length;
         candidateMsgs.push({
           role: entry.message.role as ProviderMessage['role'],
-          content: entry.message.content || '',
+          content,
         });
+        if (entry.message.role === 'assistant') {
+          if (entry.message.toolCalls && entry.message.toolCalls.length > 0) {
+            rawChars += JSON.stringify(entry.message.toolCalls).length;
+            for (const tc of entry.message.toolCalls) {
+              recordToolCall(tc.function?.name ?? '', tc.function?.arguments);
+            }
+          }
+          const note = content.replace(/\s+/g, ' ').trim();
+          if (note.length >= 25 && note.length <= 300) {
+            const noteKey = note.toLowerCase();
+            if (!seenAssistantNotes.has(noteKey)) {
+              seenAssistantNotes.add(noteKey);
+              assistantNotes.push(note.slice(0, 180));
+            }
+          }
+        } else if (entry.message.role === 'tool') {
+          recordDiagnostic(content);
+        }
       } else if (entry.type === 'tool_call') {
         rawChars += entry.toolCall.toolId.length + JSON.stringify(entry.toolCall.input ?? {}).length;
-        toolCounts.set(entry.toolCall.toolId, (toolCounts.get(entry.toolCall.toolId) ?? 0) + 1);
-        const inp = entry.toolCall.input ?? {};
-        const p = typeof inp.path === 'string' ? inp.path : (typeof inp.file_path === 'string' ? inp.file_path : '');
-        if (p) touchedFiles.add(p);
+        recordToolCall(entry.toolCall.toolId, entry.toolCall.input);
       } else if (entry.type === 'tool_result') {
-        rawChars += (entry.output ?? '').length;
+        const out = entry.output ?? '';
+        rawChars += out.length;
+        recordDiagnostic(out);
       }
     }
 
     const tokensBefore = Math.max(1, Math.ceil(rawChars / CHARS_PER_TOKEN));
     const verbatimRequests = extractVerbatimUserRequests(stripMediaForCompaction(candidateMsgs));
-    const sections: string[] = ['Deterministic context compaction (overflow guard):'];
-    if (priorSummary) {
-      sections.push(`Prior summary: ${priorSummary.slice(0, 800)}`);
-    }
     if (verbatimRequests) {
-      sections.push(`User requests:\n${verbatimRequests}`);
+      for (const line of verbatimRequests.split('\n')) {
+        addRequestLine(line);
+      }
     }
-    if (touchedFiles.size > 0) {
-      sections.push(`Files referenced: ${Array.from(touchedFiles).slice(0, 20).join(', ')}`);
+
+    // Remove modified files from inspectedFiles to avoid duplication
+    for (const f of modifiedFiles) {
+      inspectedFiles.delete(f);
+    }
+
+    const sections: string[] = ['Deterministic context compaction (overflow guard):'];
+    if (priorLlmSummary) {
+      sections.push(`Prior LLM summary: ${priorLlmSummary}`);
+    }
+    if (userRequestLines.length > 0) {
+      sections.push(`User requests:\n${userRequestLines.slice(-6).join('\n')}`);
+    }
+    if (modifiedFiles.size > 0) {
+      sections.push(`Files modified: ${Array.from(modifiedFiles).slice(-25).join(', ')}`);
+    }
+    if (inspectedFiles.size > 0) {
+      sections.push(`Files inspected: ${Array.from(inspectedFiles).slice(-20).join(', ')}`);
+    }
+    if (diagnosticLines.length > 0) {
+      sections.push(`Recent diagnostics:\n${diagnosticLines.slice(-6).map((l) => `- ${l}`).join('\n')}`);
+    }
+    if (assistantNotes.length > 0) {
+      sections.push(`Recent progress:\n${assistantNotes.slice(-3).map((l) => `- ${l}`).join('\n')}`);
     }
     if (toolCounts.size > 0) {
       const toolList = Array.from(toolCounts.entries())
@@ -849,7 +1002,10 @@ export class ContextCompactor {
         .join(', ');
       sections.push(`Compacted tool activity: ${toolList}`);
     }
-    const summaryText = sections.join('\n');
+    const rawSummary = sections.join('\n');
+    const summaryText = rawSummary.length > 3500
+      ? stripLoneSurrogates(rawSummary.slice(0, 3497)) + '...'
+      : rawSummary;
 
     const lastCandidateId = candidates[candidates.length - 1]?.id;
     let firstKeptEntryId = '';

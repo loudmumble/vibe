@@ -297,15 +297,28 @@ export class PiAgentLoop {
     let lastTextOnlyResponse = '';
     let identicalTextOnlyCount = 0;
     const IDENTICAL_TEXT_STOP_THRESHOLD = 3;
-    // Exact-match tool-call doom-loop guard: catches a model repeating the exact same
-    // tool call(s) with identical arguments and receiving the exact same output 3+ times
-    // in a row (e.g. looping on a failing/unchanged bash command). Never triggers when
-    // arguments or outputs change.
+    // Exact-match & cyclic tool-call doom-loop guard: catches a model repeating the
+    // exact same tool call(s) (period 1) or cycling over already-seen calls/outputs
+    // (period 2..6) with zero intervening file mutations. Resets completely whenever
+    // a file-modifying tool succeeds.
     let lastToolIterationSignature = '';
     let identicalToolSignatureCount = 0;
     let toolLoopRecoveryCount = 0;
+    const recentToolSignatures: string[] = [];
+    const seenCallResultKeys = new Set<string>();
     const IDENTICAL_TOOL_LOOP_THRESHOLD = 3;
     const MAX_TOOL_LOOP_RECOVERIES = 2;
+    const CYCLIC_WINDOW_SIZE = 6;
+    const MUTATING_TOOLS = new Set([
+      'edit_file', 'write_file', 'create_file', 'delete_file',
+      'patch_file', 'apply_patch', 'multi_edit', 'replace_in_file',
+    ]);
+    // Boilerplate assistant-text repetition tracker (nudge-only, never stops on its own):
+    // breaks autoregressive repetition lock-in when a local model repeats the exact same
+    // status line for 6+ consecutive tool turns without editing any file.
+    let lastToolTurnAssistantText = '';
+    let consecutiveIdenticalAssistantText = 0;
+    const IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD = 6;
 
     const triggerMemoryExtraction = (text: string): void => {
       if (this.memoryStore && text.length > 0) {
@@ -824,62 +837,132 @@ export class PiAgentLoop {
           }
         }
 
-        // Exact-match tool-call doom-loop guard: triggers ONLY when the model executes
-        // the exact same tool(s) with identical arguments AND gets identical output
-        // 3 consecutive times in a row.
-        const iterToolSignature = toolCalls
-          .map((tc) => {
-            const res = toolResults.find((r) => r.toolCallId === tc.id);
-            const argsStr = typeof tc.function.arguments === 'string'
-              ? tc.function.arguments
-              : JSON.stringify(tc.function.arguments ?? {});
-            const outStr = (res?.output ?? '').slice(0, 300);
-            return `${tc.function.name}(${argsStr})=>${outStr}`;
-          })
-          .sort()
-          .join('||');
-        if (iterToolSignature && iterToolSignature === lastToolIterationSignature) {
-          identicalToolSignatureCount++;
-        } else {
-          lastToolIterationSignature = iterToolSignature;
-          identicalToolSignatureCount = 1;
-        }
-        if (identicalToolSignatureCount >= IDENTICAL_TOOL_LOOP_THRESHOLD) {
-          toolLoopRecoveryCount++;
-          identicalToolSignatureCount = 0;
+        // Exact-match & cyclic tool-call doom-loop guard: triggers when the model
+        // repeats identical tool call(s) (period 1) or cycles over already-seen
+        // call/output pairs (period 2..6) without any intervening file mutation.
+        const hasSuccessfulMutation = toolCalls.some((tc) => {
+          if (!MUTATING_TOOLS.has(tc.function.name)) return false;
+          const res = toolResults.find((r) => r.toolCallId === tc.id);
+          return Boolean(res && !res.hadError);
+        });
+
+        let doomLoopNudgedThisTurn = false;
+        if (hasSuccessfulMutation) {
           lastToolIterationSignature = '';
-          const repeatedTools = [...new Set(toolCalls.map((tc) => tc.function.name))].join(', ');
-          if (toolLoopRecoveryCount > MAX_TOOL_LOOP_RECOVERIES) {
-            log.warn(`[PiAgent] Tool doom loop (${repeatedTools}) persisted after ${MAX_TOOL_LOOP_RECOVERIES} recovery nudges — stopping`);
-            finalDoneReason = 'doom_loop';
-            this.emit({
-              type: 'error',
-              requestId,
-              error: `Stopped: model repeated identical \`${repeatedTools}\` call with unchanged output.`,
-            });
-            this.emit({
-              type: 'done',
-              requestId,
-              doneReason: 'doom_loop',
-              contextUsage: this.sessionManager.getTokenUsage(),
-              contextLimit,
-            });
-            return;
+          identicalToolSignatureCount = 0;
+          toolLoopRecoveryCount = 0;
+          recentToolSignatures.length = 0;
+          seenCallResultKeys.clear();
+          lastToolTurnAssistantText = '';
+          consecutiveIdenticalAssistantText = 0;
+        } else {
+          const currentCallKeys = toolCalls
+            .map((tc) => {
+              const res = toolResults.find((r) => r.toolCallId === tc.id);
+              const argsStr = typeof tc.function.arguments === 'string'
+                ? tc.function.arguments
+                : JSON.stringify(tc.function.arguments ?? {});
+              const outStr = (res?.output ?? '').slice(0, 300);
+              return `${tc.function.name}(${argsStr})=>${outStr}`;
+            })
+            .sort();
+          const iterToolSignature = currentCallKeys.join('||');
+          const isExactRepeat = Boolean(iterToolSignature && iterToolSignature === lastToolIterationSignature);
+          const isCyclicRepeat = Boolean(
+            iterToolSignature &&
+            (recentToolSignatures.includes(iterToolSignature) ||
+              (currentCallKeys.length > 0 && currentCallKeys.every((k) => seenCallResultKeys.has(k)))),
+          );
+
+          if (isExactRepeat || isCyclicRepeat) {
+            identicalToolSignatureCount++;
+          } else {
+            lastToolIterationSignature = iterToolSignature;
+            identicalToolSignatureCount = 1;
           }
-          log.warn(`[PiAgent] Tool doom loop detected (${repeatedTools}) — recovery nudge ${toolLoopRecoveryCount}/${MAX_TOOL_LOOP_RECOVERIES}`);
-          this.sessionManager.appendMessage({
-            id: crypto.randomUUID(),
-            role: 'user',
-            content: `STOP REPEATING: You just ran \`${repeatedTools}\` with the exact same arguments and got the exact same output ${IDENTICAL_TOOL_LOOP_THRESHOLD} times in a row. Do NOT repeat this command again. Change your approach, use different arguments or tools, or explain what is blocking you using <ask_user>...</ask_user>.`,
-            agentId,
-            timestamp: Date.now(),
-          });
+
+          if (iterToolSignature) {
+            recentToolSignatures.push(iterToolSignature);
+            if (recentToolSignatures.length > CYCLIC_WINDOW_SIZE) {
+              recentToolSignatures.shift();
+            }
+          }
+          for (const k of currentCallKeys) {
+            seenCallResultKeys.add(k);
+          }
+          if (seenCallResultKeys.size > 120) {
+            seenCallResultKeys.clear();
+          }
+
+          if (identicalToolSignatureCount >= IDENTICAL_TOOL_LOOP_THRESHOLD) {
+            toolLoopRecoveryCount++;
+            identicalToolSignatureCount = 0;
+            lastToolIterationSignature = '';
+            recentToolSignatures.length = 0;
+            seenCallResultKeys.clear();
+            consecutiveIdenticalAssistantText = 0;
+            doomLoopNudgedThisTurn = true;
+            const repeatedTools = [...new Set(toolCalls.map((tc) => tc.function.name))].join(', ');
+            if (toolLoopRecoveryCount > MAX_TOOL_LOOP_RECOVERIES) {
+              log.warn(`[PiAgent] Tool doom loop (${repeatedTools}) persisted after ${MAX_TOOL_LOOP_RECOVERIES} recovery nudges — stopping`);
+              finalDoneReason = 'doom_loop';
+              this.emit({
+                type: 'error',
+                requestId,
+                error: `Stopped: model repeated identical \`${repeatedTools}\` call with unchanged output.`,
+              });
+              this.emit({
+                type: 'done',
+                requestId,
+                doneReason: 'doom_loop',
+                contextUsage: this.sessionManager.getTokenUsage(),
+                contextLimit,
+              });
+              return;
+            }
+            log.warn(`[PiAgent] Tool doom loop detected (${repeatedTools}) — recovery nudge ${toolLoopRecoveryCount}/${MAX_TOOL_LOOP_RECOVERIES}`);
+            this.sessionManager.appendMessage({
+              id: crypto.randomUUID(),
+              role: 'user',
+              content: `STOP REPEATING: You just ran \`${repeatedTools}\` with repeated arguments/outputs ${IDENTICAL_TOOL_LOOP_THRESHOLD} times without making file changes. Do NOT re-run counts or grep pipelines you already ran. Open a specific target file with read_file and apply a direct fix with edit_file, or explain what is blocking you using <ask_user>...</ask_user>.`,
+              agentId,
+              timestamp: Date.now(),
+            });
+          }
+
+          // Nudge-only guard against autoregressive boilerplate text lock-in
+          // (e.g. repeating the exact same status sentence 6+ turns without any file edit).
+          const normalizedTurnText = responseText.replace(/\s+/g, ' ').trim();
+          if (!doomLoopNudgedThisTurn && normalizedTurnText.length >= 20) {
+            if (normalizedTurnText === lastToolTurnAssistantText) {
+              consecutiveIdenticalAssistantText++;
+            } else {
+              lastToolTurnAssistantText = normalizedTurnText;
+              consecutiveIdenticalAssistantText = 1;
+            }
+            if (consecutiveIdenticalAssistantText >= IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD) {
+              consecutiveIdenticalAssistantText = 0;
+              log.warn(`[PiAgent] Detected ${IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD} consecutive tool turns with identical boilerplate text and no file edits — injecting course-correction nudge`);
+              this.sessionManager.appendMessage({
+                id: crypto.randomUUID(),
+                role: 'user',
+                content: 'COURSE CORRECTION: You have repeated the exact same status message for 6 turns in a row without editing any files. Stop running exploratory counts/greps. Pick the next concrete file and line number, inspect it with read_file, and apply a direct fix with edit_file — or if the remaining items cannot be fixed here, summarize your completed work and finish with <promise>DONE</promise>.',
+                agentId,
+                timestamp: Date.now(),
+              });
+            }
+          } else if (normalizedTurnText.length === 0) {
+            consecutiveIdenticalAssistantText = 0;
+          }
         }
       } else {
         lastIterToolNames = [];
         lastIterToolHadErrors = false;
         lastToolIterationSignature = '';
         identicalToolSignatureCount = 0;
+        recentToolSignatures.length = 0;
+        seenCallResultKeys.clear();
+        consecutiveIdenticalAssistantText = 0;
       }
 
       // ── TRUNCATION CONTINUATION ──────────────────────────────────────────────
