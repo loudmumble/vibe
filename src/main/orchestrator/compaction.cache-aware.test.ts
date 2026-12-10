@@ -348,7 +348,7 @@ describe('ContextCompactor integration', () => {
         id: `a-${i}`,
         role: 'assistant',
         content: `Reading file ${i}`,
-        toolCalls: [{ id: tcId, type: 'function', function: { name: 'read_file', arguments: { path: `f${i}.ts` } } }],
+        toolCalls: [{ id: tcId, function: { name: 'read_file', arguments: { path: `f${i}.ts` } } }],
         timestamp: i * 10 + 1,
       });
       sm.appendToolCall({ id: tcId, toolId: 'read_file', input: { path: `f${i}.ts` }, state: 'completed', startedAt: i * 10 + 1 });
