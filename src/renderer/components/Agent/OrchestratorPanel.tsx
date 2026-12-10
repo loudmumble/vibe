@@ -538,7 +538,7 @@ export const OrchestratorPanel: React.FC<{
   const [personaColor,          setPersonaColor]          = useState('#cba6f7');
   const [personaTemperature,    setPersonaTemperature]    = useState(0.7);
   const [personaTopP,           setPersonaTopP]           = useState(0.9);
-  const [personaMaxIterations,  setPersonaMaxIterations]  = useState(50);
+  const [personaMaxIterations,  setPersonaMaxIterations]  = useState(200);
   const [personaThinkingBudget, setPersonaThinkingBudget] = useState(0);
   const [personaDefaultModel,   setPersonaDefaultModel]   = useState('');
   const [personaFormError,      setPersonaFormError]      = useState('');
@@ -1195,7 +1195,7 @@ useEffect(() => {
     setPersonaColor('#cba6f7');
     setPersonaTemperature(0.7);
     setPersonaTopP(0.9);
-    setPersonaMaxIterations(25);
+    setPersonaMaxIterations(200);
     setPersonaThinkingBudget(0);
     setPersonaDefaultModel('');
     setPersonaFormError('');

@@ -103,7 +103,15 @@ export class OrchestratorManager {
     };
 
     // CLI bridge engines — these spawn external CLIs instead of using ProviderRegistry
-    const cliBridgeOptions = { window: this.options.window, cwd: this.options.cwd };
+    // for inference, but share sessionManager/modelManager/providerRegistry so manual
+    // compaction (forceCompact) works consistently across every engine endpoint.
+    const cliBridgeOptions = {
+      window: this.options.window,
+      cwd: this.options.cwd,
+      sessionManager: this.options.sessionManager,
+      modelManager: this.options.modelManager,
+      providerRegistry: this.options.providerRegistry,
+    };
     this.engines = {
       legacy: new LegacyAgentLoop(inProcessOpts),
       pi: new PiAgentLoop(inProcessOpts),

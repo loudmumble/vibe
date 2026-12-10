@@ -49,7 +49,7 @@ import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
 import { resolveEffectiveContextLimit } from '../context-limit';
 import { AgentLoop } from '../agent-loop';
-import { ContextCompactor, getCompactionThreshold, capToolOutput } from '../compaction';
+import { ContextCompactor, getCompactionThreshold, capToolOutput, clampProviderMessagesToBudget } from '../compaction';
 import { TaskPersistence } from '../task-persistence';
 import type { TaskItem } from '../task-persistence';
 import { userMessageQueue } from '../user-message-queue';
@@ -228,15 +228,16 @@ export class MythosAgentLoop {
     }
 
     let currentIteration = 0;
-    const maxGlobalIterations = options.mythosLoopCount
+    const minGlobalIterations = options.mythosLoopCount
       ? (options.n_loops ?? options.mythosLoopCount) + 6  // recurrence depth + buffer
       : (options.n_loops ?? n_loops) + 6;
-    // Honor explicit maxIterOverride / maxIterations; otherwise floor at 15 and cap at agent definition.
+    // Honor explicit maxIterOverride / maxIterations; otherwise use agent.maxIterations (default 200)
+    // with a floor of minGlobalIterations so recurrence passes always have sufficient budget.
     const effectiveMaxIter = options.maxIterOverride && options.maxIterOverride > 0
       ? options.maxIterOverride
       : options.maxIterations && options.maxIterations > 0
         ? options.maxIterations
-        : Math.max(15, Math.min(maxGlobalIterations, agent.maxIterations ?? 50));
+        : Math.max(minGlobalIterations, agent.maxIterations ?? 200);
     // Ralph-Loop uses the agent's maxIterations as its continuation budget.
     // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
     const ralphMaxIterations = options.ralphMaxIterations ?? effectiveMaxIter;
@@ -311,43 +312,30 @@ export class MythosAgentLoop {
         this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
       }
 
-      const currentUsage = this.sessionManager.getTokenUsage();
-      this.emit({
-        type: 'iteration',
-        requestId,
-        current: currentIteration + 1,
-        max: effectiveMaxIter,
-        contextUsage: currentUsage,
-        contextLimit,
-      });
-
-      // Pre-compaction queue drain: catch any messages that arrived after
-      // the iteration-start drain so they are included in the compaction summary.
-      for (const queued of userMessageQueue.drain(queueScope)) {
-        log.info('[OpenMythos] Injecting queued user message before compaction');
-        this.sessionManager.appendMessage({
-          id: crypto.randomUUID(),
-          role: 'user',
-          content: `[User follow-up — received mid-run]\n${queued}\n\n(Incorporate this into your current work. Only modify your task list if this changes the requirements; otherwise continue the current task list and address it at the appropriate point.)`,
-          agentId,
-          timestamp: Date.now(),
-        });
-        this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
-      }
-
       // Proactive compaction — model-aware threshold (matches Pi engine)
-      const modelInfo = this.modelManager.getModel(modelName);
+      const currentUsage = this.sessionManager.getTokenUsage();
+      const iterModelInfo = this.modelManager.getModel(modelName);
       const compactionRatio = getCompactionThreshold(
-        modelInfo ? { contextLength: contextLimit, provider: modelInfo.provider } : undefined,
+        iterModelInfo ? { contextLength: contextLimit, provider: iterModelInfo.provider } : undefined,
         modelName,
       );
       const proactiveRatio = Math.max(0.40, compactionRatio - 0.15);
       const proactiveThreshold = Math.floor(contextLimit * proactiveRatio);
       if (currentUsage > proactiveThreshold) {
         log.info(`[Mythos] Context at ${Math.round(currentUsage / contextLimit * 100)}% — proactive compaction before iteration ${currentIteration + 1}`);
-        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName, proactiveRatio);
         if (signal?.aborted) break;
       }
+
+      // Emit iteration telemetry AFTER proactive compaction so UI shows post-compaction usage
+      this.emit({
+        type: 'iteration',
+        requestId,
+        current: currentIteration + 1,
+        max: effectiveMaxIter,
+        contextUsage: this.sessionManager.getTokenUsage(),
+        contextLimit,
+      });
 
       try {
       // ──────────────────────────────────────────────────────────────────────────
@@ -491,15 +479,17 @@ export class MythosAgentLoop {
           break;
         }
 
-        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName);
         if (signal?.aborted) break;
 
         const postToolTokens = this.sessionManager.getTokenUsage();
         const postToolCompactionMode = this.providerRegistry.getSettings().compactionMode ?? 'hybrid';
-        const guardThreshold = Math.floor(contextLimit * (postToolCompactionMode === 'model' ? 0.90 : 0.75));
+        const guardRatio = postToolCompactionMode === 'model' ? 0.90 : compactionRatio;
+        const guardThreshold = Math.floor(contextLimit * guardRatio);
         if (postToolTokens > guardThreshold) {
           log.info(`[Mythos] Post-tool context at ${Math.round(postToolTokens / contextLimit * 100)}% — guard-rail compaction`);
-          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, 0.50);
+          const aggressiveRatio = Math.max(0.40, compactionRatio - 0.25);
+          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName, aggressiveRatio);
           if (signal?.aborted) break;
         }
 
@@ -757,6 +747,7 @@ export class MythosAgentLoop {
 
     // Get settings for llama-server options
     const settings = this.providerRegistry.getSettings();
+    clampProviderMessagesToBudget(messages, this.currentContextLimit, settings.compactionMode ?? 'hybrid', '[Mythos:Reasoning]');
 
     const request: ProviderRequest = {
       model,
@@ -905,6 +896,7 @@ export class MythosAgentLoop {
 
     // Get settings for llama-server options
     const settings = this.providerRegistry.getSettings();
+    clampProviderMessagesToBudget(providerMessages, this.currentContextLimit, compactionMode, '[Mythos:Coda]');
     const thinkingOverride = settings.agentThinkingOverrides?.[agent.id];
 
     const request: ProviderRequest = {

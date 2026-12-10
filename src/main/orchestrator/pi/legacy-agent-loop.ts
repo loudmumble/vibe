@@ -64,7 +64,7 @@ import { getAgent, getAgentSystemPrompt, cleanResponseText } from '../agents';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
 import { AgentLoop } from '../agent-loop';
-import { ContextCompactor, capToolOutput } from '../compaction';
+import { ContextCompactor, getCompactionThreshold, capToolOutput, clampProviderMessagesToBudget } from '../compaction';
 import { TaskPersistence } from '../task-persistence';
 import type { TaskItem } from '../task-persistence';
 import { userMessageQueue } from '../user-message-queue';
@@ -340,8 +340,14 @@ export class LegacyAgentLoop {
         this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
       }
 
-      // Compaction check at start of each iteration
-      await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+      // Proactive compaction check at start of each iteration (model-aware, matches Pi)
+      const iterModelInfo = this.modelManager.getModel(modelName);
+      const compactionRatio = getCompactionThreshold(
+        iterModelInfo ? { contextLength: contextLimit, provider: iterModelInfo.provider } : undefined,
+        modelName,
+      );
+      const proactiveRatio = Math.max(0.40, compactionRatio - 0.15);
+      await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName, proactiveRatio);
       if (signal?.aborted) { this.emit({ type: 'done', requestId, doneReason: 'aborted' }); return; }
 
       this.emit({
@@ -387,6 +393,7 @@ export class LegacyAgentLoop {
       const messages = this.sessionManager.buildSessionContext().messages;
       const transformed = this.transformContext(messages);
       const providerMessages = this.convertToLlm(transformed, agent, modelName, supplementaryBlocks);
+      clampProviderMessagesToBudget(providerMessages, contextLimit, compactionMode, '[Legacy]');
       const effectiveThinkingBudget = (this.providerRegistry.getSettings().agentThinkingOverrides?.[agent.id]) ?? 0;
 
       // Stage B: callProvider
@@ -569,7 +576,7 @@ export class LegacyAgentLoop {
         }
 
         // Compaction after tool execution
-        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName);
         if (signal?.aborted) {
           this.emit({ type: 'done', requestId, doneReason: 'aborted' });
           return;
@@ -578,10 +585,12 @@ export class LegacyAgentLoop {
         // Guard-rail: if tool results pushed context past threshold, force aggressive compaction
         const postToolTokens = this.sessionManager.getTokenUsage();
         const postToolCompactionMode = this.providerRegistry.getSettings().compactionMode ?? 'hybrid';
-        const guardThreshold = Math.floor(contextLimit * (postToolCompactionMode === 'model' ? 0.90 : 0.75));
+        const guardRatio = postToolCompactionMode === 'model' ? 0.90 : compactionRatio;
+        const guardThreshold = Math.floor(contextLimit * guardRatio);
         if (postToolTokens > guardThreshold) {
           log.info(`[Legacy] Post-tool context at ${Math.round(postToolTokens / contextLimit * 100)}% — guard-rail compaction`);
-          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, 0.50);
+          const aggressiveRatio = Math.max(0.40, compactionRatio - 0.25);
+          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName, aggressiveRatio);
           if (signal?.aborted) {
             this.emit({ type: 'done', requestId, doneReason: 'aborted' });
             return;

@@ -325,6 +325,80 @@ export function microcompactCacheAware(
   return { messages: result, clearedCount, deferredForCache: false };
 }
 
+/**
+ * Shared outbound prompt-size clamp for all in-process engines (Pi, OpenMythos,
+ * Legacy, AgentLoop). Prevents oversized assembled prompts (e.g. long reasoning
+ * chains or recent large tool outputs) from exceeding `contextLimit` on local
+ * servers (llama-server / Ollama) while preserving the live system prompt (idx 0),
+ * compaction summaries, and the most recent message.
+ */
+export function clampProviderMessagesToBudget(
+  providerMessages: ProviderMessage[],
+  contextLimit: number,
+  compactionMode: 'deterministic' | 'hybrid' | 'model' = 'hybrid',
+  logPrefix = '[Compaction]',
+): number {
+  const estimateMsgTokens = (m: ProviderMessage): number => {
+    const contentLen = (m.content ?? '').length;
+    const toolCallsLen = m.toolCalls ? JSON.stringify(m.toolCalls).length : 0;
+    const partsLen = m.contentParts
+      ? m.contentParts.reduce((s, p) => s + (p.type === 'text' ? p.text.length : 1000), 0)
+      : 0;
+    return Math.ceil((contentLen + toolCallsLen + partsLen + 32) / CHARS_PER_TOKEN);
+  };
+
+  const reserveTokens = compactionMode === 'model'
+    ? Math.floor(contextLimit * 0.10)
+    : Math.floor(contextLimit * 0.35);
+  const maxPromptTokens = Math.max(512, contextLimit - reserveTokens);
+  let estimatedTokens = providerMessages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+
+  if (estimatedTokens <= maxPromptTokens) {
+    return estimatedTokens;
+  }
+
+  log.warn(`${logPrefix} Assembled prompt exceeds model limit (${estimatedTokens} est. tokens vs ${maxPromptTokens} max) — clamping before send`);
+
+  // Trim oldest non-system messages first (preserving index 0 system prompt and compaction summaries)
+  let trimIdx = 1;
+  while (estimatedTokens > maxPromptTokens && trimIdx < providerMessages.length - 1) {
+    if (providerMessages[trimIdx].role === 'system') {
+      trimIdx++;
+      continue;
+    }
+    const removed = providerMessages.splice(trimIdx, 1)[0];
+    estimatedTokens -= estimateMsgTokens(removed);
+  }
+
+  // Still over: trim historical system messages (keep index 0 live system prompt & final message)
+  while (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
+    const removed = providerMessages.splice(1, 1)[0];
+    estimatedTokens -= estimateMsgTokens(removed);
+  }
+
+  // Extreme overflow: truncate huge last message or system prompt
+  if (estimatedTokens > maxPromptTokens && providerMessages.length > 0) {
+    const lastMsg = providerMessages.length > 1 ? providerMessages[providerMessages.length - 1] : null;
+    if (lastMsg && lastMsg.content) {
+      const allowedLastMsgChars = Math.floor(maxPromptTokens * 0.6 * CHARS_PER_TOKEN);
+      if (lastMsg.content.length > allowedLastMsgChars) {
+        lastMsg.content = stripLoneSurrogates(lastMsg.content.slice(0, allowedLastMsgChars)) + '\n\n[... truncated by safety layer]';
+      }
+    }
+    const userMsgTokens = providerMessages.length > 1
+      ? Math.ceil((providerMessages[providerMessages.length - 1].content ?? '').length / CHARS_PER_TOKEN)
+      : 0;
+    const availableForSystem = Math.max(1500, (maxPromptTokens - userMsgTokens) * CHARS_PER_TOKEN);
+    if (providerMessages[0].role === 'system' && providerMessages[0].content && providerMessages[0].content.length > availableForSystem) {
+      const limit = Math.floor(availableForSystem);
+      providerMessages[0].content = stripLoneSurrogates(providerMessages[0].content.slice(0, limit)) + '\n\n[System prompt truncated to fit context window]';
+    }
+    estimatedTokens = providerMessages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+  }
+
+  return estimatedTokens;
+}
+
 // ─── ContextCompactor ─────────────────────────────────────────────────────────
 
 export class ContextCompactor {
@@ -468,7 +542,8 @@ export class ContextCompactor {
 
   /**
    * Force compaction regardless of current usage — triggered by the UI "Compact" button.
-   * Always runs Layer 1, then Layer 2 if there's content to summarize.
+   * Honors `deterministic` compaction mode (zero LLM calls) and otherwise runs Layer 2
+   * with automatic deterministic fallback if Layer 2 fails or returns empty.
    */
   async forceCompact(
     requestId: string,
@@ -477,6 +552,11 @@ export class ContextCompactor {
     agentId: AgentId,
   ): Promise<CompactionResult> {
     log.info('[ContextCompactor] Manual (forced) compaction requested');
+
+    const compactionMode =
+      (typeof this.opts.providerRegistry.getSettings === 'function'
+        ? this.opts.providerRegistry.getSettings()?.compactionMode
+        : undefined) ?? 'hybrid';
 
     // Layer 1: always apply observation masking
     const ctx = this.opts.sessionManager.buildSessionContext();
@@ -499,6 +579,10 @@ export class ContextCompactor {
         // The model's real context limit is already correct in the store from iteration/done events.
       });
       return { compacted: true, layer: 1, tokensBefore: Math.ceil(originalChars / CHARS_PER_TOKEN), tokensAfter: Math.ceil(maskedChars / CHARS_PER_TOKEN) };
+    }
+
+    if (compactionMode === 'deterministic') {
+      return this._commitDeterministicCompaction(requestId, contextLimit, 0.5);
     }
 
     return this._runLayer2(requestId, contextLimit, signal, agentId, true);
@@ -524,7 +608,7 @@ export class ContextCompactor {
 
     if (this._compactionFailures >= MAX_COMPACTION_FAILURES) {
       log.warn('[ContextCompactor] Layer 2 circuit breaker tripped — skipping LLM summarization (Layer 1 already applied)');
-      if (isNearOverflow) {
+      if (isNearOverflow || allowSmall) {
         return this._commitDeterministicCompaction(requestId, contextLimit, isOverflow ? 0.75 : 0.6);
       }
       return { compacted: false, layer: null };
@@ -740,7 +824,7 @@ export class ContextCompactor {
 
       if (!summaryText) {
         log.warn('[ContextCompactor] Layer 2 returned empty summary');
-        if (isNearOverflow) {
+        if (isNearOverflow || allowSmall) {
           return this._commitDeterministicCompaction(requestId, contextLimit, compactFraction);
         }
         return { compacted: false, layer: null };
@@ -781,7 +865,7 @@ export class ContextCompactor {
       const errMsg = err instanceof Error ? err.message : String(err);
       this._compactionFailures++;
       log.error(`[ContextCompactor] Layer 2 failed (${this._compactionFailures}/${MAX_COMPACTION_FAILURES}):`, errMsg);
-      if (isNearOverflow) {
+      if (isNearOverflow || allowSmall) {
         return this._commitDeterministicCompaction(requestId, contextLimit, compactFraction);
       }
       return { compacted: false, layer: null };

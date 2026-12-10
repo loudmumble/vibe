@@ -623,7 +623,7 @@ const initialState = {
   toolCalls: [] as ToolCallDisplay[],
   isRunning: false,
   currentIteration: 0,
-  maxIterations: 25,
+  maxIterations: 200,
   currentRequestId: null as string | null,
   streamingText: '',
   streamingThoughts: '',

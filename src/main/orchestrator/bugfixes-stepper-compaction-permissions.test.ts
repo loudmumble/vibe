@@ -1,12 +1,14 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { ContextCompactor } from './compaction';
+import { ContextCompactor, clampProviderMessagesToBudget } from './compaction';
 import { SessionManager } from './session-manager';
 import { MCPDefense } from './security/mcp-defense';
 import { isSimpleCommand, commandMatchesPrefix, suggestCommandPrefix } from './permission-store';
 import { authorizeToolCall, mightRequireInteractiveApproval } from './permissions';
 import { StreamingToolExecutor } from './streaming-tool-executor';
 import { isParallelSafeTool, parseToolArguments } from './tool-pipeline';
-import type { ProviderRequest, ProviderStreamChunk } from './providers/types';
+import { getAgent } from './agents';
+import { HermesAgentEngine } from './claude-code/hermes-agent-engine';
+import type { ProviderMessage, ProviderRequest, ProviderStreamChunk } from './providers/types';
 
 describe('Bug 2: Context compaction overflow recovery', () => {
   afterEach(() => {
@@ -261,5 +263,107 @@ describe('Bug 3: False permission prompts & approval blocking', () => {
     const results = await executor.finish();
     expect(results.map((r) => r.toolCallId)).toEqual(['tc-outside', 'tc-after']);
     expect(executed).toEqual(['tc-outside', 'tc-after']);
+  });
+});
+
+describe('Step default 200 & cross-endpoint compaction', () => {
+  it('sets default maxIterations to 200 for primary interactive agents while keeping internal agents at 1', () => {
+    for (const id of ['build', 'sisyphus', 'atlas', 'coder', 'security', 'plan', 'tutor', 'manus', 'claude-code', 'qwen-code'] as const) {
+      expect(getAgent(id).maxIterations).toBe(200);
+    }
+    expect(getAgent('compaction').maxIterations).toBe(1);
+    expect(getAgent('title').maxIterations).toBe(1);
+  });
+
+  it('clampProviderMessagesToBudget trims oldest non-system messages while preserving system prompt and compaction summary', () => {
+    const msgs: ProviderMessage[] = [
+      { role: 'system', content: 'Live system prompt' },
+      { role: 'system', content: '[Conversation Summary] Key progress' },
+      { role: 'user', content: 'old turn 1 ' + 'a'.repeat(8000) },
+      { role: 'assistant', content: 'old reply 1 ' + 'b'.repeat(8000) },
+      { role: 'user', content: 'latest user request' },
+    ];
+
+    const tokensAfter = clampProviderMessagesToBudget(msgs, 4000, 'hybrid', '[Test]');
+    expect(tokensAfter).toBeLessThanOrEqual(Math.floor(4000 * 0.65));
+    expect(msgs[0].content).toBe('Live system prompt');
+    expect(msgs.some((m) => m.content.includes('[Conversation Summary] Key progress'))).toBe(true);
+    expect(msgs[msgs.length - 1].content).toBe('latest user request');
+  });
+
+  it('ContextCompactor.forceCompact falls back to deterministic compaction when Layer 2 fails even below 90% usage', async () => {
+    const failingProvider = {
+      isConfigured: () => true,
+      async *stream(): AsyncGenerator<ProviderStreamChunk> {
+        yield { type: 'error', error: 'simulated 500 error' };
+      },
+    };
+    const sm = SessionManager.inMemory();
+    for (let i = 0; i < 6; i++) {
+      sm.appendMessage({
+        id: `fc-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `Manual compact turn ${i} ` + 'data '.repeat(200),
+        timestamp: i,
+      });
+    }
+    const usageBefore = sm.getTokenUsage();
+    expect(usageBefore).toBeLessThan(20_000); // Well below 90% of 50k
+
+    const emit = vi.fn();
+    const compactor = new ContextCompactor({
+      sessionManager: sm,
+      modelManager: {
+        getAssignment: vi.fn(() => ({ provider: 'llamacpp', modelName: 'unsloth/Qwen4-35B' })),
+        getModel: vi.fn(() => ({ provider: 'llamacpp', contextLength: 50_000 })),
+      } as never,
+      providerRegistry: {
+        getProvider: vi.fn(() => failingProvider),
+        getSettings: vi.fn(() => ({ compactionMode: 'hybrid' })),
+      } as never,
+      emit,
+    });
+
+    const res = await compactor.forceCompact('req-manual-compact', 50_000, new AbortController().signal, 'sisyphus');
+    expect(res.compacted).toBe(true);
+    expect(sm.getTokenUsage()).toBeLessThan(usageBefore);
+    expect(emit).toHaveBeenCalledWith(expect.objectContaining({ type: 'compaction', requestId: 'req-manual-compact' }));
+  });
+
+  it('HermesAgentEngine.forceCompact compacts orchestrator session and emits compaction event', async () => {
+    const sent: unknown[] = [];
+    const mockWin = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn((_ch: string, ev: unknown) => sent.push(ev)) },
+    } as never;
+
+    const sm = SessionManager.inMemory();
+    for (let i = 0; i < 6; i++) {
+      sm.appendMessage({
+        id: `ha-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `Hermes turn ${i} ` + 'x'.repeat(1200),
+        timestamp: i,
+      });
+    }
+    const usageBefore = sm.getTokenUsage();
+
+    const engine = new HermesAgentEngine({
+      window: mockWin,
+      cwd: '/tmp/hermes-test',
+      sessionManager: sm,
+      modelManager: {
+        getAssignment: vi.fn(() => ({ provider: 'llamacpp', modelName: 'unsloth/Qwen4-35B' })),
+        getModel: vi.fn(() => ({ provider: 'llamacpp', contextLength: 32_768 })),
+      } as never,
+      providerRegistry: {
+        getProvider: vi.fn(() => ({ isConfigured: () => true })),
+        getSettings: vi.fn(() => ({ compactionMode: 'deterministic' })),
+      } as never,
+    });
+
+    await engine.forceCompact('req-hermes-compact', 32_768, new AbortController().signal, 'sisyphus');
+    expect(sm.getTokenUsage()).toBeLessThan(usageBefore);
+    expect(sent.some((e) => (e as { type?: string }).type === 'compaction')).toBe(true);
   });
 });

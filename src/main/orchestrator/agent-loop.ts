@@ -829,7 +829,7 @@ export class AgentLoop {
       );
       if (currentTokens > proactiveThreshold) {
         log.info('[AgentLoop] Context at ' + Math.round(currentTokens / iterContextLimit * 100) + '% — proactive compaction before iteration');
-        await this.maybeCompact(requestId, proactiveThreshold, signal, iterModelName);
+        await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.60);
       }
       // Estimate tokens from full message serialization (not just content) to
       // account for tool calls, role tokens, and structured data.
@@ -1033,9 +1033,8 @@ export class AgentLoop {
             // isn't registered — we don't know the real limit, so defaulting to 32768 would
             // produce an 8K threshold and trigger a Layer 2 LLM call against a server that
             // just gave an empty response, which almost always fails with "fetch failed".
-            if (ctxModelInfo && estimatedTokens > Math.floor(ctxModelInfo.contextLength * 0.20)) {
-              const forceCompactLimit = Math.floor(ctxModelInfo.contextLength * 0.25);
-              await this.maybeCompact(requestId, forceCompactLimit, signal, iterModelName);
+            if (ctxModelInfo && estimatedTokens > Math.floor(iterContextLimit * 0.20)) {
+              await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.25);
             }
 
             // Inject a corrective message so the model understands what happened
@@ -1353,7 +1352,7 @@ export class AgentLoop {
           const guardThreshold = Math.floor(iterContextLimit * 0.75);
           if (combined > guardThreshold && currentTokens > 0) {
             log.info(`[AgentLoop] Tool result (${estimatedImpact} tok) would push context to ${Math.round(combined / iterContextLimit * 100)}% — compacting first`);
-            await this.maybeCompact(requestId, Math.floor(iterContextLimit * 0.50), signal, iterModelName);
+            await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.50);
           }
           this.sessionManager.appendToolResult(
             toolCallId,
@@ -2923,9 +2922,12 @@ export class AgentLoop {
     contextLimit: number,
     signal: AbortSignal,
     modelName?: string,
+    triggerRatioOverride?: number,
   ): Promise<void> {
     if (!this.sessionManager) return;
-    if (this._compactionFailures >= AgentLoop.MAX_COMPACTION_FAILURES) {
+    const rawUsage = this.sessionManager.getTokenUsage();
+    const isNearOverflow = contextLimit > 0 && rawUsage >= Math.floor(contextLimit * 0.90);
+    if (this._compactionFailures >= AgentLoop.MAX_COMPACTION_FAILURES && !isNearOverflow) {
       log.warn('[AgentLoop] Compaction circuit breaker tripped — skipping compaction');
       return;
     }
@@ -2939,7 +2941,14 @@ export class AgentLoop {
     });
 
     try {
-      const result = await compactor.maybeCompact(requestId, contextLimit, signal, ctx.agentId, modelName);
+      const result = await compactor.maybeCompact(
+        requestId,
+        contextLimit,
+        signal,
+        ctx.agentId,
+        modelName,
+        triggerRatioOverride,
+      );
       if (result.compacted && result.layer === 2) {
         this._compactionFailures = 0;
       }
