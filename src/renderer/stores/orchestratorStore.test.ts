@@ -371,5 +371,68 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
     expect(mockAgents).toHaveBeenCalledTimes(1);
     expect(useOrchestratorStore.getState().agents.map(a => a.id)).toEqual(['custom-1']);
   });
+
+  it('syncs availableModels, defaultModel, and agentModelOverrides on loadProviderModels and models_refreshed', async () => {
+    const prevModels = (window.electronAPI as any).orchestratorModels;
+    const prevState = (window.electronAPI as any).orchestratorState;
+    try {
+      (window.electronAPI as any).orchestratorModels = vi.fn().mockResolvedValue({
+        success: true,
+        models: [
+          {
+            id: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL',
+            displayName: 'Qwen4-35B',
+            provider: 'llamacpp',
+            supportsTools: true,
+            supportsThinking: true,
+            contextLength: 65792,
+            family: 'qwen4',
+            isFree: true,
+            metadata: {},
+          },
+        ],
+        assignments: [
+          { agentId: 'sisyphus', provider: 'llamacpp', modelName: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL', reason: 'User default model' },
+        ],
+      });
+      (window.electronAPI as any).orchestratorState = vi.fn().mockResolvedValue({
+        success: true,
+        state: {
+          defaultProvider: 'llamacpp',
+          defaultModel: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL',
+          agentModelOverrides: {},
+          contextLimit: 65792,
+        },
+      });
+
+      useOrchestratorStore.setState({
+        defaultProvider: 'llamacpp',
+        defaultModel: 'unsloth/Qwen3.8-27B-GGUF',
+        agentModelOverrides: { sisyphus: { provider: 'llamacpp', model: 'unsloth/Qwen3.8-27B-GGUF' } },
+        availableModels: [],
+        modelAssignments: [{ agentId: 'sisyphus', provider: 'llamacpp', modelName: 'unsloth/Qwen3.8-27B-GGUF', reason: 'stale' }],
+      });
+
+      useOrchestratorStore.getState().handleStreamEvent({
+        type: 'custom',
+        requestId: 'system',
+        data: { subType: 'models_refreshed' },
+      } as any);
+
+      // Flush microtasks for async loadProviderModels()
+      await new Promise((r) => setTimeout(r, 20));
+
+      const s = useOrchestratorStore.getState();
+      expect(s.defaultModel).toBe('unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL');
+      expect(s.agentModelOverrides).toEqual({});
+      expect(s.modelAssignments[0]?.modelName).toBe('unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL');
+      expect(s.availableModels.map((m) => m.name)).toEqual(['unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL']);
+      expect(s.availableModels[0]?.capabilities.family).toBe('qwen4');
+      expect(s.contextLimit).toBe(65792);
+    } finally {
+      (window.electronAPI as any).orchestratorModels = prevModels;
+      (window.electronAPI as any).orchestratorState = prevState;
+    }
+  });
 });
 

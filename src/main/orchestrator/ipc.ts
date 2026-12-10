@@ -595,7 +595,17 @@ export async function initializeOrchestrator(
       log.debug('[orchestrator] seedLoadedModelFromPs failed (non-critical):', seedErr instanceof Error ? seedErr.message : String(seedErr));
     }
 
-    return mm.refresh();
+    await mm.refresh();
+    if (pr.consumeSettingsReconciled()) {
+      saveProviderSettings(pr.getSettings());
+    }
+    if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+      orchestratorWindow.webContents.send('orchestrator:stream', {
+        type: 'custom',
+        requestId: 'system',
+        data: { subType: 'models_refreshed' },
+      });
+    }
   }).catch(err => {
     log.error('[orchestrator] GPU detection or model refresh failed during init:', err);
   });
@@ -1661,6 +1671,9 @@ function registerOrchestratorHandlers(): void {
         if (modelManager) {
           modelManager.assignModelsToAgents();
         }
+        if (providerRegistry.consumeSettingsReconciled()) {
+          saveProviderSettings(providerRegistry.getSettings());
+        }
       } catch (refreshErr: unknown) {
         const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
         log.warn('[orchestrator:set-llamacpp-config] Model refresh failed: ' + msg);
@@ -2523,6 +2536,9 @@ function registerOrchestratorHandlers(): void {
 
     try {
       await mm.refresh();
+      if (providerRegistry?.consumeSettingsReconciled()) {
+        saveProviderSettings(providerRegistry.getSettings());
+      }
       return { success: true };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2822,6 +2838,9 @@ function registerOrchestratorHandlers(): void {
           await pr.refreshAllModels();
           if (modelManager) {
             modelManager.assignModelsToAgents();
+          }
+          if (pr.consumeSettingsReconciled()) {
+            saveProviderSettings(pr.getSettings());
           }
         } catch (refreshErr: unknown) {
           const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);

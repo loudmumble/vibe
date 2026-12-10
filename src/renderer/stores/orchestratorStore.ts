@@ -2197,6 +2197,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           // The engine appended the message to the backend session BEFORE emitting
           // this event, so loadSessionContext() will fetch it with the correct ID.
           get().loadSessionContext();
+        } else if (data?.subType === 'models_refreshed') {
+          get().loadProviderModels();
         }
         break;
       }
@@ -2571,17 +2573,41 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     try {
       const result = await window.electronAPI.orchestratorModels();
       if (result.success) {
+        const models = result.models ?? [];
         const updates: Partial<OrchestratorState> = {
-          providerModels: result.models ?? [],
+          providerModels: models,
           modelAssignments: result.assignments ?? [],
+          availableModels: models.map((m) => ({
+            name: m.id,
+            capabilities: {
+              supportsTools: m.supportsTools ?? false,
+              supportsThinking: m.supportsThinking ?? false,
+              contextLength: m.contextLength ?? 32768,
+              family: m.family ?? '',
+              parameterSize: m.metadata?.parameterSize ?? '',
+              quantization: m.metadata?.quantization ?? '',
+            },
+            isAvailable: true,
+          })),
         };
         try {
           const stateResult = await window.electronAPI.orchestratorState?.();
-          if (stateResult?.success && stateResult.state?.contextLimit) {
-            updates.contextLimit = stateResult.state.contextLimit;
+          if (stateResult?.success && stateResult.state) {
+            if (stateResult.state.contextLimit) {
+              updates.contextLimit = stateResult.state.contextLimit;
+            }
+            if (stateResult.state.defaultProvider !== undefined) {
+              updates.defaultProvider = stateResult.state.defaultProvider;
+            }
+            if (stateResult.state.defaultModel !== undefined) {
+              updates.defaultModel = stateResult.state.defaultModel;
+            }
+            if (stateResult.state.agentModelOverrides !== undefined) {
+              updates.agentModelOverrides = stateResult.state.agentModelOverrides;
+            }
           }
         } catch (_stateErr: unknown) {
-          // Keep existing contextLimit if state fetch fails
+          // Keep existing state fields if state fetch fails
         }
         set(updates);
       }

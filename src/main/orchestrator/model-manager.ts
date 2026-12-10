@@ -534,11 +534,19 @@ export class ModelManager {
     // from assigning different tags of the same family (qwen3.5:latest vs qwen3.5:9b)
     // which causes VRAM model swaps on single-GPU setups.
     const globalSettings = this.registry.getSettings();
-    const userDefaultOllama = (globalSettings.defaultProvider === 'ollama' && globalSettings.defaultModel)
+    const ollamaModels = this.registry.getProviderModels('ollama');
+    const llamacppModels = this.registry.getProviderModels('llamacpp');
+    const rawDefaultOllama = (globalSettings.defaultProvider === 'ollama' && globalSettings.defaultModel)
       ? globalSettings.defaultModel
       : null;
-    const userDefaultLlamaCpp = (globalSettings.defaultProvider === 'llamacpp' && globalSettings.defaultModel)
+    const userDefaultOllama = rawDefaultOllama && (ollamaModels.length === 0 || this.registry.findProviderModel('ollama', rawDefaultOllama))
+      ? rawDefaultOllama
+      : null;
+    const rawDefaultLlamaCpp = (globalSettings.defaultProvider === 'llamacpp' && globalSettings.defaultModel)
       ? globalSettings.defaultModel
+      : null;
+    const userDefaultLlamaCpp = rawDefaultLlamaCpp && (llamacppModels.length === 0 || this.registry.findProviderModel('llamacpp', rawDefaultLlamaCpp))
+      ? rawDefaultLlamaCpp
       : null;
     const llamacppConfigured = this.registry.getProvider('llamacpp')?.isConfigured() ?? false;
     const ollamaConfigured = this.registry.getProvider('ollama')?.isConfigured() ?? false;

@@ -91,6 +91,7 @@ export class ProviderRegistry {
   private cachedModels: Map<ProviderId, ProviderModelInfo[]> = new Map();
   private settings: ProviderSettings;
   private gpuPoolRouter: GPUPoolRouter | null = null;
+  private settingsReconciled: boolean = false;
 
   constructor(settings?: ProviderSettings) {
     this.settings = settings ?? createDefaultProviderSettings();
@@ -170,6 +171,64 @@ export class ProviderRegistry {
     return this.providers.get(id)?.isConfigured() ?? false;
   }
 
+  /**
+   * Reconcile stale local-server model IDs (e.g. llama-server restarted with a
+   * new model, or an Ollama model removed) against the live list reported by
+   * the provider. Only runs when `models.length > 0` so an offline server never
+   * clobbers saved settings.
+   */
+  private reconcileStaleLocalModels(providerId: ProviderId): boolean {
+    if (providerId !== 'llamacpp' && providerId !== 'ollama') return false;
+    const models = this.cachedModels.get(providerId) ?? [];
+    if (models.length === 0) return false;
+
+    let changed = false;
+    const replacementId = models[0].id;
+
+    if (
+      this.settings.defaultProvider === providerId &&
+      (!this.settings.defaultModel || !this.findProviderModel(providerId, this.settings.defaultModel))
+    ) {
+      const prev = this.settings.defaultModel || '(empty)';
+      this.settings.defaultModel = replacementId;
+      changed = true;
+      log.info(
+        `[ProviderRegistry] Reconciled stale ${providerId} defaultModel: ${prev} -> ${replacementId}`,
+      );
+    }
+
+    for (const [agentId, override] of Object.entries(this.settings.agentModelOverrides)) {
+      if (override.provider === providerId && !this.findProviderModel(providerId, override.model)) {
+        if (this.settings.defaultProvider === providerId) {
+          delete this.settings.agentModelOverrides[agentId];
+          log.info(
+            `[ProviderRegistry] Removed stale ${providerId} override for "${agentId}" (${override.model} no longer loaded)`,
+          );
+        } else {
+          this.settings.agentModelOverrides[agentId] = {
+            provider: providerId,
+            model: replacementId,
+          };
+          log.info(
+            `[ProviderRegistry] Updated stale ${providerId} override for "${agentId}": ${override.model} -> ${replacementId}`,
+          );
+        }
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.settingsReconciled = true;
+    }
+    return changed;
+  }
+
+  consumeSettingsReconciled(): boolean {
+    const val = this.settingsReconciled;
+    this.settingsReconciled = false;
+    return val;
+  }
+
   async refreshAllModels(): Promise<ProviderModelInfo[]> {
     this.cachedModels.clear();
     const allModels: ProviderModelInfo[] = [];
@@ -180,6 +239,7 @@ export class ProviderRegistry {
       try {
         const models = await provider.listModels();
         this.cachedModels.set(providerId, models);
+        this.reconcileStaleLocalModels(providerId);
         allModels.push(...models);
         log.info('[ProviderRegistry] ' + providerId + ': ' + models.length + ' models');
       } catch (err: unknown) {
@@ -203,6 +263,7 @@ export class ProviderRegistry {
     try {
       const models = await provider.listModels();
       this.cachedModels.set(providerId, models);
+      this.reconcileStaleLocalModels(providerId);
       return models;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -300,20 +361,35 @@ export class ProviderRegistry {
     if (override) {
       const provider = this.providers.get(override.provider);
       if (provider?.isConfigured()) {
-        return { provider: override.provider, model: override.model };
+        const isLocal = override.provider === 'llamacpp' || override.provider === 'ollama';
+        const cached = isLocal ? (this.cachedModels.get(override.provider) ?? []) : [];
+        if (isLocal && cached.length > 0 && !this.findProviderModel(override.provider, override.model)) {
+          if (this.settings.defaultProvider !== override.provider) {
+            return { provider: override.provider, model: cached[0].id };
+          }
+          // Same provider as defaultProvider: fall through to defaultModel resolution
+        } else {
+          return { provider: override.provider, model: override.model };
+        }
+      } else {
+        log.warn(
+          '[ProviderRegistry] Override for "' + agentId + '" points to unconfigured ' +
+          'provider "' + override.provider + '" — falling back',
+        );
       }
-      log.warn(
-        '[ProviderRegistry] Override for "' + agentId + '" points to unconfigured ' +
-        'provider "' + override.provider + '" — falling back',
-      );
     }
 
     if (this.settings.defaultModel && this.settings.defaultProvider) {
       const provider = this.providers.get(this.settings.defaultProvider);
       if (provider?.isConfigured()) {
+        const isLocal = this.settings.defaultProvider === 'llamacpp' || this.settings.defaultProvider === 'ollama';
+        const cached = isLocal ? (this.cachedModels.get(this.settings.defaultProvider) ?? []) : [];
+        const model = (isLocal && cached.length > 0 && !this.findProviderModel(this.settings.defaultProvider, this.settings.defaultModel))
+          ? cached[0].id
+          : this.settings.defaultModel;
         return {
           provider: this.settings.defaultProvider,
-          model: this.settings.defaultModel,
+          model,
         };
       }
     }

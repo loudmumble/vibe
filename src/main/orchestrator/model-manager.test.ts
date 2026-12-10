@@ -118,4 +118,34 @@ describe('Assignment priority chain', () => {
     // Should not throw even with no models
     expect(() => mgr.assignModelsToAgents()).not.toThrow();
   });
+
+  it('assigns live llamacpp model instead of stale saved defaultModel after server swap', async () => {
+    const settings = createDefaultProviderSettings();
+    settings.providers.ollama.enabled = false;
+    settings.providers.llamacpp.enabled = true;
+    settings.defaultProvider = 'llamacpp';
+    settings.defaultModel = 'unsloth/Qwen3.8-27B-GGUF';
+
+    const reg = new ProviderRegistry(settings);
+    const llamacpp = reg.getProvider('llamacpp')!;
+    llamacpp.listModels = async () => [
+      {
+        id: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL',
+        displayName: 'Qwen4-35B',
+        provider: 'llamacpp',
+        supportsTools: true,
+        supportsThinking: true,
+        contextLength: 65792,
+        family: 'qwen4',
+        isFree: true,
+        metadata: {},
+      },
+    ];
+
+    const mgr = new ModelManager(reg);
+    await mgr.refresh();
+
+    expect(mgr.getAssignment('sisyphus')?.modelName).toBe('unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL');
+    expect(mgr.getAssignment('build')?.modelName).toBe('unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL');
+  });
 });

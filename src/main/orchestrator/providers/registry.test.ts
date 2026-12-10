@@ -87,4 +87,59 @@ describe('ProviderRegistry', () => {
     const override = registry.getAgentModelOverride('build');
     expect(override).toBeNull();
   });
+
+  it('reconciles stale llamacpp defaultModel and agent overrides when server swaps models', async () => {
+    const settings = createDefaultProviderSettings();
+    settings.providers.ollama.enabled = false;
+    settings.providers.llamacpp.enabled = true;
+    settings.defaultProvider = 'llamacpp';
+    settings.defaultModel = 'unsloth/Qwen3.8-27B-GGUF';
+    settings.agentModelOverrides = {
+      sisyphus: { provider: 'llamacpp', model: 'unsloth/Qwen3.8-27B-GGUF' },
+    };
+
+    const reg = new ProviderRegistry(settings);
+    const llamacpp = reg.getProvider('llamacpp')!;
+    llamacpp.listModels = async () => [
+      {
+        id: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL',
+        displayName: 'Qwen4-35B',
+        provider: 'llamacpp',
+        supportsTools: true,
+        supportsThinking: true,
+        contextLength: 65792,
+        family: 'qwen4',
+        isFree: true,
+        metadata: {},
+      },
+    ];
+
+    await reg.refreshProviderModels('llamacpp');
+
+    expect(reg.getSettings().defaultModel).toBe('unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL');
+    expect(reg.getAgentModelOverride('sisyphus')).toBeNull();
+    expect(reg.resolveAgentModel('sisyphus')).toEqual({
+      provider: 'llamacpp',
+      model: 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL',
+    });
+    expect(reg.consumeSettingsReconciled()).toBe(true);
+    expect(reg.consumeSettingsReconciled()).toBe(false);
+  });
+
+  it('does not clobber saved defaultModel when local server returns 0 models (offline)', async () => {
+    const settings = createDefaultProviderSettings();
+    settings.providers.ollama.enabled = false;
+    settings.providers.llamacpp.enabled = true;
+    settings.defaultProvider = 'llamacpp';
+    settings.defaultModel = 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL';
+
+    const reg = new ProviderRegistry(settings);
+    const llamacpp = reg.getProvider('llamacpp')!;
+    llamacpp.listModels = async () => [];
+
+    await reg.refreshProviderModels('llamacpp');
+
+    expect(reg.getSettings().defaultModel).toBe('unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL');
+    expect(reg.consumeSettingsReconciled()).toBe(false);
+  });
 });

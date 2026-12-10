@@ -1278,12 +1278,13 @@ useEffect(() => {
   };
 
   // ── Derived state ────────────────────────────────────────────────────────
-  const activeAgentInfo    = agents.find(a => a.id === activeAgent);
-  const activeOverride     = agentModelOverrides[activeAgent];
-  const activeModelName    = activeOverride?.model ?? modelAssignments.find(m => m.agentId === activeAgent)?.modelName ?? '';
-  const activeModelInfo    = availableModels.find(m => m.name === activeModelName);
-  const activeModelProvider = activeOverride?.provider ?? modelAssignments.find(m => m.agentId === activeAgent)?.provider ?? '';
-  const activeSession      = sessions.find(s => s.id === activeSessionId);
+  const activeAgentInfo     = agents.find(a => a.id === activeAgent);
+  const activeAssignment    = modelAssignments.find(m => m.agentId === activeAgent);
+  const activeOverride      = agentModelOverrides[activeAgent];
+  const activeModelName     = activeAssignment?.modelName ?? activeOverride?.model ?? defaultModel ?? '';
+  const activeModelInfo     = availableModels.find(m => m.name === activeModelName);
+  const activeModelProvider = activeAssignment?.provider ?? activeOverride?.provider ?? defaultProvider ?? '';
+  const activeSession       = sessions.find(s => s.id === activeSessionId);
 
   // Derived state for the thinking indicator
   const orchRunningTc = toolCalls.find(tc => tc.state === 'running');
