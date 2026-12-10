@@ -57,6 +57,7 @@ import { permissionStore, describeRule } from './permission-store';
 import { currentApprovalMode } from './approval-gate';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
+import { resolveEffectiveContextLimit } from './context-limit';
 import { getGstackDirective, detectModelTier } from './gstack-directives';
 import { loadSeeds, generateBootContext, checkMessageForRenames } from './project-canary';
 import { loadProjectRules } from './project-rules';
@@ -472,9 +473,21 @@ export class AgentLoop {
       traceAcc = createTraceAccumulator(requestId, agentId, modelName);
     }
 
-    const modelInfo = this.modelManager.getModel(modelName);
+    let modelInfo = this.modelManager.getModel(modelName);
+    if (!modelInfo && (providerId === 'ollama' || providerId === 'llamacpp') && typeof this.providerRegistry.refreshProviderModels === 'function') {
+      try {
+        await this.providerRegistry.refreshProviderModels(providerId);
+        modelInfo = this.modelManager.getModel(modelName);
+      } catch (_refreshErr: unknown) {
+        // Proceed with configured budget fallback
+      }
+    }
     const supportsNativeTools = modelInfo?.supportsTools ?? false;
-    const contextLimit = modelInfo?.contextLength ?? 4096;
+    const contextLimit = resolveEffectiveContextLimit({
+      modelInfo,
+      providerId,
+      settings: this.providerRegistry.getSettings(),
+    });
 
     // Record agent + model in session
     this.emit({ type: 'agent_change', requestId, agentId });
@@ -802,7 +815,11 @@ export class AgentLoop {
       // Context window guard: truncate older messages if total exceeds model context.
       // Preserves system prompt (index 0) and most recent messages.
       const ctxModelInfo = this.modelManager.getModel(iterModelName);
-      const iterContextLimit = ctxModelInfo?.contextLength ?? 4096;
+      const iterContextLimit = resolveEffectiveContextLimit({
+        modelInfo: ctxModelInfo,
+        providerId: iterProviderId,
+        settings: this.providerRegistry.getSettings(),
+      });
       const reserveTokens = Math.floor(iterContextLimit * 0.35);
       const maxPromptTokens = iterContextLimit - reserveTokens;
 
@@ -1821,10 +1838,14 @@ export class AgentLoop {
     silent: boolean = false,
     format?: 'json' | Record<string, unknown>,
   ): Promise<{ text: string; rawText: string; toolCalls: ToolCallRef[]; doneReason: string; thoughts: string; usage?: TokenUsage }> {
-    const resolvedModelInfo = this.modelManager.getModel(model);
-    const resolvedContextLength = resolvedModelInfo?.contextLength ?? 4096;
-
     const settings = this.providerRegistry.getSettings();
+    const resolvedModelInfo = this.modelManager.getModel(model);
+    const resolvedContextLength = resolveEffectiveContextLimit({
+      modelInfo: resolvedModelInfo,
+      providerId: provider.id,
+      settings,
+    });
+
     const request: import('./providers/types').ProviderRequest = {
       model,
       messages,

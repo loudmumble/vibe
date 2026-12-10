@@ -176,6 +176,8 @@ export class OllamaProvider implements AIProvider {
   private _singleGpuParallelEnabled = false;
   /** Tracks num_ctx of currently loaded model to prevent unnecessary reloads from context size mismatches. */
   private _loadedModelCtx: { model: string; numCtx: number } | null = null;
+  /** Context lengths actually reported by /api/ps for currently loaded models. */
+  private _psLoadedContext = new Map<string, number>();
   /** KV cache quantization type from user settings — affects VRAM-based context calculation. */
   private _kvCacheType: string = 'f16';
   /** Models whose /api/show reports the "thinking" capability — only these get an explicit `think` flag. */
@@ -212,10 +214,16 @@ export class OllamaProvider implements AIProvider {
     if (this.baseUrl !== previousUrl) {
       // A different server: nothing learned about the old one applies to it.
       this._loadedModelCtx = null;
+      this._psLoadedContext.clear();
       this._thinkCapableModels.clear();
       this._hostVram = { saturatedBytes: 0, lowerBoundBytes: 0 };
     }
     this.applyVramSource();
+  }
+
+  /** Clear cached num_ctx so the next request applies an updated user context budget. */
+  resetLoadedContext(): void {
+    this._loadedModelCtx = null;
   }
 
   setPoolRouter(router: GPUPoolRouter): void {
@@ -272,18 +280,28 @@ export class OllamaProvider implements AIProvider {
    * Never throws; an unreachable server leaves the previous figure in place.
    */
   async refreshHostVram(): Promise<void> {
-    if (isLoopbackEndpoint(this.baseUrl)) return;
-    let loaded: Array<{ name?: string; size?: number; size_vram?: number }>;
+    let loaded: Array<{ name?: string; model?: string; size?: number; size_vram?: number; context_length?: number }>;
     try {
       const res = await fetch(`${this.baseUrl}/api/ps`, { signal: AbortSignal.timeout(3000) });
       if (!res.ok) return;
-      const data = await res.json() as { models?: Array<{ name?: string; size?: number; size_vram?: number }> };
+      const data = await res.json() as { models?: Array<{ name?: string; model?: string; size?: number; size_vram?: number; context_length?: number }> };
       loaded = data.models ?? [];
     } catch (psErr: unknown) {
       log.debug('[OllamaProvider] refreshHostVram: /api/ps unreachable on ' + this.baseUrl + ': ' +
         (psErr instanceof Error ? psErr.message : String(psErr)));
       return;
     }
+
+    this._psLoadedContext.clear();
+    for (const m of loaded) {
+      const ctx = typeof m.context_length === 'number' && m.context_length > 0 ? m.context_length : 0;
+      if (ctx > 0) {
+        if (m.name) this._psLoadedContext.set(m.name, ctx);
+        if (m.model) this._psLoadedContext.set(m.model, ctx);
+      }
+    }
+
+    if (isLoopbackEndpoint(this.baseUrl)) return;
     if (loaded.length === 0) return; // nothing loaded — nothing to measure, keep what we know
 
     let onGpu = 0;
@@ -427,7 +445,7 @@ export class OllamaProvider implements AIProvider {
         const idx = nextIdx++;
         const entry = tagList[idx];
         try {
-          probed[idx] = await this.probeModel(entry.name);
+          probed[idx] = await this.probeModel(entry.name, entry.size);
         } catch (reason: unknown) {
           log.warn('[OllamaProvider] Failed to probe model:', reason);
         }
@@ -603,7 +621,7 @@ export class OllamaProvider implements AIProvider {
     let effectiveNumCtx = requestedNumCtx;
     const bodyModelName = body.model as string;
     if (this._loadedModelCtx && this._loadedModelCtx.model === bodyModelName) {
-      if (this._loadedModelCtx.numCtx > 0) {
+      if (this._loadedModelCtx.numCtx > MIN_CONTEXT_LENGTH) {
         // Case A: reuse the established num_ctx, even if a different agent wants something else
         if (this._loadedModelCtx.numCtx !== requestedNumCtx) {
           log.info(
@@ -611,6 +629,8 @@ export class OllamaProvider implements AIProvider {
             ' (requested ' + requestedNumCtx + ') for model="' + bodyModelName + '"',
           );
         }
+        effectiveNumCtx = this._loadedModelCtx.numCtx;
+      } else if (this._loadedModelCtx.numCtx > 0 && requestedNumCtx <= this._loadedModelCtx.numCtx) {
         effectiveNumCtx = this._loadedModelCtx.numCtx;
       } else {
         // Case B: sentinel — the model was loaded by something else (another client, or a
@@ -1063,7 +1083,7 @@ export class OllamaProvider implements AIProvider {
 
   // ── Private: Model Probing ──────────────────────────────────────────────
 
-  private async probeModel(modelName: string): Promise<ProviderModelInfo | null> {
+  private async probeModel(modelName: string, diskSizeBytes?: number): Promise<ProviderModelInfo | null> {
     let showData: OllamaShowResponse;
     try {
       showData = await this.fetchShow(modelName);
@@ -1112,11 +1132,24 @@ export class OllamaProvider implements AIProvider {
       /budget_tokens/i.test(template) ||
       /<think>/.test(template);
 
-    const contextLength = this.extractContextLength(showData);
+    const { effectiveCtx: contextLength, reportedCtx, loadedCtx } = this.extractContextLength(
+      showData,
+      modelName,
+      diskSizeBytes,
+    );
 
     log.info(
-      `[OllamaProvider] ${modelName}: family=${family}, tools=${supportsTools}, thinking=${supportsThinking}, ctx=${contextLength}`,
+      `[OllamaProvider] ${modelName}: family=${family}, tools=${supportsTools}, thinking=${supportsThinking}, ctx=${contextLength} (native=${reportedCtx}${loadedCtx > 0 ? `, ps=${loadedCtx}` : ''})`,
     );
+
+    const metadata: Record<string, string> = {
+      parameterSize,
+      quantization,
+      nativeContextLength: String(reportedCtx),
+    };
+    if (loadedCtx > 0) {
+      metadata.loadedContextLength = String(loadedCtx);
+    }
 
     return {
       id: modelName,
@@ -1128,7 +1161,7 @@ export class OllamaProvider implements AIProvider {
       contextLength,
       family,
       isFree: true, // Ollama is always free (local)
-      metadata: { parameterSize, quantization },
+      metadata,
     };
   }
 
@@ -1140,9 +1173,15 @@ export class OllamaProvider implements AIProvider {
    *   2. VRAM-based limit (calculated from architecture + GPU memory)
    *   3. Quality-based limit (smaller models lose coherence at high context)
    *
-   * All calculations are logged so the reasoning is always visible.
+   * Also preserves `reportedCtx` (native trained max) and `loadedCtx` (from /api/ps)
+   * so explicit user Context Budget settings (e.g. 88K) can scale up to `reportedCtx`
+   * without being trapped by conservative VRAM estimates.
    */
-  private extractContextLength(showData: OllamaShowResponse): number {
+  private extractContextLength(
+    showData: OllamaShowResponse,
+    modelId = '',
+    diskSizeBytes?: number,
+  ): { effectiveCtx: number; reportedCtx: number; loadedCtx: number } {
     const modelInfo = showData.model_info ?? {};
     const modelName = showData.details?.family ?? 'unknown';
 
@@ -1164,27 +1203,37 @@ export class OllamaProvider implements AIProvider {
     }
     if (reportedCtx === 0) reportedCtx = 32768; // conservative default
 
+    const loadedCtx = (modelId && this._psLoadedContext.get(modelId)) || 0;
+
     // ── Extract model architecture parameters ──
     const paramSizeStr = showData.details?.parameter_size ?? '';
     const sizeMatch = paramSizeStr.match(/^([\d.]+)\s*[bB]/);
-    const paramB = sizeMatch ? parseFloat(sizeMatch[1]) : 7; // default to 7B
+    const paramCountRaw = modelInfo['general.parameter_count'];
+    const paramB = sizeMatch
+      ? parseFloat(sizeMatch[1])
+      : (typeof paramCountRaw === 'number' && paramCountRaw > 0 ? paramCountRaw / 1e9 : 7);
 
     // Architecture params from model_info (Ollama exposes these with family-prefixed keys)
     const numLayers = this.extractModelInfoInt(modelInfo, 'block_count', 32);
+    const fullAttnInterval = this.extractModelInfoInt(modelInfo, 'full_attention_interval', 1);
+    const kvLayers = fullAttnInterval > 1 ? Math.ceil(numLayers / fullAttnInterval) : numLayers;
     const hiddenSize = this.extractModelInfoInt(modelInfo, 'embedding_length', 4096);
-    const numKvHeads = this.extractModelInfoInt(modelInfo, 'attention.head_count_kv',
-      this.extractModelInfoInt(modelInfo, 'attention.head_count', 32));
     const numAttnHeads = this.extractModelInfoInt(modelInfo, 'attention.head_count', 32);
-    const headDim = numAttnHeads > 0 ? Math.ceil(hiddenSize / numAttnHeads) : 128;
+    const numKvHeads = this.extractModelInfoInt(modelInfo, 'attention.head_count_kv', numAttnHeads);
+    const keyLength = this.extractModelInfoInt(modelInfo, 'attention.key_length', 0);
+    const valueLength = this.extractModelInfoInt(modelInfo, 'attention.value_length', keyLength);
+    const headDim = keyLength > 0
+      ? Math.ceil((keyLength + (valueLength || keyLength)) / 2)
+      : (numAttnHeads > 0 ? Math.ceil(hiddenSize / numAttnHeads) : 128);
 
     // ── 2. VRAM-based context limit ──
     let vramCtx = Infinity;
     if (this._gpuTotalVram > 0) {
       const kvBytesPerElement = KV_QUANT_BYTES[this._kvCacheType] ?? KV_QUANT_BYTES['f16'];
-      // KV cache per token = 2 (K+V) * num_layers * num_kv_heads * head_dim * bytes_per_element
-      const kvBytesPerToken = 2 * numLayers * numKvHeads * headDim * kvBytesPerElement;
+      // KV cache per token = 2 (K+V) * kv_layers * num_kv_heads * head_dim * bytes_per_element
+      const kvBytesPerToken = 2 * kvLayers * numKvHeads * headDim * kvBytesPerElement;
 
-      // Estimate model weight size from parameter count and quantization
+      // Prefer real on-disk file size from /api/tags when available; otherwise estimate from param count
       const quantLevel = (showData.details?.quantization_level ?? '').toUpperCase();
       let bitsPerParam = 4.5; // default Q4_K_M estimate
       if (quantLevel.includes('Q8')) bitsPerParam = 8;
@@ -1195,21 +1244,27 @@ export class OllamaProvider implements AIProvider {
       else if (quantLevel.includes('Q2')) bitsPerParam = 2.5;
       else if (quantLevel.includes('F16')) bitsPerParam = 16;
       else if (quantLevel.includes('F32') || quantLevel.includes('FP32')) bitsPerParam = 32;
-      const modelWeightBytes = paramB * 1e9 * bitsPerParam / 8;
+      const modelWeightBytes = (typeof diskSizeBytes === 'number' && diskSizeBytes > 0)
+        ? diskSizeBytes
+        : (paramB * 1e9 * bitsPerParam / 8);
 
       const availableForKv = this._gpuTotalVram - modelWeightBytes - VRAM_SAFETY_BUFFER_BYTES;
       if (availableForKv > 0 && kvBytesPerToken > 0) {
-        vramCtx = Math.floor(availableForKv / kvBytesPerToken);
-        // Round down to nearest 1024 for cleaner values
-        vramCtx = Math.floor(vramCtx / 1024) * 1024;
+        const estimated = Math.floor(Math.floor(availableForKv / kvBytesPerToken) / 1024) * 1024;
+        // Avoid the tight-VRAM cliff: when weights nearly fill the GPU, Ollama spills
+        // layers to system RAM (just like when availableForKv <= 0). Don't slam a
+        // 32K–256K model down to 4096 just because single-GPU headroom is narrow.
+        if (estimated >= 8192 || reportedCtx < 16384) {
+          vramCtx = estimated;
+        }
       }
 
       log.info(
-        `[OllamaProvider] VRAM context calc for ${paramSizeStr}: ` +
+        `[OllamaProvider] VRAM context calc for ${paramSizeStr || modelId}: ` +
         `gpu=${(this._gpuTotalVram / (1024 ** 3)).toFixed(1)}GiB, ` +
         `weights=${(modelWeightBytes / (1024 ** 3)).toFixed(1)}GiB (${quantLevel || 'Q4_K_M est'}), ` +
-        `kvPerToken=${kvBytesPerToken}B (${this._kvCacheType}, ${numLayers}L×${numKvHeads}KVH×${headDim}HD), ` +
-        `availForKv=${(availableForKv / (1024 ** 3)).toFixed(1)}GiB → vramCtx=${vramCtx}`,
+        `kvPerToken=${kvBytesPerToken}B (${this._kvCacheType}, ${kvLayers}/${numLayers}L×${numKvHeads}KVH×${headDim}HD), ` +
+        `availForKv=${(availableForKv / (1024 ** 3)).toFixed(1)}GiB → vramCtx=${vramCtx === Infinity ? 'N/A' : vramCtx}`,
       );
     } else {
       log.info('[OllamaProvider] No GPU VRAM data — skipping VRAM-based context calculation');
@@ -1221,25 +1276,29 @@ export class OllamaProvider implements AIProvider {
     // e.g., 9B → 22500, 14B → 35000, 30B → 75000, 3B → 7500
     const qualityCtx = Math.floor(paramB * QUALITY_TOKENS_PER_PARAM_B);
 
-    // ── Take the minimum of all three limits ──
-    const effectiveCtx = Math.max(
+    // ── Take the minimum of all three limits, never below what /api/ps already loaded ──
+    let effectiveCtx = Math.max(
       MIN_CONTEXT_LENGTH,
       Math.min(reportedCtx, vramCtx, qualityCtx),
     );
+    if (loadedCtx > effectiveCtx) {
+      effectiveCtx = Math.min(reportedCtx, loadedCtx);
+    }
 
     // Determine which limit was binding for the log message
     let bindingReason = 'reported';
-    if (effectiveCtx === qualityCtx && qualityCtx <= vramCtx && qualityCtx <= reportedCtx) bindingReason = 'quality';
+    if (loadedCtx > 0 && effectiveCtx === Math.min(reportedCtx, loadedCtx)) bindingReason = 'ps_loaded';
+    else if (effectiveCtx === qualityCtx && qualityCtx <= vramCtx && qualityCtx <= reportedCtx) bindingReason = 'quality';
     else if (effectiveCtx === vramCtx && vramCtx <= reportedCtx) bindingReason = 'vram';
     else if (effectiveCtx <= MIN_CONTEXT_LENGTH) bindingReason = 'floor';
 
     log.info(
-      `[OllamaProvider] Context for ${paramSizeStr} ${modelName}: ` +
+      `[OllamaProvider] Context for ${paramSizeStr || modelId} ${modelName}: ` +
       `reported=${reportedCtx}, vram=${vramCtx === Infinity ? 'N/A' : vramCtx}, ` +
-      `quality=${qualityCtx} → effective=${effectiveCtx} (binding: ${bindingReason})`,
+      `quality=${qualityCtx}${loadedCtx > 0 ? `, ps=${loadedCtx}` : ''} → effective=${effectiveCtx} (binding: ${bindingReason})`,
     );
 
-    return effectiveCtx;
+    return { effectiveCtx, reportedCtx, loadedCtx };
   }
 
   /**

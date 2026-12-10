@@ -69,6 +69,7 @@ import { getAgent, getAgentSystemPrompt, cleanResponseText } from '../agents';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
 import { ContextCompactor, getCompactionThreshold, capToolOutput } from '../compaction';
+import { resolveEffectiveContextLimit, DEFAULT_LOCAL_CONTEXT_LIMIT } from '../context-limit';
 import { TaskPersistence } from '../task-persistence';
 import { AgentLoop } from '../agent-loop';
 // Token estimation uses fixed CHARS_PER_TOKEN (2.5) to match compaction.ts and session-manager.ts
@@ -250,9 +251,18 @@ export class PiAgentLoop {
     if (!assignment) throw new Error(`No model assignment for agent ${agentId}`);
     const providerId = assignment.provider as ProviderId;
     const provider = this.providerRegistry.getProvider(providerId);
-    const modelInfo = this.modelManager.getModel(assignment.modelName);
-    const contextLimit = modelInfo?.contextLength ?? 4096;
     if (!provider || !provider.isConfigured()) throw new Error(`Provider ${providerId} not configured`);
+    const settings = this.providerRegistry.getSettings();
+    let modelInfo = this.modelManager.getModel(assignment.modelName);
+    if (!modelInfo && (providerId === 'ollama' || providerId === 'llamacpp') && typeof this.providerRegistry.refreshProviderModels === 'function') {
+      try {
+        await this.providerRegistry.refreshProviderModels(providerId);
+        modelInfo = this.modelManager.getModel(assignment.modelName);
+      } catch (_refreshErr: unknown) {
+        // Proceed with configured budget fallback if server is busy
+      }
+    }
+    const contextLimit = resolveEffectiveContextLimit({ modelInfo, providerId, settings });
 
     const compactor = new ContextCompactor({
       sessionManager: this.sessionManager,
@@ -261,7 +271,6 @@ export class PiAgentLoop {
       emit: (evt) => this.emit(evt),
     });
 
-    const settings = this.providerRegistry.getSettings();
     const retryEnabled = settings.retryEnabled ?? false;
     const maxRetryAttempts = settings.maxRetryAttempts ?? 3;
     const retryDelayMs = settings.retryDelayMs ?? 3000;
@@ -1219,7 +1228,7 @@ export class PiAgentLoop {
         messages.some(m => m.content?.includes('```') || m.content?.includes('implement') || m.content?.includes('write code'))
           ? 8192 : 4096
       ),
-      contextLength: modelInfo?.contextLength,
+      contextLength: resolveEffectiveContextLimit({ modelInfo, providerId: provider.id, settings }),
       signal,
     };
 
@@ -1342,7 +1351,7 @@ export class PiAgentLoop {
     signal?: AbortSignal,
     approvalMode?: ApprovalMode,
     agent?: AgentDefinition,
-    contextLimit = 4096,
+    contextLimit = DEFAULT_LOCAL_CONTEXT_LIMIT,
     traceToolCalls?: PassiveToolCall[],
     planMode = false,
     streamingExecutor?: StreamingToolExecutor,

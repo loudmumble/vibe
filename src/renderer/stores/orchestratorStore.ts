@@ -840,7 +840,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           capabilities: {
             supportsTools: m.capabilities?.supportsTools ?? false,
             supportsThinking: m.capabilities?.supportsThinking ?? false,
-            contextLength: m.capabilities?.contextLength ?? 4096,
+            contextLength: m.capabilities?.contextLength ?? 32768,
             family: m.capabilities?.family ?? '',
             parameterSize: m.capabilities?.parameterSize ?? '',
             quantization: m.capabilities?.quantization ?? '',
@@ -1591,7 +1591,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
               capabilities: {
                 supportsTools: m.capabilities?.supportsTools ?? false,
                 supportsThinking: m.capabilities?.supportsThinking ?? false,
-                contextLength: m.capabilities?.contextLength ?? 4096,
+                contextLength: m.capabilities?.contextLength ?? 32768,
                 family: m.capabilities?.family ?? '',
                 parameterSize: m.capabilities?.parameterSize ?? '',
                 quantization: m.capabilities?.quantization ?? '',
@@ -1603,6 +1603,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             agentThinkingOverrides: stateResult.state.agentThinkingOverrides ?? {},
             defaultProvider: stateResult.state.defaultProvider ?? 'ollama',
             defaultModel: stateResult.state.defaultModel ?? '',
+            ...(stateResult.state.contextLimit ? { contextLimit: stateResult.state.contextLimit } : {}),
           });
         }
         // Also refresh provider model list
@@ -2570,10 +2571,19 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     try {
       const result = await window.electronAPI.orchestratorModels();
       if (result.success) {
-        set({
+        const updates: Partial<OrchestratorState> = {
           providerModels: result.models ?? [],
           modelAssignments: result.assignments ?? [],
-        });
+        };
+        try {
+          const stateResult = await window.electronAPI.orchestratorState?.();
+          if (stateResult?.success && stateResult.state?.contextLimit) {
+            updates.contextLimit = stateResult.state.contextLimit;
+          }
+        } catch (_stateErr: unknown) {
+          // Keep existing contextLimit if state fetch fails
+        }
+        set(updates);
       }
     } catch (err: unknown) {
       log.error('Failed to load provider models:', err);
@@ -2766,7 +2776,19 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         settings.maxContextBudget = budget;
         const saveResult = await window.electronAPI.orchestratorProviderSettings('save', settings);
         if (saveResult.success) {
-          set({ maxContextBudget: budget });
+          let updatedLimit: number | undefined;
+          try {
+            const stateResult = await window.electronAPI.orchestratorState?.();
+            if (stateResult?.success && stateResult.state?.contextLimit) {
+              updatedLimit = stateResult.state.contextLimit;
+            }
+          } catch (_stateErr: unknown) {
+            // Fall through to optimistic update
+          }
+          set({
+            maxContextBudget: budget,
+            ...(updatedLimit ? { contextLimit: updatedLimit } : {}),
+          });
           return true;
         }
       }

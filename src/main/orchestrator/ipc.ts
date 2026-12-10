@@ -37,6 +37,7 @@ import { ToolRegistry } from './tool-registry';
 import { SessionManager } from './session-manager';
 import { SessionDB } from './session-db';
 import { ModelManager } from './model-manager';
+import { resolveEffectiveContextLimit } from './context-limit';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry, parseCommandArgs } from './prompt-templates';
 import { getPromptFeedbackEngine, type FrameworkType, type PromptCategory } from './prompt-feedback-engine';
@@ -1284,7 +1285,14 @@ function registerOrchestratorHandlers(): void {
       localModelMode: settings.localModelMode,
       ollamaParallelSlots: settings.ollamaParallelSlots,
       contextUsage: sm.getTokenUsage(),
-      contextLimit: mm.getModel(mm.getAssignment('build')?.modelName ?? '')?.contextLength ?? 32000,
+      contextLimit: (() => {
+        const activeAssign = mm.getAssignment(activeAgent) ?? mm.getAssignment('build');
+        return resolveEffectiveContextLimit({
+          modelInfo: activeAssign ? mm.getModel(activeAssign.modelName) : undefined,
+          providerId: activeAssign?.provider ?? settings.defaultProvider,
+          settings,
+        });
+      })(),
       ralphLoopEnabled,
       ultraworkEnabled,
       gstackEnabled,
@@ -1626,7 +1634,7 @@ function registerOrchestratorHandlers(): void {
       binaryPath: config.binaryPath ?? '',
       args: config.args ?? [],
       cwd: config.cwd,
-      contextSize: config.contextSize ?? 4096,
+      contextSize: config.contextSize ?? settings.providers.llamacpp.llamacpp?.contextSize ?? 32768,
       flashAttention: config.flashAttention ?? true,
       kvCacheType: config.kvCacheType,
       parallelSlots: config.parallelSlots,
@@ -2021,7 +2029,11 @@ function registerOrchestratorHandlers(): void {
       const activeAgentDef = getAgent(activeAgent);
       const assignment = mm?.getAssignment(activeAgent);
       const modelName = assignment?.modelName ?? activeAgentDef.defaultModel ?? 'unknown';
-      const contextLimit = mm?.getModel(modelName)?.contextLength ?? 32000;
+      const contextLimit = resolveEffectiveContextLimit({
+        modelInfo: mm?.getModel(modelName),
+        providerId: assignment?.provider ?? providerRegistry?.getSettings().defaultProvider,
+        settings: providerRegistry?.getSettings(),
+      });
 
       if (typeof loop.forceCompact === 'function') {
         await loop.forceCompact(requestId, contextLimit, abort.signal, activeAgent);
@@ -2796,7 +2808,14 @@ function registerOrchestratorHandlers(): void {
         // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
         settings.autoApprove = autoApproveEnabled;
 
+        const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         pr.updateSettings(settings);
+        if (maxContextChanged) {
+          const ollamaP = pr.getProvider('ollama');
+          if (ollamaP && 'resetLoadedContext' in ollamaP) {
+            (ollamaP as { resetLoadedContext: () => void }).resetLoadedContext();
+          }
+        }
         saveProviderSettings(settings);
 
         try {
@@ -2833,8 +2852,17 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: msg };
       }
 
+      const pid = providerId as ProviderId;
+      if (!pr.findProviderModel(pid, modelId) && (pid === 'ollama' || pid === 'llamacpp')) {
+        try {
+          await pr.refreshProviderModels(pid);
+        } catch (_err: unknown) {
+          // Proceed even if provider is busy
+        }
+      }
+
       const override: AgentModelOverride = {
-        provider: providerId as ProviderId,
+        provider: pid,
         model: modelId,
       };
 
@@ -3036,7 +3064,16 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: 'Orchestrator not initialized' };
       }
 
-      pr.setDefaultProvider(providerId as ProviderId);
+      const pid = providerId as ProviderId;
+      if (!pr.findProviderModel(pid, modelId) && (pid === 'ollama' || pid === 'llamacpp')) {
+        try {
+          await pr.refreshProviderModels(pid);
+        } catch (_err: unknown) {
+          // Proceed even if server is busy loading the model
+        }
+      }
+
+      pr.setDefaultProvider(pid);
       pr.setDefaultModel(modelId);
       mm.assignModelsToAgents();
 

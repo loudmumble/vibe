@@ -47,6 +47,7 @@ import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt } from '../agents';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
+import { resolveEffectiveContextLimit } from '../context-limit';
 import { AgentLoop } from '../agent-loop';
 import { ContextCompactor, getCompactionThreshold, capToolOutput } from '../compaction';
 import { TaskPersistence } from '../task-persistence';
@@ -240,8 +241,17 @@ export class MythosAgentLoop {
     // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
     const ralphMaxIterations = options.ralphMaxIterations ?? effectiveMaxIter;
     let lastUsage: TokenUsage | undefined;
-    const modelInfo = this.modelManager.getModel(modelName);
-    const contextLimit = modelInfo?.contextLength ?? 4096;
+    const settings = this.providerRegistry.getSettings();
+    let modelInfo = this.modelManager.getModel(modelName);
+    if (!modelInfo && (providerId === 'ollama' || providerId === 'llamacpp') && typeof this.providerRegistry.refreshProviderModels === 'function') {
+      try {
+        await this.providerRegistry.refreshProviderModels(providerId);
+        modelInfo = this.modelManager.getModel(modelName);
+      } catch (_refreshErr: unknown) {
+        // Proceed with configured budget fallback
+      }
+    }
+    const contextLimit = resolveEffectiveContextLimit({ modelInfo, providerId, settings });
     this.currentContextLimit = contextLimit;
     const queueScope = this.parallelSlotId ?? 'main';
 
@@ -752,6 +762,7 @@ export class MythosAgentLoop {
       model,
       messages,
       temperature: settings.temperatureOverride ?? 0.7, // slightly warmer for reasoning exploration
+      contextLength: this.currentContextLimit,
       signal,
     };
 
@@ -901,6 +912,7 @@ export class MythosAgentLoop {
       messages: providerMessages,
       tools: unifiedTools,
       temperature: settings.temperatureOverride ?? 1.0,
+      contextLength: this.currentContextLimit,
       ...(thinkingOverride && thinkingOverride > 0 ? { enableThinking: true, thinkingBudget: thinkingOverride } : {}),
       ...(this.currentEnableWebSearch ? { enableWebSearch: true } : {}),
       signal,

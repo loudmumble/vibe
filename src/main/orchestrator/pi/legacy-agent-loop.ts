@@ -52,6 +52,7 @@ import {
   setToolSearchCatalogProvider,
 } from '../tools/tool-search';
 import { checkpointManager } from '../checkpoint-manager';
+import { resolveEffectiveContextLimit } from '../context-limit';
 import { toolParameterSchema } from '../providers/types';
 import { offersTaskListTool, TASK_LIST_TOOL_PROMPT, taskListTextFromToolCalls, UPDATE_TASK_LIST_TOOL_ID } from '../tools/task-list';
 import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
@@ -223,10 +224,19 @@ export class LegacyAgentLoop {
     const providerId = assignment.provider as ProviderId;
     const modelName = assignment.modelName;
     const provider = this.providerRegistry.getProvider(providerId);
-    const modelInfo = this.modelManager.getModel(modelName);
-    const contextLimit = modelInfo?.contextLength ?? 4096;
-    this.currentContextLimit = contextLimit;
     if (!provider || !provider.isConfigured()) throw new Error(`Provider ${providerId} not configured`);
+    const settings = this.providerRegistry.getSettings();
+    let modelInfo = this.modelManager.getModel(modelName);
+    if (!modelInfo && (providerId === 'ollama' || providerId === 'llamacpp') && typeof this.providerRegistry.refreshProviderModels === 'function') {
+      try {
+        await this.providerRegistry.refreshProviderModels(providerId);
+        modelInfo = this.modelManager.getModel(modelName);
+      } catch (_refreshErr: unknown) {
+        // Proceed with configured budget fallback
+      }
+    }
+    const contextLimit = resolveEffectiveContextLimit({ modelInfo, providerId, settings });
+    this.currentContextLimit = contextLimit;
 
     // Append user message — use requestId as the message ID so the renderer's
     // double-echo prevention in the run_start handler can match and deduplicate it.
@@ -889,7 +899,7 @@ export class LegacyAgentLoop {
       messages.some(m => m.content?.includes('```') || m.content?.includes('implement') || m.content?.includes('write code'))
         ? 8192 : 4096
     ),
-      contextLength: modelInfo?.contextLength,
+      contextLength: resolveEffectiveContextLimit({ modelInfo, providerId: provider.id, settings }),
       ...(thinkingOverride && thinkingOverride > 0 ? { enableThinking: true, thinkingBudget: thinkingOverride } : {}),
       ...(this.currentEnableWebSearch ? { enableWebSearch: true } : {}),
       signal,

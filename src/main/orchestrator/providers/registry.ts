@@ -242,10 +242,21 @@ export class ProviderRegistry {
       }
     }
     // Placeholder resolution: 'default' is the assignment fallback used before the model
-    // cache is populated (see ModelManager assignment). A llama.cpp server is single-model,
-    // so when exactly one llama.cpp model is cached, resolve 'default' to it — this recovers
-    // the server's real detected context window instead of leaving the lookup unresolved.
+    // cache is populated (see ModelManager assignment). Resolve it to the configured
+    // default provider's model (or a single-model llama.cpp server) so we recover the
+    // real context window instead of falling back to a hardcoded default.
     if (modelId === 'default') {
+      const defModels = this.cachedModels.get(this.settings.defaultProvider) ?? [];
+      if (defModels.length > 0) return defModels[0];
+      const llamacppModels = this.cachedModels.get('llamacpp') ?? [];
+      if (llamacppModels.length === 1) return llamacppModels[0];
+      const ollamaModels = this.cachedModels.get('ollama') ?? [];
+      if (ollamaModels.length === 1) return ollamaModels[0];
+    }
+    // Single-model llama-server swap: if the server was restarted with a new model
+    // while an agent assignment still references the old model ID, resolve to the
+    // server's currently loaded single model.
+    if (this.settings.defaultProvider === 'llamacpp') {
       const llamacppModels = this.cachedModels.get('llamacpp') ?? [];
       if (llamacppModels.length === 1) return llamacppModels[0];
     }

@@ -470,6 +470,7 @@ export class LlamaCppProvider implements AIProvider {
               metadata: {
                 parameterSize: inferParamSize(modelName),
                 quantization: inferQuantization(modelName),
+                nativeContextLength: String(detectedCtx),
               },
             });
           }
@@ -1044,12 +1045,41 @@ export class LlamaCppProvider implements AIProvider {
       }
       this.lastAuthFailure = null;
 
-      interface LlamaCppModelEntry { id?: string; name?: string; model?: string }
+      interface LlamaCppModelEntry {
+        id?: string;
+        name?: string;
+        model?: string;
+        meta?: { n_ctx_train?: number };
+        status?: { args?: string[] };
+      }
       interface LlamaCppModelsResponse { data?: LlamaCppModelEntry[]; models?: LlamaCppModelEntry[] }
+      interface LlamaCppProps {
+        default_generation_settings?: { n_ctx?: number };
+        /** Reported by builds that render the model's own chat template (--jinja). */
+        chat_template_caps?: { supports_tools?: boolean; supports_tool_calls?: boolean };
+        /** Builds with multimodal support report what the loaded projector can take. */
+        modalities?: { vision?: boolean };
+      }
       const data = await response.json() as LlamaCppModelsResponse;
       const modelList = data.data || data.models || [];
 
+      const parseCtxFromArgs = (args?: string[]): number => {
+        if (!Array.isArray(args)) return 0;
+        for (let i = 0; i < args.length; i++) {
+          const arg = args[i];
+          if ((arg === '-c' || arg === '--ctx-size') && i + 1 < args.length) {
+            const parsed = parseInt(args[i + 1], 10);
+            if (Number.isFinite(parsed) && parsed > 0) return parsed;
+          } else if (arg.startsWith('--ctx-size=')) {
+            const parsed = parseInt(arg.slice('--ctx-size='.length), 10);
+            if (Number.isFinite(parsed) && parsed > 0) return parsed;
+          }
+        }
+        return 0;
+      };
+
       let detectedCtx = this.config?.contextSize ?? 32768;
+      let rootServerCtx = 0;
       let serverToolSupport: boolean | null = null;
       try {
         const propsRes = await fetch(`${baseUrl}/props`, {
@@ -1057,13 +1087,6 @@ export class LlamaCppProvider implements AIProvider {
           signal: AbortSignal.timeout(3000),
         });
         if (propsRes.ok) {
-          interface LlamaCppProps {
-            default_generation_settings?: { n_ctx?: number };
-            /** Reported by builds that render the model's own chat template (--jinja). */
-            chat_template_caps?: { supports_tools?: boolean; supports_tool_calls?: boolean };
-            /** Builds with multimodal support report what the loaded projector can take. */
-            modalities?: { vision?: boolean };
-          }
           const props = await propsRes.json() as LlamaCppProps;
           if (typeof props.modalities?.vision === 'boolean') this.vision = props.modalities.vision;
           const caps = props.chat_template_caps;
@@ -1072,21 +1095,66 @@ export class LlamaCppProvider implements AIProvider {
             this.nativeTools = serverToolSupport;
             log.info('[LlamaCppProvider] Server chat template ' + (serverToolSupport ? 'supports' : 'does not support') + ' native tool calls');
           }
-          if (props.default_generation_settings?.n_ctx) {
-            detectedCtx = props.default_generation_settings.n_ctx;
+          if (props.default_generation_settings?.n_ctx && props.default_generation_settings.n_ctx > 0) {
+            rootServerCtx = props.default_generation_settings.n_ctx;
+            detectedCtx = rootServerCtx;
             log.info(`[LlamaCppProvider] /props reports n_ctx=${detectedCtx}`);
           }
         } else {
           log.debug(`[LlamaCppProvider] /props returned ${propsRes.status}, using default context ${detectedCtx}`);
         }
-      } catch (_err) { 
+      } catch (_err) {
         log.debug(`[LlamaCppProvider] /props unreachable, using default context ${detectedCtx}`);
       }
 
+      const configuredCtx = this.config?.contextSize ?? 32768;
       for (const m of modelList) {
         const modelName = m.id || m.name || m.model || '';
         if (!modelName) continue;
         const family = detectModelFamily(modelName);
+        let modelServerCtx = rootServerCtx;
+
+        // In router mode (multiple models) or when root /props failed / returned a
+        // small placeholder (<= 4096), query per-model /props?model=<id> and inspect
+        // status.args so newly loaded models don't get stuck at 4096.
+        if (modelList.length > 1 || modelServerCtx === 0 || (modelServerCtx <= 4096 && configuredCtx > 4096)) {
+          try {
+            const perModelRes = await fetch(`${baseUrl}/props?model=${encodeURIComponent(modelName)}`, {
+              headers: this.serverHeaders(),
+              signal: AbortSignal.timeout(2000),
+            });
+            if (perModelRes.ok) {
+              const perProps = await perModelRes.json() as LlamaCppProps;
+              const perCtx = perProps.default_generation_settings?.n_ctx ?? 0;
+              if (perCtx > 0) {
+                modelServerCtx = perCtx;
+                log.info(`[LlamaCppProvider] /props?model=${modelName} reports n_ctx=${perCtx}`);
+              }
+            }
+          } catch (_perErr) {
+            // Router endpoint may not support ?model= or model is not yet loaded
+          }
+          if (modelServerCtx === 0 || (modelServerCtx <= 4096 && configuredCtx > 4096)) {
+            const argCtx = parseCtxFromArgs(m.status?.args);
+            if (argCtx > 0) modelServerCtx = argCtx;
+          }
+        }
+
+        const nativeTrainCtx = typeof m.meta?.n_ctx_train === 'number' && m.meta.n_ctx_train > 0
+          ? m.meta.n_ctx_train
+          : 0;
+        const modelCtx = modelServerCtx > 0 ? modelServerCtx : detectedCtx;
+        const metadata: Record<string, string> = {
+          parameterSize: inferParamSize(modelName),
+          quantization: inferQuantization(modelName),
+        };
+        if (modelServerCtx > 0) {
+          metadata.serverContextLength = String(modelServerCtx);
+        }
+        if (nativeTrainCtx > 0) {
+          metadata.nativeContextLength = String(nativeTrainCtx);
+        }
+
         models.push({
           id: modelName,
           displayName: modelName,
@@ -1095,20 +1163,17 @@ export class LlamaCppProvider implements AIProvider {
           supportsTools: serverToolSupport ?? TOOL_CAPABLE_FAMILIES.has(family),
           ...(this.vision !== null ? { supportsVision: this.vision } : {}),
           supportsThinking: modelName.includes('think') || modelName.includes('reasoning') || modelName.includes('thought'),
-          contextLength: detectedCtx,
+          contextLength: modelCtx,
           family,
           isFree: true,
-          metadata: {
-            parameterSize: inferParamSize(modelName),
-            quantization: inferQuantization(modelName),
-          },
+          metadata,
         });
       }
 
       // One model listed means that is the model this server has loaded.
       if (models.length === 1) {
         this._loadedModel = models[0].id;
-        this._loadedModelCtx = { model: models[0].id, numCtx: detectedCtx };
+        this._loadedModelCtx = { model: models[0].id, numCtx: models[0].contextLength };
       }
     } catch (listErr: unknown) {
       log.warn(`[LlamaCppProvider] Could not list models from ${modelsUrl}: ${describeError(listErr)}`);
