@@ -434,8 +434,16 @@ export class ContextCompactor {
     );
 
     // Deterministic-only mode: never invoke an LLM summarization call — stop at Layer 1
-    // (observation masking + round-atomic request clamping).
+    // (observation masking + round-atomic request clamping). When raw session usage has
+    // overflowed >= 100% of contextLimit, persist a deterministic extractive boundary so
+    // SessionManager does not stay permanently pegged above 100%.
     if (compactionMode === 'deterministic') {
+      const rawUsage = typeof this.opts.sessionManager.getTokenUsage === 'function'
+        ? this.opts.sessionManager.getTokenUsage()
+        : currentTokens;
+      if (contextLimit > 0 && rawUsage >= contextLimit) {
+        this._commitDeterministicCompaction(requestId, contextLimit, 0.75);
+      }
       log.info('[ContextCompactor] Deterministic mode active — skipping Layer 2 LLM summarization');
       return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
     }
@@ -508,15 +516,21 @@ export class ContextCompactor {
     if (signal.aborted) {
       return { compacted: false, layer: null };
     }
-    if (this._compactionFailures >= MAX_COMPACTION_FAILURES) {
-      log.warn('[ContextCompactor] Layer 2 circuit breaker tripped — skipping LLM summarization (Layer 1 already applied)');
-      return { compacted: false, layer: null };
-    }
-
     const rawUsage = typeof this.opts.sessionManager.getTokenUsage === 'function'
       ? this.opts.sessionManager.getTokenUsage()
       : 0;
-    const compactFraction = typeof rawUsage === 'number' && contextLimit > 0 && rawUsage >= contextLimit ? 0.6 : 0.4;
+    const isOverflow = typeof rawUsage === 'number' && contextLimit > 0 && rawUsage >= contextLimit;
+    const isNearOverflow = typeof rawUsage === 'number' && contextLimit > 0 && rawUsage >= Math.floor(contextLimit * 0.90);
+
+    if (this._compactionFailures >= MAX_COMPACTION_FAILURES) {
+      log.warn('[ContextCompactor] Layer 2 circuit breaker tripped — skipping LLM summarization (Layer 1 already applied)');
+      if (isNearOverflow) {
+        return this._commitDeterministicCompaction(requestId, contextLimit, isOverflow ? 0.75 : 0.6);
+      }
+      return { compacted: false, layer: null };
+    }
+
+    const compactFraction = isOverflow ? 0.75 : 0.4;
     const candidates = this.opts.sessionManager.getCompactionCandidates(compactFraction);
     if (candidates.length === 0) return { compacted: false, layer: null };
 
@@ -703,6 +717,7 @@ export class ContextCompactor {
       for await (const chunk of provider.stream({
         model: assignment.modelName,
         messages: compactionMessages,
+        contextLength: contextLimit,
         signal,
       })) {
         if (signal.aborted) break;
@@ -718,6 +733,9 @@ export class ContextCompactor {
 
       if (!summaryText) {
         log.warn('[ContextCompactor] Layer 2 returned empty summary');
+        if (isNearOverflow) {
+          return this._commitDeterministicCompaction(requestId, contextLimit, compactFraction);
+        }
         return { compacted: false, layer: null };
       }
 
@@ -756,9 +774,105 @@ export class ContextCompactor {
       const errMsg = err instanceof Error ? err.message : String(err);
       this._compactionFailures++;
       log.error(`[ContextCompactor] Layer 2 failed (${this._compactionFailures}/${MAX_COMPACTION_FAILURES}):`, errMsg);
+      if (isNearOverflow) {
+        return this._commitDeterministicCompaction(requestId, contextLimit, compactFraction);
+      }
       return { compacted: false, layer: null };
     } finally {
       gpuPermit?.release();
     }
+  }
+
+  /**
+   * Zero-LLM extractive compaction fallback used when raw session usage reaches
+   * overflow (>= 90-100% of contextLimit) and LLM summarization is unavailable,
+   * disabled (deterministic mode), or tripped its circuit breaker.
+   * Commits a real compaction entry to SessionManager so contextUsage drops
+   * cleanly below 100% while preserving user requests, file paths, and prior summary.
+   */
+  private _commitDeterministicCompaction(
+    requestId: string,
+    _contextLimit: number,
+    fraction: number,
+  ): CompactionResult {
+    const candidates = this.opts.sessionManager.getCompactionCandidates(fraction);
+    if (candidates.length === 0) return { compacted: false, layer: null };
+
+    const branch = this.opts.sessionManager.getBranch();
+    let priorSummary = '';
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (entry.type === 'compaction' && entry.summary) {
+        priorSummary = entry.summary;
+        break;
+      }
+    }
+
+    const candidateMsgs: ProviderMessage[] = [];
+    const touchedFiles = new Set<string>();
+    const toolCounts = new Map<string, number>();
+    let rawChars = 0;
+
+    for (const entry of candidates) {
+      if (entry.type === 'message') {
+        rawChars += (entry.message.content ?? '').length;
+        candidateMsgs.push({
+          role: entry.message.role as ProviderMessage['role'],
+          content: entry.message.content || '',
+        });
+      } else if (entry.type === 'tool_call') {
+        rawChars += entry.toolCall.toolId.length + JSON.stringify(entry.toolCall.input ?? {}).length;
+        toolCounts.set(entry.toolCall.toolId, (toolCounts.get(entry.toolCall.toolId) ?? 0) + 1);
+        const inp = entry.toolCall.input ?? {};
+        const p = typeof inp.path === 'string' ? inp.path : (typeof inp.file_path === 'string' ? inp.file_path : '');
+        if (p) touchedFiles.add(p);
+      } else if (entry.type === 'tool_result') {
+        rawChars += (entry.output ?? '').length;
+      }
+    }
+
+    const tokensBefore = Math.max(1, Math.ceil(rawChars / CHARS_PER_TOKEN));
+    const verbatimRequests = extractVerbatimUserRequests(stripMediaForCompaction(candidateMsgs));
+    const sections: string[] = ['Deterministic context compaction (overflow guard):'];
+    if (priorSummary) {
+      sections.push(`Prior summary: ${priorSummary.slice(0, 800)}`);
+    }
+    if (verbatimRequests) {
+      sections.push(`User requests:\n${verbatimRequests}`);
+    }
+    if (touchedFiles.size > 0) {
+      sections.push(`Files referenced: ${Array.from(touchedFiles).slice(0, 20).join(', ')}`);
+    }
+    if (toolCounts.size > 0) {
+      const toolList = Array.from(toolCounts.entries())
+        .map(([k, v]) => `${k}×${v}`)
+        .join(', ');
+      sections.push(`Compacted tool activity: ${toolList}`);
+    }
+    const summaryText = sections.join('\n');
+
+    const lastCandidateId = candidates[candidates.length - 1]?.id;
+    let firstKeptEntryId = '';
+    if (lastCandidateId) {
+      let foundLast = false;
+      for (const entry of branch) {
+        if (entry.id === lastCandidateId) { foundLast = true; continue; }
+        if (foundLast && entry.type !== 'compaction') { firstKeptEntryId = entry.id; break; }
+      }
+    }
+
+    this.opts.sessionManager.appendCompaction(summaryText, firstKeptEntryId, tokensBefore);
+    const tokensAfter = Math.ceil(summaryText.length / CHARS_PER_TOKEN);
+    const updatedUsage = this.opts.sessionManager.getTokenUsage();
+    log.info(`[ContextCompactor] Deterministic overflow compaction: ~${tokensBefore} → ~${tokensAfter} tokens (session now ~${updatedUsage} tokens)`);
+
+    this.opts.emit({
+      type: 'compaction',
+      requestId,
+      summary: summaryText,
+      contextUsage: updatedUsage,
+    });
+
+    return { compacted: true, layer: 1, tokensBefore, tokensAfter };
   }
 }

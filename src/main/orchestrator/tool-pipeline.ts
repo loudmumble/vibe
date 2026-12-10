@@ -23,7 +23,7 @@ import type { AgentDefinition, ToolContext, ToolResult } from './types';
 import type { ApprovalMode } from './providers/types';
 import { ToolRegistry, isToolAllowedForAgent } from './tool-registry';
 import { deniedToolMessage } from './approval-gate';
-import { authorizeToolCall, notRunError, type AuthorizeOutcome } from './permissions';
+import { authorizeToolCall, mightRequireInteractiveApproval, notRunError, type AuthorizeOutcome } from './permissions';
 import type { UndoManager } from './undo-manager';
 import { fileStateTracker } from './tools/file-state-tracker';
 import { maybeSpillToolOutput } from './tools/output-spiller';
@@ -560,11 +560,28 @@ export async function executeToolCallBatch(
   const prepared: PreparedItem[] = toolCalls.map((tc, index) => {
     const opts = buildOptions(tc, index);
     const normalizedId = opts.toolRegistry.normalizeToolName(tc.function.name);
+    let parallelSafe = isParallelSafeTool(normalizedId);
+    if (parallelSafe && (!opts.authorize || opts.authorize === authorizeToolCall)) {
+      const parsed = parseToolArguments(tc.function.arguments, tc.function.name);
+      if (parsed.ok) {
+        const needsPrompt = mightRequireInteractiveApproval({
+          toolName: normalizedId,
+          args: parsed.args,
+          runMode: opts.approvalMode ?? 'destructiveReqConfirm',
+          followsToggle: opts.followsToggle ?? false,
+          agent: opts.agent,
+          cwd: opts.cwd,
+          pathJailOverride: opts.toolCtx.pathJailOverride,
+          sensitivePathReason: (p) => opts.toolRegistry.sensitivePathReason(p, opts.cwd),
+        });
+        if (needsPrompt) parallelSafe = false;
+      }
+    }
     return {
       tc,
       index,
       opts,
-      parallelSafe: isParallelSafeTool(normalizedId),
+      parallelSafe,
     };
   });
 

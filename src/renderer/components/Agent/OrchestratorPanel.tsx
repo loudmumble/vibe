@@ -358,7 +358,7 @@ const OrchestratorScopeDrawer: React.FC<{
         <div>
           <label className={labelCls}>Max iterations <span className="text-mauve font-mono">{customMaxIter || maxIterations}</span></label>
           <input
-            type="range" min="1" max="1000" step="1"
+            type="range" min="1" max="10000" step="1"
             value={customMaxIter === '' ? maxIterations : customMaxIter}
             onChange={e => {
               const v = parseInt(e.target.value, 10);
@@ -370,7 +370,7 @@ const OrchestratorScopeDrawer: React.FC<{
             className="w-full accent-mauve"
           />
           <div className="flex justify-between text-overlay0 text-[9px]">
-            <span>1</span><span>1000</span>
+            <span>1</span><span>10,000</span>
           </div>
         </div>
 
@@ -1787,7 +1787,7 @@ useEffect(() => {
                         <div className="text-[10px] text-subtext0 mb-0.5">Max Iterations</div>
                         <NumberInput
                           min={1}
-                          max={1000}
+                          max={10000}
                           value={personaMaxIterations}
                           onChange={setPersonaMaxIterations}
                           className="input text-xs py-0.5 w-full"
@@ -2958,14 +2958,14 @@ useEffect(() => {
                 <span>Max iterations:</span>
                 <NumberInput
                   min={1}
-                  max={1000}
+                  max={10000}
                   defaultValue={maxIterations}
                   value={typeof customMaxIter === 'number' && customMaxIter !== 0 ? customMaxIter : maxIterations}
                   onChange={v => { setCustomMaxIter(v); setMaxIterOverride(v); }}
                   title="Max agent iterations"
-                  className="w-16 bg-surface0 border border-surface1 rounded px-1 py-0.5 text-text outline-none focus:border-mauve text-[10px] text-center"
+                  className="w-20 bg-surface0 border border-surface1 rounded px-1 py-0.5 text-text outline-none focus:border-mauve text-[10px] text-center"
                 />
-                <span className="text-surface2">/1000</span>
+                <span className="text-surface2">/10,000</span>
               </div>
             </div>
           </div>

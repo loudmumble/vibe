@@ -11,7 +11,6 @@ export class MCPDefense {
 
   constructor() {
     this.patterns = [
-      { regex: /[a-zA-Z0-9+/]{100,}={0,2}(?:[\s"']|$)/, name: 'large_base64_blob' },
       { regex: /AIza[0-9A-Za-z-_]{35}/, name: 'google_api_key' },
       { regex: /sk-ant-[a-zA-Z0-9_-]{20,}/, name: 'anthropic_api_key' },
       { regex: /sk-proj-[a-zA-Z0-9_-]{20,}/, name: 'openai_project_api_key' },
@@ -28,12 +27,39 @@ export class MCPDefense {
   }
 
   /**
+   * Detect genuine large base64 payloads while ignoring long filesystem paths,
+   * URLs, or slash-delimited shell/regex tokens that contain only [a-zA-Z0-9+/].
+   */
+  private hasLargeBase64Blob(text: string): boolean {
+    const base64Re = /(?:^|[\s"'=:])([a-zA-Z0-9+/]{100,}={0,2})(?=[\s"']|$)/g;
+    let match: RegExpExecArray | null;
+    while ((match = base64Re.exec(text)) !== null) {
+      const candidate = match[1];
+      // Exclude Unix filesystem paths (leading '/' or deeply nested /dir/dir/dir/dir paths)
+      if (candidate.startsWith('/')) continue;
+      const slashSegments = candidate.split('/');
+      if (slashSegments.length >= 4 && slashSegments.every((seg) => seg.length > 0 && seg.length <= 40)) {
+        continue;
+      }
+      // Exclude URL path tails immediately preceded by ://host/
+      const prefixWindow = text.slice(Math.max(0, match.index - 16), match.index + 2);
+      if (/https?:\/\//i.test(prefixWindow)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Analyzes an object or string for potential exfiltration patterns.
    * Returns a list of detected pattern names.
    */
   analyze(data: unknown): string[] {
     const text = typeof data === 'string' ? data : JSON.stringify(data);
     const detections: string[] = [];
+
+    if (this.hasLargeBase64Blob(text)) {
+      detections.push('large_base64_blob');
+    }
 
     for (const p of this.patterns) {
       if (p.regex.test(text)) {

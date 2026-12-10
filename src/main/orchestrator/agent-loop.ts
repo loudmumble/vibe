@@ -3053,13 +3053,20 @@ export class AgentLoop {
       let rendererTimer: ReturnType<typeof setTimeout> | undefined;
       let paneUnsub: (() => void) | null = null;
 
-      const settle = (approved: boolean) => {
+      const settle = (approved: boolean, cancelReason?: 'timeout' | 'aborted') => {
         if (resolved) return;
         resolved = true;
         ipcMain.removeListener('orchestrator:approval_response', handler);
         if (rendererTimer) clearTimeout(rendererTimer);
         paneUnsub?.();
         paneUnsub = null;
+        if (cancelReason) {
+          this.emit({
+            type: 'custom',
+            requestId,
+            data: { subType: 'approval_cancelled', approvalId, reason: cancelReason },
+          });
+        }
         resolve(approved);
       };
 
@@ -3105,12 +3112,12 @@ export class AgentLoop {
       };
       ipcMain.on('orchestrator:approval_response', handler);
 
-      // Auto-deny after 60 seconds
-      rendererTimer = setTimeout(() => settle(false), 60000);
+      // Auto-deny after 60 seconds and dismiss the card in the renderer
+      rendererTimer = setTimeout(() => settle(false, 'timeout'), 60000);
 
-      // Clean up on abort
+      // Clean up on abort and dismiss the card in the renderer
       if (signal && !signal.aborted) {
-        signal.addEventListener('abort', () => settle(false), { once: true });
+        signal.addEventListener('abort', () => settle(false, 'aborted'), { once: true });
       }
     });
   }

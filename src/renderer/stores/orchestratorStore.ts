@@ -2264,7 +2264,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   setMaxIterOverride: (n: number) => {
-    set({ maxIterOverride: Math.min(1000, Math.max(0, n)) });
+    set({ maxIterOverride: Math.min(10000, Math.max(0, n)) });
   },
 
   setAutoApprove: (enabled: boolean) => {

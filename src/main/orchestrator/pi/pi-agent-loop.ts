@@ -84,7 +84,8 @@ import {
   setToolSearchCatalogProvider,
 } from '../tools/tool-search';
 import { currentApprovalMode } from '../approval-gate';
-import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
+import { mightRequireInteractiveApproval } from '../permissions';
+import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool, parseToolArguments } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
@@ -598,7 +599,22 @@ export class PiAgentLoop {
         });
         return new StreamingToolExecutor({
           signal,
-          isParallelSafe: (name) => isParallelSafeTool(this.toolRegistry.normalizeToolName(name)),
+          isParallelSafe: (name, tc) => {
+            const normalized = this.toolRegistry.normalizeToolName(name);
+            if (!isParallelSafeTool(normalized)) return false;
+            const parsed = parseToolArguments(tc.function.arguments, name);
+            if (!parsed.ok) return false;
+            return !mightRequireInteractiveApproval({
+              toolName: normalized,
+              args: parsed.args,
+              runMode: approvalMode ?? 'destructiveReqConfirm',
+              followsToggle: this.currentRunFollowsToggle,
+              agent,
+              cwd: this.cwd,
+              pathJailOverride: toolCtx.pathJailOverride,
+              sensitivePathReason: (p) => this.toolRegistry.sensitivePathReason(p, this.cwd),
+            });
+          },
           execute: (tc) =>
             executeSingleToolCall({
               toolCall: tc,
