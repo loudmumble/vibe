@@ -393,9 +393,9 @@ export class PiAgentLoop {
     let toolLoopRecoveryCount = 0;
     const recentToolSignatures: string[] = [];
     const recentArgsSignatures: string[] = [];
-    const seenCallResultKeys = new Set<string>();
+    const recentCallKeyTurns: string[][] = [];
     const missingPathHits = new Map<string, number>();
-    const IDENTICAL_TOOL_LOOP_THRESHOLD = 3;
+    const IDENTICAL_TOOL_LOOP_THRESHOLD = 4;
     const IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD = 4;
     const MISSING_PATH_LOOP_THRESHOLD = 3;
     const MAX_TOOL_LOOP_RECOVERIES = 2;
@@ -1012,16 +1012,23 @@ export class PiAgentLoop {
             if (iterArgsSignature) recentArgsSignatures.push(iterArgsSignature);
           }
           toolLoopRecoveryCount = 0;
-          seenCallResultKeys.clear();
+          recentCallKeyTurns.length = 0;
+          if (!hasDirectFileMutation && currentCallKeys.length > 0) {
+            recentCallKeyTurns.push(currentCallKeys);
+          }
           missingPathHits.clear();
           lastToolTurnAssistantText = '';
           consecutiveIdenticalAssistantText = 0;
         } else {
+          const recentSeenKeySet = new Set<string>();
+          for (const turnKeys of recentCallKeyTurns) {
+            for (const k of turnKeys) recentSeenKeySet.add(k);
+          }
           const isExactRepeat = Boolean(iterToolSignature && iterToolSignature === lastToolIterationSignature);
           const isCyclicRepeat = Boolean(
             iterToolSignature &&
             (recentToolSignatures.includes(iterToolSignature) ||
-              (currentCallKeys.length > 0 && currentCallKeys.every((k) => seenCallResultKeys.has(k)))),
+              (currentCallKeys.length > 0 && currentCallKeys.every((k) => recentSeenKeySet.has(k)))),
           );
 
           if (isExactRepeat || isCyclicRepeat) {
@@ -1037,11 +1044,11 @@ export class PiAgentLoop {
               recentToolSignatures.shift();
             }
           }
-          for (const k of currentCallKeys) {
-            seenCallResultKeys.add(k);
-          }
-          if (seenCallResultKeys.size > 120) {
-            seenCallResultKeys.clear();
+          if (currentCallKeys.length > 0) {
+            recentCallKeyTurns.push(currentCallKeys);
+            if (recentCallKeyTurns.length > CYCLIC_WINDOW_SIZE) {
+              recentCallKeyTurns.shift();
+            }
           }
 
           // Args-only repeat tracker: catches identical tool calls whose output
@@ -1090,7 +1097,7 @@ export class PiAgentLoop {
             lastToolArgsSignature = '';
             recentToolSignatures.length = 0;
             recentArgsSignatures.length = 0;
-            seenCallResultKeys.clear();
+            recentCallKeyTurns.length = 0;
             missingPathHits.clear();
             consecutiveIdenticalAssistantText = 0;
             doomLoopNudgedThisTurn = true;
@@ -1163,7 +1170,7 @@ export class PiAgentLoop {
         lastMutatingBashArgs = '';
         recentToolSignatures.length = 0;
         recentArgsSignatures.length = 0;
-        seenCallResultKeys.clear();
+        recentCallKeyTurns.length = 0;
         missingPathHits.clear();
         consecutiveIdenticalAssistantText = 0;
       }
