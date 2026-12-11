@@ -19,7 +19,7 @@ export const listDirTool: ToolDefinition = {
     'List the contents of a directory. Returns entries with name, type (file/directory), size, ' +
     'and last modified date. Directories are listed first, followed by files.',
   parameters: [
-    { name: 'path', type: 'string', description: 'Absolute or relative path to the directory', required: true },
+    { name: 'path', type: 'string', description: 'Absolute or relative path to the directory (use "." for the project root, never "/")', required: true },
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const rawPath = args.path as string | undefined;

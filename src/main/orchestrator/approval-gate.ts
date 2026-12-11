@@ -55,8 +55,43 @@ export function setLiveAskAllSource(source: () => boolean): void {
   liveAskAll = source;
 }
 
-/** Waits in progress, so switching auto-approve on can release them. */
+/** Waits in progress that follow auto-approve, so switching auto-approve on can release them. */
 const pendingWaits = new Map<string, () => void>();
+
+/**
+ * ALL active approval card waits (including folder-access and exfiltration cards
+ * that do not follow auto-approve). Used by `waitForNoPendingApprovals` so no
+ * agent loop can start a new LLM generation while an approval dialog is open.
+ */
+const activeApprovalWaits = new Map<string, Promise<void>>();
+
+/** True when at least one interactive approval card is currently awaiting a user decision. */
+export function hasPendingApprovals(): boolean {
+  return activeApprovalWaits.size > 0;
+}
+
+/**
+ * Pause until all currently open interactive approval modals have been answered
+ * (or cancelled/aborted). Resolves immediately when no modal is pending or when
+ * `signal` aborts.
+ */
+export async function waitForNoPendingApprovals(signal?: AbortSignal): Promise<void> {
+  while (activeApprovalWaits.size > 0 && !signal?.aborted) {
+    const waits = [...activeApprovalWaits.values()];
+    if (!signal) {
+      await Promise.allSettled(waits);
+      continue;
+    }
+    await new Promise<void>((resolve) => {
+      const onAbort = (): void => resolve();
+      signal.addEventListener('abort', onAbort, { once: true });
+      void Promise.allSettled(waits).then(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  }
+}
 
 /**
  * Approve every approval card currently waiting (auto-approve was just switched
@@ -173,16 +208,34 @@ export function waitForApprovalDecision(
 
   const offered = new Set((prompt.options ?? []).map((o) => o.id));
 
+  let resolveActiveWait!: () => void;
+  const activeWaitPromise = new Promise<void>((res) => {
+    resolveActiveWait = res;
+  });
+  activeApprovalWaits.set(approvalId, activeWaitPromise);
+
   return new Promise<ApprovalDecision>((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const win = window;
+    const wc = window?.webContents;
 
     const finish = (outcome: WaitOutcome, scope: ApprovalScope = 'once', optionId?: string): void => {
       if (settled) return;
       settled = true;
       pendingWaits.delete(approvalId);
+      activeApprovalWaits.delete(approvalId);
+      resolveActiveWait();
       ipcMain.removeListener('orchestrator:approval_response', onResponse);
       signal?.removeEventListener('abort', onAbort);
+      if (win && typeof win.removeListener === 'function') {
+        win.removeListener('closed', onWindowGone);
+      }
+      if (wc && typeof wc.removeListener === 'function') {
+        wc.removeListener('destroyed', onWindowGone);
+        wc.removeListener('render-process-gone', onWindowGone);
+      }
       if (timer) clearTimeout(timer);
       if (outcome === 'aborted' || outcome === 'timeout' || outcome === 'auto_approved') {
         emitToRenderer(window, { type: 'custom', requestId, data: { subType: 'approval_cancelled', approvalId, reason: outcome } });
@@ -204,10 +257,18 @@ export function waitForApprovalDecision(
       else finish('approved');
     };
     const onAbort = (): void => finish('aborted');
+    const onWindowGone = (): void => finish('no_window');
 
     ipcMain.on('orchestrator:approval_response', onResponse);
     if (followsToggle) pendingWaits.set(approvalId, () => finish('auto_approved'));
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (win && typeof win.once === 'function') {
+      win.once('closed', onWindowGone);
+    }
+    if (wc && typeof wc.once === 'function') {
+      wc.once('destroyed', onWindowGone);
+      wc.once('render-process-gone', onWindowGone);
+    }
     if (timeoutMs && timeoutMs > 0) timer = setTimeout(() => finish('timeout'), timeoutMs);
   });
 }

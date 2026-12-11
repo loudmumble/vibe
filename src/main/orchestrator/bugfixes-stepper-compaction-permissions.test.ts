@@ -1,9 +1,21 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import * as os from 'os';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => os.tmpdir() },
+  ipcMain: {
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    handle: vi.fn(),
+  },
+}));
+
 import { ContextCompactor, clampProviderMessagesToBudget } from './compaction';
 import { SessionManager } from './session-manager';
 import { MCPDefense } from './security/mcp-defense';
 import { isSimpleCommand, commandMatchesPrefix, suggestCommandPrefix } from './permission-store';
 import { authorizeToolCall, mightRequireInteractiveApproval } from './permissions';
+import { hasPendingApprovals, waitForApprovalDecision, waitForNoPendingApprovals } from './approval-gate';
 import { StreamingToolExecutor } from './streaming-tool-executor';
 import { isParallelSafeTool, parseToolArguments } from './tool-pipeline';
 import { getAgent } from './agents';
@@ -263,6 +275,123 @@ describe('Bug 3: False permission prompts & approval blocking', () => {
     const results = await executor.finish();
     expect(results.map((r) => r.toolCallId)).toEqual(['tc-outside', 'tc-after']);
     expect(executed).toEqual(['tc-outside', 'tc-after']);
+  });
+
+  it('authorizeToolCall blocks bare filesystem root ("/") cleanly without opening a Folder Access dialog', async () => {
+    const sendSpy = vi.fn();
+    const mockWin = {
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, send: sendSpy },
+    } as never;
+
+    expect(
+      mightRequireInteractiveApproval({
+        toolName: 'list_dir',
+        args: { path: '/' },
+        runMode: 'autoApproveAll',
+        followsToggle: true,
+        cwd: '/tmp/workspace',
+      }),
+    ).toBe(false);
+
+    const auth = await authorizeToolCall({
+      window: mockWin,
+      requestId: 'req-root-dir',
+      toolName: 'list_dir',
+      args: { path: '/' },
+      runMode: 'autoApproveAll',
+      followsToggle: true,
+      cwd: '/tmp/workspace',
+    });
+
+    expect(auth.allowed).toBe(false);
+    expect(auth.outcome).toBe('blocked');
+    expect(auth.message).toContain('filesystem root');
+    expect(auth.message).toContain('"."');
+    expect(sendSpy).not.toHaveBeenCalled();
+  });
+
+  it('waitForNoPendingApprovals blocks model turns while an approval modal is open and unblocks when resolved or aborted', async () => {
+    const sent: Array<{ data?: { approvalId?: string } }> = [];
+    const mockWin = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: vi.fn((_ch: string, ev: { data?: { approvalId?: string } }) => sent.push(ev)),
+      },
+    } as never;
+
+    const modalAbort = new AbortController();
+    const pendingDecision = waitForApprovalDecision(
+      mockWin,
+      'req-barrier-test',
+      { toolName: 'read_file', args: { path: '/etc/hosts' }, kind: 'path', path: '/etc/hosts', access: 'read' },
+      { signal: modalAbort.signal, followsToggle: false },
+    );
+
+    expect(hasPendingApprovals()).toBe(true);
+
+    let barrierCleared = false;
+    const barrierPromise = waitForNoPendingApprovals().then(() => {
+      barrierCleared = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(barrierCleared).toBe(false);
+
+    // Aborting the modal settles the wait and immediately releases the barrier
+    modalAbort.abort();
+    const decision = await pendingDecision;
+    expect(decision.outcome).toBe('aborted');
+    await barrierPromise;
+    expect(barrierCleared).toBe(true);
+    expect(hasPendingApprovals()).toBe(false);
+  });
+
+  it('retires pending approval waits as no_window when the BrowserWindow closes so other runs are unblocked', async () => {
+    const winListeners = new Map<string, Set<() => void>>();
+    const mockWin = {
+      isDestroyed: () => false,
+      once: vi.fn((event: string, cb: () => void) => {
+        if (!winListeners.has(event)) winListeners.set(event, new Set());
+        winListeners.get(event)!.add(cb);
+      }),
+      removeListener: vi.fn((event: string, cb: () => void) => {
+        winListeners.get(event)?.delete(cb);
+      }),
+      webContents: {
+        isDestroyed: () => false,
+        send: vi.fn(),
+        once: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    } as never;
+
+    const pendingDecision = waitForApprovalDecision(
+      mockWin,
+      'req-window-closed',
+      { toolName: 'read_file', args: { path: '/etc/hosts' }, kind: 'path', path: '/etc/hosts', access: 'read' },
+      { followsToggle: false },
+    );
+
+    expect(hasPendingApprovals()).toBe(true);
+
+    let unblocked = false;
+    const otherRun = waitForNoPendingApprovals().then(() => {
+      unblocked = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(unblocked).toBe(false);
+
+    // Simulate BrowserWindow closing before the user answers the card
+    for (const cb of [...(winListeners.get('closed') ?? [])]) cb();
+
+    const decision = await pendingDecision;
+    expect(decision.outcome).toBe('no_window');
+    await otherRun;
+    expect(unblocked).toBe(true);
+    expect(hasPendingApprovals()).toBe(false);
   });
 });
 

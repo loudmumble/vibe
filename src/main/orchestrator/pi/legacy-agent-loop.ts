@@ -39,7 +39,7 @@ import type {
   ApprovalMode,
   TokenUsage,
 } from '../providers/types';
-import { currentApprovalMode } from '../approval-gate';
+import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { executeToolCallBatch } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
@@ -938,6 +938,10 @@ export class LegacyAgentLoop {
       requestObj.messages = SessionManager.stripThinkingFromMessages(requestObj.messages);
     }
 
+    if (signal?.aborted) {
+      return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+    }
+
     const providerId = String(provider.id ?? '');
     const gpuPermit = isLocalInferenceProvider(providerId)
       ? await localInferenceScheduler.acquire({
@@ -954,6 +958,11 @@ export class LegacyAgentLoop {
       : null;
 
     try {
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) {
+        return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+      }
+
       for await (const chunk of provider.stream(requestObj)) {
         if (signal?.aborted) break;
 

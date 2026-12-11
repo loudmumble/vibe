@@ -24,7 +24,7 @@ import type {
   TokenUsage,
   ApprovalMode,
 } from '../providers/types';
-import { currentApprovalMode } from '../approval-gate';
+import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { executeToolCallBatch } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
@@ -772,6 +772,7 @@ export class MythosAgentLoop {
     }
 
     let responseText = '';
+    if (signal?.aborted) return '';
     const reasoningProviderId = String(provider.id ?? '');
     const reasoningPermit = isLocalInferenceProvider(reasoningProviderId)
       ? await localInferenceScheduler.acquire({
@@ -788,6 +789,9 @@ export class MythosAgentLoop {
       : null;
 
     try {
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) return '';
+
       for await (const chunk of provider.stream(request)) {
         if (signal?.aborted) break;
         if (chunk.type === 'text') {
@@ -939,6 +943,10 @@ export class MythosAgentLoop {
     let usage: TokenUsage | undefined;
     let doneReason: string | undefined;
 
+    if (signal?.aborted) {
+      return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+    }
+
     const finalProviderId = String(provider.id ?? '');
     const finalPermit = isLocalInferenceProvider(finalProviderId)
       ? await localInferenceScheduler.acquire({
@@ -955,6 +963,11 @@ export class MythosAgentLoop {
       : null;
 
     try {
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) {
+        return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+      }
+
       for await (const chunk of provider.stream(request)) {
         if (signal?.aborted) break;
         if (chunk.type === 'text') {
