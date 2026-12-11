@@ -554,7 +554,7 @@ export class LegacyAgentLoop {
           this.sessionManager.appendMessage({
             id: this.genId(), role: 'user',
             content: loopingOnReadOnly
-              ? `STOP: You have called \`${lastTool}\` ${DOOM_LOOP_THRESHOLD} times. Use \`write_file\` to create a new file or \`edit_file\` to modify an existing one. You have enough information — stop searching and take action.`
+              ? `STOP: You have called \`${lastTool}\` with repeated arguments ${DOOM_LOOP_THRESHOLD} times without making progress. Do NOT repeat the same inspection call. Follow the user's original instructions: inspect a different existing file, apply a change only if edits were requested, or respond with your findings/plan now.`
               : `STOP: You called \`${lastTool}\` with the same arguments ${DOOM_LOOP_THRESHOLD} times. The result has not changed. Use a different tool or different arguments.`,
             agentId, timestamp: Date.now(),
           });
