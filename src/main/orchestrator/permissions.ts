@@ -205,13 +205,13 @@ export function mightRequireInteractiveApproval(req: {
   // 1. Exfiltration screen
   if (mcpDefense.analyze(args).length > 0) return true;
 
-  // 2. Folder access outside allowed roots (excluding hard-blocked / malformed multiline paths)
+  // 2. Folder access outside allowed roots (excluding hard-blocked / malformed multiline / bare root paths)
   const rawPath = extractRawPathArg(toolName, args);
   if (rawPath && !/[\r\n]/.test(rawPath)) {
     const absPath = path.resolve(req.cwd, expandHome(rawPath));
     const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
     const blocked = req.sensitivePathReason?.(absPath) ?? null;
-    if (!blocked && !isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
+    if (!blocked && !isFilesystemRoot(absPath) && !isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
       return true;
     }
   }
@@ -284,6 +284,14 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
         `Access to ${blocked} is blocked for every tool and cannot be approved. Do not retry; continue without it.`);
     }
     if (!isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
+      if (isFilesystemRoot(absPath)) {
+        // Models often pass "/" mistakenly thinking it means the project root.
+        // Never pop a Folder Access modal for the entire OS root filesystem — reject
+        // cleanly and point the model to "." (the project working directory).
+        return result(false, 'blocked',
+          `Access to the filesystem root ("${absPath}") is blocked and cannot be approved. ` +
+          `If you meant the project root, use "." or a relative path inside the working directory (${req.cwd}).`);
+      }
       const folder = DIRECTORY_TOOLS.has(toolName) ? absPath : path.dirname(absPath);
       const folderRule: PermissionRule = { kind: 'path', root: folder, access };
       const options: RuleOption[] = isFilesystemRoot(folder) ? [] : [{ id: 'folder', label: describeRule(folderRule), rule: folderRule }];

@@ -39,7 +39,7 @@ import type {
   ApprovalMode,
   TokenUsage,
 } from '../providers/types';
-import { currentApprovalMode } from '../approval-gate';
+import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { executeToolCallBatch } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
@@ -936,6 +936,11 @@ export class LegacyAgentLoop {
       requestObj.stripThinkingFromHistory = settings.stripThinkingFromHistory;
       // Strip thinking content from messages to save tokens
       requestObj.messages = SessionManager.stripThinkingFromMessages(requestObj.messages);
+    }
+
+    await waitForNoPendingApprovals(signal);
+    if (signal?.aborted) {
+      return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
     }
 
     const providerId = String(provider.id ?? '');

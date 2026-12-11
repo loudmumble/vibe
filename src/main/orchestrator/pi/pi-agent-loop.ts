@@ -83,7 +83,7 @@ import {
   DEFERRED_TOOL_THRESHOLD,
   setToolSearchCatalogProvider,
 } from '../tools/tool-search';
-import { currentApprovalMode } from '../approval-gate';
+import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { mightRequireInteractiveApproval } from '../permissions';
 import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool, parseToolArguments } from '../tool-pipeline';
 import {
@@ -1359,6 +1359,12 @@ export class PiAgentLoop {
     }
 
     log.info(`[PiAgent] Request: enableThinking=${requestObj.enableThinking}, thinkingBudget=${requestObj.thinkingBudget}, model=${requestObj.model}`);
+
+    // Never start a model generation while an interactive approval modal is awaiting user input.
+    await waitForNoPendingApprovals(signal);
+    if (signal?.aborted) {
+      return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+    }
 
     const gpuPermit = await localInferenceScheduler.acquire({
       slotId: this.parallelSlotId ?? this.sessionManager.getSessionId(),

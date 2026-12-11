@@ -54,7 +54,8 @@ import { PromptTemplateRegistry } from './prompt-templates';
 import { UndoManager } from './undo-manager';
 import { MCPDefense } from './security/mcp-defense';
 import { permissionStore, describeRule } from './permission-store';
-import { currentApprovalMode } from './approval-gate';
+import { currentApprovalMode, waitForNoPendingApprovals } from './approval-gate';
+import { mightRequireInteractiveApproval } from './permissions';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
 import { resolveEffectiveContextLimit } from './context-limit';
@@ -74,7 +75,7 @@ import type { TaskItem } from './task-persistence';
 import { SyntheticWiki } from './synthetic-wiki';
 import { getTMuxManager } from '../tmux-manager';
 import { muxManager } from '../mux-manager';
-import { executeSingleToolCall } from './tool-pipeline';
+import { executeSingleToolCall, isParallelSafeTool, parseToolArguments } from './tool-pipeline';
 import { buildHarnessToolCallbacks } from './harness-middleware';
 
 // --- Options ---
@@ -1937,6 +1938,11 @@ export class AgentLoop {
     let lastTaskHash = '';
     let usage: TokenUsage | undefined;
 
+    await waitForNoPendingApprovals(signal);
+    if (signal?.aborted) {
+      return { text: '', rawText: '', toolCalls: [], doneReason: 'aborted', thoughts: '', usage: undefined };
+    }
+
     log.info(`[AgentLoop] Calling provider "${provider.id}" with model "${request.model}"...`);
     let chunkCount = 0;
     for await (const chunk of provider.stream(request)) {
@@ -2297,36 +2303,90 @@ export class AgentLoop {
   ): Promise<Array<{ toolCallId: string; result: ToolResult }>> {
     const results: Array<{ toolCallId: string; result: ToolResult }> = [];
 
-    for (let i = 0; i < toolCalls.length; i += maxParallel) {
-      if (signal.aborted) {
-        // Mark remaining as aborted
-        for (let j = i; j < toolCalls.length; j++) {
-          results.push({
-            toolCallId: toolCalls[j].id,
-            result: { success: false, output: 'Aborted' },
-          });
+    // Partition into contiguous parallel-safe segments vs strict serial barriers.
+    // Mutating tools (including `delegate`, `bash`, `write_file`) and ANY tool that
+    // might open an interactive approval dialog MUST run serially so other tools or
+    // nested sub-agent LLM loops never continue executing behind an approval prompt.
+    type Segment = { parallel: boolean; calls: ToolCallRef[] };
+    const segments: Segment[] = [];
+    for (const tc of toolCalls) {
+      const normalized = this.toolRegistry.normalizeToolName(tc.function.name);
+      let parallelSafe = isParallelSafeTool(normalized);
+      if (parallelSafe) {
+        const parsed = parseToolArguments(tc.function.arguments, tc.function.name);
+        if (!parsed.ok) {
+          parallelSafe = false;
+        } else if (
+          mightRequireInteractiveApproval({
+            toolName: normalized,
+            args: parsed.args,
+            runMode: this.currentApprovalMode,
+            followsToggle: this.currentApprovalFollowsToggle,
+            agent,
+            cwd: this.cwd,
+            pathJailOverride: ctx.pathJailOverride,
+            sensitivePathReason: (p) => this.toolRegistry.sensitivePathReason(p, this.cwd),
+          })
+        ) {
+          parallelSafe = false;
         }
-        break;
+      }
+      if (parallelSafe) {
+        const prev = segments[segments.length - 1];
+        if (prev && prev.parallel) {
+          prev.calls.push(tc);
+        } else {
+          segments.push({ parallel: true, calls: [tc] });
+        }
+      } else {
+        segments.push({ parallel: false, calls: [tc] });
+      }
+    }
+
+    for (const segment of segments) {
+      if (signal.aborted) {
+        for (const tc of segment.calls) {
+          results.push({ toolCallId: tc.id, result: { success: false, output: 'Aborted' } });
+        }
+        continue;
       }
 
-      const batch = toolCalls.slice(i, i + maxParallel);
-      const batchResults = await Promise.allSettled(
-        batch.map((tc) => this.executeSingleTool(tc, ctx, requestId, signal, assistantText, agent)),
-      );
+      if (!segment.parallel || segment.calls.length === 1) {
+        const outcome = await this.executeSingleTool(segment.calls[0], ctx, requestId, signal, assistantText, agent);
+        results.push(outcome);
+        continue;
+      }
 
-      for (let bIdx = 0; bIdx < batchResults.length; bIdx++) {
-        const settled = batchResults[bIdx];
-        if (settled.status === 'fulfilled') {
-          results.push(settled.value);
-        } else {
-          // Preserve the real toolCallId even on rejection — 'unknown' causes
-          // orphaned tool results that make providers reject the conversation.
-          const errorOutput = String(settled.reason);
-          log.error('[AgentLoop] Concurrent tool execution rejected:', errorOutput);
-          results.push({
-            toolCallId: batch[bIdx].id,
-            result: { success: false, output: 'Concurrent execution failed: ' + errorOutput },
-          });
+      for (let i = 0; i < segment.calls.length; i += maxParallel) {
+        if (signal.aborted) {
+          for (let j = i; j < segment.calls.length; j++) {
+            results.push({
+              toolCallId: segment.calls[j].id,
+              result: { success: false, output: 'Aborted' },
+            });
+          }
+          break;
+        }
+
+        const batch = segment.calls.slice(i, i + maxParallel);
+        const batchResults = await Promise.allSettled(
+          batch.map((tc) => this.executeSingleTool(tc, ctx, requestId, signal, assistantText, agent)),
+        );
+
+        for (let bIdx = 0; bIdx < batchResults.length; bIdx++) {
+          const settled = batchResults[bIdx];
+          if (settled.status === 'fulfilled') {
+            results.push(settled.value);
+          } else {
+            // Preserve the real toolCallId even on rejection — 'unknown' causes
+            // orphaned tool results that make providers reject the conversation.
+            const errorOutput = String(settled.reason);
+            log.error('[AgentLoop] Concurrent tool execution rejected:', errorOutput);
+            results.push({
+              toolCallId: batch[bIdx].id,
+              result: { success: false, output: 'Concurrent execution failed: ' + errorOutput },
+            });
+          }
         }
       }
     }
