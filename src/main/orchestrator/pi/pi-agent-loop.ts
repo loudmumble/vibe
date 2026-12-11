@@ -104,6 +104,36 @@ import { localInferenceScheduler } from '../local-inference-scheduler';
 import { SessionSpendTracker } from '../pricing-table';
 
 
+/**
+ * Detect shell commands that write/modify files or repository state via bash
+ * (e.g. heredoc redirection `cat << 'EOF' > file`, `echo ... > file`, `tee`,
+ * `sed -i`, inline Node/Python file writes, `mkdir`/`mv`/`cp`/`rm`/`touch`,
+ * `git add`/`commit`, etc.) so legitimate multi-turn file writes through bash
+ * reset the doom-loop and boilerplate-text trackers just like `write_file`/`edit_file`.
+ */
+export function isMutatingBashCommand(command: string): boolean {
+  if (!command || !command.trim()) return false;
+  // Strip harmless fd-only / /dev/null redirections before checking for file output redirection.
+  const withoutNullOrFdRedir = command
+    .replace(/(?:^|[\s;|&(])[0-9]*>>?\s*\/dev\/null\b/g, ' ')
+    .replace(/(?:^|[\s;|&(])[0-9]*>&[0-9]+\b/g, ' ');
+  // File redirection: `> file`, `>> file`, `cat << 'EOF' > file`, `1> file`
+  if (/(?:^|[\s;|&(])[0-9]*>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return true;
+  // File-mutating CLI utilities
+  if (/(?:^|[\s;|&(])(tee|mkdir|touch|rm|rmdir|mv|cp|install|ln|chmod|chown|patch|truncate|dd)\b/.test(command)) return true;
+  // In-place stream editors (`sed -i`, `perl -pi`, `awk -i inplace`)
+  if (/\bsed\b[^\n;|&]*\s-[a-zA-Z]*i/.test(command)) return true;
+  if (/\bperl\b[^\n;|&]*\s-[a-zA-Z]*i/.test(command)) return true;
+  if (/\bawk\b[^\n;|&]*-i\s+inplace\b/.test(command)) return true;
+  // Inline Node / Python / Ruby file write APIs
+  if (/\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|write_text|write_bytes)\b/.test(command)) return true;
+  if (/\bopen\s*\([^)]*['"][wax+]/i.test(command)) return true;
+  // Git / package manager state mutations
+  if (/\bgit\s+(add|commit|checkout|switch|reset|revert|merge|rebase|cherry-pick|apply|am|stash|mv|rm|init|clone|pull)\b/.test(command)) return true;
+  if (/\b(npm|pnpm|yarn|bun|pip|pip3|uv|cargo|make|cmake)\s+(install|add|remove|uninstall|update|upgrade|ci|init|create|build|run\s+build)\b/.test(command)) return true;
+  return false;
+}
+
 // ─── PiAgentLoop ─────────────────────────────────────────────────────────────
 
 export class PiAgentLoop {
@@ -840,10 +870,31 @@ export class PiAgentLoop {
         // Exact-match & cyclic tool-call doom-loop guard: triggers when the model
         // repeats identical tool call(s) (period 1) or cycles over already-seen
         // call/output pairs (period 2..6) without any intervening file mutation.
+        // Treat successful file-writing / state-mutating `bash` commands (e.g.
+        // heredocs `cat << 'EOF' > file`, `echo ... > file`, `tee`, `sed -i`,
+        // inline Node/Python writes, `mv`/`cp`/`mkdir`, `git commit`) as real
+        // mutations so consecutive bash file-writing turns are never falsely flagged.
         const hasSuccessfulMutation = toolCalls.some((tc) => {
-          if (!MUTATING_TOOLS.has(tc.function.name)) return false;
           const res = toolResults.find((r) => r.toolCallId === tc.id);
-          return Boolean(res && !res.hadError);
+          if (!res || res.hadError) return false;
+          if (MUTATING_TOOLS.has(tc.function.name)) return true;
+          if (tc.function.name === 'bash' || tc.function.name === 'shell_execute') {
+            const rawArgs = tc.function.arguments;
+            let cmd = '';
+            if (typeof rawArgs === 'string') {
+              try {
+                const parsed = JSON.parse(rawArgs) as { command?: unknown };
+                cmd = typeof parsed?.command === 'string' ? parsed.command : rawArgs;
+              } catch {
+                cmd = rawArgs;
+              }
+            } else if (rawArgs && typeof rawArgs === 'object') {
+              const c = (rawArgs as { command?: unknown }).command;
+              if (typeof c === 'string') cmd = c;
+            }
+            return isMutatingBashCommand(cmd);
+          }
+          return false;
         });
 
         let doomLoopNudgedThisTurn = false;

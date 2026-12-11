@@ -1416,8 +1416,13 @@ export class AgentLoop {
           if (tc.function.name !== 'bash') return false;
           const cmd = (tc.function.arguments as Record<string, unknown>)?.command;
           if (typeof cmd !== 'string') return false;
-          // Reject commands with chaining operators or subshells — only pure pipes are safe
-          if (/[;`]|&&|\|\||[$]\(/.test(cmd)) return false;
+          // Reject commands with chaining operators, subshells, heredocs, or file output redirection
+          // (e.g. `cat << 'EOF' > file` or `echo ... > file` are file writes, not read-only!)
+          if (/[;`]|&&|\|\||[$]\(|<</.test(cmd)) return false;
+          const withoutNullOrFdRedir = cmd
+            .replace(/(?:^|[\s;|&(])[0-9]*>>?\s*\/dev\/null\b/g, ' ')
+            .replace(/(?:^|[\s;|&(])[0-9]*>&[0-9]+\b/g, ' ');
+          if (/(?:^|[\s;|&(])[0-9]*>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return false;
           return cmd.split('|').every(seg => READ_ONLY_BASH_RE.test(seg.trim()));
         };
         const allToolsReadOnly = callsToExecute.every(tc =>

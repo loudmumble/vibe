@@ -12,7 +12,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { BrowserWindow } from 'electron';
-import { PiAgentLoop } from './pi-agent-loop';
+import { PiAgentLoop, isMutatingBashCommand } from './pi-agent-loop';
+import { HermesAgentEngine } from '../claude-code/hermes-agent-engine';
 import { SessionManager } from '../session-manager';
 import { ToolRegistry } from '../tool-registry';
 import { SkillRegistry } from '../skills';
@@ -668,6 +669,120 @@ describe('PiAgentLoop', () => {
       // Should NOT have terminated as doom_loop
       const doneEvents = events.filter((e) => e.type === 'done');
       expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(false);
+    });
+
+    it('isMutatingBashCommand accurately distinguishes file-writing bash commands from read-only exploration', () => {
+      // Mutating / file-writing commands
+      expect(isMutatingBashCommand("cat << 'EOF' > src/foo.ts\nexport const x = 1;\nEOF")).toBe(true);
+      expect(isMutatingBashCommand('echo "hello" >> notes.txt')).toBe(true);
+      expect(isMutatingBashCommand("sed -i 's/old/new/g' src/a.ts")).toBe(true);
+      expect(isMutatingBashCommand("python3 -c \"from pathlib import Path; Path('a.py').write_text('x')\"")).toBe(true);
+      expect(isMutatingBashCommand("node -e \"require('fs').writeFileSync('a.js', 'ok')\"")).toBe(true);
+      expect(isMutatingBashCommand('printf "data" | tee out.txt')).toBe(true);
+      expect(isMutatingBashCommand('mkdir -p src/new && touch src/new/index.ts')).toBe(true);
+      expect(isMutatingBashCommand('git add -A && git commit -m "fix"')).toBe(true);
+
+      // Read-only / non-mutating commands
+      expect(isMutatingBashCommand('ls -la 2>/dev/null')).toBe(false);
+      expect(isMutatingBashCommand('grep -rn "TODO" src/ 2>&1 | wc -l')).toBe(false);
+      expect(isMutatingBashCommand('cat src/a.ts | head -n 50')).toBe(false);
+      expect(isMutatingBashCommand('git status && git diff --stat')).toBe(false);
+      expect(isMutatingBashCommand('node -e "console.log([1,2].map(x => x + 1))"')).toBe(false);
+      expect(isMutatingBashCommand('echo step-0')).toBe(false);
+    });
+
+    it('does NOT trigger STOP REPEATING or COURSE CORRECTION when writing files across consecutive bash turns (even with interleaved test checks)', async () => {
+      const turns: ProviderStreamChunk[][] = [
+        // Write file 1 via bash
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 'w1', name: 'bash', arguments: { command: "cat << 'EOF' > src/a.ts\nexport const a = 1;\nEOF" } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Verify with npm test
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 't1', name: 'bash', arguments: { command: 'npm test' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Write file 2 via bash
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 'w2', name: 'bash', arguments: { command: "cat << 'EOF' > src/b.ts\nexport const b = 2;\nEOF" } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Verify with npm test (same output header)
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 't2', name: 'bash', arguments: { command: 'npm test' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Write file 3 via bash
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 'w3', name: 'bash', arguments: { command: "cat << 'EOF' > src/c.ts\nexport const c = 3;\nEOF" } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Verify with npm test (3rd time, after 3 real file writes)
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 't3', name: 'bash', arguments: { command: 'npm test' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Finish cleanly
+        [
+          { type: 'text', text: 'All files written and verified. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ];
+
+      const { provider, requests } = makeMockProvider(turns);
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async (args) => ({
+              success: true,
+              output: args.command === 'npm test' ? 'Running test suite... 1 failing' : '(no output)',
+            }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-bash-writes-ok',
+        agentId: 'build',
+        userMessage: 'Write 3 files via bash',
+        maxIterOverride: 15,
+        approvalMode: 'autoApproveAll',
+      });
+
+      const allUserMsgs = requests.flatMap((r) => r.messages.filter((m) => m.role === 'user').map((m) => m.content));
+      expect(allUserMsgs.some((c) => c.includes('STOP REPEATING:'))).toBe(false);
+      expect(allUserMsgs.some((c) => c.includes('COURSE CORRECTION:'))).toBe(false);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(false);
+    });
+
+    it('CLI bridge isDoomLoop hashes full arguments so 3 bash file writes with an identical >80-char prefix do not collide', () => {
+      const mockWin = { isDestroyed: () => false, webContents: { send: vi.fn() } } as unknown as BrowserWindow;
+      const engine = new HermesAgentEngine({ window: mockWin, cwd: '/tmp' }) as unknown as {
+        isDoomLoop: (calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>) => boolean;
+      };
+      const longPrefix = 'cd /home/loudmumble/Desktop/my-very-long-workspace-project-path/backend/modules && cat << \'EOF\' > ';
+
+      expect(engine.isDoomLoop([{ id: '1', name: 'bash', arguments: { command: `${longPrefix}file1.js\nconsole.log(1);\nEOF` } }])).toBe(false);
+      expect(engine.isDoomLoop([{ id: '2', name: 'bash', arguments: { command: `${longPrefix}file2.js\nconsole.log(2);\nEOF` } }])).toBe(false);
+      expect(engine.isDoomLoop([{ id: '3', name: 'bash', arguments: { command: `${longPrefix}file3.js\nconsole.log(3);\nEOF` } }])).toBe(false);
+
+      // Identical calls 3 times in a row still trigger
+      const sameCmd = { id: 'x', name: 'bash', arguments: { command: `${longPrefix}same.js\nconsole.log(0);\nEOF` } };
+      expect(engine.isDoomLoop([sameCmd])).toBe(false);
+      expect(engine.isDoomLoop([sameCmd])).toBe(false);
+      expect(engine.isDoomLoop([sameCmd])).toBe(true);
     });
   });
 });
