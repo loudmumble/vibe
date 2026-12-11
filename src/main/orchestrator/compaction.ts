@@ -221,9 +221,30 @@ export function stripMediaForCompaction(messages: ProviderMessage[]): ProviderMe
 }
 
 /**
+ * True when a `role: 'user'` message is a synthetic steering/recovery nudge
+ * injected by the orchestrator loop (e.g. `STOP REPEATING:`, `COURSE CORRECTION:`,
+ * Ralph-Loop continuation prompts, truncation continuations) rather than a real
+ * prompt written by the user. Filtering these out prevents transient harness
+ * nudges from being preserved as permanent "User requests:" after compaction.
+ */
+export function isSyntheticHarnessMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    /^STOP REPEATING:/i.test(trimmed) ||
+    /^STOP:\s+You (?:have )?called\b/i.test(trimmed) ||
+    /^COURSE CORRECTION:/i.test(trimmed) ||
+    /^Your previous response was cut off while making tool calls\b/i.test(trimmed) ||
+    /^Your last response was empty\b/i.test(trimmed) ||
+    /^(?:\[Ralph-Loop \d+\/\d+\]\s*)?(?:Your last response was empty\.\s*)?Continue with the next step\b/i.test(trimmed) ||
+    /^\[Observation(?:\s+from\s+[^\]]+)?\]/.test(trimmed)
+  );
+}
+
+/**
  * Extract a concise verbatim bullet list of non-empty user prompts (excluding
- * tool results) so Layer 2 compaction summaries preserve the user's exact
- * requirements and constraints.
+ * tool results and synthetic harness nudges) so compaction summaries preserve
+ * the user's exact requirements and constraints.
  */
 export function extractVerbatimUserRequests(
   messages: ProviderMessage[],
@@ -245,7 +266,7 @@ export function extractVerbatimUserRequests(
         .trim();
     }
 
-    if (!text) continue;
+    if (!text || isSyntheticHarnessMessage(text)) continue;
     bullets.push(`- ${text}`);
   }
 
@@ -909,7 +930,7 @@ export class ContextCompactor {
     const seenRequests = new Set<string>();
     const addRequestLine = (line: string): void => {
       const trimmed = line.replace(/^-\s*/, '').trim();
-      if (!trimmed) return;
+      if (!trimmed || isSyntheticHarnessMessage(trimmed)) return;
       const key = trimmed.toLowerCase();
       if (seenRequests.has(key)) return;
       seenRequests.add(key);

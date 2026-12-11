@@ -6,7 +6,7 @@
  * bash read-only classification, and tool call extraction.
  */
 import { describe, it, expect } from 'vitest';
-import { extractConfidence, DEFAULT_CONFIDENCE_GATE, AgentLoop } from './agent-loop';
+import { extractConfidence, DEFAULT_CONFIDENCE_GATE, AgentLoop, isBashReadOnlyCommand } from './agent-loop';
 
 // ─── extractConfidence ──────────────────────────────────────────────────────
 
@@ -118,12 +118,7 @@ describe('Completion signal patterns', () => {
 // Replicating the exact regex from agent-loop.ts for testing
 
 describe('isBashReadOnly pattern', () => {
-  const READ_ONLY_BASH_RE = /^\s*(cat|head|tail|wc|ls|file|stat|md5sum|sha256sum|sha1sum|du|df|echo|printf|test|true)\b/;
-
-  function isBashReadOnly(cmd: string): boolean {
-    if (/[;`]|&&|\|\||[$]\(/.test(cmd)) return false;
-    return cmd.split('|').every(seg => READ_ONLY_BASH_RE.test(seg.trim()));
-  }
+  const isBashReadOnly = isBashReadOnlyCommand;
 
   it('should classify cat as read-only', () => {
     expect(isBashReadOnly('cat /etc/hostname')).toBe(true);
@@ -136,6 +131,18 @@ describe('isBashReadOnly pattern', () => {
   it('should classify piped read-only commands', () => {
     expect(isBashReadOnly('cat file.txt | head -10')).toBe(true);
     expect(isBashReadOnly('ls -la | wc -l')).toBe(true);
+  });
+
+  it('should preserve /dev/null and fd-duplication exemptions', () => {
+    expect(isBashReadOnly('ls -la 2>/dev/null')).toBe(true);
+    expect(isBashReadOnly('printf x>/dev/null')).toBe(true);
+    expect(isBashReadOnly('cat file.txt 2>&1 | head -5')).toBe(true);
+  });
+
+  it('should NOT classify file redirections or heredocs as read-only', () => {
+    expect(isBashReadOnly('printf x>>notes.txt')).toBe(false);
+    expect(isBashReadOnly('echo hi > out.txt')).toBe(false);
+    expect(isBashReadOnly("cat << 'EOF' > foo.ts\nconst x = 1;\nEOF")).toBe(false);
   });
 
   it('should NOT classify rm as read-only', () => {

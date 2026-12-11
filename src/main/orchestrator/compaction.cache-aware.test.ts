@@ -146,6 +146,23 @@ describe('extractVerbatimUserRequests', () => {
     ];
     expect(extractVerbatimUserRequests(msgs)).toBe('');
   });
+
+  it('excludes synthetic harness nudges from extracted user requests', () => {
+    const msgs: ProviderMessage[] = [
+      { role: 'user', content: 'Review this project end-to-end and present a plan BEFORE making ANY changes.' },
+      { role: 'user', content: 'STOP REPEATING: You just ran `bash` with repeated arguments 3 times without making progress.' },
+      { role: 'user', content: 'COURSE CORRECTION: You have repeated the exact same status message for 6 turns in a row.' },
+      { role: 'user', content: 'STOP: You have called `read_file` with repeated arguments 3 times.' },
+      { role: 'user', content: 'Your previous response was cut off while making tool calls (bash).' },
+      { role: 'user', content: '[Ralph-Loop 2/5] Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>.' },
+      { role: 'user', content: '[Observation from bash] exit 0' },
+      { role: 'user', content: 'Also check the Go CLI error handling.' },
+    ];
+
+    expect(extractVerbatimUserRequests(msgs)).toBe(
+      '- Review this project end-to-end and present a plan BEFORE making ANY changes.\n- Also check the Go CLI error handling.',
+    );
+  });
 });
 
 describe('microcompactCacheAware', () => {

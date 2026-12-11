@@ -295,7 +295,10 @@ export class ClaudeCodeEngine {
 
   private isDoomLoop(toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>): boolean {
     const sig = toolCalls
-      .map(tc => `${tc.name}:${JSON.stringify(tc.arguments).slice(0, 80)}`)
+      .map(tc => {
+        const argHash = crypto.createHash('sha256').update(JSON.stringify(tc.arguments ?? {})).digest('hex');
+        return `${tc.name}:${argHash}`;
+      })
       .sort()
       .join('|');
 

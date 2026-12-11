@@ -432,6 +432,16 @@ process.stdin.on('end', () => {
     setTimeout(() => {}, 60000);
     return;
   }
+  if (said === 'distinct-long-commands') {
+    const prefix = 'cd /home/loudmumble/Desktop/my-very-long-workspace-project-path/backend/modules && cat << EOF > ';
+    for (const file of ['file1.js', 'file2.js', 'file3.js']) {
+      out({ type: 'tool_use', name: 'execute_command', input: { command: prefix + file } });
+      out({ type: 'tool_result', name: 'execute_command', output: 'ok', is_error: false });
+    }
+    out({ type: 'text', text: 'Wrote all 3 files.' });
+    out({ type: 'result', session_id: 'h-1', exit_code: 0, text: 'Wrote all 3 files.', tokens: { input: 10, output: 4, total: 14 }, duration_ms: 5 });
+    return;
+  }
   out({ type: 'text', text: 'Looking' });
   out({ type: 'text', text: ' now.' });
   out({ type: 'tool_use', name: 'read_file', input: { path: 'a.txt' } });
@@ -525,6 +535,19 @@ describe('Hermes Agent', () => {
     expect(errors.length).toBe(1);
     expect(errors[0]).toContain('made the same tool call 3 times in a row');
     expect(bridge.isRunning).toBe(false);
+  });
+
+  it('does not collide or abort when 3 distinct commands share an identical >80-char prefix', async () => {
+    const bridge = new HermesAgentBridge({ cwd: dir });
+    bridge.binary = hermesProgram('hermes-distinct', HERMES_HELP);
+    const errors: string[] = [];
+    bridge.on('error', (e: Error) => errors.push(e.message));
+    const seen = await turn(bridge, 'distinct-long-commands');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(errors).toEqual([]);
+    expect(seen.statuses[seen.statuses.length - 1]).toEqual({ running: false, exitCode: 0 });
+    const result = seen.events[seen.events.length - 1];
+    expect(result.result).toBe('Wrote all 3 files.');
   });
 
   it('shows the final answer from an older Hermes', async () => {

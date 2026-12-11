@@ -104,6 +104,89 @@ import { localInferenceScheduler } from '../local-inference-scheduler';
 import { SessionSpendTracker } from '../pricing-table';
 
 
+/**
+ * Detect shell commands that write/modify files or repository state via bash
+ * (e.g. heredoc redirection `cat << 'EOF' > file`, `echo ... > file`, `tee`,
+ * `sed -i`, inline Node/Python file writes, `mkdir`/`mv`/`cp`/`rm`/`touch`,
+ * `git add`/`commit`, etc.) so legitimate multi-turn file writes through bash
+ * reset the doom-loop and boilerplate-text trackers just like `write_file`/`edit_file`.
+ */
+export function isMutatingBashCommand(command: string): boolean {
+  if (!command || !command.trim()) return false;
+  // Strip single/double-quoted literals before checking shell redirections so
+  // `grep "a>b"` or `node -e "x => x + 1"` do not false-positive as redirections.
+  const unquoted = command
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  // Strip harmless fd-only / /dev/null redirections before checking for file output redirection.
+  const withoutNullOrFdRedir = unquoted
+    .replace(/[0-9]*>>?\s*\/dev\/null\b/g, ' ')
+    .replace(/[0-9]*>&[0-9]+\b/g, ' ');
+  // File redirection: `> file`, `>> file`, `printf x>>notes.txt`, `cat << 'EOF' > file`, `1> file`
+  if (/(?:^|[^<>])>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return true;
+  // File-mutating CLI utilities
+  if (/(?:^|[\s;|&(])(tee|mkdir|touch|rm|rmdir|mv|cp|install|ln|chmod|chown|patch|truncate|dd)\b/.test(command)) return true;
+  // In-place stream editors (`sed -i`, `perl -pi`, `awk -i inplace`)
+  if (/\bsed\b[^\n;|&]*\s-[a-zA-Z]*i/.test(command)) return true;
+  if (/\bperl\b[^\n;|&]*\s-[a-zA-Z]*i/.test(command)) return true;
+  if (/\bawk\b[^\n;|&]*-i\s+inplace\b/.test(command)) return true;
+  // Inline Node / Python / Ruby / Perl script file write APIs (only when executing an inline script,
+  // NOT when searching for those identifiers via grep/rg/cat)
+  const isInlineScript = /(?:^|[\s;|&(])(?:node|tsx|ts-node|bun|deno|python3?|ruby|perl)\b[^\n;|&]*(?:\s-(?:[a-zA-Z]*[ecp]|-eval)\b|<<)/.test(command);
+  if (isInlineScript) {
+    if (/\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|write_text|write_bytes)\b/.test(command)) return true;
+    if (/\bopen\s*\([^)]*['"][wax+]/i.test(command)) return true;
+  }
+  // Git / package manager state mutations
+  if (/\bgit\s+(add|commit|checkout|switch|reset|revert|merge|rebase|cherry-pick|apply|am|stash|mv|rm|init|clone|pull)\b/.test(command)) return true;
+  if (/\b(npm|pnpm|yarn|bun|pip|pip3|uv|cargo)\s+(install|add|remove|uninstall|update|upgrade|ci|init|create)\b/.test(command)) return true;
+  return false;
+}
+
+/**
+ * Extract normalized nonexistent file/directory paths from tool outputs
+ * (e.g. `File not found: ...`, `Directory not found: ...`, or coreutils
+ * `cat`/`head`/`stat`/`ls` `No such file or directory` errors) so the doom-loop
+ * guard can catch models repeatedly probing the same missing path via different commands.
+ */
+export function extractMissingPathsFromOutput(output: string, cwd?: string): string[] {
+  if (!output) return [];
+  const found = new Set<string>();
+  const normCwd = cwd ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+
+  const add = (raw: string): void => {
+    let p = raw.trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/');
+    if (!p || p.length > 300) return;
+    if (normCwd && p.startsWith(normCwd + '/')) {
+      p = p.slice(normCwd.length + 1);
+    }
+    p = p.replace(/^\.\//, '');
+    if (p) found.add(p);
+  };
+
+  for (const line of output.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    const toolMatch = /^(?:File|Directory)\s+not\s+found:\s*(.+)$/i.exec(trimmed);
+    if (toolMatch) {
+      add(toolMatch[1]);
+      continue;
+    }
+
+    if (!/No such file or directory/i.test(trimmed)) continue;
+
+    const coreMatch =
+      /cannot\s+(?:open|access|statx?)\s+[`'"]([^`'"]+)[`'"]/i.exec(trimmed) ||
+      /^[a-z0-9._-]+:\s+([^:\n]+?):\s+No such file or directory/i.exec(trimmed);
+    if (coreMatch) {
+      add(coreMatch[1]);
+    }
+  }
+
+  return [...found];
+}
+
 // ─── PiAgentLoop ─────────────────────────────────────────────────────────────
 
 export class PiAgentLoop {
@@ -303,10 +386,17 @@ export class PiAgentLoop {
     // a file-modifying tool succeeds.
     let lastToolIterationSignature = '';
     let identicalToolSignatureCount = 0;
+    let lastToolArgsSignature = '';
+    let identicalArgsCount = 0;
+    let lastMutatingBashArgs = '';
     let toolLoopRecoveryCount = 0;
     const recentToolSignatures: string[] = [];
+    const recentArgsSignatures: string[] = [];
     const seenCallResultKeys = new Set<string>();
+    const missingPathHits = new Map<string, number>();
     const IDENTICAL_TOOL_LOOP_THRESHOLD = 3;
+    const IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD = 4;
+    const MISSING_PATH_LOOP_THRESHOLD = 3;
     const MAX_TOOL_LOOP_RECOVERIES = 2;
     const CYCLIC_WINDOW_SIZE = 6;
     const MUTATING_TOOLS = new Set([
@@ -840,33 +930,92 @@ export class PiAgentLoop {
         // Exact-match & cyclic tool-call doom-loop guard: triggers when the model
         // repeats identical tool call(s) (period 1) or cycles over already-seen
         // call/output pairs (period 2..6) without any intervening file mutation.
-        const hasSuccessfulMutation = toolCalls.some((tc) => {
-          if (!MUTATING_TOOLS.has(tc.function.name)) return false;
+        // Treat successful file-writing / state-mutating `bash` commands (e.g.
+        // heredocs `cat << 'EOF' > file`, `echo ... > file`, `tee`, `sed -i`,
+        // inline Node/Python writes, `mv`/`cp`/`mkdir`, `git commit`) as real
+        // mutations ONLY when their arguments differ from the immediately preceding
+        // mutating bash turn — so distinct bash file writes reset loop trackers
+        // while repeating the exact same shell command (e.g. `mkdir -p dist`) still
+        // triggers doom-loop recovery and stop.
+        const currentCallKeys: string[] = [];
+        const currentArgsKeys: string[] = [];
+        const turnMissingPaths = new Set<string>();
+        for (const tc of toolCalls) {
           const res = toolResults.find((r) => r.toolCallId === tc.id);
-          return Boolean(res && !res.hadError);
+          const argsStr = typeof tc.function.arguments === 'string'
+            ? tc.function.arguments
+            : JSON.stringify(tc.function.arguments ?? {});
+          const outStr = (res?.output ?? '').slice(0, 300);
+          currentCallKeys.push(`${tc.function.name}(${argsStr})=>${outStr}`);
+          currentArgsKeys.push(`${tc.function.name}(${argsStr})`);
+          for (const mp of extractMissingPathsFromOutput(res?.output ?? '', this.cwd)) {
+            turnMissingPaths.add(mp);
+          }
+        }
+        currentCallKeys.sort();
+        currentArgsKeys.sort();
+        const iterToolSignature = currentCallKeys.join('||');
+        const iterArgsSignature = currentArgsKeys.join('||');
+
+        const hasDirectFileMutation = toolCalls.some((tc) => {
+          const res = toolResults.find((r) => r.toolCallId === tc.id);
+          return Boolean(res && !res.hadError && MUTATING_TOOLS.has(tc.function.name));
         });
+        const hasMutatingBash = !hasDirectFileMutation && toolCalls.some((tc) => {
+          const res = toolResults.find((r) => r.toolCallId === tc.id);
+          if (!res || res.hadError) return false;
+          if (tc.function.name !== 'bash' && tc.function.name !== 'shell_execute') return false;
+          const rawArgs = tc.function.arguments;
+          let cmd = '';
+          if (typeof rawArgs === 'string') {
+            try {
+              const parsed = JSON.parse(rawArgs) as { command?: unknown };
+              cmd = typeof parsed?.command === 'string' ? parsed.command : rawArgs;
+            } catch {
+              cmd = rawArgs;
+            }
+          } else if (rawArgs && typeof rawArgs === 'object') {
+            const c = (rawArgs as { command?: unknown }).command;
+            if (typeof c === 'string') cmd = c;
+          }
+          return isMutatingBashCommand(cmd);
+        });
+
+        const isDistinctBashMutation = Boolean(
+          hasMutatingBash && iterArgsSignature && iterArgsSignature !== lastMutatingBashArgs,
+        );
+        const hasSuccessfulMutation = hasDirectFileMutation || isDistinctBashMutation;
 
         let doomLoopNudgedThisTurn = false;
         if (hasSuccessfulMutation) {
-          lastToolIterationSignature = '';
-          identicalToolSignatureCount = 0;
+          if (hasDirectFileMutation) {
+            lastMutatingBashArgs = '';
+            lastToolIterationSignature = '';
+            identicalToolSignatureCount = 0;
+            lastToolArgsSignature = '';
+            identicalArgsCount = 0;
+            recentToolSignatures.length = 0;
+            recentArgsSignatures.length = 0;
+          } else {
+            // Distinct mutating bash command: reset prior loop/recovery state,
+            // but seed this turn as count=1 so immediately repeating the exact
+            // same shell command triggers recovery on the 3rd invocation.
+            lastMutatingBashArgs = iterArgsSignature;
+            lastToolIterationSignature = iterToolSignature;
+            identicalToolSignatureCount = 1;
+            lastToolArgsSignature = iterArgsSignature;
+            identicalArgsCount = 1;
+            recentToolSignatures.length = 0;
+            recentArgsSignatures.length = 0;
+            if (iterToolSignature) recentToolSignatures.push(iterToolSignature);
+            if (iterArgsSignature) recentArgsSignatures.push(iterArgsSignature);
+          }
           toolLoopRecoveryCount = 0;
-          recentToolSignatures.length = 0;
           seenCallResultKeys.clear();
+          missingPathHits.clear();
           lastToolTurnAssistantText = '';
           consecutiveIdenticalAssistantText = 0;
         } else {
-          const currentCallKeys = toolCalls
-            .map((tc) => {
-              const res = toolResults.find((r) => r.toolCallId === tc.id);
-              const argsStr = typeof tc.function.arguments === 'string'
-                ? tc.function.arguments
-                : JSON.stringify(tc.function.arguments ?? {});
-              const outStr = (res?.output ?? '').slice(0, 300);
-              return `${tc.function.name}(${argsStr})=>${outStr}`;
-            })
-            .sort();
-          const iterToolSignature = currentCallKeys.join('||');
           const isExactRepeat = Boolean(iterToolSignature && iterToolSignature === lastToolIterationSignature);
           const isCyclicRepeat = Boolean(
             iterToolSignature &&
@@ -894,22 +1043,67 @@ export class PiAgentLoop {
             seenCallResultKeys.clear();
           }
 
-          if (identicalToolSignatureCount >= IDENTICAL_TOOL_LOOP_THRESHOLD) {
+          // Args-only repeat tracker: catches identical tool calls whose output
+          // varies non-deterministically across runs (e.g. parallel `go: downloading`
+          // lines, timestamps, PIDs) that would otherwise evade output-keyed detection.
+          const isExactArgsRepeat = Boolean(iterArgsSignature && iterArgsSignature === lastToolArgsSignature);
+          const isCyclicArgsRepeat = Boolean(iterArgsSignature && recentArgsSignatures.includes(iterArgsSignature));
+          if (isExactArgsRepeat || isCyclicArgsRepeat) {
+            identicalArgsCount++;
+          } else {
+            lastToolArgsSignature = iterArgsSignature;
+            identicalArgsCount = 1;
+          }
+          if (iterArgsSignature) {
+            recentArgsSignatures.push(iterArgsSignature);
+            if (recentArgsSignatures.length > CYCLIC_WINDOW_SIZE) {
+              recentArgsSignatures.shift();
+            }
+          }
+
+          // Repeated nonexistent-path tracker: catches models probing the exact same
+          // missing file across different tools/commands (`read_file`, `head`, `cat`, `stat`, `ls`).
+          let repeatedMissingPath: string | null = null;
+          let repeatedMissingHits = 0;
+          for (const mp of turnMissingPaths) {
+            const hits = (missingPathHits.get(mp) ?? 0) + 1;
+            missingPathHits.set(mp, hits);
+            if (hits >= MISSING_PATH_LOOP_THRESHOLD && hits > repeatedMissingHits) {
+              repeatedMissingPath = mp;
+              repeatedMissingHits = hits;
+            }
+          }
+          if (missingPathHits.size > 60) {
+            missingPathHits.clear();
+          }
+
+          const hitExactOutputLoop = identicalToolSignatureCount >= IDENTICAL_TOOL_LOOP_THRESHOLD;
+          const hitArgsOnlyLoop = identicalArgsCount >= IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD;
+          const hitMissingPathLoop = repeatedMissingPath !== null;
+
+          if (hitExactOutputLoop || hitArgsOnlyLoop || hitMissingPathLoop) {
             toolLoopRecoveryCount++;
             identicalToolSignatureCount = 0;
             lastToolIterationSignature = '';
+            identicalArgsCount = 0;
+            lastToolArgsSignature = '';
             recentToolSignatures.length = 0;
+            recentArgsSignatures.length = 0;
             seenCallResultKeys.clear();
+            missingPathHits.clear();
             consecutiveIdenticalAssistantText = 0;
             doomLoopNudgedThisTurn = true;
             const repeatedTools = [...new Set(toolCalls.map((tc) => tc.function.name))].join(', ');
             if (toolLoopRecoveryCount > MAX_TOOL_LOOP_RECOVERIES) {
               log.warn(`[PiAgent] Tool doom loop (${repeatedTools}) persisted after ${MAX_TOOL_LOOP_RECOVERIES} recovery nudges — stopping`);
               finalDoneReason = 'doom_loop';
+              const stopError = hitMissingPathLoop && !hitExactOutputLoop && !hitArgsOnlyLoop
+                ? `Stopped: model repeatedly probed nonexistent path \`${repeatedMissingPath}\` without making progress.`
+                : `Stopped: model repeated identical \`${repeatedTools}\` call without making progress.`;
               this.emit({
                 type: 'error',
                 requestId,
-                error: `Stopped: model repeated identical \`${repeatedTools}\` call with unchanged output.`,
+                error: stopError,
               });
               this.emit({
                 type: 'done',
@@ -920,18 +1114,21 @@ export class PiAgentLoop {
               });
               return;
             }
-            log.warn(`[PiAgent] Tool doom loop detected (${repeatedTools}) — recovery nudge ${toolLoopRecoveryCount}/${MAX_TOOL_LOOP_RECOVERIES}`);
+            log.warn(`[PiAgent] Tool doom loop detected (${repeatedTools}${repeatedMissingPath ? `, missing: ${repeatedMissingPath}` : ''}) — recovery nudge ${toolLoopRecoveryCount}/${MAX_TOOL_LOOP_RECOVERIES}`);
+            const nudgeContent = hitMissingPathLoop && !hitExactOutputLoop && !hitArgsOnlyLoop
+              ? `STOP REPEATING: \`${repeatedMissingPath}\` does NOT exist (you tried to read or inspect it ${repeatedMissingHits} times). Stop checking for nonexistent files. Use only exact paths returned by list_dir, glob, or search_code, follow the user's original instructions (do NOT edit files if only a review or plan was requested), or respond directly to the user.`
+              : `STOP REPEATING: You just ran \`${repeatedTools}\` with repeated arguments ${hitExactOutputLoop ? IDENTICAL_TOOL_LOOP_THRESHOLD : IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD} times without making progress. Do NOT re-run the same command or query again. Follow the user's original instructions: inspect a different existing file (using exact paths from list_dir/glob/search_code), apply a change only if edits were requested, present your findings/plan directly if you have enough information, or ask for help using <ask_user>...</ask_user>.`;
             this.sessionManager.appendMessage({
               id: crypto.randomUUID(),
               role: 'user',
-              content: `STOP REPEATING: You just ran \`${repeatedTools}\` with repeated arguments/outputs ${IDENTICAL_TOOL_LOOP_THRESHOLD} times without making file changes. Do NOT re-run counts or grep pipelines you already ran. Open a specific target file with read_file and apply a direct fix with edit_file, or explain what is blocking you using <ask_user>...</ask_user>.`,
+              content: nudgeContent,
               agentId,
               timestamp: Date.now(),
             });
           }
 
           // Nudge-only guard against autoregressive boilerplate text lock-in
-          // (e.g. repeating the exact same status sentence 6+ turns without any file edit).
+          // (e.g. repeating the exact same status sentence 6+ turns without progress).
           const normalizedTurnText = responseText.replace(/\s+/g, ' ').trim();
           if (!doomLoopNudgedThisTurn && normalizedTurnText.length >= 20) {
             if (normalizedTurnText === lastToolTurnAssistantText) {
@@ -942,11 +1139,11 @@ export class PiAgentLoop {
             }
             if (consecutiveIdenticalAssistantText >= IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD) {
               consecutiveIdenticalAssistantText = 0;
-              log.warn(`[PiAgent] Detected ${IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD} consecutive tool turns with identical boilerplate text and no file edits — injecting course-correction nudge`);
+              log.warn(`[PiAgent] Detected ${IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD} consecutive tool turns with identical boilerplate text and no progress — injecting course-correction nudge`);
               this.sessionManager.appendMessage({
                 id: crypto.randomUUID(),
                 role: 'user',
-                content: 'COURSE CORRECTION: You have repeated the exact same status message for 6 turns in a row without editing any files. Stop running exploratory counts/greps. Pick the next concrete file and line number, inspect it with read_file, and apply a direct fix with edit_file — or if the remaining items cannot be fixed here, summarize your completed work and finish with <promise>DONE</promise>.',
+                content: 'COURSE CORRECTION: You have repeated the exact same status message for 6 turns in a row without making progress. Stop repeating exploratory commands. Follow the user\'s original instructions: inspect a different existing file with read_file, apply a direct change only if edits were requested, or summarize your findings/plan and finish with <promise>DONE</promise>.',
                 agentId,
                 timestamp: Date.now(),
               });
@@ -960,8 +1157,13 @@ export class PiAgentLoop {
         lastIterToolHadErrors = false;
         lastToolIterationSignature = '';
         identicalToolSignatureCount = 0;
+        lastToolArgsSignature = '';
+        identicalArgsCount = 0;
+        lastMutatingBashArgs = '';
         recentToolSignatures.length = 0;
+        recentArgsSignatures.length = 0;
         seenCallResultKeys.clear();
+        missingPathHits.clear();
         consecutiveIdenticalAssistantText = 0;
       }
 

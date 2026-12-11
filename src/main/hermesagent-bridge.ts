@@ -19,6 +19,7 @@
  */
 
 import type { ChildProcess } from 'child_process';
+import * as crypto from 'crypto';
 import * as os from 'os';
 import { processRegistry } from './process-registry';
 import { CliBridge, CliEvent, CliProbe, CliStart, pickFlag, probeCli } from './cli-bridge';
@@ -343,7 +344,12 @@ export class HermesAgentBridge extends CliBridge {
 
   /** A reason to stop, when the same call has come three times running or reading has gone on and on. */
   private goingInCircles(calls: Array<Record<string, unknown>>): string | null {
-    const signature = calls.map((b) => `${String(b.name)}(${JSON.stringify(b.input ?? {}).slice(0, 80)})`).join('|');
+    const signature = calls
+      .map((b) => {
+        const argHash = crypto.createHash('sha256').update(JSON.stringify(b.input ?? {})).digest('hex');
+        return `${String(b.name)}(${argHash})`;
+      })
+      .join('|');
     this._lastSignatures.push(signature);
     if (this._lastSignatures.length > DOOM_LOOP_THRESHOLD) this._lastSignatures.shift();
     if (this._lastSignatures.length === DOOM_LOOP_THRESHOLD && new Set(this._lastSignatures).size === 1) {

@@ -12,7 +12,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { BrowserWindow } from 'electron';
-import { PiAgentLoop } from './pi-agent-loop';
+import { PiAgentLoop, isMutatingBashCommand, extractMissingPathsFromOutput } from './pi-agent-loop';
+import { HermesAgentEngine } from '../claude-code/hermes-agent-engine';
 import { SessionManager } from '../session-manager';
 import { ToolRegistry } from '../tool-registry';
 import { SkillRegistry } from '../skills';
@@ -668,6 +669,303 @@ describe('PiAgentLoop', () => {
       // Should NOT have terminated as doom_loop
       const doneEvents = events.filter((e) => e.type === 'done');
       expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(false);
+    });
+
+    it('isMutatingBashCommand accurately distinguishes file-writing bash commands from read-only exploration', () => {
+      // Mutating / file-writing commands
+      expect(isMutatingBashCommand("cat << 'EOF' > src/foo.ts\nexport const x = 1;\nEOF")).toBe(true);
+      expect(isMutatingBashCommand('echo "hello" >> notes.txt')).toBe(true);
+      expect(isMutatingBashCommand('printf x>>notes.txt')).toBe(true);
+      expect(isMutatingBashCommand('>notes.txt')).toBe(true);
+      expect(isMutatingBashCommand("sed -i 's/old/new/g' src/a.ts")).toBe(true);
+      expect(isMutatingBashCommand("python3 -c \"from pathlib import Path; Path('a.py').write_text('x')\"")).toBe(true);
+      expect(isMutatingBashCommand("node -e \"require('fs').writeFileSync('a.js', 'ok')\"")).toBe(true);
+      expect(isMutatingBashCommand('printf "data" | tee out.txt')).toBe(true);
+      expect(isMutatingBashCommand('mkdir -p src/new && touch src/new/index.ts')).toBe(true);
+      expect(isMutatingBashCommand('git add -A && git commit -m "fix"')).toBe(true);
+
+      // Read-only / non-mutating commands
+      expect(isMutatingBashCommand('ls -la 2>/dev/null')).toBe(false);
+      expect(isMutatingBashCommand('printf x>/dev/null')).toBe(false);
+      expect(isMutatingBashCommand('grep -rn "TODO" src/ 2>&1 | wc -l')).toBe(false);
+      expect(isMutatingBashCommand('grep -rn "writeFileSync" src/')).toBe(false);
+      expect(isMutatingBashCommand('rg -n "write_text" src/')).toBe(false);
+      expect(isMutatingBashCommand('grep "a>b" src/foo.ts')).toBe(false);
+      expect(isMutatingBashCommand('cat src/a.ts | head -n 50')).toBe(false);
+      expect(isMutatingBashCommand('git status && git diff --stat')).toBe(false);
+      expect(isMutatingBashCommand('node -e "console.log([1,2].map(x => x + 1))"')).toBe(false);
+      expect(isMutatingBashCommand('echo step-0')).toBe(false);
+    });
+
+    it('does NOT trigger STOP REPEATING or COURSE CORRECTION when writing files across consecutive bash turns (even with interleaved test checks)', async () => {
+      const turns: ProviderStreamChunk[][] = [
+        // Write file 1 via bash
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 'w1', name: 'bash', arguments: { command: "cat << 'EOF' > src/a.ts\nexport const a = 1;\nEOF" } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Verify with npm test
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 't1', name: 'bash', arguments: { command: 'npm test' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Write file 2 via bash
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 'w2', name: 'bash', arguments: { command: "cat << 'EOF' > src/b.ts\nexport const b = 2;\nEOF" } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Verify with npm test (same output header)
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 't2', name: 'bash', arguments: { command: 'npm test' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Write file 3 via bash
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 'w3', name: 'bash', arguments: { command: "cat << 'EOF' > src/c.ts\nexport const c = 3;\nEOF" } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Verify with npm test (3rd time, after 3 real file writes)
+        [
+          { type: 'text', text: "I'll continue resolving all issues systematically to bring this project to A+ grade." },
+          { type: 'tool_calls', toolCalls: [{ id: 't3', name: 'bash', arguments: { command: 'npm test' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Finish cleanly
+        [
+          { type: 'text', text: 'All files written and verified. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ];
+
+      const { provider, requests } = makeMockProvider(turns);
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async (args) => ({
+              success: true,
+              output: args.command === 'npm test' ? 'Running test suite... 1 failing' : '(no output)',
+            }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-bash-writes-ok',
+        agentId: 'build',
+        userMessage: 'Write 3 files via bash',
+        maxIterOverride: 15,
+        approvalMode: 'autoApproveAll',
+      });
+
+      const allUserMsgs = requests.flatMap((r) => r.messages.filter((m) => m.role === 'user').map((m) => m.content));
+      expect(allUserMsgs.some((c) => c.includes('STOP REPEATING:'))).toBe(false);
+      expect(allUserMsgs.some((c) => c.includes('COURSE CORRECTION:'))).toBe(false);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(false);
+    });
+
+    it('CLI bridge isDoomLoop hashes full arguments so 3 bash file writes with an identical >80-char prefix do not collide', () => {
+      const mockWin = { isDestroyed: () => false, webContents: { send: vi.fn() } } as unknown as BrowserWindow;
+      const engine = new HermesAgentEngine({ window: mockWin, cwd: '/tmp' }) as unknown as {
+        isDoomLoop: (calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>) => boolean;
+      };
+      const longPrefix = 'cd /home/loudmumble/Desktop/my-very-long-workspace-project-path/backend/modules && cat << \'EOF\' > ';
+
+      expect(engine.isDoomLoop([{ id: '1', name: 'bash', arguments: { command: `${longPrefix}file1.js\nconsole.log(1);\nEOF` } }])).toBe(false);
+      expect(engine.isDoomLoop([{ id: '2', name: 'bash', arguments: { command: `${longPrefix}file2.js\nconsole.log(2);\nEOF` } }])).toBe(false);
+      expect(engine.isDoomLoop([{ id: '3', name: 'bash', arguments: { command: `${longPrefix}file3.js\nconsole.log(3);\nEOF` } }])).toBe(false);
+
+      // Identical calls 3 times in a row still trigger
+      const sameCmd = { id: 'x', name: 'bash', arguments: { command: `${longPrefix}same.js\nconsole.log(0);\nEOF` } };
+      expect(engine.isDoomLoop([sameCmd])).toBe(false);
+      expect(engine.isDoomLoop([sameCmd])).toBe(false);
+      expect(engine.isDoomLoop([sameCmd])).toBe(true);
+    });
+
+    it('extractMissingPathsFromOutput normalizes missing paths across read_file, list_dir, head, cat, stat, and ls', () => {
+      const cwd = '/home/user/cloudstrike';
+      expect(extractMissingPathsFromOutput('File not found: /home/user/cloudstrike/internal/cloudfox/engine.go', cwd)).toEqual([
+        'internal/cloudfox/engine.go',
+      ]);
+      expect(extractMissingPathsFromOutput("head: cannot open 'internal/cloudfox/engine.go' for reading: No such file or directory", cwd)).toEqual([
+        'internal/cloudfox/engine.go',
+      ]);
+      expect(extractMissingPathsFromOutput("stat: cannot statx 'internal/cloudfox/engine.go': No such file or directory", cwd)).toEqual([
+        'internal/cloudfox/engine.go',
+      ]);
+      expect(extractMissingPathsFromOutput("ls: cannot access '/home/user/cloudstrike/internal/cloudfox/engine.go': No such file or directory", cwd)).toEqual([
+        'internal/cloudfox/engine.go',
+      ]);
+      expect(extractMissingPathsFromOutput('cat: ./internal/cloudfox/engine.go: No such file or directory', cwd)).toEqual([
+        'internal/cloudfox/engine.go',
+      ]);
+    });
+
+    it('catches repeated identical bash commands even when stdout lines shuffle on every run (e.g. go: downloading)', async () => {
+      const pkgs = [
+        'go: downloading github.com/charmbracelet/bubbletea v1.3.10',
+        'go: downloading github.com/charmbracelet/bubbles v1.0.0',
+        'go: downloading github.com/spf13/cobra v1.10.2',
+        'go: downloading github.com/charmbracelet/lipgloss v1.1.0',
+      ];
+      let callCount = 0;
+
+      const { provider, requests } = makeMockProvider(
+        Array.from({ length: 20 }, (_, i) => [
+          { type: 'text', text: '' },
+          {
+            type: 'tool_calls',
+            toolCalls: [{ id: `go-${i}`, name: 'bash', arguments: { command: 'go test ./...' } }],
+          },
+          { type: 'done', doneReason: 'tool_calls' },
+        ]),
+      );
+
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async () => {
+              // Rotate line order every invocation so output prefix differs each turn
+              const rot = callCount++ % pkgs.length;
+              const rotated = [...pkgs.slice(rot), ...pkgs.slice(0, rot)].join('\n');
+              return { success: true, output: `${rotated}\nrun-${callCount}` };
+            },
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-go-shuffle-loop',
+        agentId: 'build',
+        userMessage: 'Review this Go project and present a plan BEFORE making ANY changes.',
+        maxIterOverride: 25,
+        approvalMode: 'autoApproveAll',
+      });
+
+      // Must stop well before maxIterOverride (3 x 4 = 12 calls), not run all 20 turns
+      expect(callCount).toBeLessThanOrEqual(12);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(true);
+
+      // Injected STOP REPEATING nudge must NOT command edit_file (respecting read-only/plan prompts)
+      const nudgeMsgs = requests
+        .flatMap((r) => r.messages)
+        .filter((m) => m.role === 'user' && m.content.includes('STOP REPEATING:'));
+      expect(nudgeMsgs.length).toBeGreaterThan(0);
+      expect(nudgeMsgs.every((m) => !m.content.includes('apply a direct fix with edit_file'))).toBe(true);
+    });
+
+    it('catches models repeatedly probing the same nonexistent file via different tools (read_file, head, cat, stat)', async () => {
+      const probeTurns: ProviderStreamChunk[][] = [
+        [
+          { type: 'text', text: '' },
+          { type: 'tool_calls', toolCalls: [{ id: 'p1', name: 'read_file', arguments: { path: 'internal/cloudfox/engine.go' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        [
+          { type: 'text', text: '' },
+          { type: 'tool_calls', toolCalls: [{ id: 'p2', name: 'bash', arguments: { command: 'head -n 20 internal/cloudfox/engine.go' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        [
+          { type: 'text', text: '' },
+          { type: 'tool_calls', toolCalls: [{ id: 'p3', name: 'bash', arguments: { command: 'cat internal/cloudfox/engine.go' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        [
+          { type: 'text', text: 'Got it, engine.go does not exist. Here is my plan. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ];
+
+      const { provider, requests } = makeMockProvider(probeTurns);
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'read_file',
+            description: 'Read file',
+            parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+            execute: async (args) => ({
+              success: false,
+              output: `File not found: /tmp/vibe-pi-test/${String(args.path)}`,
+            }),
+          },
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async (args) => ({
+              success: false,
+              output: String(args.command).startsWith('head')
+                ? "STDERR:\nhead: cannot open 'internal/cloudfox/engine.go' for reading: No such file or directory"
+                : 'cat: internal/cloudfox/engine.go: No such file or directory',
+            }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-missing-path-loop',
+        agentId: 'build',
+        userMessage: 'Review cloudstrike BEFORE making ANY changes.',
+        maxIterOverride: 10,
+        approvalMode: 'autoApproveAll',
+      });
+
+      // Turn 4 should have received the targeted missing-path nudge
+      const turn4UserMsgs = (requests[3]?.messages ?? []).filter((m) => m.role === 'user').map((m) => m.content);
+      expect(turn4UserMsgs.some((c) => c.includes('STOP REPEATING:') && c.includes('internal/cloudfox/engine.go'))).toBe(true);
+      expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
+    });
+
+    it('still triggers STOP REPEATING and doom_loop stop when repeating the exact same mutating bash command', async () => {
+      const { provider, requests } = makeMockProvider(
+        Array.from({ length: 15 }, (_, i) => [
+          { type: 'text', text: '' },
+          {
+            type: 'tool_calls',
+            toolCalls: [{ id: `mk-${i}`, name: 'bash', arguments: { command: 'mkdir -p dist' } }],
+          },
+          { type: 'done', doneReason: 'tool_calls' },
+        ]),
+      );
+
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async () => ({ success: true, output: '(no output)' }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-same-mutating-bash',
+        agentId: 'build',
+        userMessage: 'Prepare dist directory',
+        maxIterOverride: 20,
+        approvalMode: 'autoApproveAll',
+      });
+
+      expect(requests.length).toBeLessThanOrEqual(10);
+      expect(events.some((e) => e.type === 'done' && e.doneReason === 'doom_loop')).toBe(true);
     });
   });
 });
