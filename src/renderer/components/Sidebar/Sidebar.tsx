@@ -72,20 +72,32 @@ interface Props { currentPath: string | null; onFileSelect: (path: string) => vo
 
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
 
+function isWindowsPath(p: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\/.test(p);
+}
+
 function getParentDir(dirPath: string): string | null {
-  const normalized = dirPath.replace(/[\\/]+$/, '');
+  if (isWindowsPath(dirPath)) {
+    const normalized = dirPath.replace(/[\\/]+$/, '');
+    if (!normalized || /^[A-Za-z]:$/.test(normalized)) return null;
+    const lastSep = Math.max(normalized.lastIndexOf('\\'), normalized.lastIndexOf('/'));
+    if (lastSep < 0) return null;
+    const parent = normalized.slice(0, lastSep);
+    if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
+    return parent || null;
+  }
+  const normalized = dirPath.replace(/\/+$/, '');
   if (!normalized) return null;
-  const lastSep = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
+  const lastSep = normalized.lastIndexOf('/');
   if (lastSep < 0) return null;
   if (lastSep === 0) return '/';
-  const parent = normalized.slice(0, lastSep);
-  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
-  return parent;
+  return normalized.slice(0, lastSep);
 }
 
 const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) => {
   const [rootPath, setRootPath] = useState<string | null>(currentPath);
   const rootPathRef = React.useRef<string | null>(currentPath);
+  const loadSeqRef = React.useRef(0);
   const [history, setHistory] = useState<string[]>([]);
   const [entries, setEntries] = useState<DirEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -104,19 +116,24 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
   }, [currentPath]);
 
   const loadDir = async (p: string) => {
+    const seq = ++loadSeqRef.current;
     setIsLoading(true);
     try {
       const r = await window.electronAPI.listDir(p);
+      if (seq !== loadSeqRef.current) return;
       if (r.success && r.files) {
         setEntries(filterAndSortEntries(r.files));
       } else {
         setEntries([]);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       console.error('[Sidebar] Failed to list directory:', p, err);
       setEntries([]);
     } finally {
-      setIsLoading(false);
+      if (seq === loadSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -179,23 +196,11 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
 
   return (
     <div className="h-full flex flex-col bg-mantle">
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-surface0/60">
-        <span className="text-[10px] font-semibold text-subtext0 uppercase tracking-wider">Explorer</span>
-        {rootPath && (
-          <button
-            type="button"
-            onClick={() => void loadDir(rootPath)}
-            className="text-subtext0 hover:text-text text-xs leading-none"
-            title="Refresh"
-            aria-label="Refresh"
-          >
-            🔄
-          </button>
-        )}
-      </div>
-
-      {/* Explorer toolbar: linked-folder button | <- | ^ | New File | Open Directory */}
-      <div className="flex items-center gap-1 px-2 py-1.5 border-b border-surface0 min-w-0">
+      {/* Single-row Explorer header: linked-folder button | <- | ^ | New File | Open Directory (+ Refresh) */}
+      <div
+        data-testid="explorer-toolbar"
+        className="flex items-center gap-1 px-2 py-1.5 border-b border-surface0 min-w-0"
+      >
         <button
           type="button"
           onClick={() => void openFolder()}
@@ -279,6 +284,24 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
           </svg>
         </button>
+
+        {rootPath && (
+          <>
+            <span className="w-px h-3.5 bg-surface1 flex-shrink-0" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => void loadDir(rootPath)}
+              className="p-0.5 rounded text-subtext0 hover:text-text hover:bg-surface0 transition-colors flex-shrink-0"
+              title="Refresh"
+              aria-label="Refresh"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto py-1">
