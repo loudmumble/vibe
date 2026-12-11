@@ -158,6 +158,48 @@ describe('PiAgentLoop', () => {
       expect(doneEvents[0]).toMatchObject({ type: 'done', requestId: 'req-done', doneReason: 'stop' });
     });
 
+    it('emits custom throughput telemetry with server read/write tok/s after provider stream completes', async () => {
+      const { provider } = makeMockProvider([
+        [
+          { type: 'text', text: 'Done <promise>DONE</promise>' },
+          {
+            type: 'done',
+            doneReason: 'stop',
+            usage: {
+              promptTokens: 2048,
+              completionTokens: 128,
+              totalTokens: 2176,
+              cacheReadTokens: 1024,
+              promptTokensPerSecond: 480.5,
+              completionTokensPerSecond: 52.3,
+            },
+          },
+        ],
+      ]);
+      const { loop, events } = makeHarness({ provider, modelName: 'unsloth/Qwen4-35B' });
+
+      await loop.run({
+        requestId: 'req-tps',
+        agentId: 'build',
+        userMessage: 'Check speed',
+      });
+
+      const tpsEvent = events.find(
+        (e) => e.type === 'custom' && (e.data as Record<string, unknown>)?.subType === 'throughput',
+      );
+      expect(tpsEvent).toBeDefined();
+      expect((tpsEvent as { data: Record<string, unknown> }).data).toMatchObject({
+        subType: 'throughput',
+        readTokensPerSecond: 480.5,
+        writeTokensPerSecond: 52.3,
+        source: 'server',
+        promptTokens: 2048,
+        completionTokens: 128,
+        cacheReadTokens: 1024,
+        model: 'unsloth/Qwen4-35B',
+      });
+    });
+
     it('yields cleanly on explicit <ask_user> signal', async () => {
       const { provider, requests } = makeMockProvider([
         [

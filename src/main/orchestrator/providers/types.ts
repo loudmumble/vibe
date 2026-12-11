@@ -543,6 +543,10 @@ export interface TokenUsage {
   totalTokens: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
+  /** Prompt evaluation (prefill / read) speed in tokens/sec reported by the server. */
+  promptTokensPerSecond?: number;
+  /** Completion (decode / write) speed in tokens/sec reported by the server. */
+  completionTokensPerSecond?: number;
 }
 
 // ─── Provider Interface ─────────────────────────────────────────────────────

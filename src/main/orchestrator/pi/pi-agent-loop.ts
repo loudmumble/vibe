@@ -84,6 +84,7 @@ import {
   setToolSearchCatalogProvider,
 } from '../tools/tool-search';
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
+import { computeThroughputSample } from '../throughput';
 import { mightRequireInteractiveApproval } from '../permissions';
 import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool, parseToolArguments } from '../tool-pipeline';
 import {
@@ -1578,6 +1579,8 @@ export class PiAgentLoop {
       signal,
     });
 
+    let streamStartMs = 0;
+    let firstOutputMs: number | null = null;
     try {
       // Never start a model generation while an interactive approval modal is awaiting user input.
       // Checked after permit acquisition (at stream admission) so approvals opened while queued
@@ -1587,6 +1590,7 @@ export class PiAgentLoop {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
+      streamStartMs = Date.now();
       for await (const chunk of provider.stream(requestObj)) {
         if (signal?.aborted) {
           streamingExecutor?.abort();
@@ -1594,14 +1598,17 @@ export class PiAgentLoop {
         }
 
         if (chunk.type === 'text') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           responseText += chunk.text;
           this.emit({ type: 'text', requestId, delta: chunk.text });
         } else if (chunk.type === 'thinking') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           accumulatedThoughts += chunk.text;
           this.emit({ type: 'thought_delta', requestId, delta: chunk.text });
         } else if (chunk.type === 'citations') {
           this.emit({ type: 'citations', requestId, citations: chunk.citations });
         } else if (chunk.type === 'tool_calls') {
+          if (firstOutputMs === null) firstOutputMs = Date.now();
           const newCalls = chunk.toolCalls.map(tc => ({
             id: tc.id,
             function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
@@ -1614,11 +1621,7 @@ export class PiAgentLoop {
           }
         } else if (chunk.type === 'done') {
           if (chunk.usage) {
-            usage = {
-              promptTokens: chunk.usage.promptTokens,
-              completionTokens: chunk.usage.completionTokens,
-              totalTokens: chunk.usage.totalTokens,
-            };
+            usage = { ...chunk.usage };
           }
           // Capture doneReason for truncation detection.
           // CRITICAL: do NOT return early here. LlamaCppProvider sets doneReason
@@ -1639,6 +1642,24 @@ export class PiAgentLoop {
       throw err;
     } finally {
       gpuPermit.release();
+    }
+
+    if (!signal?.aborted && streamStartMs > 0) {
+      const throughput = computeThroughputSample({
+        usage,
+        streamStartMs,
+        firstOutputMs,
+        streamEndMs: Date.now(),
+        outputChars: responseText.length + accumulatedThoughts.length,
+        model,
+      });
+      if (throughput) {
+        this.emit({
+          type: 'custom',
+          requestId,
+          data: { subType: 'throughput', ...throughput },
+        });
+      }
     }
 
     if (toolCalls.length === 0 && responseText.length > 0) {

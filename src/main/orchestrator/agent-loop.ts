@@ -55,6 +55,7 @@ import { UndoManager } from './undo-manager';
 import { MCPDefense } from './security/mcp-defense';
 import { permissionStore, describeRule } from './permission-store';
 import { currentApprovalMode, waitForNoPendingApprovals } from './approval-gate';
+import { computeThroughputSample } from './throughput';
 import { mightRequireInteractiveApproval } from './permissions';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
@@ -1959,6 +1960,8 @@ export class AgentLoop {
     }
 
     log.info(`[AgentLoop] Calling provider "${provider.id}" with model "${request.model}"...`);
+    const streamStartMs = Date.now();
+    let firstOutputMs: number | null = null;
     let chunkCount = 0;
     for await (const chunk of provider.stream(request)) {
       if (signal?.aborted) break;
@@ -1967,6 +1970,7 @@ export class AgentLoop {
 
       switch (chunk.type) {
         case 'text':
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           accumulatedText += chunk.text;
           if (!silent) {
             this.emit({ type: 'text', requestId, accumulated: accumulatedText });
@@ -1998,6 +2002,7 @@ export class AgentLoop {
           break;
 
         case 'tool_calls':
+          if (firstOutputMs === null) firstOutputMs = Date.now();
           for (const tc of chunk.toolCalls) {
             toolCalls.push({
               id: tc.id || genId(),
@@ -2010,6 +2015,7 @@ export class AgentLoop {
           break;
 
         case 'thinking':
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           if (!silent) {
             accumulatedThoughts += chunk.text;
             this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
@@ -2020,16 +2026,30 @@ export class AgentLoop {
           doneReason = chunk.doneReason;
           // Capture usage stats from provider (all providers emit this)
           if (chunk.usage) {
-            usage = {
-              promptTokens: chunk.usage.promptTokens,
-              completionTokens: chunk.usage.completionTokens,
-              totalTokens: chunk.usage.totalTokens,
-            };
+            usage = { ...chunk.usage };
           }
           break;
 
         case 'error':
           throw new Error(chunk.error);
+      }
+    }
+
+    if (!silent && !signal?.aborted) {
+      const throughput = computeThroughputSample({
+        usage,
+        streamStartMs,
+        firstOutputMs,
+        streamEndMs: Date.now(),
+        outputChars: accumulatedText.length + accumulatedThoughts.length,
+        model,
+      });
+      if (throughput) {
+        this.emit({
+          type: 'custom',
+          requestId,
+          data: { subType: 'throughput', ...throughput },
+        });
       }
     }
 

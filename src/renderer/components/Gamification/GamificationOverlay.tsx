@@ -86,6 +86,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
   const {
     contextUsage,
     contextLimit,
+    throughput,
     defaultModel: orchModel,
     providers: orchProviders,
   } = useOrchestratorStore();
@@ -191,6 +192,61 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
           </div>
           <span className={`${usageColor} font-bold ml-1 w-8 text-right tabular-nums`}>{usagePercent}%</span>
         </div>
+
+        {(() => {
+          const fmtRate = (v: number): string => (v >= 100 ? Math.round(v).toString() : v.toFixed(1));
+          const readTps = throughput?.readTokensPerSecond;
+          const writeTps = throughput?.writeTokensPerSecond;
+          const hasRead = typeof readTps === 'number' && readTps > 0;
+          const hasWrite = typeof writeTps === 'number' && writeTps > 0;
+          const tooltipLines: string[] = [];
+          if (!hasRead && !hasWrite) {
+            tooltipLines.push('Model throughput (read / write tok/s) — populates after the first model turn');
+          } else {
+            tooltipLines.push(
+              `Model Throughput (${throughput?.source === 'server' ? 'server hardware timings' : 'client wall-clock estimate'})` +
+              (throughput?.model ? ` — ${throughput.model}` : ''),
+            );
+            if (hasRead) {
+              const cacheNote = throughput?.cacheReadTokens ? `, ${throughput.cacheReadTokens.toLocaleString()} cached` : '';
+              const promptNote = throughput?.promptTokens ? ` (${throughput.promptTokens.toLocaleString()} prompt tok${cacheNote})` : '';
+              tooltipLines.push(`Read (prefill): ${readTps.toFixed(1)} tok/s${promptNote}`);
+            }
+            if (hasWrite) {
+              const outNote = throughput?.completionTokens ? ` (${throughput.completionTokens.toLocaleString()} output tok)` : '';
+              tooltipLines.push(`Write (decode): ${writeTps.toFixed(1)} tok/s${outNote}`);
+            }
+          }
+          return (
+            <div
+              className="flex items-center gap-2 border-r border-surface0 pr-4 cursor-help"
+              title={tooltipLines.join('\n')}
+              data-testid="statusbar-throughput"
+            >
+              <span className="text-subtext0 opacity-70 text-[10px] uppercase font-bold tracking-tighter">Speed</span>
+              {hasRead || hasWrite ? (
+                <div className="flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums">
+                  {hasRead && (
+                    <span className="text-sky">
+                      <span className="text-[9px] text-subtext0 opacity-70 mr-0.5">R</span>
+                      {fmtRate(readTps)}
+                    </span>
+                  )}
+                  {hasRead && hasWrite && <span className="text-overlay0">·</span>}
+                  {hasWrite && (
+                    <span className="text-green">
+                      <span className="text-[9px] text-subtext0 opacity-70 mr-0.5">W</span>
+                      {fmtRate(writeTps)}
+                    </span>
+                  )}
+                  <span className="text-[9px] text-subtext0 opacity-70">tok/s</span>
+                </div>
+              ) : (
+                <span className="text-overlay0 font-mono text-[11px] leading-none tabular-nums">— tok/s</span>
+              )}
+            </div>
+          );
+        })()}
 
         {resources && (
           <div className="flex items-center gap-2 border-r border-surface0 pr-3 mr-1">

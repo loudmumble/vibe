@@ -26,6 +26,7 @@ import type {
   UnifiedToolDef,
   ProviderMessage,
   ContentPart,
+  TokenUsage,
 } from './types';
 import type { LlamaCppConfig } from './types';
 
@@ -767,7 +768,7 @@ export class LlamaCppProvider implements AIProvider {
       // The server reports why it stopped ('length' = output budget exhausted) and
       // token counts on the last chunks; the agent loop needs both.
       let finishReason = 'stop';
-      let usage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
+      let usage: TokenUsage | undefined;
       const doneChunk = (): ProviderStreamChunk => ({
         type: 'done',
         doneReason: finishReason === 'length' ? 'length' : 'stop',
@@ -827,11 +828,54 @@ export class LlamaCppProvider implements AIProvider {
                 }
                 const reportedFinish = json.choices?.[0]?.finish_reason;
                 if (typeof reportedFinish === 'string' && reportedFinish) finishReason = reportedFinish;
-                // OpenAI-style `usage`, or llama.cpp's own `timings` on the final chunk.
+                // OpenAI-style `usage`, and/or llama.cpp's own `timings` on the final chunk(s).
                 const promptTokens = json.usage?.prompt_tokens ?? json.timings?.prompt_n;
                 const completionTokens = json.usage?.completion_tokens ?? json.timings?.predicted_n;
-                if (typeof promptTokens === 'number' && typeof completionTokens === 'number') {
-                  usage = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+                const t = json.timings as
+                  | {
+                      prompt_n?: number;
+                      prompt_ms?: number;
+                      prompt_per_second?: number;
+                      predicted_n?: number;
+                      predicted_ms?: number;
+                      predicted_per_second?: number;
+                      cache_n?: number;
+                    }
+                  | undefined;
+                const promptTps =
+                  typeof t?.prompt_per_second === 'number' && Number.isFinite(t.prompt_per_second) && t.prompt_per_second > 0
+                    ? t.prompt_per_second
+                    : typeof t?.prompt_n === 'number' && typeof t?.prompt_ms === 'number' && t.prompt_ms > 0
+                      ? (t.prompt_n / t.prompt_ms) * 1000
+                      : undefined;
+                const completionTps =
+                  typeof t?.predicted_per_second === 'number' && Number.isFinite(t.predicted_per_second) && t.predicted_per_second > 0
+                    ? t.predicted_per_second
+                    : typeof t?.predicted_n === 'number' && typeof t?.predicted_ms === 'number' && t.predicted_ms > 0
+                      ? (t.predicted_n / t.predicted_ms) * 1000
+                      : undefined;
+                const cacheReadTokens =
+                  typeof json.usage?.prompt_tokens_details?.cached_tokens === 'number'
+                    ? json.usage.prompt_tokens_details.cached_tokens
+                    : typeof t?.cache_n === 'number'
+                      ? t.cache_n
+                      : undefined;
+                if (
+                  (typeof promptTokens === 'number' && typeof completionTokens === 'number') ||
+                  promptTps !== undefined ||
+                  completionTps !== undefined
+                ) {
+                  const pt = typeof promptTokens === 'number' ? promptTokens : (usage?.promptTokens ?? 0);
+                  const ct = typeof completionTokens === 'number' ? completionTokens : (usage?.completionTokens ?? 0);
+                  usage = {
+                    ...(usage ?? { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct }),
+                    promptTokens: pt,
+                    completionTokens: ct,
+                    totalTokens: pt + ct,
+                    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+                    ...(promptTps !== undefined ? { promptTokensPerSecond: promptTps } : {}),
+                    ...(completionTps !== undefined ? { completionTokensPerSecond: completionTps } : {}),
+                  };
                 }
                 const delta = json.choices?.[0]?.delta;
                 const content = delta?.content;

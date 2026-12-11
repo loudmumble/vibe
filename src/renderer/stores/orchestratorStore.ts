@@ -265,6 +265,18 @@ export interface PendingApprovalRequest {
   autoReleasable: boolean;
 }
 
+/** Latest model read (prefill) and write (decode) throughput telemetry */
+export interface ModelThroughput {
+  readTokensPerSecond?: number;
+  writeTokensPerSecond?: number;
+  source: 'server' | 'client';
+  promptTokens?: number;
+  completionTokens?: number;
+  cacheReadTokens?: number;
+  model?: string;
+  updatedAt: number;
+}
+
 // ─── Store State ─────────────────────────────────────────────────────────────
 
 export interface OrchestratorState {
@@ -459,6 +471,8 @@ export interface OrchestratorState {
   consumeRestoredInputDraft: () => string | null;
   /** Queued tool/path approval requests (managed in store so they survive panel unmount). */
   pendingApprovals: PendingApprovalRequest[];
+  /** Latest model read (prefill) & write (decode) throughput telemetry */
+  throughput: ModelThroughput | null;
   respondApproval: (
     approvalId: string,
     approved: boolean,
@@ -716,6 +730,8 @@ const initialState = {
   restoredInputDraft: null as string | null,
   // Pending approval requests (persists across panel unmount/mode switch)
   pendingApprovals: [] as PendingApprovalRequest[],
+  // Latest model read/write throughput telemetry
+  throughput: null as ModelThroughput | null,
 };
 
 export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
@@ -1352,6 +1368,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
+          throughput: null,
         });
         get().loadSessionContext();
       }
@@ -1387,6 +1404,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
+          throughput: null,
         });
         get().loadSessions();
       }
@@ -1414,6 +1432,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
+          throughput: null,
         });
         // Reload to pick up the fresh session created by the backend
         await get().loadSessions();
@@ -2205,6 +2224,27 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           get().loadSessionContext();
         } else if (data?.subType === 'models_refreshed') {
           get().loadProviderModels();
+        } else if (data?.subType === 'throughput' && !isForeignRequest()) {
+          const readTps = typeof data.readTokensPerSecond === 'number' && Number.isFinite(data.readTokensPerSecond) && data.readTokensPerSecond > 0
+            ? data.readTokensPerSecond
+            : undefined;
+          const writeTps = typeof data.writeTokensPerSecond === 'number' && Number.isFinite(data.writeTokensPerSecond) && data.writeTokensPerSecond > 0
+            ? data.writeTokensPerSecond
+            : undefined;
+          if (readTps !== undefined || writeTps !== undefined) {
+            set({
+              throughput: {
+                ...(readTps !== undefined ? { readTokensPerSecond: readTps } : {}),
+                ...(writeTps !== undefined ? { writeTokensPerSecond: writeTps } : {}),
+                source: data.source === 'server' ? 'server' : 'client',
+                ...(typeof data.promptTokens === 'number' && data.promptTokens > 0 ? { promptTokens: data.promptTokens } : {}),
+                ...(typeof data.completionTokens === 'number' && data.completionTokens > 0 ? { completionTokens: data.completionTokens } : {}),
+                ...(typeof data.cacheReadTokens === 'number' && data.cacheReadTokens > 0 ? { cacheReadTokens: data.cacheReadTokens } : {}),
+                ...(typeof data.model === 'string' && data.model ? { model: data.model } : {}),
+                updatedAt: Date.now(),
+              },
+            });
+          }
         }
         break;
       }
