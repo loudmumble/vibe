@@ -32,6 +32,9 @@ import { assertUserOwnedConfig, writeUserConfigAtomic } from '../security/config
 
 // Visual browser computer_use interacts with web pages and must require approval in risky mode.
 DESTRUCTIVE_TOOLS.add('computer_use');
+// Dynamic debugging and live /proc/<pid>/mem inspection execute/attach to processes and require approval in risky mode.
+DESTRUCTIVE_TOOLS.add('gdb_run');
+DESTRUCTIVE_TOOLS.add('heap_analyze');
 
 export type AskMode = 'risky' | 'all';
 /** Where file, shell and git tools run: see tool-runner-client.ts. */

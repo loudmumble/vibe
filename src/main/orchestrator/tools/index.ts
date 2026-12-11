@@ -29,6 +29,14 @@ import { calendarListTool, calendarCreateTool, calendarDeleteTool, calendarTools
 import { wikiTools } from './wiki';
 import { toolSearchTool, setToolSearchCatalogProvider } from './tool-search';
 import { getDiagnosticsTool, findReferencesTool, goToDefinitionTool, codeIntelligenceTools } from './code-intelligence';
+import {
+  callgraphAnalyzeTool,
+  hexInspectTool,
+  ropGadgetsTool,
+  heapAnalyzeTool,
+  gdbRunTool,
+  reverseEngineeringTools,
+} from './reverse-engineering';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -44,6 +52,12 @@ export {
   gitTools,
   decompileTool,
   monaTools,
+  callgraphAnalyzeTool,
+  hexInspectTool,
+  ropGadgetsTool,
+  heapAnalyzeTool,
+  gdbRunTool,
+  reverseEngineeringTools,
   semanticSearchTool,
   browserNavigate,
   browserScreenshot,
@@ -74,6 +88,7 @@ export const builtinTools: ToolDefinition[] = [
   ...gitTools,
   decompileTool,
   ...monaTools,
+  ...reverseEngineeringTools,
   semanticSearchTool,
   browserNavigate,
   browserScreenshot,

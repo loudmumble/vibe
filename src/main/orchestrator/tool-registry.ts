@@ -61,12 +61,16 @@ const AGENT_EXECUTE_TOOLS = new Set([
   'mona_pattern_create', 'mona_pattern_offset', 'mona_badchars', 'mona_xor_encode',
   'attack_path_generate', 'exploit_guidance_get', 'athena_ingest',
   'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate',
+  'gdb_run', 'heap_analyze',
 ]);
 const AGENT_GIT_TOOLS = new Set([
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
 ]);
 const AGENT_READ_TOOLS = new Set(['read_file', 'list_dir', 'search_code', 'glob']);
-const AGENT_BINARY_TOOLS = new Set(['binary_analyze', 'decompile']);
+const AGENT_BINARY_TOOLS = new Set([
+  'binary_analyze', 'decompile',
+  'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
+]);
 
 /**
  * Enforce an agent's tool allowlist, blockedTools, deniedTools, and capability flags
@@ -198,11 +202,14 @@ export class ToolRegistry {
    * Shell/write/git permissions further restrict access.
    */
   getForAgent(_agentId: string, permissions: AgentPermissions): ToolDefinition[] {
-    const shellTools = new Set(['bash', 'shell_execute']);
+    const shellTools = new Set(['bash', 'shell_execute', 'gdb_run', 'heap_analyze']);
     const writeTools = new Set(['write_file', 'edit_file', 'wiki_write']);
     const gitTools = new Set(['git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push']);
     const readTools = new Set(['read_file', 'list_dir', 'search_code', 'glob']);
-    const binaryTools = new Set(['binary_analyze', 'decompile']);
+    const binaryTools = new Set([
+      'binary_analyze', 'decompile',
+      'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
+    ]);
     const searchTools = new Set(['search_code', 'glob', 'semantic_search']);
     const browserTools = new Set(['browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect', 'youtube_transcript']);
     const securityTools = new Set(['attack_path_generate', 'exploit_guidance_get', 'athena_ingest', 'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate']);
@@ -346,6 +353,10 @@ export class ToolRegistry {
         normalizedId === 'list_dir' ||
         normalizedId === 'binary_analyze' ||
         normalizedId === 'decompile' ||
+        normalizedId === 'callgraph_analyze' ||
+        normalizedId === 'hex_inspect' ||
+        normalizedId === 'rop_gadgets' ||
+        normalizedId === 'gdb_run' ||
         normalizedId === 'search_code' ||
         normalizedId === 'glob' ||
         normalizedId === 'get_diagnostics' ||

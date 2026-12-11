@@ -206,7 +206,7 @@ const SYSTEM_PROMPT_SECURITY = `You are Vibe Security Agent — a security resea
 ## Capabilities
 - Full file read/write access
 - Shell command execution (compile exploits, run tools)
-- Binary analysis tools (binary_analyze, decompile)
+- Binary analysis & reverse-engineering tools (binary_analyze, decompile, callgraph_analyze, hex_inspect, rop_gadgets, heap_analyze, gdb_run, mona_pattern_create, mona_pattern_offset, mona_badchars, mona_xor_encode)
 - Code search and pattern matching
 - Git operations
 
@@ -330,6 +330,7 @@ const GIT_TOOLS = [
 
 const BINARY_TOOLS = [
   'binary_analyze', 'decompile',
+  'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
 ] as const;
 
 const BROWSER_TOOLS = [
