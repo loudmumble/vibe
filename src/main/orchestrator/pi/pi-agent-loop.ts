@@ -113,21 +113,30 @@ import { SessionSpendTracker } from '../pricing-table';
  */
 export function isMutatingBashCommand(command: string): boolean {
   if (!command || !command.trim()) return false;
+  // Strip single/double-quoted literals before checking shell redirections so
+  // `grep "a>b"` or `node -e "x => x + 1"` do not false-positive as redirections.
+  const unquoted = command
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
   // Strip harmless fd-only / /dev/null redirections before checking for file output redirection.
-  const withoutNullOrFdRedir = command
-    .replace(/(?:^|[\s;|&(])[0-9]*>>?\s*\/dev\/null\b/g, ' ')
-    .replace(/(?:^|[\s;|&(])[0-9]*>&[0-9]+\b/g, ' ');
-  // File redirection: `> file`, `>> file`, `cat << 'EOF' > file`, `1> file`
-  if (/(?:^|[\s;|&(])[0-9]*>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return true;
+  const withoutNullOrFdRedir = unquoted
+    .replace(/[0-9]*>>?\s*\/dev\/null\b/g, ' ')
+    .replace(/[0-9]*>&[0-9]+\b/g, ' ');
+  // File redirection: `> file`, `>> file`, `printf x>>notes.txt`, `cat << 'EOF' > file`, `1> file`
+  if (/(?:^|[^<>])>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return true;
   // File-mutating CLI utilities
   if (/(?:^|[\s;|&(])(tee|mkdir|touch|rm|rmdir|mv|cp|install|ln|chmod|chown|patch|truncate|dd)\b/.test(command)) return true;
   // In-place stream editors (`sed -i`, `perl -pi`, `awk -i inplace`)
   if (/\bsed\b[^\n;|&]*\s-[a-zA-Z]*i/.test(command)) return true;
   if (/\bperl\b[^\n;|&]*\s-[a-zA-Z]*i/.test(command)) return true;
   if (/\bawk\b[^\n;|&]*-i\s+inplace\b/.test(command)) return true;
-  // Inline Node / Python / Ruby file write APIs
-  if (/\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|write_text|write_bytes)\b/.test(command)) return true;
-  if (/\bopen\s*\([^)]*['"][wax+]/i.test(command)) return true;
+  // Inline Node / Python / Ruby / Perl script file write APIs (only when executing an inline script,
+  // NOT when searching for those identifiers via grep/rg/cat)
+  const isInlineScript = /(?:^|[\s;|&(])(?:node|tsx|ts-node|bun|deno|python3?|ruby|perl)\b[^\n;|&]*(?:\s-(?:[a-zA-Z]*[ecp]|-eval)\b|<<)/.test(command);
+  if (isInlineScript) {
+    if (/\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|write_text|write_bytes)\b/.test(command)) return true;
+    if (/\bopen\s*\([^)]*['"][wax+]/i.test(command)) return true;
+  }
   // Git / package manager state mutations
   if (/\bgit\s+(add|commit|checkout|switch|reset|revert|merge|rebase|cherry-pick|apply|am|stash|mv|rm|init|clone|pull)\b/.test(command)) return true;
   if (/\b(npm|pnpm|yarn|bun|pip|pip3|uv|cargo)\s+(install|add|remove|uninstall|update|upgrade|ci|init|create)\b/.test(command)) return true;
@@ -379,6 +388,7 @@ export class PiAgentLoop {
     let identicalToolSignatureCount = 0;
     let lastToolArgsSignature = '';
     let identicalArgsCount = 0;
+    let lastMutatingBashArgs = '';
     let toolLoopRecoveryCount = 0;
     const recentToolSignatures: string[] = [];
     const recentArgsSignatures: string[] = [];
@@ -923,63 +933,89 @@ export class PiAgentLoop {
         // Treat successful file-writing / state-mutating `bash` commands (e.g.
         // heredocs `cat << 'EOF' > file`, `echo ... > file`, `tee`, `sed -i`,
         // inline Node/Python writes, `mv`/`cp`/`mkdir`, `git commit`) as real
-        // mutations so consecutive bash file-writing turns are never falsely flagged.
-        const hasSuccessfulMutation = toolCalls.some((tc) => {
+        // mutations ONLY when their arguments differ from the immediately preceding
+        // mutating bash turn — so distinct bash file writes reset loop trackers
+        // while repeating the exact same shell command (e.g. `mkdir -p dist`) still
+        // triggers doom-loop recovery and stop.
+        const currentCallKeys: string[] = [];
+        const currentArgsKeys: string[] = [];
+        const turnMissingPaths = new Set<string>();
+        for (const tc of toolCalls) {
+          const res = toolResults.find((r) => r.toolCallId === tc.id);
+          const argsStr = typeof tc.function.arguments === 'string'
+            ? tc.function.arguments
+            : JSON.stringify(tc.function.arguments ?? {});
+          const outStr = (res?.output ?? '').slice(0, 300);
+          currentCallKeys.push(`${tc.function.name}(${argsStr})=>${outStr}`);
+          currentArgsKeys.push(`${tc.function.name}(${argsStr})`);
+          for (const mp of extractMissingPathsFromOutput(res?.output ?? '', this.cwd)) {
+            turnMissingPaths.add(mp);
+          }
+        }
+        currentCallKeys.sort();
+        currentArgsKeys.sort();
+        const iterToolSignature = currentCallKeys.join('||');
+        const iterArgsSignature = currentArgsKeys.join('||');
+
+        const hasDirectFileMutation = toolCalls.some((tc) => {
+          const res = toolResults.find((r) => r.toolCallId === tc.id);
+          return Boolean(res && !res.hadError && MUTATING_TOOLS.has(tc.function.name));
+        });
+        const hasMutatingBash = !hasDirectFileMutation && toolCalls.some((tc) => {
           const res = toolResults.find((r) => r.toolCallId === tc.id);
           if (!res || res.hadError) return false;
-          if (MUTATING_TOOLS.has(tc.function.name)) return true;
-          if (tc.function.name === 'bash' || tc.function.name === 'shell_execute') {
-            const rawArgs = tc.function.arguments;
-            let cmd = '';
-            if (typeof rawArgs === 'string') {
-              try {
-                const parsed = JSON.parse(rawArgs) as { command?: unknown };
-                cmd = typeof parsed?.command === 'string' ? parsed.command : rawArgs;
-              } catch {
-                cmd = rawArgs;
-              }
-            } else if (rawArgs && typeof rawArgs === 'object') {
-              const c = (rawArgs as { command?: unknown }).command;
-              if (typeof c === 'string') cmd = c;
+          if (tc.function.name !== 'bash' && tc.function.name !== 'shell_execute') return false;
+          const rawArgs = tc.function.arguments;
+          let cmd = '';
+          if (typeof rawArgs === 'string') {
+            try {
+              const parsed = JSON.parse(rawArgs) as { command?: unknown };
+              cmd = typeof parsed?.command === 'string' ? parsed.command : rawArgs;
+            } catch {
+              cmd = rawArgs;
             }
-            return isMutatingBashCommand(cmd);
+          } else if (rawArgs && typeof rawArgs === 'object') {
+            const c = (rawArgs as { command?: unknown }).command;
+            if (typeof c === 'string') cmd = c;
           }
-          return false;
+          return isMutatingBashCommand(cmd);
         });
+
+        const isDistinctBashMutation = Boolean(
+          hasMutatingBash && iterArgsSignature && iterArgsSignature !== lastMutatingBashArgs,
+        );
+        const hasSuccessfulMutation = hasDirectFileMutation || isDistinctBashMutation;
 
         let doomLoopNudgedThisTurn = false;
         if (hasSuccessfulMutation) {
-          lastToolIterationSignature = '';
-          identicalToolSignatureCount = 0;
-          lastToolArgsSignature = '';
-          identicalArgsCount = 0;
+          if (hasDirectFileMutation) {
+            lastMutatingBashArgs = '';
+            lastToolIterationSignature = '';
+            identicalToolSignatureCount = 0;
+            lastToolArgsSignature = '';
+            identicalArgsCount = 0;
+            recentToolSignatures.length = 0;
+            recentArgsSignatures.length = 0;
+          } else {
+            // Distinct mutating bash command: reset prior loop/recovery state,
+            // but seed this turn as count=1 so immediately repeating the exact
+            // same shell command triggers recovery on the 3rd invocation.
+            lastMutatingBashArgs = iterArgsSignature;
+            lastToolIterationSignature = iterToolSignature;
+            identicalToolSignatureCount = 1;
+            lastToolArgsSignature = iterArgsSignature;
+            identicalArgsCount = 1;
+            recentToolSignatures.length = 0;
+            recentArgsSignatures.length = 0;
+            if (iterToolSignature) recentToolSignatures.push(iterToolSignature);
+            if (iterArgsSignature) recentArgsSignatures.push(iterArgsSignature);
+          }
           toolLoopRecoveryCount = 0;
-          recentToolSignatures.length = 0;
-          recentArgsSignatures.length = 0;
           seenCallResultKeys.clear();
           missingPathHits.clear();
           lastToolTurnAssistantText = '';
           consecutiveIdenticalAssistantText = 0;
         } else {
-          const currentCallKeys: string[] = [];
-          const currentArgsKeys: string[] = [];
-          const turnMissingPaths = new Set<string>();
-          for (const tc of toolCalls) {
-            const res = toolResults.find((r) => r.toolCallId === tc.id);
-            const argsStr = typeof tc.function.arguments === 'string'
-              ? tc.function.arguments
-              : JSON.stringify(tc.function.arguments ?? {});
-            const outStr = (res?.output ?? '').slice(0, 300);
-            currentCallKeys.push(`${tc.function.name}(${argsStr})=>${outStr}`);
-            currentArgsKeys.push(`${tc.function.name}(${argsStr})`);
-            for (const mp of extractMissingPathsFromOutput(res?.output ?? '', this.cwd)) {
-              turnMissingPaths.add(mp);
-            }
-          }
-          currentCallKeys.sort();
-          currentArgsKeys.sort();
-
-          const iterToolSignature = currentCallKeys.join('||');
           const isExactRepeat = Boolean(iterToolSignature && iterToolSignature === lastToolIterationSignature);
           const isCyclicRepeat = Boolean(
             iterToolSignature &&
@@ -1010,7 +1046,6 @@ export class PiAgentLoop {
           // Args-only repeat tracker: catches identical tool calls whose output
           // varies non-deterministically across runs (e.g. parallel `go: downloading`
           // lines, timestamps, PIDs) that would otherwise evade output-keyed detection.
-          const iterArgsSignature = currentArgsKeys.join('||');
           const isExactArgsRepeat = Boolean(iterArgsSignature && iterArgsSignature === lastToolArgsSignature);
           const isCyclicArgsRepeat = Boolean(iterArgsSignature && recentArgsSignatures.includes(iterArgsSignature));
           if (isExactArgsRepeat || isCyclicArgsRepeat) {
@@ -1124,6 +1159,7 @@ export class PiAgentLoop {
         identicalToolSignatureCount = 0;
         lastToolArgsSignature = '';
         identicalArgsCount = 0;
+        lastMutatingBashArgs = '';
         recentToolSignatures.length = 0;
         recentArgsSignatures.length = 0;
         seenCallResultKeys.clear();

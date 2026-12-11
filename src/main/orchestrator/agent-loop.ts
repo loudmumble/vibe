@@ -77,6 +77,25 @@ import { muxManager } from '../mux-manager';
 import { executeSingleToolCall } from './tool-pipeline';
 import { buildHarnessToolCallbacks } from './harness-middleware';
 
+const READ_ONLY_BASH_RE = /^\s*(cat|head|tail|wc|ls|file|stat|md5sum|sha256sum|sha1sum|du|df|echo|printf|test|true)\b/;
+
+/**
+ * True when a bash command consists solely of read-only commands without
+ * chaining, subshells, heredocs, or file output redirections (preserving
+ * `/dev/null` and file-descriptor duplication exemptions).
+ */
+export function isBashReadOnlyCommand(cmd: string): boolean {
+  if (/[;`]|&&|\|\||[$]\(|<</.test(cmd)) return false;
+  const unquoted = cmd
+    .replace(/'[^']*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  const withoutNullOrFdRedir = unquoted
+    .replace(/[0-9]*>>?\s*\/dev\/null\b/g, ' ')
+    .replace(/[0-9]*>&[0-9]+\b/g, ' ');
+  if (/(?:^|[^<>])>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return false;
+  return cmd.split('|').every(seg => READ_ONLY_BASH_RE.test(seg.trim()));
+}
+
 // --- Options ---
 
 interface AgentLoopOptions {
@@ -1411,19 +1430,10 @@ export class AgentLoop {
         // the consecutive verify-loop breaker. Computed OUTSIDE the text-length gate
         // so the counter always runs regardless of response length.
         const READ_ONLY_TOOLS = new Set(['read_file', 'list_dir', 'glob', 'search_code', 'git_status', 'git_log', 'git_diff', 'youtube_transcript']);
-        const READ_ONLY_BASH_RE = /^\s*(cat|head|tail|wc|ls|file|stat|md5sum|sha256sum|sha1sum|du|df|echo|printf|test|true)\b/;
         const isBashReadOnly = (tc: ToolCallRef): boolean => {
           if (tc.function.name !== 'bash') return false;
           const cmd = (tc.function.arguments as Record<string, unknown>)?.command;
-          if (typeof cmd !== 'string') return false;
-          // Reject commands with chaining operators, subshells, heredocs, or file output redirection
-          // (e.g. `cat << 'EOF' > file` or `echo ... > file` are file writes, not read-only!)
-          if (/[;`]|&&|\|\||[$]\(|<</.test(cmd)) return false;
-          const withoutNullOrFdRedir = cmd
-            .replace(/(?:^|[\s;|&(])[0-9]*>>?\s*\/dev\/null\b/g, ' ')
-            .replace(/(?:^|[\s;|&(])[0-9]*>&[0-9]+\b/g, ' ');
-          if (/(?:^|[\s;|&(])[0-9]*>>?\s*[^\s&|;)>]/.test(withoutNullOrFdRedir)) return false;
-          return cmd.split('|').every(seg => READ_ONLY_BASH_RE.test(seg.trim()));
+          return typeof cmd === 'string' && isBashReadOnlyCommand(cmd);
         };
         const allToolsReadOnly = callsToExecute.every(tc =>
           READ_ONLY_TOOLS.has(tc.function.name) || isBashReadOnly(tc),

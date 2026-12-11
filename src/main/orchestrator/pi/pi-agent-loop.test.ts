@@ -675,6 +675,8 @@ describe('PiAgentLoop', () => {
       // Mutating / file-writing commands
       expect(isMutatingBashCommand("cat << 'EOF' > src/foo.ts\nexport const x = 1;\nEOF")).toBe(true);
       expect(isMutatingBashCommand('echo "hello" >> notes.txt')).toBe(true);
+      expect(isMutatingBashCommand('printf x>>notes.txt')).toBe(true);
+      expect(isMutatingBashCommand('>notes.txt')).toBe(true);
       expect(isMutatingBashCommand("sed -i 's/old/new/g' src/a.ts")).toBe(true);
       expect(isMutatingBashCommand("python3 -c \"from pathlib import Path; Path('a.py').write_text('x')\"")).toBe(true);
       expect(isMutatingBashCommand("node -e \"require('fs').writeFileSync('a.js', 'ok')\"")).toBe(true);
@@ -684,7 +686,11 @@ describe('PiAgentLoop', () => {
 
       // Read-only / non-mutating commands
       expect(isMutatingBashCommand('ls -la 2>/dev/null')).toBe(false);
+      expect(isMutatingBashCommand('printf x>/dev/null')).toBe(false);
       expect(isMutatingBashCommand('grep -rn "TODO" src/ 2>&1 | wc -l')).toBe(false);
+      expect(isMutatingBashCommand('grep -rn "writeFileSync" src/')).toBe(false);
+      expect(isMutatingBashCommand('rg -n "write_text" src/')).toBe(false);
+      expect(isMutatingBashCommand('grep "a>b" src/foo.ts')).toBe(false);
       expect(isMutatingBashCommand('cat src/a.ts | head -n 50')).toBe(false);
       expect(isMutatingBashCommand('git status && git diff --stat')).toBe(false);
       expect(isMutatingBashCommand('node -e "console.log([1,2].map(x => x + 1))"')).toBe(false);
@@ -924,6 +930,42 @@ describe('PiAgentLoop', () => {
       const turn4UserMsgs = (requests[3]?.messages ?? []).filter((m) => m.role === 'user').map((m) => m.content);
       expect(turn4UserMsgs.some((c) => c.includes('STOP REPEATING:') && c.includes('internal/cloudfox/engine.go'))).toBe(true);
       expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
+    });
+
+    it('still triggers STOP REPEATING and doom_loop stop when repeating the exact same mutating bash command', async () => {
+      const { provider, requests } = makeMockProvider(
+        Array.from({ length: 15 }, (_, i) => [
+          { type: 'text', text: '' },
+          {
+            type: 'tool_calls',
+            toolCalls: [{ id: `mk-${i}`, name: 'bash', arguments: { command: 'mkdir -p dist' } }],
+          },
+          { type: 'done', doneReason: 'tool_calls' },
+        ]),
+      );
+
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'bash',
+            description: 'Run bash',
+            parameters: [{ name: 'command', type: 'string', description: 'cmd', required: true }],
+            execute: async () => ({ success: true, output: '(no output)' }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-same-mutating-bash',
+        agentId: 'build',
+        userMessage: 'Prepare dist directory',
+        maxIterOverride: 20,
+        approvalMode: 'autoApproveAll',
+      });
+
+      expect(requests.length).toBeLessThanOrEqual(10);
+      expect(events.some((e) => e.type === 'done' && e.doneReason === 'doom_loop')).toBe(true);
     });
   });
 });
