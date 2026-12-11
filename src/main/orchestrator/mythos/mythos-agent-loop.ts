@@ -25,6 +25,7 @@ import type {
   ApprovalMode,
 } from '../providers/types';
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
+import { computeThroughputSample } from '../throughput';
 import { executeToolCallBatch } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
@@ -788,15 +789,22 @@ export class MythosAgentLoop {
         })
       : null;
 
+    let reasoningUsage: TokenUsage | undefined;
+    let streamStartMs = 0;
+    let firstOutputMs: number | null = null;
     try {
       await waitForNoPendingApprovals(signal);
       if (signal?.aborted) return '';
 
+      streamStartMs = Date.now();
       for await (const chunk of provider.stream(request)) {
         if (signal?.aborted) break;
         if (chunk.type === 'text') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           responseText += chunk.text;
           this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
+        } else if (chunk.type === 'done' && chunk.usage) {
+          reasoningUsage = { ...chunk.usage };
         } else if (chunk.type === 'error') {
           throw new Error(chunk.error || 'Provider stream returned an unknown error');
         }
@@ -806,6 +814,23 @@ export class MythosAgentLoop {
     }
     // Discard partial response if aborted mid-stream
     if (signal?.aborted) return '';
+    if (streamStartMs > 0) {
+      const throughput = computeThroughputSample({
+        usage: reasoningUsage,
+        streamStartMs,
+        firstOutputMs,
+        streamEndMs: Date.now(),
+        outputChars: responseText.length,
+        model,
+      });
+      if (throughput) {
+        this.emit({
+          type: 'custom',
+          requestId,
+          data: { subType: 'throughput', ...throughput },
+        });
+      }
+    }
     // Strip any tool call patterns from reasoning pass response to prevent them
     // from leaking into the conversation history and being re-executed by Coda
     const cleaned = responseText
@@ -962,23 +987,29 @@ export class MythosAgentLoop {
         })
       : null;
 
+    let streamStartMs = 0;
+    let firstOutputMs: number | null = null;
     try {
       await waitForNoPendingApprovals(signal);
       if (signal?.aborted) {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
+      streamStartMs = Date.now();
       for await (const chunk of provider.stream(request)) {
         if (signal?.aborted) break;
         if (chunk.type === 'text') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           responseText += chunk.text;
           this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
         } else if (chunk.type === 'thinking') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           accumulatedCodaThoughts += chunk.text;
           this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedCodaThoughts });
         } else if (chunk.type === 'citations' && chunk.citations?.length) {
           this.emit({ type: 'citations', requestId, citations: chunk.citations });
         } else if (chunk.type === 'tool_calls') {
+          if (firstOutputMs === null) firstOutputMs = Date.now();
           const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
             id: tc.id,
             function: { name: tc.name, arguments: tc.arguments },
@@ -988,11 +1019,7 @@ export class MythosAgentLoop {
         } else if (chunk.type === 'done') {
           // Capture usage stats and doneReason from provider
           if (chunk.usage) {
-            usage = {
-              promptTokens: chunk.usage.promptTokens,
-              completionTokens: chunk.usage.completionTokens,
-              totalTokens: chunk.usage.totalTokens,
-            };
+            usage = { ...chunk.usage };
           }
           if (chunk.doneReason) doneReason = chunk.doneReason;
         } else if (chunk.type === 'error') {
@@ -1005,6 +1032,24 @@ export class MythosAgentLoop {
 
     if (signal?.aborted) {
       return { text: '', toolCalls: [], usage, doneReason: 'aborted' };
+    }
+
+    if (streamStartMs > 0) {
+      const throughput = computeThroughputSample({
+        usage,
+        streamStartMs,
+        firstOutputMs,
+        streamEndMs: Date.now(),
+        outputChars: responseText.length + accumulatedCodaThoughts.length,
+        model,
+      });
+      if (throughput) {
+        this.emit({
+          type: 'custom',
+          requestId,
+          data: { subType: 'throughput', ...throughput },
+        });
+      }
     }
 
     if (toolCalls.length === 0 && responseText.length > 0) {

@@ -339,6 +339,50 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
     expect(useOrchestratorStore.getState().pendingApprovals.map(a => a.approvalId)).toEqual(['appr-folder-1']);
   });
 
+  it('stores read/write throughput telemetry, ignores foreign requests, and resets on session switch', async () => {
+    useOrchestratorStore.setState({ isRunning: true, currentRequestId: 'req-main', throughput: null });
+
+    useOrchestratorStore.getState().handleStreamEvent({
+      type: 'custom',
+      requestId: 'req-foreign',
+      data: {
+        subType: 'throughput',
+        readTokensPerSecond: 999,
+        writeTokensPerSecond: 99,
+        source: 'server',
+      },
+    } as any);
+    expect(useOrchestratorStore.getState().throughput).toBeNull();
+
+    useOrchestratorStore.getState().handleStreamEvent({
+      type: 'custom',
+      requestId: 'req-main',
+      data: {
+        subType: 'throughput',
+        readTokensPerSecond: 412.5,
+        writeTokensPerSecond: 48.2,
+        source: 'server',
+        promptTokens: 8192,
+        completionTokens: 256,
+        cacheReadTokens: 4096,
+        model: 'unsloth/Qwen4-35B',
+      },
+    } as any);
+
+    expect(useOrchestratorStore.getState().throughput).toMatchObject({
+      readTokensPerSecond: 412.5,
+      writeTokensPerSecond: 48.2,
+      source: 'server',
+      promptTokens: 8192,
+      completionTokens: 256,
+      cacheReadTokens: 4096,
+      model: 'unsloth/Qwen4-35B',
+    });
+
+    await useOrchestratorStore.getState().loadSession('sess-other');
+    expect(useOrchestratorStore.getState().throughput).toBeNull();
+  });
+
   it('filters foreign requestId stream events and preserves <ask_user> question on reply', async () => {
     useOrchestratorStore.setState({
       isRunning: true,

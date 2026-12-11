@@ -18,6 +18,7 @@ import type {
   ProviderToolCall,
   UnifiedToolDef,
   JsonSchemaProperty,
+  TokenUsage,
 } from './types';
 import { DEFAULT_OLLAMA_URL, isLoopbackEndpoint, normalizeOllamaEndpoint } from './types';
 import { stripLoneSurrogates } from '../compaction';
@@ -69,7 +70,38 @@ interface OllamaStreamChunk {
   done?: boolean;
   done_reason?: string;
   prompt_eval_count?: number;
+  prompt_eval_duration?: number;
   eval_count?: number;
+  eval_duration?: number;
+}
+
+function buildOllamaUsage(chunk: OllamaStreamChunk): TokenUsage | undefined {
+  if (chunk.prompt_eval_count === undefined && chunk.eval_count === undefined) {
+    return undefined;
+  }
+  const promptTokens = chunk.prompt_eval_count ?? 0;
+  const completionTokens = chunk.eval_count ?? 0;
+  const promptTokensPerSecond =
+    typeof chunk.prompt_eval_count === 'number' &&
+    chunk.prompt_eval_count > 0 &&
+    typeof chunk.prompt_eval_duration === 'number' &&
+    chunk.prompt_eval_duration > 0
+      ? chunk.prompt_eval_count / (chunk.prompt_eval_duration / 1e9)
+      : undefined;
+  const completionTokensPerSecond =
+    typeof chunk.eval_count === 'number' &&
+    chunk.eval_count > 0 &&
+    typeof chunk.eval_duration === 'number' &&
+    chunk.eval_duration > 0
+      ? chunk.eval_count / (chunk.eval_duration / 1e9)
+      : undefined;
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
+    ...(promptTokensPerSecond !== undefined ? { promptTokensPerSecond } : {}),
+    ...(completionTokensPerSecond !== undefined ? { completionTokensPerSecond } : {}),
+  };
 }
 
 interface OllamaToolDef {
@@ -904,13 +936,7 @@ export class OllamaProvider implements AIProvider {
             yield {
               type: 'done',
               doneReason: parsed.done_reason || 'stop',
-              usage: (parsed.prompt_eval_count !== undefined || parsed.eval_count !== undefined)
-                ? {
-                    promptTokens: parsed.prompt_eval_count ?? 0,
-                    completionTokens: parsed.eval_count ?? 0,
-                    totalTokens: (parsed.prompt_eval_count ?? 0) + (parsed.eval_count ?? 0),
-                  }
-                : undefined,
+              usage: buildOllamaUsage(parsed),
             };
           }
         } catch (_parseErr: unknown) {
@@ -936,13 +962,7 @@ export class OllamaProvider implements AIProvider {
           yield {
             type: 'done',
             doneReason: finalChunk.done_reason || 'stop',
-            usage: (finalChunk.prompt_eval_count !== undefined || finalChunk.eval_count !== undefined)
-              ? {
-                  promptTokens: finalChunk.prompt_eval_count ?? 0,
-                  completionTokens: finalChunk.eval_count ?? 0,
-                  totalTokens: (finalChunk.prompt_eval_count ?? 0) + (finalChunk.eval_count ?? 0),
-                }
-              : undefined,
+            usage: buildOllamaUsage(finalChunk),
           };
         }
       } catch (_e: unknown) {

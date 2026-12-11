@@ -40,6 +40,7 @@ import type {
   TokenUsage,
 } from '../providers/types';
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
+import { computeThroughputSample } from '../throughput';
 import { executeToolCallBatch } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
@@ -957,24 +958,30 @@ export class LegacyAgentLoop {
         })
       : null;
 
+    let streamStartMs = 0;
+    let firstOutputMs: number | null = null;
     try {
       await waitForNoPendingApprovals(signal);
       if (signal?.aborted) {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
+      streamStartMs = Date.now();
       for await (const chunk of provider.stream(requestObj)) {
         if (signal?.aborted) break;
 
         if (chunk.type === 'text') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           responseText += chunk.text;
           updateCallback?.({ type: 'text', accumulated: responseText });
         } else if (chunk.type === 'thinking') {
+          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           accumulatedThoughts += chunk.text;
           this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
         } else if (chunk.type === 'citations' && chunk.citations?.length) {
           this.emit({ type: 'citations', requestId, citations: chunk.citations });
         } else if (chunk.type === 'tool_calls') {
+          if (firstOutputMs === null) firstOutputMs = Date.now();
           const newCalls = chunk.toolCalls.map(tc => ({
             id: tc.id,
             function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
@@ -983,11 +990,7 @@ export class LegacyAgentLoop {
           updateCallback?.({ type: 'tool_calls', toolCalls });
         } else if (chunk.type === 'done') {
           if (chunk.usage) {
-            usage = {
-              promptTokens: chunk.usage.promptTokens,
-              completionTokens: chunk.usage.completionTokens,
-              totalTokens: chunk.usage.totalTokens,
-            };
+            usage = { ...chunk.usage };
           }
           if (chunk.doneReason) doneReason = chunk.doneReason;
         } else if (chunk.type === 'error') {
@@ -996,6 +999,24 @@ export class LegacyAgentLoop {
       }
     } finally {
       gpuPermit?.release();
+    }
+
+    if (!signal?.aborted && streamStartMs > 0) {
+      const throughput = computeThroughputSample({
+        usage,
+        streamStartMs,
+        firstOutputMs,
+        streamEndMs: Date.now(),
+        outputChars: responseText.length + accumulatedThoughts.length,
+        model,
+      });
+      if (throughput) {
+        this.emit({
+          type: 'custom',
+          requestId,
+          data: { subType: 'throughput', ...throughput },
+        });
+      }
     }
 
     if (toolCalls.length === 0 && responseText.length > 0) {
