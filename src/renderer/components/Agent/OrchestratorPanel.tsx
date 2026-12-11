@@ -1557,24 +1557,6 @@ useEffect(() => {
           >
             + New
           </button>
-          <button
-            type="button"
-            onClick={async () => {
-              const r = await window.electronAPI.openFileDialog({ properties: ['openDirectory'] });
-              if (!r.canceled && r.filePaths[0]) {
-                await useOrchestratorStore.getState().setCwd(r.filePaths[0]);
-              }
-            }}
-            className={`text-[10px] px-2 py-0.5 rounded border flex items-center gap-1 max-w-[180px] truncate transition-colors ${
-              cwd
-                ? 'bg-green/10 border-green/30 text-green hover:bg-green/20'
-                : 'bg-surface0 border-surface1 text-subtext0 hover:text-text'
-            }`}
-            title={cwd ? `Linked project: ${cwd} (click to switch directory)` : 'No project folder linked (click to link a directory)'}
-          >
-            <span>📁</span>
-            <span className="truncate">{cwd ? (cwd.split(/[\\/]/).filter(Boolean).pop() || cwd) : 'Link Project'}</span>
-          </button>
 
           {/* Verbose logging indicator */}
           {verboseLogging && debugMode && (
