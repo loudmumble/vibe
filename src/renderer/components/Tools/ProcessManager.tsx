@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { parseValidPid } from '../../utils/shellQuote';
 
 interface Process { pid: string; user: string; cpu: string; mem: string; name: string; cmd: string }
 
@@ -11,39 +12,53 @@ const ProcessManager: React.FC = () => {
 
   const loadProcesses = async () => {
     setIsLoading(true);
-    const r = await window.electronAPI.execute(
-      `ps aux --no-headers 2>/dev/null | awk '{print $1,$2,$3,$4,$11,$0}' | head -100`,
-      '/tmp'
-    );
-    if (r.success && r.stdout) {
-      const procs: Process[] = r.stdout.split('\n').filter(Boolean).map(line => {
-        const parts = line.trim().split(/\s+/);
-        return {
-          user: parts[0] || '',
-          pid:  parts[1] || '',
-          cpu:  parts[2] || '0',
-          mem:  parts[3] || '0',
-          name: parts[10] || parts[0] || 'unknown',
-          cmd:  parts.slice(10).join(' ') || '',
-        };
-      }).filter(p => p.pid && p.pid !== 'PID');
-      setProcesses(procs);
+    try {
+      const r = await window.electronAPI.execute(
+        `ps aux --no-headers 2>/dev/null | head -n 100`,
+        '/tmp'
+      );
+      if (r.success && r.stdout) {
+        const procs: Process[] = r.stdout.split('\n').filter(Boolean).map(line => {
+          const parts = line.trim().split(/\s+/);
+          const validPid = parseValidPid(parts[1] || '');
+          if (!validPid) return null;
+          return {
+            user: parts[0] || '',
+            pid:  validPid,
+            cpu:  parts[2] || '0',
+            mem:  parts[3] || '0',
+            name: parts[10] || parts[0] || 'unknown',
+            cmd:  parts.slice(10).join(' ') || '',
+          };
+        }).filter((p): p is Process => p !== null);
+        setProcesses(procs);
+      }
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
-  useEffect(() => { loadProcesses(); }, []);
+  useEffect(() => { void loadProcesses(); }, []);
 
-  const killProcess = async (pid: string, sig = 'TERM') => {
-    if (!confirm(`Kill PID ${pid} with SIG${sig}?`)) return;
-    const r = await window.electronAPI.execute(`kill -${sig} ${pid} 2>&1`);
-    alert(r.success ? `Sent ${sig} to ${pid}` : `Error: ${r.stderr}`);
-    loadProcesses();
+  const killProcess = async (pid: string, sig: 'TERM' | 'KILL' = 'TERM') => {
+    const safePid = parseValidPid(pid);
+    if (!safePid) {
+      alert(`Invalid PID: ${pid}`);
+      return;
+    }
+    const safeSig = sig === 'KILL' ? 'KILL' : 'TERM';
+    if (!confirm(`Kill PID ${safePid} with SIG${safeSig}?`)) return;
+    const r = await window.electronAPI.execute(`kill -${safeSig} -- ${safePid}`);
+    const errMsg = r.stderr || r.stdout || 'Failed to signal process';
+    alert(r.success ? `Sent ${safeSig} to ${safePid}` : `Error: ${errMsg}`);
+    void loadProcesses();
   };
 
   const processInfo = async (proc: Process) => {
+    const safePid = parseValidPid(proc.pid);
+    if (!safePid) return;
     const r = await window.electronAPI.execute(
-      `ls -la /proc/${proc.pid}/fd 2>/dev/null | wc -l && cat /proc/${proc.pid}/status 2>/dev/null | head -30`, '/tmp'
+      `ls -la /proc/${safePid}/fd 2>/dev/null | wc -l && cat /proc/${safePid}/status 2>/dev/null | head -n 30`, '/tmp'
     );
     setSelected({ ...proc, cmd: r.stdout || proc.cmd });
   };
@@ -53,7 +68,7 @@ const ProcessManager: React.FC = () => {
     .sort((a, b) => {
       if (sortBy === 'cpu') return parseFloat(b.cpu) - parseFloat(a.cpu);
       if (sortBy === 'mem') return parseFloat(b.mem) - parseFloat(a.mem);
-      return parseInt(a.pid) - parseInt(b.pid);
+      return parseInt(a.pid, 10) - parseInt(b.pid, 10);
     });
 
   return (
@@ -92,7 +107,7 @@ const ProcessManager: React.FC = () => {
           </thead>
           <tbody>
             {filtered.map(proc => (
-              <tr key={proc.pid} className="border-b border-surface0/30 hover:bg-surface0 cursor-pointer"
+              <tr key={proc.pid} className="group border-b border-surface0/30 hover:bg-surface0 cursor-pointer"
                 onClick={() => processInfo(proc)}>
                 <td className="px-2 py-0.5 text-blue font-mono">{proc.pid}</td>
                 <td className="px-2 py-0.5 text-subtext0">{proc.user}</td>

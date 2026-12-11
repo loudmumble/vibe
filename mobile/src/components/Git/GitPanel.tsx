@@ -3,11 +3,11 @@ import {
   View, Text, TextInput, TouchableOpacity, FlatList, ScrollView,
   StyleSheet, ActivityIndicator, Platform,
 } from 'react-native';
-import { useTerminalStore } from '../../stores/terminalStore';
-import { apiFetch } from '../../services/transport';
+import { rpc } from '../../services/transport';
+import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
 
-interface FileStatus {
+export interface FileStatus {
   status: string;
   path: string;
   staged: boolean;
@@ -20,32 +20,23 @@ interface LogEntry {
 
 type GitTab = 'status' | 'diff' | 'log';
 
-/**
- * Execute a git command on the remote desktop via HTTP API.
- * Expects the desktop Vibe to expose a /api/git endpoint.
- * Falls back to showing connection instructions if unavailable.
- */
-async function remoteGit(
-  command: string,
-  cwd: string,
-): Promise<{ success: boolean; output: string; error?: string }> {
-  try {
-    const res = await apiFetch('/api/git', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command, cwd }),
-    });
-    if (!res.ok) {
-      return { success: false, output: '', error: `HTTP ${res.status}` };
-    }
-    return await res.json();
-  } catch (err) {
-    return {
-      success: false,
-      output: '',
-      error: err instanceof Error ? err.message : String(err),
-    };
+/** Parse `git status --porcelain` lines into staged/unstaged FileStatus entries. */
+export function parsePorcelainStatus(shortOutput: string): FileStatus[] {
+  const lines = shortOutput.split('\n').filter(Boolean);
+  const parsed: FileStatus[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith('## ')) continue;
+    const xy = line.slice(0, 2);
+    const rawPath = line.slice(3).trim();
+    const path = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop()!.trim() : rawPath;
+    const x = xy[0];
+    const y = xy[1];
+    if (x !== ' ' && x !== '?') parsed.push({ status: x, path, staged: true });
+    if (y !== ' ' && y !== '?') parsed.push({ status: y, path, staged: false });
+    if (x === '?' && y === '?') parsed.push({ status: '?', path, staged: false });
   }
+  return parsed;
 }
 
 const STATUS_ICONS: Record<string, { icon: string; color: string }> = {
@@ -58,10 +49,10 @@ const STATUS_ICONS: Record<string, { icon: string; color: string }> = {
 };
 
 export function GitPanel() {
-  const { connection } = useTerminalStore();
+  const { host, apiPort } = useConnectionStore((s) => s.connection);
   const [tab, setTab] = useState<GitTab>('status');
-  const [cwd, setCwd] = useState('/home/user');
-  const [cwdInput, setCwdInput] = useState('/home/user');
+  const [cwd, setCwd] = useState('');
+  const [cwdInput, setCwdInput] = useState('');
   const [files, setFiles] = useState<FileStatus[]>([]);
   const [branch, setBranch] = useState('');
   const [diff, setDiff] = useState('');
@@ -71,7 +62,20 @@ export function GitPanel() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
 
-  // Git API shares the same host as terminal, different port
+  // Resolve initial working directory dynamically from desktop orchestrator state
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const res = await rpc<{ success: boolean; state?: { cwd?: string } }>('orchestrator:state');
+      if (cancelled) return;
+      const resolvedCwd = res.success && res.result?.success ? res.result.state?.cwd : undefined;
+      if (resolvedCwd) {
+        setCwd((prev) => prev || resolvedCwd);
+        setCwdInput((prev) => prev || resolvedCwd);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [host, apiPort]);
 
   const showMsg = (m: string) => {
     setMessage(m);
@@ -79,96 +83,101 @@ export function GitPanel() {
   };
 
   const loadStatus = useCallback(async () => {
+    if (!cwd) return;
     setLoading(true);
     setError('');
-    const result = await remoteGit('status --porcelain -b', cwd);
-    if (!result.success) {
-      setError(result.error || 'Failed to connect');
+    const res = await rpc<{ success: boolean; short?: string; branch?: string; error?: string }>('git:status', [cwd]);
+    if (!res.success || !res.result?.success) {
+      setError(res.error || res.result?.error || 'Failed to load git status');
       setLoading(false);
       return;
     }
 
-    const lines = result.output.split('\n').filter(Boolean);
-    const parsed: FileStatus[] = [];
-
-    for (const line of lines) {
-      // First line is branch info: ## branch...tracking
-      if (line.startsWith('## ')) {
-        const branchMatch = line.match(/^## ([^\s.]+)/);
-        if (branchMatch) setBranch(branchMatch[1]);
-        continue;
-      }
-      const xy = line.slice(0, 2);
-      const path = line.slice(3).trim();
-      const x = xy[0];
-      const y = xy[1];
-      if (x !== ' ' && x !== '?') parsed.push({ status: x, path, staged: true });
-      if (y !== ' ' && y !== '?') parsed.push({ status: y === '?' ? '?' : y, path, staged: false });
-      if (x === '?' && y === '?') parsed.push({ status: '?', path, staged: false });
-    }
-
-    setFiles(parsed);
+    setBranch(res.result.branch || '');
+    setFiles(parsePorcelainStatus(res.result.short || ''));
     setLoading(false);
   }, [cwd]);
 
   const loadDiff = useCallback(async () => {
+    if (!cwd) return;
     setLoading(true);
+    setError('');
     const [unstaged, staged] = await Promise.all([
-      remoteGit('diff', cwd),
-      remoteGit('diff --cached', cwd),
+      rpc<{ success: boolean; diff?: string; error?: string }>('git:diff', [cwd, false]),
+      rpc<{ success: boolean; diff?: string; error?: string }>('git:diff', [cwd, true]),
     ]);
+    if (!unstaged.success || !staged.success) {
+      setError(unstaged.error || staged.error || 'Failed to load diff');
+    }
+    const stagedDiff = staged.result?.diff || '';
+    const unstagedDiff = unstaged.result?.diff || '';
     const combined = [
-      staged.output ? `=== STAGED ===\n${staged.output}` : '',
-      unstaged.output ? `=== UNSTAGED ===\n${unstaged.output}` : '',
+      stagedDiff ? `=== STAGED ===\n${stagedDiff}` : '',
+      unstagedDiff ? `=== UNSTAGED ===\n${unstagedDiff}` : '',
     ].filter(Boolean).join('\n\n') || '(no changes)';
     setDiff(combined);
     setLoading(false);
   }, [cwd]);
 
   const loadLog = useCallback(async () => {
+    if (!cwd) return;
     setLoading(true);
-    const result = await remoteGit('log --oneline -30', cwd);
-    if (result.success && result.output) {
-      const entries = result.output.split('\n').filter(Boolean).map(line => ({
+    setError('');
+    const res = await rpc<{ success: boolean; log?: string; error?: string }>('git:log', [cwd]);
+    if (res.success && res.result?.success && res.result.log) {
+      const entries = res.result.log.split('\n').filter(Boolean).map(line => ({
         hash: line.slice(0, 7),
         message: line.slice(8),
       }));
       setLogEntries(entries);
+    } else if (!res.success || !res.result?.success) {
+      setError(res.error || res.result?.error || 'Failed to load git log');
     }
     setLoading(false);
   }, [cwd]);
 
   useEffect(() => {
+    if (!cwd) return;
     if (tab === 'status') loadStatus();
     else if (tab === 'diff') loadDiff();
     else if (tab === 'log') loadLog();
   }, [tab, cwd, loadStatus, loadDiff, loadLog]);
 
-  const stageFile = async (path: string) => {
-    const result = await remoteGit(`add ${path}`, cwd);
-    if (result.success) {
-      showMsg(`Staged ${path}`);
+  const stageFile = async (filePath: string) => {
+    if (!cwd) return;
+    setError('');
+    const res = await rpc<{ success: boolean; error?: string }>('git:stage', [cwd, [filePath]]);
+    if (res.success && res.result?.success) {
+      showMsg(`Staged ${filePath}`);
       loadStatus();
+    } else {
+      setError(res.error || res.result?.error || `Failed to stage ${filePath}`);
     }
   };
 
-  const unstageFile = async (path: string) => {
-    const result = await remoteGit(`reset HEAD ${path}`, cwd);
-    if (result.success) {
-      showMsg(`Unstaged ${path}`);
+  const unstageFile = async (filePath: string) => {
+    if (!cwd) return;
+    setError('');
+    const res = await rpc<{ success: boolean; error?: string }>('git:unstage', [cwd, [filePath]]);
+    if (res.success && res.result?.success) {
+      showMsg(`Unstaged ${filePath}`);
       loadStatus();
+    } else {
+      setError(res.error || res.result?.error || `Failed to unstage ${filePath}`);
     }
   };
 
   const commit = async () => {
-    if (!commitMsg.trim()) return;
-    const result = await remoteGit(`commit -m "${commitMsg.replace(/"/g, '\\"')}"`, cwd);
-    if (result.success) {
+    const trimmed = commitMsg.trim();
+    if (!trimmed || !cwd) return;
+    setError('');
+    const res = await rpc<{ success: boolean; output?: string; error?: string }>('git:commit', [cwd, trimmed]);
+    if (res.success && res.result?.success) {
       showMsg('Committed!');
       setCommitMsg('');
       loadStatus();
     } else {
-      setError(result.error || 'Commit failed');
+      setError(res.error || res.result?.error || 'Commit failed');
     }
   };
 

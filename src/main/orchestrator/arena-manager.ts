@@ -250,11 +250,9 @@ export class ArenaManager {
       const patch = await computeWorktreeDiff(winner.worktreePath, true);
       if (patch.trim().length > 0) {
         writeFileSync(patchFile, patch, 'utf8');
-        try {
-          await execGit(session.repoCwd, ['apply', '--3way', patchFile]);
-        } catch {
-          await execGit(session.repoCwd, ['apply', patchFile]);
-        }
+        // Never fall back to a second `git apply` after `--3way` fails — `--3way` may
+        // have already written conflict markers to disk (D-29).
+        await execGit(session.repoCwd, ['apply', '--3way', patchFile]);
       }
 
       await this.cleanupArena(arenaId);

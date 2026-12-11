@@ -36,16 +36,66 @@ async function callLLM(
   }
 
   try {
-    const result = await providers.complete({
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: prompt },
-      ],
-      maxTokens,
-      temperature: 0.1,
-    });
+    if (typeof providers.complete === 'function') {
+      const result = await providers.complete({
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+        maxTokens,
+        temperature: 0.1,
+      });
+      return result?.content || result?.text || null;
+    }
 
-    return result?.content || result?.text || null;
+    // ProviderRegistry integration: resolve active default provider + model and stream chat().
+    if (typeof providers.getProvider === 'function' && typeof providers.getSettings === 'function') {
+      const settings = providers.getSettings();
+      const enabledIds: string[] = typeof providers.getEnabledProviderIds === 'function'
+        ? providers.getEnabledProviderIds()
+        : [];
+      const providerId = (settings?.defaultProvider && enabledIds.includes(settings.defaultProvider))
+        ? settings.defaultProvider
+        : enabledIds[0];
+      if (!providerId) {
+        log.warn('[EmailTriage] No enabled AI provider available in ProviderRegistry.');
+        return null;
+      }
+      const provider = providers.getProvider(providerId);
+      if (!provider || typeof provider.chat !== 'function') return null;
+
+      let model = settings?.defaultModel || '';
+      if (!model && typeof providers.getProviderModels === 'function') {
+        const models = providers.getProviderModels(providerId);
+        model = models?.[0]?.id || '';
+      }
+      if (!model && typeof providers.getAllModels === 'function') {
+        const allModels = providers.getAllModels();
+        model = allModels?.[0]?.id || '';
+      }
+      if (!model) {
+        log.warn(`[EmailTriage] No model configured for provider ${providerId}.`);
+        return null;
+      }
+
+      let text = '';
+      for await (const chunk of provider.chat({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+        maxTokens,
+        temperature: 0.1,
+      })) {
+        if (chunk?.text) text += chunk.text;
+        else if (chunk?.type === 'text' && typeof chunk.content === 'string') text += chunk.content;
+      }
+      return text.trim() || null;
+    }
+
+    log.warn('[EmailTriage] Unsupported providers object passed to EmailService.');
+    return null;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn(`[EmailTriage] LLM call failed: ${msg}`);

@@ -100,29 +100,42 @@ describe('harness-middleware', () => {
         });
       }
 
-      const result = buildHarnessPromptContext({
+      const normalResult = buildHarnessPromptContext({
         cwd: tmpDir,
         sessionId: 'sess-mw-1',
         allTools,
-        planMode: true,
+        planMode: false,
       });
 
-      expect(result.activeTools.map((t) => t.id)).toEqual([
+      expect(normalResult.activeTools.map((t) => t.id)).toEqual([
         'read_file',
         'edit_file',
         'bash',
         'tool_search',
       ]);
-      expect(result.deferredTools.length).toBe(DEFERRED_TOOL_THRESHOLD);
+      expect(normalResult.deferredTools.length).toBe(DEFERRED_TOOL_THRESHOLD);
 
-      const combinedSupplementary = result.supplementaryBlocks.join('\n\n');
-      expect(combinedSupplementary).toContain(UNTRUSTED_WORKSPACE_RULES_BANNER);
-      expect(combinedSupplementary).toContain('Always run tests before finishing.');
-      expect(combinedSupplementary).toContain('Prefer pure functions.');
-      expect(combinedSupplementary).toContain(PLAN_MODE_PROMPT_BLOCK);
-      expect(combinedSupplementary).toContain('<plan_mode>');
-      expect(combinedSupplementary).toContain('## Deferred Tools (Load on Demand)');
-      expect(combinedSupplementary).toContain('custom_mcp_tool_0');
+      const combinedNormal = normalResult.supplementaryBlocks.join('\n\n');
+      expect(combinedNormal).toContain(UNTRUSTED_WORKSPACE_RULES_BANNER);
+      expect(combinedNormal).toContain('Always run tests before finishing.');
+      expect(combinedNormal).toContain('Prefer pure functions.');
+      expect(combinedNormal).toContain('## Deferred Tools (Load on Demand)');
+      expect(combinedNormal).toContain('custom_mcp_tool_0');
+
+      // In Plan Mode (D-27), mutating/unknown tools must be filtered out of the tool catalog
+      const planResult = buildHarnessPromptContext({
+        cwd: tmpDir,
+        sessionId: 'sess-mw-1',
+        allTools,
+        planMode: true,
+      });
+      expect(planResult.activeTools.map((t) => t.id)).toEqual([
+        'read_file',
+        'tool_search',
+      ]);
+      const combinedPlan = planResult.supplementaryBlocks.join('\n\n');
+      expect(combinedPlan).toContain(PLAN_MODE_PROMPT_BLOCK);
+      expect(combinedPlan).toContain('<plan_mode>');
     });
 
     it('omits <plan_mode> block when planMode is false or omitted', () => {

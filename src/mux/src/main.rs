@@ -25,7 +25,6 @@ mod client;
 mod config;
 mod detect;
 mod events;
-mod ghostty;
 mod input;
 mod integration;
 mod ipc;
@@ -47,6 +46,7 @@ mod terminal_notify;
 mod terminal_theme;
 mod ui;
 mod update;
+mod vt;
 mod workspace;
 
 fn init_logging() {

@@ -6,6 +6,10 @@
  */
 
 import { execFile } from 'child_process';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { promisify } from 'util';
 import {
   DEFAULT_AUTO_AUDITOR_CONFIG,
@@ -309,33 +313,63 @@ export async function extractScopedDiff(
   baselineTreeHash?: string,
   maxChars = 60_000,
 ): Promise<{ diff: string; stats: AuditDiffStats }> {
-  const execOpts = { cwd, maxBuffer: 20 * 1024 * 1024 };
+  const tmpIndex = path.join(
+    os.tmpdir(),
+    `vibe-audit-idx-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+  );
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+  const execOpts = { cwd, env, maxBuffer: 20 * 1024 * 1024 };
   let rawDiff = '';
 
   const baseline = baselineTreeHash?.trim();
-  if (baseline) {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['diff', baseline, ...DIFF_EXCLUDE_ARGS],
-      execOpts,
-    );
-    rawDiff = stdout;
-  } else {
+  try {
+    // Stage working tree (including newly created untracked files) into an isolated temp index (D-28)
+    await execFileAsync('git', ['add', '-A'], execOpts);
+    if (baseline) {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['diff', '--cached', baseline, ...DIFF_EXCLUDE_ARGS],
+        execOpts,
+      );
+      rawDiff = stdout;
+    } else {
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          ['diff', '--cached', 'HEAD', ...DIFF_EXCLUDE_ARGS],
+          execOpts,
+        );
+        rawDiff = stdout;
+      } catch {
+        // Fallback when repository has no HEAD commit yet
+        const { stdout } = await execFileAsync(
+          'git',
+          ['diff', '--cached', ...DIFF_EXCLUDE_ARGS],
+          execOpts,
+        );
+        rawDiff = stdout;
+      }
+    }
+  } catch {
+    // Fallback to plain git diff if temp-index staging fails
+    const plainOpts = { cwd, maxBuffer: 20 * 1024 * 1024 };
+    if (baseline) {
+      const { stdout } = await execFileAsync('git', ['diff', baseline, ...DIFF_EXCLUDE_ARGS], plainOpts);
+      rawDiff = stdout;
+    } else {
+      try {
+        const { stdout } = await execFileAsync('git', ['diff', 'HEAD', ...DIFF_EXCLUDE_ARGS], plainOpts);
+        rawDiff = stdout;
+      } catch {
+        const { stdout } = await execFileAsync('git', ['diff', ...DIFF_EXCLUDE_ARGS], plainOpts);
+        rawDiff = stdout;
+      }
+    }
+  } finally {
     try {
-      const { stdout } = await execFileAsync(
-        'git',
-        ['diff', 'HEAD', ...DIFF_EXCLUDE_ARGS],
-        execOpts,
-      );
-      rawDiff = stdout;
+      if (fs.existsSync(tmpIndex)) fs.unlinkSync(tmpIndex);
     } catch {
-      // Fallback when repository has no HEAD commit yet
-      const { stdout } = await execFileAsync(
-        'git',
-        ['diff', ...DIFF_EXCLUDE_ARGS],
-        execOpts,
-      );
-      rawDiff = stdout;
+      // Best-effort cleanup
     }
   }
 
@@ -860,11 +894,11 @@ export async function runAuditRemediationLoop(
     let effectiveStatus = status;
     let effectiveReason = reason;
 
-    // Crucial gate invariant: never report clean or remediated while verification is failing.
+    // Crucial gate invariant: never report clean, remediated, or overridden while verification is failing (D-28).
     if (
       latestVerification &&
       !latestVerification.passed &&
-      (effectiveStatus === 'clean' || effectiveStatus === 'remediated')
+      (effectiveStatus === 'clean' || effectiveStatus === 'remediated' || effectiveStatus === 'overridden')
     ) {
       effectiveStatus = 'unresolved';
       const cmdLabel = latestVerification.command || 'verification';
@@ -990,7 +1024,15 @@ export async function runAuditRemediationLoop(
       (f) => !overriddenSignatures.has(findingSignature(f)),
     );
 
-    if (remainingActionable.length === 0) {
+    const verificationFailed = Boolean(latestVerification && !latestVerification.passed);
+    const shouldRemediateVerifyOnly =
+      remainingActionable.length === 0 &&
+      verificationFailed &&
+      cfg.autoRemediate &&
+      Boolean(params.runAuthorTurn) &&
+      round < cfg.maxRounds;
+
+    if (remainingActionable.length === 0 && !shouldRemediateVerifyOnly) {
       totalCostUsd += roundCostUsd;
       const roundReport: AuditRoundReport = {
         round,
@@ -1047,8 +1089,23 @@ export async function runAuditRemediationLoop(
       return makeSummary('unresolved', remainingActionable.length, 'Audit aborted');
     }
 
+    const remediationTargets: AuditFinding[] = shouldRemediateVerifyOnly
+      ? [
+          {
+            id: `V-${round}`,
+            severity: 'high',
+            category: 'error',
+            file: '(verification-gate)',
+            title: `Verification gate failed (${latestVerification?.command || 'verification'}, exit code ${latestVerification?.exitCode ?? 1})`,
+            description: latestVerification?.summary || 'Verification command failed.',
+            suggestedFix: `Fix the failure reported by \`${latestVerification?.command || 'verification'}\` and ensure the verification gate passes.`,
+            confidence: 1.0,
+          },
+        ]
+      : remainingActionable;
+
     const remediationPrompt = buildAuthorRemediationPrompt(
-      remainingActionable,
+      remediationTargets,
       round,
       cfg.maxRounds,
     );
@@ -1072,8 +1129,8 @@ export async function runAuditRemediationLoop(
       return makeSummary('error', remainingActionable.length, `Author remediation failed: ${msg}`);
     }
 
-    const dispositions = parseAuthorDispositions(authorText, remainingActionable, round);
-    const findingById = new Map(remainingActionable.map((f) => [f.id.toLowerCase(), f]));
+    const dispositions = parseAuthorDispositions(authorText, remediationTargets, round);
+    const findingById = new Map(remediationTargets.map((f) => [f.id.toLowerCase(), f]));
 
     let roundFixed = 0;
     let roundDeferred = 0;
@@ -1099,7 +1156,7 @@ export async function runAuditRemediationLoop(
       }
     }
 
-    if (roundFixed > 0 && verifyEnabled && params.verifyGate) {
+    if ((roundFixed > 0 || verificationFailed) && verifyEnabled && params.verifyGate) {
       latestVerification = await runVerifyGateSafe(params.verifyGate, cfg.verifyCommand);
     }
 

@@ -90,6 +90,7 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
         '-log', path.join(projectDir, 'ghidra.log'),
       ]);
 
+      proc.stdout?.on('data', () => { /* drain stdout to prevent pipe buffer deadlock */ });
       proc.stderr?.on('data', () => { /* drain stderr */ });
       proc.on('close', (code: number | null) => {
         if (code === 0 && fs.existsSync(outputFile)) {
@@ -125,36 +126,70 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
   // ─── Pwntools ─────────────────────────────────────────────────────────────
 
   ipcMain.handle('pwn:generate-pattern', async (_e, length: number) => {
+    const safeLen = Math.max(0, Math.min(65536, Math.floor(Number(length) || 0)));
     try {
-      const safeLen = Math.max(0, Math.min(65536, Math.floor(length)));
       const result = execFileSync('python3', ['-c', `from pwn import cyclic; print(cyclic(${safeLen}).decode())`], { encoding: 'utf-8' });
       return { success: true, pattern: result.trim() };
     } catch (_e: unknown) {
-      // Cyclic pattern fallback (de Bruijn-like)
+      // Cyclic pattern fallback (de Bruijn-like), clamped to safeLen
       const chars = 'abcdefghijklmnopqrstuvwxyz';
       let pattern = '';
-      for (let i = 0; i < length; i++) {
+      for (let i = 0; i < safeLen; i++) {
         const a = Math.floor(i / 26 / 26) % 26;
         const b = Math.floor(i / 26) % 26;
         const c = i % 26;
         pattern += chars[a] + chars[b] + chars[c];
-        if (pattern.length >= length) break;
+        if (pattern.length >= safeLen) break;
       }
-      return { success: true, pattern: pattern.slice(0, length), fallback: true };
+      return { success: true, pattern: pattern.slice(0, safeLen), fallback: true };
     }
   });
 
   ipcMain.handle('pwn:find-offset', async (_e, pattern: string, value: string) => {
+    const trimmed = String(value ?? '').trim();
+    const isHex = /^0x[0-9a-fA-F]+$/i.test(trimmed);
     try {
-      // Pass value via sys.argv instead of string interpolation to avoid
-      // injection and escaping issues (backslash order was previously wrong).
-      const pyScript = 'import sys; from pwn import cyclic_find; print(cyclic_find(sys.argv[1].encode()))';
-      const result = execFileSync('python3', ['-c', pyScript, value], { encoding: 'utf-8' });
-      return { success: true, offset: parseInt(result.trim()) };
+      // Pass value via sys.argv instead of string interpolation to avoid injection.
+      // When value is a hex address (e.g. "0x61616161"), pass integer to cyclic_find
+      // so pwntools unpacks it (little-endian) instead of searching literal "0x...".
+      const pyScript = [
+        'import sys',
+        'from pwn import cyclic_find',
+        'v = sys.argv[1]',
+        'if v.lower().startswith("0x"):',
+        '    n = 8 if len(v) > 10 else 4',
+        '    print(cyclic_find(int(v, 16), n=n))',
+        'else:',
+        '    print(cyclic_find(v.encode()))',
+      ].join('\n');
+      const result = execFileSync('python3', ['-c', pyScript, trimmed], { encoding: 'utf-8' });
+      const offset = parseInt(result.trim(), 10);
+      if (!Number.isNaN(offset) && offset >= 0) {
+        return { success: true, offset };
+      }
     } catch (_e: unknown) {
-      const idx = pattern.indexOf(value);
-      return { success: idx >= 0, offset: idx };
+      // Fall through to pure-JS search below
     }
+
+    // Pure-JS fallback: decode hex address bytes (little-endian first, then big-endian)
+    if (isHex) {
+      let hexDigits = trimmed.slice(2);
+      if (hexDigits.length % 2 === 1) hexDigits = '0' + hexDigits;
+      const bytes: number[] = [];
+      for (let i = 0; i < hexDigits.length; i += 2) {
+        bytes.push(parseInt(hexDigits.slice(i, i + 2), 16));
+      }
+      const beStr = Buffer.from(bytes).toString('latin1');
+      const leStr = Buffer.from([...bytes].reverse()).toString('latin1');
+      const leIdx = pattern.indexOf(leStr);
+      if (leIdx >= 0) return { success: true, offset: leIdx };
+      const beIdx = pattern.indexOf(beStr);
+      if (beIdx >= 0) return { success: true, offset: beIdx };
+      return { success: false, offset: -1 };
+    }
+
+    const idx = pattern.indexOf(trimmed);
+    return { success: idx >= 0, offset: idx };
   });
 
   // ─── Agent binary analysis ────────────────────────────────────────────────
@@ -197,11 +232,15 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
 
   ipcMain.handle('heap:analyze', async (_e, pid: number) => {
     try {
-      const mapsPath = `/proc/${pid}/maps`;
-      if (!fs.existsSync(mapsPath)) return { success: false, error: `Process ${pid} not found` };
+      const safePid = Math.floor(Number(pid));
+      if (!Number.isInteger(safePid) || safePid <= 0 || String(safePid) !== String(pid).trim()) {
+        return { success: false, error: `Invalid PID: ${String(pid)}` };
+      }
+      const mapsPath = `/proc/${safePid}/maps`;
+      if (!fs.existsSync(mapsPath)) return { success: false, error: `Process ${safePid} not found` };
       const maps     = fs.readFileSync(mapsPath, 'utf-8');
       const heapLine = maps.split('\n').find(l => l.includes('[heap]'));
-      if (!heapLine)   return { success: false, error: `No heap found for PID ${pid}. Is the process running?` };
+      if (!heapLine)   return { success: false, error: `No heap found for PID ${safePid}. Is the process running?` };
 
       const [range]              = heapLine.split(' ');
       const [startHex, endHex]   = range.split('-');
@@ -209,22 +248,39 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
       const end                  = parseInt(endHex, 16);
       const readSize             = Math.min(end - start, 65536);
 
+      const safeStart = Math.floor(Number(start));
+      const safeCount = Math.floor(Number(readSize));
+      if (!Number.isFinite(safeStart) || !Number.isFinite(safeCount) || safeStart < 0 || safeCount <= 0) {
+        return { success: false, error: 'Invalid heap address range' };
+      }
+
+      const dd = spawnSync('dd', [`if=/proc/${safePid}/mem`, 'bs=1', `skip=${safeStart}`, `count=${safeCount}`], {
+        encoding: 'buffer', maxBuffer: 3 * 1024 * 1024, timeout: 5000,
+      });
+      if (dd.error || dd.status !== 0) {
+        const stderrText = dd.stderr ? dd.stderr.toString('utf-8').trim() : '';
+        const errMessage = dd.error?.message || stderrText || `dd exited with status ${String(dd.status)}`;
+        return {
+          success: false,
+          error: `Failed to read /proc/${safePid}/mem (run as root or same UID with ptrace_scope=0): ${errMessage}`,
+          startAddr: startHex,
+          endAddr: endHex,
+          totalSize: end - start,
+          readSize,
+          hexDump: '',
+        };
+      }
+
       let hexDump = '';
-      try {
-        const safePid = Math.floor(Number(pid));
-        const safeStart = Math.floor(Number(start));
-        const safeCount = Math.floor(Number(readSize));
-        if (isNaN(safePid) || isNaN(safeStart) || isNaN(safeCount)) throw new Error('Invalid numeric input');
-        const dd = spawnSync('dd', [`if=/proc/${safePid}/mem`, 'bs=1', `skip=${safeStart}`, `count=${safeCount}`], {
-          encoding: 'buffer', maxBuffer: 3 * 1024 * 1024, timeout: 5000,
-        });
-        if (dd.stdout && dd.stdout.length > 0) {
-          const xxd = spawnSync('xxd', [], { input: dd.stdout, encoding: 'utf-8', timeout: 5000 });
-          hexDump = xxd.stdout || '';
+      if (dd.stdout && dd.stdout.length > 0) {
+        const xxd = spawnSync('xxd', [], { input: dd.stdout, encoding: 'utf-8', timeout: 5000 });
+        if (xxd.error || xxd.status !== 0) {
+          return {
+            success: false,
+            error: `xxd failed: ${xxd.error?.message || (xxd.stderr || '').trim() || `status ${String(xxd.status)}`}`,
+          };
         }
-      } catch (_e: unknown) {
-        // /proc/PID/mem requires ptrace_scope=0 or same UID; gracefully handle
-        hexDump = '(Permission denied reading /proc/PID/mem — run as root or same user)';
+        hexDump = xxd.stdout || '';
       }
 
       return { success: true, startAddr: startHex, endAddr: endHex, totalSize: end - start, readSize, hexDump };

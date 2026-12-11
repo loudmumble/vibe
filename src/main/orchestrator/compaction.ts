@@ -21,6 +21,7 @@
 import log from 'electron-log';
 import { getAgent } from './agents';
 import { hooksEngine } from './hooks-engine';
+import { isLocalInferenceProvider, localInferenceScheduler } from './local-inference-scheduler';
 import type { SessionManager } from './session-manager';
 import type { ModelManager } from './model-manager';
 import type { ProviderRegistry } from './providers/registry';
@@ -135,14 +136,25 @@ export const TOOL_OUTPUT_CONTEXT_FRACTION = 0.35;
  * @param currentUsage - Current context usage in tokens (0 if unknown)
  */
 export function capToolOutput(output: string, contextLimit: number, currentUsage: number = 0): string {
+  if (!output) return output;
   // Calculate remaining context budget
   const remainingTokens = Math.max(0, contextLimit - currentUsage);
-  // Cap at 35% of remaining context (not total) to leave room for the next prompt
-  const maxChars = Math.floor(remainingTokens * CHARS_PER_TOKEN * TOOL_OUTPUT_CONTEXT_FRACTION);
-  if (!output || output.length <= maxChars) return output;
-  // stripLoneSurrogates: slicing at maxChars can split a UTF-16 surrogate pair.
-  return stripLoneSurrogates(output.slice(0, maxChars)) +
-    `\n\n[OUTPUT CAPPED — result was ${output.length} chars (~${Math.ceil(output.length / CHARS_PER_TOKEN)} tokens), but only ${remainingTokens} tokens remain (${maxChars} chars at ${Math.round(TOOL_OUTPUT_CONTEXT_FRACTION * 100)}% of remaining). Showing the first ${maxChars}. Re-run with a narrower scope (read_file offset/limit, grep, head/sed).]`;
+  // Cap at 35% of remaining context, but NEVER drop to 0 chars when context is full —
+  // otherwise every tiny tool result (e.g. 14 chars) gets replaced with a ~200-char
+  // "Showing the first 0" warning that hides the result and triggers endless retry loops.
+  const minReadableChars = Math.min(2000, Math.max(512, Math.floor(contextLimit * CHARS_PER_TOKEN * 0.08)));
+  const maxChars = Math.max(
+    minReadableChars,
+    Math.floor(remainingTokens * CHARS_PER_TOKEN * TOOL_OUTPUT_CONTEXT_FRACTION),
+  );
+  if (output.length <= maxChars) return output;
+  const notice =
+    `\n\n[OUTPUT CAPPED — result was ${output.length} chars (~${Math.ceil(output.length / CHARS_PER_TOKEN)} tokens), ` +
+    `${remainingTokens} tokens remaining (showing first ${maxChars} chars). ` +
+    `Re-run with a narrower scope (read_file offset/limit, grep, head/sed).]`;
+  const capped = stripLoneSurrogates(output.slice(0, maxChars)) + notice;
+  // Never replace an output with a capped message that is longer than the output itself.
+  return capped.length < output.length ? capped : output;
 }
 
 // ─── Cache-aware & structural compaction helpers ──────────────────────────────
@@ -313,6 +325,80 @@ export function microcompactCacheAware(
   return { messages: result, clearedCount, deferredForCache: false };
 }
 
+/**
+ * Shared outbound prompt-size clamp for all in-process engines (Pi, OpenMythos,
+ * Legacy, AgentLoop). Prevents oversized assembled prompts (e.g. long reasoning
+ * chains or recent large tool outputs) from exceeding `contextLimit` on local
+ * servers (llama-server / Ollama) while preserving the live system prompt (idx 0),
+ * compaction summaries, and the most recent message.
+ */
+export function clampProviderMessagesToBudget(
+  providerMessages: ProviderMessage[],
+  contextLimit: number,
+  compactionMode: 'deterministic' | 'hybrid' | 'model' = 'hybrid',
+  logPrefix = '[Compaction]',
+): number {
+  const estimateMsgTokens = (m: ProviderMessage): number => {
+    const contentLen = (m.content ?? '').length;
+    const toolCallsLen = m.toolCalls ? JSON.stringify(m.toolCalls).length : 0;
+    const partsLen = m.contentParts
+      ? m.contentParts.reduce((s, p) => s + (p.type === 'text' ? p.text.length : 1000), 0)
+      : 0;
+    return Math.ceil((contentLen + toolCallsLen + partsLen + 32) / CHARS_PER_TOKEN);
+  };
+
+  const reserveTokens = compactionMode === 'model'
+    ? Math.floor(contextLimit * 0.10)
+    : Math.floor(contextLimit * 0.35);
+  const maxPromptTokens = Math.max(512, contextLimit - reserveTokens);
+  let estimatedTokens = providerMessages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+
+  if (estimatedTokens <= maxPromptTokens) {
+    return estimatedTokens;
+  }
+
+  log.warn(`${logPrefix} Assembled prompt exceeds model limit (${estimatedTokens} est. tokens vs ${maxPromptTokens} max) — clamping before send`);
+
+  // Trim oldest non-system messages first (preserving index 0 system prompt and compaction summaries)
+  let trimIdx = 1;
+  while (estimatedTokens > maxPromptTokens && trimIdx < providerMessages.length - 1) {
+    if (providerMessages[trimIdx].role === 'system') {
+      trimIdx++;
+      continue;
+    }
+    const removed = providerMessages.splice(trimIdx, 1)[0];
+    estimatedTokens -= estimateMsgTokens(removed);
+  }
+
+  // Still over: trim historical system messages (keep index 0 live system prompt & final message)
+  while (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
+    const removed = providerMessages.splice(1, 1)[0];
+    estimatedTokens -= estimateMsgTokens(removed);
+  }
+
+  // Extreme overflow: truncate huge last message or system prompt
+  if (estimatedTokens > maxPromptTokens && providerMessages.length > 0) {
+    const lastMsg = providerMessages.length > 1 ? providerMessages[providerMessages.length - 1] : null;
+    if (lastMsg && lastMsg.content) {
+      const allowedLastMsgChars = Math.floor(maxPromptTokens * 0.6 * CHARS_PER_TOKEN);
+      if (lastMsg.content.length > allowedLastMsgChars) {
+        lastMsg.content = stripLoneSurrogates(lastMsg.content.slice(0, allowedLastMsgChars)) + '\n\n[... truncated by safety layer]';
+      }
+    }
+    const userMsgTokens = providerMessages.length > 1
+      ? Math.ceil((providerMessages[providerMessages.length - 1].content ?? '').length / CHARS_PER_TOKEN)
+      : 0;
+    const availableForSystem = Math.max(1500, (maxPromptTokens - userMsgTokens) * CHARS_PER_TOKEN);
+    if (providerMessages[0].role === 'system' && providerMessages[0].content && providerMessages[0].content.length > availableForSystem) {
+      const limit = Math.floor(availableForSystem);
+      providerMessages[0].content = stripLoneSurrogates(providerMessages[0].content.slice(0, limit)) + '\n\n[System prompt truncated to fit context window]';
+    }
+    estimatedTokens = providerMessages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+  }
+
+  return estimatedTokens;
+}
+
 // ─── ContextCompactor ─────────────────────────────────────────────────────────
 
 export class ContextCompactor {
@@ -409,35 +495,55 @@ export class ContextCompactor {
 
     log.info('[ContextCompactor] Context approaching limit — applying observation masking (Layer 1)');
 
-    // Estimate post-Layer-1 size from the maskedMessages that the next request actually sends.
+    // Measure Layer 1 savings using SessionManager.maskObservations (what the engine
+    // actually sends to the provider). Do not credit unapplied microcompactCacheAware
+    // savings here, otherwise Layer 1 falsely reports "sufficient" and prevents Layer 2
+    // from ever compacting the session when raw usage reaches 100%.
     const maskedMessages = this.opts.sessionManager.maskObservations(ctx.messages);
     const maskedChars = maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
     const maskedTokens = maskedChars / CHARS_PER_TOKEN;
     const savedPct = originalChars > 0 ? Math.round((1 - maskedChars / originalChars) * 100) : 0;
     log.info(
-      `[ContextCompactor] Layer 1: ${originalChars} → ${maskedChars} chars (${savedPct}% reduction)`,
+      `[ContextCompactor] Layer 1: ${originalChars} → ${maskedChars} chars (${savedPct}% reduction, microCleared=${micro.clearedCount})`,
     );
 
-    if (maskedTokens <= threshold) {
-      log.info(`[ContextCompactor] Layer 1 sufficient (${Math.round(maskedTokens)} vs threshold ${threshold}) — no LLM call needed`);
-      return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
-    }
-
     // Deterministic-only mode: never invoke an LLM summarization call — stop at Layer 1
-    // (observation masking + round-atomic request clamping).
+    // (observation masking + round-atomic request clamping). When raw session usage has
+    // overflowed >= 100% of contextLimit, persist a deterministic extractive boundary so
+    // SessionManager does not stay permanently pegged above 100%.
     if (compactionMode === 'deterministic') {
+      const rawUsage = typeof this.opts.sessionManager.getTokenUsage === 'function'
+        ? this.opts.sessionManager.getTokenUsage()
+        : currentTokens;
+      if (contextLimit > 0 && rawUsage >= contextLimit) {
+        this._commitDeterministicCompaction(requestId, contextLimit, 0.75);
+      }
       log.info('[ContextCompactor] Deterministic mode active — skipping Layer 2 LLM summarization');
       return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
     }
 
+    // Layer 1 masking is transient (it does not mutate SessionManager). Once raw session
+    // usage reaches >= 85% (or effectiveRatio if higher, e.g. 90% in model mode), escalate
+    // to Layer 2 so the session actually compacts instead of staying stuck at 100%.
+    const rawEscalationThreshold = Math.floor(contextLimit * Math.max(effectiveRatio, 0.85));
+    if (maskedTokens <= threshold && currentTokens < rawEscalationThreshold) {
+      log.info(`[ContextCompactor] Layer 1 sufficient (${Math.round(maskedTokens)} vs threshold ${threshold}) — no LLM call needed`);
+      return { compacted: true, layer: 1, tokensBefore: currentTokens, tokensAfter: Math.ceil(maskedTokens) };
+    }
+
     // ── Layer 2: LLM Summarization ───────────────────────────────────────────
-    log.info('[ContextCompactor] Layer 1 insufficient — running budget-aware summarization (Layer 2)');
+    log.info(
+      maskedTokens <= threshold
+        ? `[ContextCompactor] Raw session at ${currentTokens}/${contextLimit} tokens — escalating to Layer 2 summarization`
+        : '[ContextCompactor] Layer 1 insufficient — running budget-aware summarization (Layer 2)',
+    );
     return this._runLayer2(requestId, contextLimit, signal, agentId);
   }
 
   /**
    * Force compaction regardless of current usage — triggered by the UI "Compact" button.
-   * Always runs Layer 1, then Layer 2 if there's content to summarize.
+   * Honors `deterministic` compaction mode (zero LLM calls) and otherwise runs Layer 2
+   * with automatic deterministic fallback if Layer 2 fails or returns empty.
    */
   async forceCompact(
     requestId: string,
@@ -446,6 +552,11 @@ export class ContextCompactor {
     agentId: AgentId,
   ): Promise<CompactionResult> {
     log.info('[ContextCompactor] Manual (forced) compaction requested');
+
+    const compactionMode =
+      (typeof this.opts.providerRegistry.getSettings === 'function'
+        ? this.opts.providerRegistry.getSettings()?.compactionMode
+        : undefined) ?? 'hybrid';
 
     // Layer 1: always apply observation masking
     const ctx = this.opts.sessionManager.buildSessionContext();
@@ -467,7 +578,11 @@ export class ContextCompactor {
         // causes the UI to display a shrunken context window for the rest of the session.
         // The model's real context limit is already correct in the store from iteration/done events.
       });
-      return { compacted: true, layer: 1, tokensBefore: Math.ceil(originalChars / 2.5), tokensAfter: Math.ceil(maskedChars / 2.5) };
+      return { compacted: true, layer: 1, tokensBefore: Math.ceil(originalChars / CHARS_PER_TOKEN), tokensAfter: Math.ceil(maskedChars / CHARS_PER_TOKEN) };
+    }
+
+    if (compactionMode === 'deterministic') {
+      return this._commitDeterministicCompaction(requestId, contextLimit, 0.5);
     }
 
     return this._runLayer2(requestId, contextLimit, signal, agentId, true);
@@ -482,12 +597,25 @@ export class ContextCompactor {
     agentId: AgentId,
     allowSmall = false,
   ): Promise<CompactionResult> {
+    if (signal.aborted) {
+      return { compacted: false, layer: null };
+    }
+    const rawUsage = typeof this.opts.sessionManager.getTokenUsage === 'function'
+      ? this.opts.sessionManager.getTokenUsage()
+      : 0;
+    const isOverflow = typeof rawUsage === 'number' && contextLimit > 0 && rawUsage >= contextLimit;
+    const isNearOverflow = typeof rawUsage === 'number' && contextLimit > 0 && rawUsage >= Math.floor(contextLimit * 0.90);
+
     if (this._compactionFailures >= MAX_COMPACTION_FAILURES) {
       log.warn('[ContextCompactor] Layer 2 circuit breaker tripped — skipping LLM summarization (Layer 1 already applied)');
+      if (isNearOverflow || allowSmall) {
+        return this._commitDeterministicCompaction(requestId, contextLimit, isOverflow ? 0.75 : 0.6);
+      }
       return { compacted: false, layer: null };
     }
 
-    const candidates = this.opts.sessionManager.getCompactionCandidates();
+    const compactFraction = isOverflow ? 0.75 : 0.4;
+    const candidates = this.opts.sessionManager.getCompactionCandidates(compactFraction);
     if (candidates.length === 0) return { compacted: false, layer: null };
 
     // Invoke PreCompact lifecycle hooks before running Layer 2 LLM summarization
@@ -509,6 +637,10 @@ export class ContextCompactor {
       log.warn(`[ContextCompactor] PreCompact hook error (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
     }
 
+    if (signal.aborted) {
+      return { compacted: false, layer: null };
+    }
+
     // Build candidate text with ephemeral read-tool outputs omitted and media stripped
     const toolCallIdToName = new Map<string, string>();
     const candidateProviderMessages: ProviderMessage[] = [];
@@ -516,6 +648,11 @@ export class ContextCompactor {
       if (entry.type === 'tool_call') {
         toolCallIdToName.set(entry.toolCall.id, entry.toolCall.toolId);
       } else if (entry.type === 'message') {
+        if (entry.message.role === 'assistant' && entry.message.toolCalls) {
+          for (const tc of entry.message.toolCalls) {
+            if (tc.id && tc.function?.name) toolCallIdToName.set(tc.id, tc.function.name);
+          }
+        }
         candidateProviderMessages.push({
           role: entry.message.role as ProviderMessage['role'],
           content: entry.message.content || '',
@@ -559,7 +696,25 @@ export class ContextCompactor {
       .filter(Boolean)
       .join('\n\n');
 
-    const candidateTokens = Math.ceil(candidateText.length / CHARS_PER_TOKEN);
+    // Compute raw token volume BEFORE read-tool stubbing/truncation so sessions filled
+    // with large read_file/search_code/bash outputs are not falsely skipped as "< 500 tokens".
+    let rawCandidateChars = 0;
+    for (const entry of candidates) {
+      if (entry.type === 'message') {
+        rawCandidateChars += (entry.message.content ?? '').length;
+        if (entry.message.toolCalls) {
+          rawCandidateChars += JSON.stringify(entry.message.toolCalls).length;
+        }
+      } else if (entry.type === 'tool_call') {
+        rawCandidateChars += entry.toolCall.toolId.length + JSON.stringify(entry.toolCall.input ?? {}).length;
+      } else if (entry.type === 'tool_result') {
+        rawCandidateChars += (entry.output ?? '').length;
+      }
+    }
+    const candidateTokens = Math.max(
+      Math.ceil(candidateText.length / CHARS_PER_TOKEN),
+      Math.ceil(rawCandidateChars / CHARS_PER_TOKEN),
+    );
     if (candidateText.trim().length === 0 || (!allowSmall && candidateTokens < 500)) {
       log.debug(`[ContextCompactor] Skipping Layer 2 — candidate text too small (${candidateTokens} tokens)`);
       return { compacted: false, layer: null };
@@ -582,9 +737,23 @@ export class ContextCompactor {
 
     const maxSummaryTokens = Math.min(500, Math.floor(contextLimit * 0.12));
 
-    // Safety truncate: candidate text must not exceed 75% of context limit
-    let targetText = candidateText;
-    const maxCandidateChars = Math.floor(contextLimit * 0.75 * 2.5);
+    // Carry forward any previous compaction summary so rolling compactions preserve prior context.
+    const branchSnapshot = this.opts.sessionManager.getBranch();
+    let priorSummary = '';
+    for (let i = branchSnapshot.length - 1; i >= 0; i--) {
+      const entry = branchSnapshot[i];
+      if (entry.type === 'compaction' && entry.summary) {
+        priorSummary = entry.summary;
+        break;
+      }
+    }
+
+    // Safety truncate: candidate text must not exceed 60% of context limit
+    // so system prompt + user prompt + output tokens fit comfortably inside n_ctx.
+    let targetText = priorSummary
+      ? `[previous_summary] ${priorSummary}\n\n${candidateText}`
+      : candidateText;
+    const maxCandidateChars = Math.floor(contextLimit * 0.60 * CHARS_PER_TOKEN);
     if (targetText.length > maxCandidateChars) {
       log.warn(`[ContextCompactor] Truncating candidateText (${targetText.length} chars) to ${maxCandidateChars}`);
       // slice(-N) can split a surrogate pair at the cut point; sanitize so the
@@ -610,14 +779,36 @@ export class ContextCompactor {
       },
     ]);
 
-    const tokensBefore = Math.floor(candidateText.length / 3);
+    const tokensBefore = candidateTokens;
+
+    const settings = typeof this.opts.providerRegistry.getSettings === 'function'
+      ? this.opts.providerRegistry.getSettings()
+      : undefined;
+    const gpuPermit = isLocalInferenceProvider(assignment.provider)
+      ? await localInferenceScheduler.acquire({
+          slotId: `compaction:${requestId}`,
+          provider: assignment.provider,
+          model: assignment.modelName,
+          singleGpuParallelEnabled: settings?.singleGpuParallelEnabled,
+          maxLocalParallelSlots: settings?.ollamaParallelSlots,
+          maxLoadedModels: settings?.ollamaMaxLoadedModels,
+          signal,
+        })
+      : null;
 
     try {
-      // Stream silently — no events emitted to renderer during summarization
+      // Stream silently — no events emitted to renderer during summarization.
+      // Disable thinking and cap maxTokens so hybrid-thinking models (e.g. Qwen4)
+      // write the summary directly as text instead of burning tokens in <think>
+      // or overflowing n_ctx with default 8192 max_tokens.
       let summaryText = '';
       for await (const chunk of provider.stream({
         model: assignment.modelName,
         messages: compactionMessages,
+        contextLength: contextLimit,
+        maxTokens: Math.min(1024, Math.max(512, maxSummaryTokens * 2)),
+        temperature: 0.2,
+        enableThinking: false,
         signal,
       })) {
         if (signal.aborted) break;
@@ -625,12 +816,21 @@ export class ContextCompactor {
         if (chunk.type === 'error') throw new Error(chunk.error);
       }
 
-      if (!summaryText) {
-        log.warn('[ContextCompactor] Layer 2 returned empty summary');
+      // Never commit a truncated partial summary when aborted mid-stream (D-25)
+      if (signal.aborted) {
+        log.info('[ContextCompactor] Layer 2 aborted — discarding partial summary');
         return { compacted: false, layer: null };
       }
 
-      // Find the first entry AFTER the last candidate (the kept boundary)
+      if (!summaryText) {
+        log.warn('[ContextCompactor] Layer 2 returned empty summary');
+        if (isNearOverflow || allowSmall) {
+          return this._commitDeterministicCompaction(requestId, contextLimit, compactFraction);
+        }
+        return { compacted: false, layer: null };
+      }
+
+      // Find the first non-compaction entry AFTER the last candidate (the kept boundary)
       const branch = this.opts.sessionManager.getBranch();
       const lastCandidateId = candidates[candidates.length - 1]?.id;
       let firstKeptEntryId = '';
@@ -638,12 +838,12 @@ export class ContextCompactor {
         let foundLast = false;
         for (const entry of branch) {
           if (entry.id === lastCandidateId) { foundLast = true; continue; }
-          if (foundLast) { firstKeptEntryId = entry.id; break; }
+          if (foundLast && entry.type !== 'compaction') { firstKeptEntryId = entry.id; break; }
         }
       }
 
       this.opts.sessionManager.appendCompaction(summaryText, firstKeptEntryId, tokensBefore);
-      const tokensAfter = Math.floor(summaryText.length / 3);
+      const tokensAfter = Math.ceil(summaryText.length / CHARS_PER_TOKEN);
       const compressionRatio = tokensBefore > 0 ? (tokensAfter / tokensBefore * 100).toFixed(1) : '0';
       log.info(`[ContextCompactor] Layer 2: ~${tokensBefore} → ~${tokensAfter} tokens (${compressionRatio}% of original)`);
 
@@ -658,10 +858,261 @@ export class ContextCompactor {
       this._compactionFailures = 0;
       return { compacted: true, layer: 2, tokensBefore, tokensAfter };
     } catch (err: unknown) {
+      if (signal.aborted) {
+        log.info('[ContextCompactor] Layer 2 aborted during streaming');
+        return { compacted: false, layer: null };
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       this._compactionFailures++;
       log.error(`[ContextCompactor] Layer 2 failed (${this._compactionFailures}/${MAX_COMPACTION_FAILURES}):`, errMsg);
+      if (isNearOverflow || allowSmall) {
+        return this._commitDeterministicCompaction(requestId, contextLimit, compactFraction);
+      }
       return { compacted: false, layer: null };
+    } finally {
+      gpuPermit?.release();
     }
+  }
+
+  /**
+   * Zero-LLM extractive compaction fallback used when raw session usage reaches
+   * overflow (>= 90-100% of contextLimit) and LLM summarization is unavailable,
+   * disabled (deterministic mode), or tripped its circuit breaker.
+   * Commits a real compaction entry to SessionManager so contextUsage drops
+   * cleanly below 100% while merging (never nesting) prior state, user requests,
+   * modified/inspected file paths, recent diagnostic outputs, and tool counts.
+   */
+  private _commitDeterministicCompaction(
+    requestId: string,
+    _contextLimit: number,
+    fraction: number,
+  ): CompactionResult {
+    const candidates = this.opts.sessionManager.getCompactionCandidates(fraction);
+    if (candidates.length === 0) return { compacted: false, layer: null };
+
+    const branch = this.opts.sessionManager.getBranch();
+    let priorSummary = '';
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (entry.type === 'compaction' && entry.summary) {
+        priorSummary = entry.summary;
+        break;
+      }
+    }
+
+    const MUTATION_TOOLS = new Set([
+      'edit_file', 'write_file', 'create_file', 'delete_file',
+      'patch_file', 'apply_patch', 'multi_edit', 'replace_in_file',
+    ]);
+
+    const userRequestLines: string[] = [];
+    const seenRequests = new Set<string>();
+    const addRequestLine = (line: string): void => {
+      const trimmed = line.replace(/^-\s*/, '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seenRequests.has(key)) return;
+      seenRequests.add(key);
+      userRequestLines.push(`- ${trimmed}`);
+    };
+
+    const modifiedFiles = new Set<string>();
+    const inspectedFiles = new Set<string>();
+    const toolCounts = new Map<string, number>();
+    let priorLlmSummary = '';
+
+    // Merge prior deterministic summary sections instead of nesting headers repeatedly
+    if (priorSummary) {
+      if (priorSummary.startsWith('Deterministic context compaction (overflow guard):')) {
+        let currentSection = '';
+        for (const rawLine of priorSummary.split('\n')) {
+          const line = rawLine.trim();
+          if (!line || line === 'Deterministic context compaction (overflow guard):') continue;
+          if (line.startsWith('Prior LLM summary:')) {
+            currentSection = 'llm';
+            priorLlmSummary = line.slice('Prior LLM summary:'.length).trim();
+          } else if (line.startsWith('User requests:')) {
+            currentSection = 'requests';
+          } else if (line.startsWith('Files modified:')) {
+            currentSection = 'modified';
+            for (const f of line.slice('Files modified:'.length).split(',')) {
+              const t = f.trim();
+              if (t) modifiedFiles.add(t);
+            }
+          } else if (line.startsWith('Files inspected:') || line.startsWith('Files referenced:')) {
+            currentSection = 'inspected';
+            const prefix = line.startsWith('Files inspected:') ? 'Files inspected:' : 'Files referenced:';
+            for (const f of line.slice(prefix.length).split(',')) {
+              const t = f.trim();
+              if (t) inspectedFiles.add(t);
+            }
+          } else if (line.startsWith('Recent diagnostics:') || line.startsWith('Recent progress:') || line.startsWith('Compacted tool activity:')) {
+            currentSection = 'other';
+          } else if (currentSection === 'requests' && line.startsWith('-')) {
+            addRequestLine(line);
+          } else if (currentSection === 'llm' && priorLlmSummary.length < 700) {
+            priorLlmSummary += ' ' + line;
+          }
+        }
+      } else {
+        priorLlmSummary = priorSummary.replace(/\s+/g, ' ').trim().slice(0, 700);
+      }
+    }
+
+    const recordToolCall = (toolName: string, rawArgs: unknown): void => {
+      if (!toolName) return;
+      toolCounts.set(toolName, (toolCounts.get(toolName) ?? 0) + 1);
+      let argsObj: Record<string, unknown> = {};
+      if (rawArgs && typeof rawArgs === 'object') {
+        argsObj = rawArgs as Record<string, unknown>;
+      } else if (typeof rawArgs === 'string') {
+        try {
+          const parsed = JSON.parse(rawArgs);
+          if (parsed && typeof parsed === 'object') argsObj = parsed as Record<string, unknown>;
+        } catch {
+          // Non-JSON arguments string — ignore
+        }
+      }
+      const p =
+        (typeof argsObj.path === 'string' && argsObj.path) ||
+        (typeof argsObj.file_path === 'string' && argsObj.file_path) ||
+        (typeof argsObj.target === 'string' && argsObj.target) ||
+        '';
+      if (p) {
+        if (MUTATION_TOOLS.has(toolName)) {
+          modifiedFiles.add(p);
+        } else {
+          inspectedFiles.add(p);
+        }
+      }
+    };
+
+    const candidateMsgs: ProviderMessage[] = [];
+    const diagnosticLines: string[] = [];
+    const seenDiagnostics = new Set<string>();
+    const assistantNotes: string[] = [];
+    const seenAssistantNotes = new Set<string>();
+    let rawChars = 0;
+
+    const recordDiagnostic = (text: string): void => {
+      if (!text) return;
+      const lines = text.split('\n');
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (line.length < 6 || line.length > 220) continue;
+        if (
+          /^(?:✖|PASS|FAIL|Test Suites:|Tests:|Successfully edited|Successfully wrote|Error:|FATAL:|Command failed|Command timed out|\d+\s+problems\s*\()/.test(line)
+        ) {
+          const clipped = line.slice(0, 160);
+          if (!seenDiagnostics.has(clipped)) {
+            seenDiagnostics.add(clipped);
+            diagnosticLines.push(clipped);
+          }
+        }
+      }
+    };
+
+    for (const entry of candidates) {
+      if (entry.type === 'message') {
+        const content = entry.message.content ?? '';
+        rawChars += content.length;
+        candidateMsgs.push({
+          role: entry.message.role as ProviderMessage['role'],
+          content,
+        });
+        if (entry.message.role === 'assistant') {
+          if (entry.message.toolCalls && entry.message.toolCalls.length > 0) {
+            rawChars += JSON.stringify(entry.message.toolCalls).length;
+            for (const tc of entry.message.toolCalls) {
+              recordToolCall(tc.function?.name ?? '', tc.function?.arguments);
+            }
+          }
+          const note = content.replace(/\s+/g, ' ').trim();
+          if (note.length >= 25 && note.length <= 300) {
+            const noteKey = note.toLowerCase();
+            if (!seenAssistantNotes.has(noteKey)) {
+              seenAssistantNotes.add(noteKey);
+              assistantNotes.push(note.slice(0, 180));
+            }
+          }
+        } else if (entry.message.role === 'tool') {
+          recordDiagnostic(content);
+        }
+      } else if (entry.type === 'tool_call') {
+        rawChars += entry.toolCall.toolId.length + JSON.stringify(entry.toolCall.input ?? {}).length;
+        recordToolCall(entry.toolCall.toolId, entry.toolCall.input);
+      } else if (entry.type === 'tool_result') {
+        const out = entry.output ?? '';
+        rawChars += out.length;
+        recordDiagnostic(out);
+      }
+    }
+
+    const tokensBefore = Math.max(1, Math.ceil(rawChars / CHARS_PER_TOKEN));
+    const verbatimRequests = extractVerbatimUserRequests(stripMediaForCompaction(candidateMsgs));
+    if (verbatimRequests) {
+      for (const line of verbatimRequests.split('\n')) {
+        addRequestLine(line);
+      }
+    }
+
+    // Remove modified files from inspectedFiles to avoid duplication
+    for (const f of modifiedFiles) {
+      inspectedFiles.delete(f);
+    }
+
+    const sections: string[] = ['Deterministic context compaction (overflow guard):'];
+    if (priorLlmSummary) {
+      sections.push(`Prior LLM summary: ${priorLlmSummary}`);
+    }
+    if (userRequestLines.length > 0) {
+      sections.push(`User requests:\n${userRequestLines.slice(-6).join('\n')}`);
+    }
+    if (modifiedFiles.size > 0) {
+      sections.push(`Files modified: ${Array.from(modifiedFiles).slice(-25).join(', ')}`);
+    }
+    if (inspectedFiles.size > 0) {
+      sections.push(`Files inspected: ${Array.from(inspectedFiles).slice(-20).join(', ')}`);
+    }
+    if (diagnosticLines.length > 0) {
+      sections.push(`Recent diagnostics:\n${diagnosticLines.slice(-6).map((l) => `- ${l}`).join('\n')}`);
+    }
+    if (assistantNotes.length > 0) {
+      sections.push(`Recent progress:\n${assistantNotes.slice(-3).map((l) => `- ${l}`).join('\n')}`);
+    }
+    if (toolCounts.size > 0) {
+      const toolList = Array.from(toolCounts.entries())
+        .map(([k, v]) => `${k}×${v}`)
+        .join(', ');
+      sections.push(`Compacted tool activity: ${toolList}`);
+    }
+    const rawSummary = sections.join('\n');
+    const summaryText = rawSummary.length > 3500
+      ? stripLoneSurrogates(rawSummary.slice(0, 3497)) + '...'
+      : rawSummary;
+
+    const lastCandidateId = candidates[candidates.length - 1]?.id;
+    let firstKeptEntryId = '';
+    if (lastCandidateId) {
+      let foundLast = false;
+      for (const entry of branch) {
+        if (entry.id === lastCandidateId) { foundLast = true; continue; }
+        if (foundLast && entry.type !== 'compaction') { firstKeptEntryId = entry.id; break; }
+      }
+    }
+
+    this.opts.sessionManager.appendCompaction(summaryText, firstKeptEntryId, tokensBefore);
+    const tokensAfter = Math.ceil(summaryText.length / CHARS_PER_TOKEN);
+    const updatedUsage = this.opts.sessionManager.getTokenUsage();
+    log.info(`[ContextCompactor] Deterministic overflow compaction: ~${tokensBefore} → ~${tokensAfter} tokens (session now ~${updatedUsage} tokens)`);
+
+    this.opts.emit({
+      type: 'compaction',
+      requestId,
+      summary: summaryText,
+      contextUsage: updatedUsage,
+    });
+
+    return { compacted: true, layer: 1, tokensBefore, tokensAfter };
   }
 }

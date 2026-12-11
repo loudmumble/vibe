@@ -71,8 +71,9 @@ export function startGdbSession(
     log.info('[gdb-session] starting gdb inside bwrap exploit-lab sandbox (offline)');
   }
 
+  let proc: pty.IPty;
   try {
-    gdbProc = pty.spawn(spawnExecutable, spawnArgs, {
+    proc = pty.spawn(spawnExecutable, spawnArgs, {
       name: 'xterm-256color',
       cols: 200,
       rows: 50,
@@ -93,14 +94,21 @@ export function startGdbSession(
     };
   }
 
-  processRegistry.register(gdbProc);
-  gdbProc.onData((d: string) => {
-    if (!window.isDestroyed()) window.webContents.send('gdb:data', d);
+  gdbProc = proc;
+  processRegistry.register(proc);
+  proc.onData((d: string) => {
+    if (gdbProc === proc && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send('gdb:data', d);
+    }
   });
-  gdbProc.onExit(({ exitCode }) => {
-    if (gdbProc) processRegistry.unregister(gdbProc);
-    if (!window.isDestroyed()) window.webContents.send('gdb:exit', exitCode);
-    gdbProc = null;
+  proc.onExit(({ exitCode }) => {
+    processRegistry.unregister(proc);
+    if (gdbProc === proc) {
+      gdbProc = null;
+      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send('gdb:exit', exitCode);
+      }
+    }
   });
 
   return { success: true };

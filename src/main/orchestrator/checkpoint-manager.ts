@@ -241,6 +241,13 @@ export class CheckpointManager {
         ...(metaObj?.sessionId !== undefined ? { sessionId: metaObj.sessionId } : {}),
       };
 
+      // Pin the tree object under a private ref so `git gc` never prunes it (D-29)
+      try {
+        await execGit(normalizedCwd, ['update-ref', `refs/vibe/checkpoints/${record.id}`, treeHash]);
+      } catch {
+        // Best-effort ref pinning
+      }
+
       this.checkpoints.push(record);
       this.recordRepoRoots.set(record.id, repoRoot);
       this.persistRepo(repoRoot);
@@ -282,12 +289,21 @@ export class CheckpointManager {
       };
     }
 
+    const tempIndexPath = path.join(os.tmpdir(), `vibe-cp-diff-idx-${randomUUID()}`);
     try {
-      const diff = await execGit(normalizedCwd, ['diff', record.treeHash]);
+      const env = { GIT_INDEX_FILE: tempIndexPath };
+      await execGit(normalizedCwd, ['add', '-A'], env);
+      const diff = await execGit(normalizedCwd, ['diff', '--cached', record.treeHash], env);
       return { success: true, diff };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return { success: false, diff: '', error: message };
+    } finally {
+      try {
+        rmSync(tempIndexPath, { force: true });
+      } catch {
+        // Ignore temp index cleanup failure
+      }
     }
   }
 
@@ -305,17 +321,37 @@ export class CheckpointManager {
       };
     }
 
+    // Use a temporary GIT_INDEX_FILE so the user's real .git/index is never corrupted
+    // AND post-checkpoint untracked files are cleanly removed when transitioning back
+    // to record.treeHash (D-29).
+    const tempIndexPath = path.join(os.tmpdir(), `vibe-cp-restore-idx-${randomUUID()}`);
     try {
-      await execGit(normalizedCwd, ['read-tree', '--reset', '-u', record.treeHash]);
+      const env = { GIT_INDEX_FILE: tempIndexPath };
+      // Stage current working tree (including newly created untracked files) into temp index
+      await execGit(normalizedCwd, ['add', '-A'], env);
+      // Transition temp index + working tree to the checkpoint tree (deletes post-checkpoint files)
+      await execGit(normalizedCwd, ['read-tree', '--reset', '-u', record.treeHash], env);
       return { success: true };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return { success: false, error: message };
+    } finally {
+      try {
+        rmSync(tempIndexPath, { force: true });
+      } catch {
+        // Ignore temp index cleanup failure
+      }
     }
   }
 
   clearCheckpoints(cwd?: string): void {
+    const pruneRefs = (records: CheckpointRecord[]): void => {
+      for (const rec of records) {
+        void execGit(rec.cwd, ['update-ref', '-d', `refs/vibe/checkpoints/${rec.id}`]).catch(() => {});
+      }
+    };
     if (!cwd) {
+      pruneRefs(this.checkpoints);
       const reposToClear = new Set<string>([
         ...this.loadedRepos,
         ...this.recordRepoRoots.values(),

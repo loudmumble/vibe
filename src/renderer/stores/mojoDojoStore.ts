@@ -87,22 +87,34 @@ export const useMojoDojoStore = create<MojoDojoState>()((set) => ({
       const result = await window.electronAPI.mojoDojoHealth();
       set({ isLoading: false });
       if (result.success) {
-        set({
+        set((state) => ({
           status: {
             isConnected: true,
             lastChecked: Date.now(),
-            baseUrl: '',
-            serverVersion: result.version ?? '',
+            baseUrl: (result as { baseUrl?: string }).baseUrl || state.status?.baseUrl || '',
+            serverVersion: result.version ?? state.status?.serverVersion ?? '',
             error: '',
           },
-        });
+        }));
         return true;
       }
-      set({ error: result.error ?? 'Health check failed' });
+      const errMsg = result.error ?? 'Health check failed';
+      set((state) => ({
+        error: errMsg,
+        status: state.status
+          ? { ...state.status, isConnected: false, lastChecked: Date.now(), error: errMsg }
+          : state.status,
+      }));
       return false;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      set({ isLoading: false, error: msg });
+      set((state) => ({
+        isLoading: false,
+        error: msg,
+        status: state.status
+          ? { ...state.status, isConnected: false, lastChecked: Date.now(), error: msg }
+          : state.status,
+      }));
       return false;
     }
   },

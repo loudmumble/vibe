@@ -16,6 +16,14 @@ const FILE_ICONS: Record<string, string> = {
   bin: '📦', lua: '🌙', sql: '🗄️', toml: '⚙️', lock: '🔒',
 };
 
+const filterAndSortEntries = (entries: DirEntry[]): DirEntry[] =>
+  entries
+    .filter(f => !f.name.startsWith('.') || f.name === '.env')
+    .sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
 const FileNode: React.FC<FileNodeProps> = ({ entry, depth, onFileSelect }) => {
   const [expanded, setExpanded] = useState(false);
   const [children, setChildren] = useState<DirEntry[]>([]);
@@ -25,12 +33,14 @@ const FileNode: React.FC<FileNodeProps> = ({ entry, depth, onFileSelect }) => {
 
   const expand = async () => {
     if (!expanded) {
-      const r = await window.electronAPI.listDir(entry.path);
-      if (r.success && r.files) {
-        setChildren(r.files.sort((a, b) => {
-          if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-          return a.name.localeCompare(b.name);
-        }));
+      try {
+        const r = await window.electronAPI.listDir(entry.path);
+        if (r.success && r.files) {
+          setChildren(filterAndSortEntries(r.files));
+        }
+      } catch (err) {
+        console.error('[Sidebar] Failed to expand directory:', entry.path, err);
+        return;
       }
     }
     setExpanded(e => !e);
@@ -46,7 +56,7 @@ const FileNode: React.FC<FileNodeProps> = ({ entry, depth, onFileSelect }) => {
         className={`flex items-center py-0.5 cursor-pointer hover:bg-surface0 rounded transition-colors text-sm
           ${isOpen ? 'text-blue' : 'text-text'}`}
         style={{ paddingLeft: `${depth * 12 + 8}px` }}
-        onClick={() => entry.isDirectory ? expand() : onFileSelect(entry.path)}
+        onClick={() => entry.isDirectory ? void expand() : onFileSelect(entry.path)}
       >
         <span className="mr-1.5 text-xs">{icon}</span>
         <span className="truncate">{entry.name}</span>
@@ -68,37 +78,50 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
   const [isLoading, setIsLoading] = useState(false);
   const orchestratorCwd = useOrchestratorStore((s) => s.cwd);
 
-  useEffect(() => { if (currentPath) { setRootPath(currentPath); loadDir(currentPath); } }, [currentPath]);
+  useEffect(() => { if (currentPath) { setRootPath(currentPath); void loadDir(currentPath); } }, [currentPath]);
 
   const loadDir = async (p: string) => {
     setIsLoading(true);
-    const r = await window.electronAPI.listDir(p);
-    if (r.success && r.files) {
-      setEntries(r.files
-        .filter(f => !f.name.startsWith('.') || f.name === '.env')
-        .sort((a, b) => { if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1; return a.name.localeCompare(b.name); })
-      );
+    try {
+      const r = await window.electronAPI.listDir(p);
+      if (r.success && r.files) {
+        setEntries(filterAndSortEntries(r.files));
+      } else {
+        setEntries([]);
+      }
+    } catch (err) {
+      console.error('[Sidebar] Failed to list directory:', p, err);
+      setEntries([]);
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   const openFolder = async () => {
-    const r = await window.electronAPI.openFileDialog({ properties: ['openDirectory'] });
-    if (!r.canceled && r.filePaths.length > 0) {
-      const folder = r.filePaths[0];
-      setRootPath(folder);
-      loadDir(folder);
-      // Propagate the opened folder as the project cwd (single source of truth) so the
-      // orchestrator re-inits Memory + Graphify/ArchMentor + sessions for it. Without
-      // this, opening via the Explorer left cwd empty → ArchMentor "No project loaded"
-      // and memoryStore was never created for the project.
-      onOpenFolder?.(folder);
+    try {
+      const r = await window.electronAPI.openFileDialog({ properties: ['openDirectory'] });
+      if (!r.canceled && r.filePaths.length > 0) {
+        const folder = r.filePaths[0];
+        setRootPath(folder);
+        void loadDir(folder);
+        // Propagate the opened folder as the project cwd (single source of truth) so the
+        // orchestrator re-inits Memory + Graphify/ArchMentor + sessions for it. Without
+        // this, opening via the Explorer left cwd empty → ArchMentor "No project loaded"
+        // and memoryStore was never created for the project.
+        onOpenFolder?.(folder);
+      }
+    } catch (err) {
+      console.error('[Sidebar] Failed to open folder dialog:', err);
     }
   };
 
   const openFile = async () => {
-    const r = await window.electronAPI.openFileDialog({ properties: ['openFile'], filters: [{ name: 'All Files', extensions: ['*'] }] });
-    if (!r.canceled && r.filePaths.length > 0) onFileSelect(r.filePaths[0]);
+    try {
+      const r = await window.electronAPI.openFileDialog({ properties: ['openFile'], filters: [{ name: 'All Files', extensions: ['*'] }] });
+      if (!r.canceled && r.filePaths.length > 0) onFileSelect(r.filePaths[0]);
+    } catch (err) {
+      console.error('[Sidebar] Failed to open file dialog:', err);
+    }
   };
 
   const isLinkedToChat = Boolean(rootPath && orchestratorCwd && rootPath === orchestratorCwd);

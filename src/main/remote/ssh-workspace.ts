@@ -1,7 +1,9 @@
 import { execFile } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { isIP } from 'net';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
+import { assertUserOwnedConfig, writeUserConfigAtomic } from '../security/config-trust';
 
 export interface SshWorkspaceProfile {
   id: string;
@@ -36,6 +38,17 @@ const SSH_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/;
 const SSH_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}$/;
 const FORBIDDEN_PATH_CHARS_RE = /[\0\r\n]/;
 
+function isValidSshHost(host: string): boolean {
+  if (!host || host.startsWith('-')) return false;
+  if (SSH_HOST_RE.test(host)) return true;
+  const unbracketed = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  return isIP(unbracketed) === 6;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const TEST_CONN_TIMEOUT_MS = 15_000;
 const DISCONNECT_TIMEOUT_MS = 5_000;
@@ -63,9 +76,9 @@ export function validateSshProfile(p: SshWorkspaceProfile): void {
   if (typeof p.name !== 'string' || p.name.trim().length === 0) {
     throw new Error('Invalid SSH profile name: must be a non-empty string');
   }
-  if (typeof p.host !== 'string' || !SSH_HOST_RE.test(p.host)) {
+  if (typeof p.host !== 'string' || !isValidSshHost(p.host)) {
     throw new Error(
-      'Invalid SSH host: must start with alphanumeric and match /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/',
+      'Invalid SSH host: must be a valid hostname, IPv4, or IPv6 address',
     );
   }
   if (p.user !== undefined) {
@@ -107,7 +120,10 @@ function ensureControlDir(controlDir: string): string {
 }
 
 function formatTarget(profile: SshWorkspaceProfile): string {
-  return profile.user ? `${profile.user}@${profile.host}` : profile.host;
+  const host = profile.host.startsWith('[') && profile.host.endsWith(']')
+    ? profile.host.slice(1, -1)
+    : profile.host;
+  return profile.user ? `${profile.user}@${host}` : host;
 }
 
 /**
@@ -127,7 +143,7 @@ export function buildSshArgs(
     '-o', 'ConnectTimeout=10',
     '-o', 'ControlMaster=auto',
     '-o', 'ControlPersist=10m',
-    '-o', `ControlPath=${join(ctrlDir, '%r@%h:%p')}`,
+    '-o', `ControlPath=${join(ctrlDir, '%C')}`,
   ];
   if (profile.port !== undefined) {
     args.push('-p', String(profile.port));
@@ -192,6 +208,13 @@ export class SshWorkspaceManager {
 
   private readProfiles(): SshWorkspaceProfile[] {
     const configPath = this.getConfigPath();
+    const trust = assertUserOwnedConfig(configPath, {
+      baseDir: dirname(configPath),
+      allowMissing: true,
+    });
+    if (!trust.trusted) {
+      return [];
+    }
     if (!existsSync(configPath)) return [];
     try {
       const raw = readFileSync(configPath, 'utf8');
@@ -209,19 +232,7 @@ export class SshWorkspaceManager {
 
   private writeProfiles(profiles: SshWorkspaceProfile[]): void {
     const configPath = this.getConfigPath();
-    const dir = dirname(configPath);
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
-    }
-    writeFileSync(configPath, JSON.stringify({ profiles }, null, 2) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    try {
-      chmodSync(configPath, 0o600);
-    } catch {
-      // Best effort on platforms that do not enforce POSIX permissions.
-    }
+    writeUserConfigAtomic(configPath, JSON.stringify({ profiles }, null, 2) + '\n');
   }
 
   listProfiles(): SshWorkspaceProfile[] {
@@ -276,7 +287,7 @@ export class SshWorkspaceManager {
         error: `SSH profile not found: ${id}`,
       };
     }
-    const args = buildSshArgs(profile, 'echo VIBE_SSH_OK && pwd', this.getControlDir());
+    const args = buildSshArgs(profile, `cd ${shellQuote(profile.remotePath)} && echo VIBE_SSH_OK && pwd`, this.getControlDir());
     const res = await runSsh(args, TEST_CONN_TIMEOUT_MS);
     const lines = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const okIdx = lines.indexOf('VIBE_SSH_OK');
@@ -320,7 +331,8 @@ export class SshWorkspaceManager {
         error: `SSH profile not found: ${id}`,
       };
     }
-    const args = buildSshArgs(profile, command, this.getControlDir());
+    const wrappedCommand = `cd ${shellQuote(profile.remotePath)} && ${command}`;
+    const args = buildSshArgs(profile, wrappedCommand, this.getControlDir());
     return runSsh(args, timeoutMs);
   }
 
@@ -333,7 +345,7 @@ export class SshWorkspaceManager {
     const ctrlDir = ensureControlDir(this.getControlDir());
     const args: string[] = [
       '-O', 'exit',
-      '-o', `ControlPath=${join(ctrlDir, '%r@%h:%p')}`,
+      '-o', `ControlPath=${join(ctrlDir, '%C')}`,
     ];
     if (profile.port !== undefined) {
       args.push('-p', String(profile.port));

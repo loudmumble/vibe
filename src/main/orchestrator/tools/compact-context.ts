@@ -115,14 +115,22 @@ export function createCompactContextTool(
         };
       }
 
-      const cleanSummary = stripLoneSurrogates(rawSummary).slice(0, 6000);
+      const cleanSummary = stripLoneSurrogates(rawSummary.slice(0, 6000));
       const lastCandidate = candidates[candidates.length - 1];
       const branch = typeof sm.getBranch === 'function' ? sm.getBranch() : [];
       const lastCandidateIdx = branch.findIndex((e) => e.id === lastCandidate.id);
-      const firstKeptEntryId =
-        lastCandidateIdx >= 0 && lastCandidateIdx + 1 < branch.length
-          ? branch[lastCandidateIdx + 1].id
-          : (sm.getLeafId() ?? '');
+      let firstKeptEntryId = '';
+      if (lastCandidateIdx >= 0) {
+        for (let i = lastCandidateIdx + 1; i < branch.length; i++) {
+          if (branch[i].type !== 'compaction') {
+            firstKeptEntryId = branch[i].id;
+            break;
+          }
+        }
+      }
+      if (!firstKeptEntryId) {
+        firstKeptEntryId = sm.getLeafId() ?? '';
+      }
 
       const tokensBefore = sm.getTokenUsage();
       sm.appendCompaction(cleanSummary, firstKeptEntryId, tokensBefore);

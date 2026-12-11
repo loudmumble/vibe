@@ -35,6 +35,11 @@ import type {
 } from './meta-harness-types';
 
 const LOG_TAG = '[MetaHarness]';
+const SAFE_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+function isSafeMetaId(id: string): boolean {
+  return typeof id === 'string' && id.length > 0 && SAFE_ID_RE.test(id);
+}
 
 export class MetaHarnessRunner {
   private readonly window: BrowserWindow;
@@ -89,6 +94,7 @@ export class MetaHarnessRunner {
     skillRegistry: SkillRegistry,
     templateRegistry: PromptTemplateRegistry,
     cwd: string,
+    baseDir?: string,
   ) {
     this.window = window;
     this.toolRegistry = toolRegistry;
@@ -99,7 +105,7 @@ export class MetaHarnessRunner {
     this.cwd = cwd;
 
     // Create directory structure
-    this.baseDir = join(homedir(), '.vibe', 'meta-harness');
+    this.baseDir = baseDir ?? join(homedir(), '.vibe', 'meta-harness');
     this.runsDir = join(this.baseDir, 'runs');
     this.variantsDir = join(this.baseDir, 'variants');
 
@@ -225,6 +231,7 @@ export class MetaHarnessRunner {
 
         // Gather traces for the proposer's analysis
         const traces = this.traceCollector.loadTracesForVariant(bestVariant.id);
+        const iterBaseVariantId = bestVariant.id;
 
         const proposerOutput = await this.proposer.propose({
           currentVariant: bestVariant,
@@ -232,7 +239,7 @@ export class MetaHarnessRunner {
           traces,
           iterationHistory: run.iterations,
           candidatesPerIteration: config.candidatesPerIteration,
-        });
+        }, signal);
 
         if (signal.aborted) break;
 
@@ -355,7 +362,7 @@ export class MetaHarnessRunner {
           iterationNumber: iter,
           startedAt: iterStart,
           completedAt: new Date().toISOString(),
-          baseVariantId: bestVariant.id,
+          baseVariantId: iterBaseVariantId,
           candidateVariantIds: candidates.map((c) => c.id),
           evaluations,
           bestVariantId: iterBestVariantId,
@@ -423,6 +430,7 @@ export class MetaHarnessRunner {
   }
 
   getRun(runId: string): MetaHarnessRun | null {
+    if (!isSafeMetaId(runId)) return null;
     const filePath = join(this.runsDir, runId + '.json');
     if (!existsSync(filePath)) return null;
 
@@ -437,6 +445,7 @@ export class MetaHarnessRunner {
   }
 
   deleteRun(runId: string): boolean {
+    if (!isSafeMetaId(runId)) return false;
     const filePath = join(this.runsDir, runId + '.json');
     if (!existsSync(filePath)) return false;
 
@@ -447,13 +456,13 @@ export class MetaHarnessRunner {
 
       // Collect all variant IDs from the run
       const variantIds = new Set<string>();
-      variantIds.add(run.seedVariantId);
-      variantIds.add(run.bestVariantId);
+      if (isSafeMetaId(run.seedVariantId)) variantIds.add(run.seedVariantId);
+      if (isSafeMetaId(run.bestVariantId)) variantIds.add(run.bestVariantId);
       for (const iter of run.iterations) {
-        variantIds.add(iter.baseVariantId);
-        variantIds.add(iter.bestVariantId);
+        if (isSafeMetaId(iter.baseVariantId)) variantIds.add(iter.baseVariantId);
+        if (isSafeMetaId(iter.bestVariantId)) variantIds.add(iter.bestVariantId);
         for (const vid of iter.candidateVariantIds) {
-          variantIds.add(vid);
+          if (isSafeMetaId(vid)) variantIds.add(vid);
         }
       }
 
@@ -480,6 +489,7 @@ export class MetaHarnessRunner {
   }
 
   getVariant(variantId: string): HarnessVariant | null {
+    if (!isSafeMetaId(variantId)) return null;
     const filePath = join(this.variantsDir, variantId + '.json');
     if (!existsSync(filePath)) return null;
 
@@ -498,13 +508,13 @@ export class MetaHarnessRunner {
     if (!run) return [];
 
     const variantIds = new Set<string>();
-    variantIds.add(run.seedVariantId);
-    variantIds.add(run.bestVariantId);
+    if (isSafeMetaId(run.seedVariantId)) variantIds.add(run.seedVariantId);
+    if (isSafeMetaId(run.bestVariantId)) variantIds.add(run.bestVariantId);
     for (const iter of run.iterations) {
-      variantIds.add(iter.baseVariantId);
-      variantIds.add(iter.bestVariantId);
+      if (isSafeMetaId(iter.baseVariantId)) variantIds.add(iter.baseVariantId);
+      if (isSafeMetaId(iter.bestVariantId)) variantIds.add(iter.bestVariantId);
       for (const vid of iter.candidateVariantIds) {
-        variantIds.add(vid);
+        if (isSafeMetaId(vid)) variantIds.add(vid);
       }
     }
 
@@ -518,6 +528,7 @@ export class MetaHarnessRunner {
   }
 
   applyVariant(variantId: string, runId: string): boolean {
+    if (!isSafeMetaId(variantId) || !isSafeMetaId(runId)) return false;
     const variant = this.getVariant(variantId);
     if (!variant) {
       log.error(LOG_TAG + ' Cannot apply variant: not found ' + variantId);
@@ -525,21 +536,29 @@ export class MetaHarnessRunner {
     }
 
     const agent = getAgent(variant.agentId);
+    const existingApplied = this.appliedVariants.get(variant.agentId);
 
-    // Save original config for revert
-    const applied: AppliedVariant = {
-      agentId: variant.agentId,
-      variantId,
-      runId,
-      appliedAt: new Date().toISOString(),
-      originalPrompt: agent.systemPrompt,
-      originalTemperature: agent.temperature,
-      originalTopP: agent.topP,
-      originalMaxIterations: agent.maxIterations,
-      originalThinkingBudget: agent.thinkingBudget ?? 0,
-      originalMaxTokens: agent.maxTokens ?? 0,
-      originalTools: [...agent.tools],
-    };
+    // Preserve the true original baseline across repeated applyVariant() calls.
+    const applied: AppliedVariant = existingApplied
+      ? {
+          ...existingApplied,
+          variantId,
+          runId,
+          appliedAt: new Date().toISOString(),
+        }
+      : {
+          agentId: variant.agentId,
+          variantId,
+          runId,
+          appliedAt: new Date().toISOString(),
+          originalPrompt: agent.systemPrompt,
+          originalTemperature: agent.temperature,
+          originalTopP: agent.topP,
+          originalMaxIterations: agent.maxIterations,
+          originalThinkingBudget: agent.thinkingBudget ?? 0,
+          originalMaxTokens: agent.maxTokens ?? 0,
+          originalTools: [...agent.tools],
+        };
 
     // Apply variant config to the live agent definition
     agent.systemPrompt = variant.systemPrompt;

@@ -13,10 +13,15 @@ import { useOrchestratorStore } from '../../stores/orchestratorStore';
 type AgentMode = 'orchestrator' | 'mythos' | 'legacy' | 'hermesagent' | 'claudecode-local' | 'qwencode-local' | 'claudecode-direct' | 'qwencode-direct' | 'pi' | 'cli' | 'hardware' | 'insights' | 'feedback' | 'resources';
 
 const ModelStatusIndicator: React.FC = () => {
-  const { isRunning, defaultProvider } = useOrchestratorStore();
+  const { isRunning, defaultProvider, defaultModel, providers } = useOrchestratorStore();
   const [models, setModels] = useState<Array<{ name: string; loaded: boolean }>>([]);
+  const isLocalProvider = defaultProvider === 'ollama' || defaultProvider === 'llamacpp';
 
   useEffect(() => {
+    if (!isLocalProvider) {
+      setModels([]);
+      return;
+    }
     let isActive = true;
     const poll = async () => {
       try {
@@ -35,7 +40,20 @@ const ModelStatusIndicator: React.FC = () => {
       isActive = false;
       window.clearInterval(iv);
     };
-  }, [defaultProvider]);
+  }, [defaultProvider, isLocalProvider]);
+
+  if (!isLocalProvider) {
+    const provInfo = providers.find(p => p.id === defaultProvider);
+    const configured = provInfo ? provInfo.isConfigured : Boolean(defaultModel);
+    const dotColor = isRunning ? 'bg-green animate-pulse' : configured ? 'bg-blue' : 'bg-yellow';
+    const label = defaultModel || defaultProvider || 'Cloud';
+    return (
+      <span className="flex items-center gap-1 text-[10px] text-subtext0" title={`${defaultProvider}: ${label}`}>
+        <span className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${dotColor}`} />
+        <span className="truncate max-w-[120px]">{label}</span>
+      </span>
+    );
+  }
 
   if (models.length === 0) return (
     <span className="flex items-center gap-1 text-[10px] text-subtext0">
@@ -71,11 +89,13 @@ const AgentPanel: React.FC<AgentPanelProps> = ({ onExpand, currentPath }) => {
     if (saved === 'claudecode') return 'claudecode-local'; // Migration
     return (saved as AgentMode | null) ?? 'orchestrator';
   });
+  const [visitedPersistent, setVisitedPersistent] = useState<Set<AgentMode>>(() => new Set([mode]));
   const [expanded, setExpanded] = useState(false);
 
-  // Persist mode selection to localStorage
+  // Persist mode selection to localStorage and keep visited CLI/Mux tabs alive
   useEffect(() => {
     localStorage.setItem('vibe_panel_mode', mode);
+    setVisitedPersistent(prev => (prev.has(mode) ? prev : new Set(prev).add(mode)));
   }, [mode]);
 
   const handleExpand = (expand: boolean) => {
@@ -201,13 +221,29 @@ const AgentPanel: React.FC<AgentPanelProps> = ({ onExpand, currentPath }) => {
         {mode === 'orchestrator'      && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
         {mode === 'mythos'            && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="mythos" />}
         {mode === 'legacy'            && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="legacy" />}
-        {mode === 'hermesagent'       && <HermesAgentPanel />}
+        {visitedPersistent.has('hermesagent') && (
+          <div className="h-full" style={{ display: mode === 'hermesagent' ? 'block' : 'none' }}>
+            <HermesAgentPanel />
+          </div>
+        )}
         {mode === 'claudecode-local'  && <OrchestratorPanel defaultAgentId="claude-code" defaultEngine="claude_code" />}
         {mode === 'qwencode-local'    && <OrchestratorPanel defaultAgentId="qwen-code" defaultEngine="qwen_code" />}
         {mode === 'pi'                && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
-        {mode === 'claudecode-direct' && <ClaudeCodePanel />}
-        {mode === 'qwencode-direct'   && <QwenCodePanel />}
-        {mode === 'cli'               && <TUIOrchestratorLayout initialCwd={currentPath ?? undefined} />}
+        {visitedPersistent.has('claudecode-direct') && (
+          <div className="h-full" style={{ display: mode === 'claudecode-direct' ? 'block' : 'none' }}>
+            <ClaudeCodePanel />
+          </div>
+        )}
+        {visitedPersistent.has('qwencode-direct') && (
+          <div className="h-full" style={{ display: mode === 'qwencode-direct' ? 'block' : 'none' }}>
+            <QwenCodePanel />
+          </div>
+        )}
+        {visitedPersistent.has('cli') && (
+          <div className="h-full" style={{ display: mode === 'cli' ? 'block' : 'none' }}>
+            <TUIOrchestratorLayout initialCwd={currentPath ?? undefined} />
+          </div>
+        )}
         {mode === 'hardware'          && <HardwareOptimizationPanel />}
         {mode === 'resources'         && <ResourceMonitorPanel />}
         {mode === 'insights'          && <InsightsPanel />}

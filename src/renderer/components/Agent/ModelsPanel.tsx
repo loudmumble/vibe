@@ -126,7 +126,6 @@ const ModelsPanel: React.FC = () => {
   const [bestFitSingle, setBestFitSingle] = useState<BestFitModelFitResult[]>([]);
   const [bestFitDual, setBestFitDual] = useState<BestFitDualRecommendation[]>([]);
   const [bestFitEndpoints, setBestFitEndpoints] = useState<{ url: string; vramGB: number }[]>([
-    { url: 'http://localhost:11434', vramGB: 24 },
     { url: 'http://localhost:11434', vramGB: 0 },
   ]);
   const [bestFitNewEndpoint, setBestFitNewEndpoint] = useState('');
@@ -452,8 +451,8 @@ const ModelsPanel: React.FC = () => {
                 const pid = e.target.value;
                 await refreshModels();
                 await loadProviderModels();
-                const models = providerModels.filter(m => m.provider === pid);
-                setDefaultProv(pid, models[0]?.id ?? '');
+                const freshModels = useOrchestratorStore.getState().providerModels.filter(m => m.provider === pid);
+                setDefaultProv(pid, freshModels[0]?.id ?? '');
               }}
               className="input text-xs py-0.5 flex-1"
             >

@@ -4,6 +4,15 @@
 
 :root {
   --vibe-accent: #00CED1;
+  --bg-primary: #1e1e2e;
+  --bg-secondary: #181825;
+  --bg-tertiary: #313244;
+  --border-primary: #45475a;
+  --text-primary: #cdd6f4;
+  --text-secondary: #a6adc8;
+  --text-muted: #6c7086;
+  --accent-primary: #cba6f7;
+  --accent-primary-hover: #b4befe;
 }
 
 @layer base {

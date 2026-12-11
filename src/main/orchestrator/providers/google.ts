@@ -780,8 +780,9 @@ export class GoogleProvider implements AIProvider {
       }
 
       if (msg.role === 'tool') {
-        // Tool results in Gemini format
-        const parts: unknown[] = [{
+        // Tool results in Gemini format — merge consecutive tool results into a single
+        // user turn so parallel tool calls satisfy Gemini's strict alternating-roles rule (D-10).
+        const newParts: unknown[] = [{
           functionResponse: {
             name: msg.toolName ?? 'unknown',
             response: { output: msg.content },
@@ -790,7 +791,7 @@ export class GoogleProvider implements AIProvider {
         if (msg.contentParts && msg.contentParts.length > 0) {
           for (const part of msg.contentParts) {
             if (part.type === 'image' && part.source.data) {
-              parts.push({
+              newParts.push({
                 inlineData: {
                   mimeType: part.source.media_type,
                   data: part.source.data,
@@ -799,10 +800,23 @@ export class GoogleProvider implements AIProvider {
             }
           }
         }
-        contents.push({
-          role: 'user',
-          parts,
-        });
+        const prev = contents.length > 0
+          ? (contents[contents.length - 1] as { role?: string; parts?: unknown[] })
+          : undefined;
+        const prevIsToolTurn = Boolean(
+          prev &&
+          prev.role === 'user' &&
+          Array.isArray(prev.parts) &&
+          prev.parts.some((p) => typeof p === 'object' && p !== null && 'functionResponse' in p),
+        );
+        if (prevIsToolTurn && prev && Array.isArray(prev.parts)) {
+          prev.parts.push(...newParts);
+        } else {
+          contents.push({
+            role: 'user',
+            parts: newParts,
+          });
+        }
         continue;
       }
     }

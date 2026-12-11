@@ -22,7 +22,7 @@ interface LspCompletionItem {
 }
 interface LspCompletionList { items: LspCompletionItem[] }
 interface LspHover { contents: string | LspMarkupOrString | Array<string | LspMarkupOrString> }
-interface LspLocation { uri?: string; range?: LspRange; targetRange?: LspRange }
+interface LspLocation { uri?: string; targetUri?: string; range?: LspRange; targetRange?: LspRange; targetSelectionRange?: LspRange }
 interface LspTextEdit { range: LspRange; newText: string }
 interface LspWorkspaceEdit { changes?: Record<string, LspTextEdit[]> }
 export interface LspDiagnostic { range: LspRange; message: string; severity?: number; source?: string }
@@ -111,11 +111,15 @@ export function registerLspProviders(monaco: Monaco, getCtx: () => LspCtx | null
       if (!r) return null;
       const locs: LspLocation[] = Array.isArray(r) ? r as LspLocation[] : [r as LspLocation];
       return locs
-        .filter((l) => l && (l.range || l.targetRange))
-        .map((l) => ({
-          uri: l.uri ? monaco.Uri.parse(l.uri) : model.uri,
-          range: toMonacoRange((l.range ?? l.targetRange) as LspRange),
-        }));
+        .filter((l) => l && (l.range || l.targetRange || l.targetSelectionRange))
+        .map((l) => {
+          const targetUri = l.targetUri ?? l.uri;
+          const targetRange = (l.targetSelectionRange ?? l.targetRange ?? l.range) as LspRange;
+          return {
+            uri: targetUri ? monaco.Uri.parse(targetUri) : model.uri,
+            range: toMonacoRange(targetRange),
+          };
+        });
     },
   });
 
@@ -123,10 +127,13 @@ export function registerLspProviders(monaco: Monaco, getCtx: () => LspCtx | null
     provideRenameEdits: async (model, position, newName) => {
       const r = await req('textDocument/rename', { position: toLspPos(position), newName }) as LspWorkspaceEdit | null;
       if (!r || !r.changes) return { edits: [] };
-      const edits: Array<{ resource: typeof model.uri; versionId: number; textEdit: { range: ReturnType<typeof toMonacoRange>; text: string } }> = [];
-      for (const changes of Object.values(r.changes)) {
+      const edits: Array<{ resource: typeof model.uri; versionId: number | undefined; textEdit: { range: ReturnType<typeof toMonacoRange>; text: string } }> = [];
+      for (const [uri, changes] of Object.entries(r.changes)) {
+        const resource = monaco.Uri.parse(uri);
+        const targetModel = monaco.editor.getModel(resource);
+        const versionId = targetModel ? targetModel.getVersionId() : undefined;
         for (const e of changes) {
-          edits.push({ resource: model.uri, versionId: model.getVersionId(), textEdit: { range: toMonacoRange(e.range), text: e.newText } });
+          edits.push({ resource, versionId, textEdit: { range: toMonacoRange(e.range), text: e.newText } });
         }
       }
       return { edits };

@@ -296,4 +296,73 @@ describe('LocalInferenceScheduler', () => {
       }),
     ).rejects.toThrow('Aborted while waiting for local GPU slot');
   });
+
+  it('prevents model-switch starvation via strict head-of-line FIFO barrier', async () => {
+    const scheduler = new LocalInferenceScheduler();
+    const acquired: string[] = [];
+
+    const pA1 = await scheduler.acquire({
+      slotId: 'slot-a1',
+      provider: 'ollama',
+      model: 'model-A',
+      singleGpuParallelEnabled: true,
+      maxLocalParallelSlots: 2,
+      maxLoadedModels: 1,
+    });
+    const pA2 = await scheduler.acquire({
+      slotId: 'slot-a2',
+      provider: 'ollama',
+      model: 'model-A',
+      singleGpuParallelEnabled: true,
+      maxLocalParallelSlots: 2,
+      maxLoadedModels: 1,
+    });
+
+    // Model-B arrives first and waits for model-A to drain.
+    const pBPromise = scheduler
+      .acquire({
+        slotId: 'slot-b',
+        provider: 'ollama',
+        model: 'model-B',
+        singleGpuParallelEnabled: true,
+        maxLocalParallelSlots: 2,
+        maxLoadedModels: 1,
+      })
+      .then((p) => {
+        acquired.push('slot-b');
+        return p;
+      });
+
+    // Another model-A arrives AFTER model-B — must not cut in front of model-B.
+    const pA3Promise = scheduler
+      .acquire({
+        slotId: 'slot-a3',
+        provider: 'ollama',
+        model: 'model-A',
+        singleGpuParallelEnabled: true,
+        maxLocalParallelSlots: 2,
+        maxLoadedModels: 1,
+      })
+      .then((p) => {
+        acquired.push('slot-a3');
+        return p;
+      });
+
+    await flushMicrotasks();
+    // Releasing only pA1 leaves pA2 active on model-A, so model-B is still blocked
+    // and model-A3 MUST wait behind model-B instead of starving it.
+    pA1.release();
+    await flushMicrotasks();
+    expect(acquired).toEqual([]);
+
+    // Releasing pA2 frees the GPU so model-B runs first.
+    pA2.release();
+    const pB = await pBPromise;
+    expect(acquired).toEqual(['slot-b']);
+
+    pB.release();
+    const pA3 = await pA3Promise;
+    expect(acquired).toEqual(['slot-b', 'slot-a3']);
+    pA3.release();
+  });
 });

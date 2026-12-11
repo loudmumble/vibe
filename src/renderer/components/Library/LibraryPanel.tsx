@@ -71,7 +71,16 @@ export default function LibraryPanel({ currentPath = null, onOpenFile }: Props) 
   const api = window.electronAPI;
   // How many files of the project are unread, once the Review tab has looked.
   const [unread, setUnread] = useState<number | null>(null);
-  const [tab, setTab] = useState<Tab>('entries');
+  const [tab, setTab] = useState<Tab>(() => {
+    try {
+      const pending = sessionStorage.getItem('vibe_library_initial_tab');
+      if (pending && (['entries', 'sources', 'waiting', 'review', 'history'] as string[]).includes(pending)) {
+        sessionStorage.removeItem('vibe_library_initial_tab');
+        return pending as Tab;
+      }
+    } catch { /* ignore */ }
+    return 'entries';
+  });
   const [overview, setOverview] = useState<LibraryOverview | null>(null);
   const [keyProtected, setKeyProtected] = useState(true);
   const [error, setError] = useState('');
@@ -89,18 +98,49 @@ export default function LibraryPanel({ currentPath = null, onOpenFile }: Props) 
   const [sure, setSure] = useState('');
 
   const refresh = useCallback(async () => {
-    const r = await api.libraryOverview();
-    if (!r.ok || !r.overview) { setError(r.error || 'The Library could not be opened.'); return; }
-    setOverview(r.overview);
-    setKeyProtected(!!r.keyProtected);
+    try {
+      const r = await api.libraryOverview();
+      if (!r.ok || !r.overview) { setError(r.error || 'The Library could not be opened.'); return; }
+      setOverview(r.overview);
+      setKeyProtected(!!r.keyProtected);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The Library could not be opened.');
+    }
   }, [api]);
 
   // Opening the panel reads what is kept. It fetches nothing.
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
     if (tab !== 'history') return;
-    void api.libraryHistory().then(r => { if (r.ok && r.lines) setHistory({ lines: r.lines, brokenAt: r.brokenAt ?? null }); });
+    void api.libraryHistory()
+      .then(r => {
+        if (r.ok && r.lines) setHistory({ lines: r.lines, brokenAt: r.brokenAt ?? null });
+        else setError(r.error || 'The Library history could not be loaded.');
+      })
+      .catch(e => {
+        setError(e instanceof Error ? e.message : 'The Library history could not be loaded.');
+      });
   }, [tab, overview, api]);
+
+  // Allow external panels (e.g. ArenaCheckpointBar "Open in Library Review") to switch Library sub-tab.
+  useEffect(() => {
+    const validTabs: Tab[] = ['entries', 'sources', 'waiting', 'review', 'history'];
+    const handleOpenTab = (e: Event) => {
+      const detail = (e as CustomEvent<{ tab?: Tab; panel?: string }>).detail;
+      if (detail?.tab && validTabs.includes(detail.tab)) {
+        if (e.type === 'vibe:switch-panel' && detail.panel !== 'library') return;
+        setTab(detail.tab);
+        setOpen(null);
+        setReading(null);
+      }
+    };
+    window.addEventListener('vibe:library-open-tab', handleOpenTab);
+    window.addEventListener('vibe:switch-panel', handleOpenTab);
+    return () => {
+      window.removeEventListener('vibe:library-open-tab', handleOpenTab);
+      window.removeEventListener('vibe:switch-panel', handleOpenTab);
+    };
+  }, []);
 
   /** Runs one request the person asked for, saying what is happening and what went wrong. */
   const act = async <T extends { ok: boolean; error?: string }>(doing: string, call: () => Promise<T>, done?: (r: T) => string | void): Promise<T | null> => {
@@ -145,15 +185,40 @@ export default function LibraryPanel({ currentPath = null, onOpenFile }: Props) 
   };
 
   const readSource = async (id: string) => {
-    const r = await api.librarySource(id);
-    if (r.ok && r.source) setReading({ source: r.source, text: r.text || '' }); else setError(r.error || 'That source could not be opened.');
+    try {
+      const r = await api.librarySource(id);
+      if (r.ok && r.source) setReading({ source: r.source, text: r.text || '' }); else setError(r.error || 'That source could not be opened.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'That source could not be opened.');
+    }
   };
 
   const copyForAgent = async (id: string) => {
-    const r = await api.libraryForAgent(id);
-    if (!r.ok || !r.text) { setError(r.error || 'That entry cannot be handed on.'); return; }
-    try { await navigator.clipboard.writeText(r.text); setNote('Copied. Paste it into the agent\'s box to give it this entry and its sources.'); }
-    catch { setError('The entry could not be copied to the clipboard.'); }
+    try {
+      const r = await api.libraryForAgent(id);
+      if (!r.ok || !r.text) { setError(r.error || 'That entry cannot be handed on.'); return; }
+      try { await navigator.clipboard.writeText(r.text); setNote('Copied. Paste it into the agent\'s box to give it this entry and its sources.'); }
+      catch { setError('The entry could not be copied to the clipboard.'); }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'That entry cannot be handed on.');
+    }
+  };
+
+  const runSearch = async () => {
+    if (!query.trim()) return;
+    setError('');
+    try {
+      const r = await api.librarySearch(query);
+      if (!r.ok) {
+        setError(r.error || 'Search failed.');
+        setHits([]);
+        return;
+      }
+      setHits(r.hits || []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Search failed.');
+      setHits([]);
+    }
   };
 
   const entries = overview?.entries ?? [];
@@ -259,8 +324,8 @@ export default function LibraryPanel({ currentPath = null, onOpenFile }: Props) 
         <div className="flex gap-2 mt-3">
           <input className={FIELD + ' flex-1'} value={query} placeholder="Search entries and sources" aria-label="Search the Library"
             onChange={e => { setQuery(e.target.value); if (!e.target.value.trim()) setHits(null); }}
-            onKeyDown={e => { if (e.key === 'Enter' && query.trim()) void api.librarySearch(query).then(r => setHits(r.ok ? r.hits || [] : [])); }} />
-          <button className={BTN_SMALL} disabled={!query.trim()} onClick={() => void api.librarySearch(query).then(r => setHits(r.ok ? r.hits || [] : []))}>Search</button>
+            onKeyDown={e => { if (e.key === 'Enter' && query.trim()) void runSearch(); }} />
+          <button className={BTN_SMALL} disabled={!query.trim()} onClick={() => void runSearch()}>Search</button>
         </div>
         {hits && (
           <div className="mt-3 space-y-1" data-testid="library-hits">
@@ -415,12 +480,30 @@ export default function LibraryPanel({ currentPath = null, onOpenFile }: Props) 
           {history && history.brokenAt === null && history.lines.length > 0 && <p className="bg-green/5 text-green text-xs rounded px-3 py-2 mb-2">The history is whole: {history.lines.length} {history.lines.length === 1 ? 'line' : 'lines'}, none altered.</p>}
           {history && history.lines.length === 0 && <p className={HELP}>Nothing has happened yet.</p>}
           <div className="space-y-1" data-testid="library-history">
-            {(history?.lines ?? []).slice().reverse().map(l => (
-              <div key={l.n} className={ROW}>
-                <span className="text-sm">{l.action}: {l.title}</span>
-                <span className={HELP}>{l.at.slice(0, 16).replace('T', ' ')}{history?.brokenAt !== null && history && l.n >= history.brokenAt ? ' (cannot be relied on)' : ''}</span>
-              </div>
-            ))}
+            {(history?.lines ?? []).slice().reverse().map((l, idx) => {
+              const isCorrupted = l.n === -1;
+              const isUnreliable = isCorrupted || (history?.brokenAt !== null && history !== null && l.n >= history.brokenAt);
+              return (
+                <div
+                  key={isCorrupted ? `corrupted-${idx}` : `line-${l.n}`}
+                  className={isCorrupted ? `${ROW} border border-red/40 bg-red/10` : ROW}
+                  data-corrupted={isCorrupted ? 'true' : undefined}
+                >
+                  <span className="text-sm flex items-center gap-1.5 flex-wrap">
+                    {isCorrupted && <span className={PILL + 'bg-red/20 text-red'}>Corrupted line</span>}
+                    <span>{l.action}: {l.title}</span>
+                  </span>
+                  <span className={isUnreliable ? 'text-xs text-red' : HELP}>
+                    {l.at ? l.at.slice(0, 16).replace('T', ' ') : ''}
+                    {isCorrupted
+                      ? ' (corrupted — cannot be relied on)'
+                      : isUnreliable
+                        ? ' (cannot be relied on)'
+                        : ''}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

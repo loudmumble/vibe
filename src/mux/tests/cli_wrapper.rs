@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use support::{
-    cleanup_test_base, register_runtime_dir, register_spawned_vibe-mux_pid,
-    unregister_spawned_vibe-mux_pid,
+    cleanup_test_base, register_runtime_dir, register_spawned_vibe_mux_pid,
+    unregister_spawned_vibe_mux_pid,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -38,7 +38,7 @@ impl Drop for SpawnedServerProcess {
         let pid = self.child.id();
         let _ = self.child.kill();
         let _ = self.child.wait();
-        unregister_spawned_vibe-mux_pid(Some(pid));
+        unregister_spawned_vibe_mux_pid(Some(pid));
     }
 }
 
@@ -59,12 +59,12 @@ impl Drop for SpawnedVibeMux {
                 thread::sleep(Duration::from_millis(20));
             }
 
-            unregister_spawned_vibe-mux_pid(Some(pid));
+            unregister_spawned_vibe_mux_pid(Some(pid));
         }
     }
 }
 
-fn cleanup_spawned_vibe-mux(spawned: SpawnedVibeMux, base: PathBuf) {
+fn cleanup_spawned_vibe_mux(spawned: SpawnedVibeMux, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
 }
@@ -80,8 +80,8 @@ fn wait_for_socket(path: &Path, timeout: Duration) {
     panic!("socket did not appear at {}", path.display());
 }
 
-fn spawn_vibe-mux(config_home: &Path, runtime_dir: &Path, socket_path: &Path) -> SpawnedVibeMux {
-    spawn_vibe-mux_with_path(config_home, runtime_dir, socket_path, None)
+fn spawn_vibe_mux(config_home: &Path, runtime_dir: &Path, socket_path: &Path) -> SpawnedVibeMux {
+    spawn_vibe_mux_with_path(config_home, runtime_dir, socket_path, None)
 }
 
 fn app_dir_name() -> &'static str {
@@ -127,7 +127,7 @@ fn spawn_named_server(
         .stderr(std::process::Stdio::null());
 
     let child = command.spawn().unwrap();
-    register_spawned_vibe-mux_pid(Some(child.id()));
+    register_spawned_vibe_mux_pid(Some(child.id()));
     SpawnedServerProcess { child }
 }
 
@@ -169,7 +169,7 @@ fn run_named_cli_json(config_home: &Path, runtime_dir: &Path, args: &[&str]) -> 
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn spawn_vibe-mux_with_path(
+fn spawn_vibe_mux_with_path(
     config_home: &Path,
     runtime_dir: &Path,
     socket_path: &Path,
@@ -206,7 +206,7 @@ fn spawn_vibe-mux_with_path(
     }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child.process_id());
+    register_spawned_vibe_mux_pid(child.process_id());
     SpawnedVibeMux {
         _master: pair.master,
         child,
@@ -920,7 +920,7 @@ fn status_commands_report_client_and_server_versions() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let full = run_cli(&socket_path, &["status"]);
@@ -989,7 +989,7 @@ fn status_commands_report_client_and_server_versions() {
         "stdout: {client_stdout}"
     );
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1021,7 +1021,7 @@ fn server_stop_command_shuts_down_running_server() {
     let socket_path = runtime_dir.join("vibe-mux.sock");
     let client_socket = runtime_dir.join("vibe-mux-client.sock");
 
-    let mut vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let mut vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
     wait_for_socket(&client_socket, Duration::from_secs(5));
 
@@ -1037,9 +1037,9 @@ fn server_stop_command_shuts_down_running_server() {
         String::from_utf8_lossy(&stopped.stdout)
     );
 
-    let pid = vibe-mux.child.process_id();
-    let exit_status = vibe-mux.child.wait().unwrap();
-    unregister_spawned_vibe-mux_pid(pid);
+    let pid = vibe_mux.child.process_id();
+    let exit_status = vibe_mux.child.wait().unwrap();
+    unregister_spawned_vibe_mux_pid(pid);
     assert!(exit_status.success(), "server stop should exit cleanly");
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1056,7 +1056,7 @@ fn server_stop_command_shuts_down_running_server() {
         "client socket should be removed or stale after server stop"
     );
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1066,7 +1066,7 @@ fn workspace_and_pane_management_commands_work() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let reloaded = run_cli(&socket_path, &["server", "reload-config"]);
@@ -1146,7 +1146,7 @@ fn workspace_and_pane_management_commands_work() {
         serde_json::from_slice(&closed_workspace.stdout).unwrap();
     assert_eq!(closed_workspace_json["result"]["type"], "ok");
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1156,7 +1156,7 @@ fn tab_management_commands_work() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1214,7 +1214,7 @@ fn tab_management_commands_work() {
     let closed_tab_json: serde_json::Value = serde_json::from_slice(&closed_tab.stdout).unwrap();
     assert_eq!(closed_tab_json["result"]["type"], "ok");
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1224,7 +1224,7 @@ fn agent_start_command_works() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let started = run_cli_json(
@@ -1271,7 +1271,7 @@ fn agent_start_command_works() {
     let duplicate_json: serde_json::Value = serde_json::from_slice(&duplicate.stderr).unwrap();
     assert_eq!(duplicate_json["error"]["code"], "agent_name_taken");
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1281,7 +1281,7 @@ fn agent_commands_work() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1342,7 +1342,7 @@ fn agent_commands_work() {
     let focused = run_cli_json(&socket_path, &["agent", "focus", "reviewer"]);
     assert_eq!(focused["result"]["agent"]["focused"], true);
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1352,7 +1352,7 @@ fn pane_close_only_removes_the_target_tab_when_other_tabs_exist() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1402,7 +1402,7 @@ fn pane_close_only_removes_the_target_tab_when_other_tabs_exist() {
     let tabs_json: serde_json::Value = serde_json::from_slice(&tabs.stdout).unwrap();
     assert_eq!(tabs_json["result"]["tabs"].as_array().unwrap().len(), 1);
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1412,7 +1412,7 @@ fn pane_close_removes_the_workspace_when_it_closes_the_last_pane() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1439,7 +1439,7 @@ fn pane_close_removes_the_workspace_when_it_closes_the_last_pane() {
         .unwrap()
         .is_empty());
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1449,7 +1449,7 @@ fn pane_run_read_and_wait_commands_work() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -1505,7 +1505,7 @@ fn pane_run_read_and_wait_commands_work() {
     assert!(text.contains("alpha"));
     assert!(text.contains("ready"));
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1515,7 +1515,7 @@ fn wait_output_matches_recent_unwrapped_text() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1580,7 +1580,7 @@ fn wait_output_matches_recent_unwrapped_text() {
     let text = String::from_utf8(read.stdout).unwrap();
     assert!(text.contains(token));
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1590,7 +1590,7 @@ fn closing_pane_terminates_processes_inside_it() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1641,7 +1641,7 @@ fn closing_pane_terminates_processes_inside_it() {
         "process {pid} survived pane close"
     );
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1651,7 +1651,7 @@ fn closing_workspace_terminates_processes_inside_it() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = run_cli(
@@ -1694,7 +1694,7 @@ fn closing_workspace_terminates_processes_inside_it() {
         "process {pid} survived workspace close"
     );
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1704,7 +1704,7 @@ fn workspace_ids_are_stable_and_pane_numbers_stay_compact() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let ws1_json = run_cli_json(
@@ -1821,17 +1821,17 @@ fn workspace_ids_are_stable_and_pane_numbers_stay_compact() {
         .collect();
     assert_eq!(pane_ids, vec![format!("{ws1_id}-1"), format!("{ws1_id}-2")]);
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
-fn pane_shell_gets_vibe-mux_socket_and_pane_env() {
+fn pane_shell_gets_vibe_mux_socket_and_pane_env() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let vibe-mux = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let vibe_mux = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -1876,7 +1876,7 @@ fn pane_shell_gets_vibe-mux_socket_and_pane_env() {
     );
     assert!(text.contains("p_"), "env file was: {text:?}");
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1904,7 +1904,7 @@ fn wait_agent_status_exits_when_idle_status_matches() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let vibe-mux = spawn_vibe-mux_with_path(
+    let vibe_mux = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -1947,7 +1947,7 @@ fn wait_agent_status_exits_when_idle_status_matches() {
     assert_eq!(waited_json["data"]["agent_status"], "idle");
     assert_eq!(waited_json["data"]["agent"], "pi");
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }
 
 #[test]
@@ -1975,7 +1975,7 @@ fn wait_agent_status_exits_when_done_status_matches() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let vibe-mux = spawn_vibe-mux_with_path(
+    let vibe_mux = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -2030,5 +2030,5 @@ fn wait_agent_status_exits_when_done_status_matches() {
     assert_eq!(waited_json["data"]["agent_status"], "done");
     assert_eq!(waited_json["data"]["agent"], "pi");
 
-    cleanup_spawned_vibe-mux(vibe-mux, base);
+    cleanup_spawned_vibe_mux(vibe_mux, base);
 }

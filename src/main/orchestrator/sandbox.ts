@@ -225,9 +225,17 @@ export class Sandbox {
 
       log.info('[sandbox] Executing:', command, args.join(' '));
 
-      const proc = spawn(command, args, {
+      const { buildSandboxCommand } = require('../sandbox/execution-backend') as typeof import('../sandbox/execution-backend');
+      const wrapped = buildSandboxCommand(command, args, {
+        profile: 'agent-workspace',
         cwd,
+        allowNetwork: this.config.allowNetwork,
         env,
+      });
+
+      const proc = spawn(wrapped.executable, wrapped.args, {
+        cwd,
+        env: wrapped.env,
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: this.config.timeoutMs,
       });

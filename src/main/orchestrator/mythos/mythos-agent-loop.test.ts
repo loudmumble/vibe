@@ -268,4 +268,46 @@ describe('MythosAgentLoop', () => {
       sessionId,
     });
   });
+
+  it('defaults effectiveMaxIter to 200 and runs proactive compaction before emitting iteration telemetry', async () => {
+    const { provider } = makeMockProvider([
+      [{ type: 'text', text: 'Prelude plan.' }, { type: 'done', doneReason: 'stop' }],
+      [{ type: 'text', text: 'Complete. <promise>DONE</promise>' }, { type: 'done', doneReason: 'stop' }],
+    ]);
+    Object.defineProperty(provider, 'id', { value: 'ollama' });
+
+    const { loop, emitted, sessionManager } = makeHarness({
+      provider,
+      settings: { compactionMode: 'deterministic', maxContextBudget: 10000 },
+    });
+
+    // Pre-seed session past 100% of 10k context so proactive compaction triggers before iteration 1
+    for (let i = 0; i < 6; i++) {
+      sessionManager.appendMessage({
+        id: `seed-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `Turn ${i}: ` + 'payload '.repeat(800),
+        timestamp: i,
+      });
+    }
+    const usageBefore = sessionManager.getTokenUsage();
+    expect(usageBefore).toBeGreaterThan(10000);
+
+    await loop.run({
+      requestId: 'mythos-compact-200',
+      agentId: 'build',
+      userMessage: 'Continue work',
+      n_loops: 0,
+    });
+
+    const iterEvent = emitted.find((e) => e.type === 'iteration');
+    expect(iterEvent).toBeDefined();
+    expect((iterEvent as { max?: number }).max).toBe(200);
+    // Compaction must have run before iteration telemetry was emitted
+    const compactIdx = emitted.findIndex((e) => e.type === 'compaction');
+    const iterIdx = emitted.findIndex((e) => e.type === 'iteration');
+    expect(compactIdx).toBeGreaterThanOrEqual(0);
+    expect(compactIdx).toBeLessThan(iterIdx);
+    expect((iterEvent as { contextUsage?: number }).contextUsage).toBeLessThan(usageBefore);
+  });
 });

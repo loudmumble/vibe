@@ -54,8 +54,10 @@ import { PromptTemplateRegistry } from './prompt-templates';
 import { UndoManager } from './undo-manager';
 import { MCPDefense } from './security/mcp-defense';
 import { permissionStore, describeRule } from './permission-store';
+import { currentApprovalMode } from './approval-gate';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
+import { resolveEffectiveContextLimit } from './context-limit';
 import { getGstackDirective, detectModelTier } from './gstack-directives';
 import { loadSeeds, generateBootContext, checkMessageForRenames } from './project-canary';
 import { loadProjectRules } from './project-rules';
@@ -72,6 +74,8 @@ import type { TaskItem } from './task-persistence';
 import { SyntheticWiki } from './synthetic-wiki';
 import { getTMuxManager } from '../tmux-manager';
 import { muxManager } from '../mux-manager';
+import { executeSingleToolCall } from './tool-pipeline';
+import { buildHarnessToolCallbacks } from './harness-middleware';
 
 // --- Options ---
 
@@ -284,6 +288,9 @@ export class AgentLoop {
   private readonly taskPersistence: TaskPersistence;
   /** Set during run() — true when the caller has enabled auto-approve for this run */
   private currentRunAutoApprove = false;
+  private currentPlanMode = false;
+  private currentApprovalMode: import('./providers/types').ApprovalMode = 'destructiveReqConfirm';
+  private currentApprovalFollowsToggle = false;
   /** Ralph-Loop iteration counter — reset at run start, incremented each continuation */
   private _ralphIteration: number = 1;
   /** Consecutive compaction failures — trips circuit breaker at MAX_COMPACTION_FAILURES */
@@ -336,8 +343,12 @@ export class AgentLoop {
     // OMO framework agents (Sisyphus etc.) default to autoApprove for autonomous operation
     const agentId: AgentId = options.agentId ?? 'sisyphus';
     log.info(`[AgentLoop] run() START: agent="${agentId}" requestId="${requestId}" window=${!!this.window} emitCallback=${!!this.emitCallback} toolRegistry=${this.toolRegistry.listIds().length} tools`);
-    // Store autoApprove for this run — accessible by executeSingleTool
+    // Store autoApprove, approvalMode, and planMode for this run — accessible by executeSingleTool
     this.currentRunAutoApprove = options.autoApprove ?? false;
+    this.currentPlanMode = options.planMode ?? false;
+    this.currentApprovalMode = options.approvalMode ??
+      (this.currentRunAutoApprove ? 'autoApproveAll' : 'destructiveReqConfirm');
+    this.currentApprovalFollowsToggle = options.approvalFollowsToggle ?? false;
     // Reset Ralph-Loop counter for each new run (prevents stale counter from prior runs)
     this._ralphIteration = 1;
     this._compactionFailures = 0;
@@ -462,9 +473,21 @@ export class AgentLoop {
       traceAcc = createTraceAccumulator(requestId, agentId, modelName);
     }
 
-    const modelInfo = this.modelManager.getModel(modelName);
+    let modelInfo = this.modelManager.getModel(modelName);
+    if (!modelInfo && (providerId === 'ollama' || providerId === 'llamacpp') && typeof this.providerRegistry.refreshProviderModels === 'function') {
+      try {
+        await this.providerRegistry.refreshProviderModels(providerId);
+        modelInfo = this.modelManager.getModel(modelName);
+      } catch (_refreshErr: unknown) {
+        // Proceed with configured budget fallback
+      }
+    }
     const supportsNativeTools = modelInfo?.supportsTools ?? false;
-    const contextLimit = modelInfo?.contextLength ?? 4096;
+    const contextLimit = resolveEffectiveContextLimit({
+      modelInfo,
+      providerId,
+      settings: this.providerRegistry.getSettings(),
+    });
 
     // Record agent + model in session
     this.emit({ type: 'agent_change', requestId, agentId });
@@ -792,7 +815,11 @@ export class AgentLoop {
       // Context window guard: truncate older messages if total exceeds model context.
       // Preserves system prompt (index 0) and most recent messages.
       const ctxModelInfo = this.modelManager.getModel(iterModelName);
-      const iterContextLimit = ctxModelInfo?.contextLength ?? 4096;
+      const iterContextLimit = resolveEffectiveContextLimit({
+        modelInfo: ctxModelInfo,
+        providerId: iterProviderId,
+        settings: this.providerRegistry.getSettings(),
+      });
       const reserveTokens = Math.floor(iterContextLimit * 0.35);
       const maxPromptTokens = iterContextLimit - reserveTokens;
 
@@ -802,7 +829,7 @@ export class AgentLoop {
       );
       if (currentTokens > proactiveThreshold) {
         log.info('[AgentLoop] Context at ' + Math.round(currentTokens / iterContextLimit * 100) + '% — proactive compaction before iteration');
-        await this.maybeCompact(requestId, proactiveThreshold, signal, iterModelName);
+        await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.60);
       }
       // Estimate tokens from full message serialization (not just content) to
       // account for tool calls, role tokens, and structured data.
@@ -1006,9 +1033,8 @@ export class AgentLoop {
             // isn't registered — we don't know the real limit, so defaulting to 32768 would
             // produce an 8K threshold and trigger a Layer 2 LLM call against a server that
             // just gave an empty response, which almost always fails with "fetch failed".
-            if (ctxModelInfo && estimatedTokens > Math.floor(ctxModelInfo.contextLength * 0.20)) {
-              const forceCompactLimit = Math.floor(ctxModelInfo.contextLength * 0.25);
-              await this.maybeCompact(requestId, forceCompactLimit, signal, iterModelName);
+            if (ctxModelInfo && estimatedTokens > Math.floor(iterContextLimit * 0.20)) {
+              await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.25);
             }
 
             // Inject a corrective message so the model understands what happened
@@ -1293,15 +1319,17 @@ export class AgentLoop {
           messageId: requestId,
           abort: signal,
           onDelegate: async (subAgentId: string, task: string) => {
+            const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentApprovalFollowsToggle);
             return this.runSubAgent({
               requestId: genId(),
               agentId: subAgentId as AgentId,
               userMessage: task,
               signal,
-              // Forward autoApprove to sub-agents so delegated work doesn't
-              // block on user confirmation (e.g. bash approval in metis/junior)
-              // when the parent orchestrator is running autonomously.
-              autoApprove: this.currentRunAutoApprove,
+              // Forward live autoApprove and toggle tracking to sub-agents so
+              // toggling Auto-approve mid-delegation takes effect immediately.
+              autoApprove: liveMode === 'autoApproveAll',
+              approvalMode: liveMode,
+              approvalFollowsToggle: this.currentApprovalFollowsToggle,
             });
           },
         };
@@ -1324,7 +1352,7 @@ export class AgentLoop {
           const guardThreshold = Math.floor(iterContextLimit * 0.75);
           if (combined > guardThreshold && currentTokens > 0) {
             log.info(`[AgentLoop] Tool result (${estimatedImpact} tok) would push context to ${Math.round(combined / iterContextLimit * 100)}% — compacting first`);
-            await this.maybeCompact(requestId, Math.floor(iterContextLimit * 0.50), signal, iterModelName);
+            await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.50);
           }
           this.sessionManager.appendToolResult(
             toolCallId,
@@ -1809,10 +1837,14 @@ export class AgentLoop {
     silent: boolean = false,
     format?: 'json' | Record<string, unknown>,
   ): Promise<{ text: string; rawText: string; toolCalls: ToolCallRef[]; doneReason: string; thoughts: string; usage?: TokenUsage }> {
-    const resolvedModelInfo = this.modelManager.getModel(model);
-    const resolvedContextLength = resolvedModelInfo?.contextLength ?? 4096;
-
     const settings = this.providerRegistry.getSettings();
+    const resolvedModelInfo = this.modelManager.getModel(model);
+    const resolvedContextLength = resolveEffectiveContextLimit({
+      modelInfo: resolvedModelInfo,
+      providerId: provider.id,
+      settings,
+    });
+
     const request: import('./providers/types').ProviderRequest = {
       model,
       messages,
@@ -2309,89 +2341,24 @@ export class AgentLoop {
     ctx: ToolContext,
     requestId: string,
     signal: AbortSignal,
-    assistantText: string,
+    _assistantText: string,
     agent: AgentDefinition,
   ): Promise<{ toolCallId: string; result: ToolResult }> {
     if (signal.aborted) {
-      return { toolCallId: tc.id, result: { success: false, output: 'Aborted' } };
+      return { toolCallId: tc.id, result: { success: false, output: 'Aborted', error: 'Aborted' } };
     }
 
-    const toolCall: ToolCall = {
-      id: tc.id,
-      toolId: tc.function.name,
-      input: tc.function.arguments,
-      state: 'running' as ToolCallState,
-      startedAt: Date.now(),
-    };
-
-    this.emit({ type: 'tool_call_start', requestId, toolCall });
-    this.sessionManager.appendToolCall(toolCall);
-
-    // --- Approval Gate (HOG-style) ---
-    // IMPORTANT: autoApprove must take precedence over ALL other checks
-    // This was the bug — confidence gate was checked before auto-approve
-    const savedRule = this.currentRunAutoApprove ? null
-      : permissionStore.findMatchingRule(tc.function.name, (tc.function.arguments ?? {}) as Record<string, unknown>,
-        typeof (tc.function.arguments as Record<string, unknown> | undefined)?.path === 'string'
-          ? resolvePath(ctx.cwd, (tc.function.arguments as Record<string, unknown>).path as string) : undefined);
-    if (this.currentRunAutoApprove) {
-      log.info(`[AgentLoop] Auto-approve enabled — bypassing all confirmation for "${tc.function.name}"`);
-    } else if (savedRule) {
-      // The user allowed this already (Settings ▸ Permissions, or "for this run" on a card).
-      log.info(`[AgentLoop] "${tc.function.name}" allowed by rule: ${describeRule(savedRule)}`);
-    } else {
-      const gate = DEFAULT_CONFIDENCE_GATE;
-      const permissions = agent.permissions;
-      const confidence = extractConfidence(assistantText);
-
-      const requiresExplicitConfirmation = permissions.requireConfirmation.includes(tc.function.name as ToolId);
-      const lowConfidence = gate.enabled && confidence < gate.autoExecuteThreshold;
-      const isRestrictedTool = gate.alwaysConfirmTools.includes(tc.function.name);
-
-      if (requiresExplicitConfirmation || lowConfidence || isRestrictedTool) {
-        log.info(`[AgentLoop] Tool "${tc.function.name}" requires approval (perm=${requiresExplicitConfirmation}, conf=${confidence.toFixed(2)}, restricted=${isRestrictedTool})`);
-
-        const approved = await this.requestUserApproval(tc, requestId, {
-          reason: requiresExplicitConfirmation ? 'permission' : (isRestrictedTool ? 'restricted_tool' : 'low_confidence'),
-          confidence
-        }, signal);
-
-        if (!approved) {
-          log.warn(`[AgentLoop] Tool "${tc.function.name}" was denied by user`);
-          const deniedResult: ToolResult = { success: false, output: 'Tool execution denied by user.' };
-          this.emit({
-            type: 'tool_call_end',
-            requestId,
-            toolCallId: tc.id,
-            result: { ...deniedResult, error: 'Denied' }
-          });
-          return { toolCallId: tc.id, result: deniedResult };
-        }
-      }
-    }
-
-    // --- MCP Defense (Exfiltration Protection) ---
-    const threats = this.mcpDefense.analyze(tc.function.arguments);
-    if (threats.length > 0) {
-      log.warn(`[AgentLoop] Exfiltration threat blocked: ${threats.join(', ')}`);
-      const blockedResult: ToolResult = { success: false, output: `Security Alert: Potential data exfiltration detected (${threats.join(', ')}). Action blocked by MCPDefense.` };
-      this.emit({
-        type: 'tool_call_end',
-        requestId,
-        toolCallId: tc.id,
-        result: { ...blockedResult, error: 'SecurityBlocked' }
-      });
-      return { toolCallId: tc.id, result: blockedResult };
-    }
+    const normalizedName = this.toolRegistry.normalizeToolName(tc.function.name);
 
     // --- Read-file deduplication ---
     // If the model calls read_file with a path it already read this session,
-    // return cached content immediately. This prevents doom loops caused by
-    // models obsessively re-reading the same file (common with qwen3-coder).
-    if (tc.function.name === 'read_file') {
-      const args = tc.function.arguments as Record<string, unknown>;
-      const filePath = typeof args?.path === 'string' ? args.path : '';
-      if (filePath && this.readFileCache.has(filePath)) {
+    // return cached content after verifying agent permissions & non-sensitive path.
+    if (normalizedName === 'read_file') {
+      const args = (tc.function.arguments ?? {}) as Record<string, unknown>;
+      const filePath = typeof args.path === 'string'
+        ? args.path
+        : (typeof args.file_path === 'string' ? args.file_path : '');
+      if (filePath && this.readFileCache.has(filePath) && !this.toolRegistry.sensitivePathReason(filePath, ctx.cwd)) {
         log.info('[AgentLoop] read_file cache hit for "' + filePath + '" — returning cached content');
         const cached = this.readFileCache.get(filePath)!;
         const cachedResult: ToolResult = {
@@ -2408,32 +2375,56 @@ export class AgentLoop {
       }
     }
 
-    // Capture file snapshot before file-modifying tools (for undo)
-    if (this.undoManager) {
-      this.undoManager.captureBeforeToolExecution(tc.function.name, tc.function.arguments, ctx.cwd);
-    }
+    const harnessCallbacks = buildHarnessToolCallbacks({
+      sessionId: this.sessionManager.getSessionId(),
+      cwd: this.cwd,
+      planMode: this.currentPlanMode,
+    });
 
-    let result: ToolResult;
-    try {
-      result = await this.toolRegistry.execute(tc.function.name, tc.function.arguments, ctx);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error('[AgentLoop] Tool "' + tc.function.name + '" error:', errMsg);
-      result = { success: false, output: 'Tool execution failed: ' + errMsg };
-    }
+    const outcome = await executeSingleToolCall({
+      toolCall: tc,
+      toolRegistry: this.toolRegistry,
+      toolCtx: ctx,
+      requestId,
+      window: this.window,
+      agent,
+      cwd: this.cwd,
+      approvalMode: this.currentApprovalMode,
+      followsToggle: this.currentApprovalFollowsToggle,
+      signal,
+      undoManager: this.undoManager,
+      compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+      ...harnessCallbacks,
+      logPrefix: '[AgentLoop]',
+      onBeforeExecute: (normalizedId, parsedArgs) => {
+        const toolCall: ToolCall = {
+          id: tc.id,
+          toolId: normalizedId,
+          input: parsedArgs,
+          state: 'running' as ToolCallState,
+          startedAt: Date.now(),
+        };
+        this.emit({ type: 'tool_call_start', requestId, toolCall });
+        this.sessionManager.appendToolCall(toolCall);
+      },
+    });
+
+    const result = outcome.result;
 
     // Cache successful read_file results for deduplication
-    if (tc.function.name === 'read_file' && result.success && result.output) {
-      const args = tc.function.arguments as Record<string, unknown>;
-      const filePath = typeof args?.path === 'string' ? args.path : '';
+    if (outcome.normalizedId === 'read_file' && result.success && result.output) {
+      const filePath = typeof outcome.parsedArgs.path === 'string'
+        ? outcome.parsedArgs.path
+        : (typeof outcome.parsedArgs.file_path === 'string' ? outcome.parsedArgs.file_path : '');
       if (filePath) {
         this.readFileCache.set(filePath, result.output);
       }
     }
-    // Invalidate read cache when files are modified
-    if ((tc.function.name === 'write_file' || tc.function.name === 'edit_file') && result.success) {
-      const args = tc.function.arguments as Record<string, unknown>;
-      const filePath = typeof args?.path === 'string' ? (args.path || args.file_path) as string : '';
+    // Invalidate read cache when files are modified (supports both path and file_path aliases)
+    if ((outcome.normalizedId === 'write_file' || outcome.normalizedId === 'edit_file') && result.success) {
+      const filePath = typeof outcome.parsedArgs.path === 'string' && outcome.parsedArgs.path
+        ? outcome.parsedArgs.path
+        : (typeof outcome.parsedArgs.file_path === 'string' ? outcome.parsedArgs.file_path : '');
       if (filePath) this.readFileCache.delete(filePath);
     }
 
@@ -2445,7 +2436,7 @@ export class AgentLoop {
         success: result.success,
         output: result.output,
         metadata: result.metadata as Record<string, unknown> | undefined,
-        error: result.success ? undefined : result.output,
+        error: result.success ? undefined : (result.error || result.output),
       },
     });
 
@@ -2931,9 +2922,12 @@ export class AgentLoop {
     contextLimit: number,
     signal: AbortSignal,
     modelName?: string,
+    triggerRatioOverride?: number,
   ): Promise<void> {
     if (!this.sessionManager) return;
-    if (this._compactionFailures >= AgentLoop.MAX_COMPACTION_FAILURES) {
+    const rawUsage = this.sessionManager.getTokenUsage();
+    const isNearOverflow = contextLimit > 0 && rawUsage >= Math.floor(contextLimit * 0.90);
+    if (this._compactionFailures >= AgentLoop.MAX_COMPACTION_FAILURES && !isNearOverflow) {
       log.warn('[AgentLoop] Compaction circuit breaker tripped — skipping compaction');
       return;
     }
@@ -2947,7 +2941,14 @@ export class AgentLoop {
     });
 
     try {
-      const result = await compactor.maybeCompact(requestId, contextLimit, signal, ctx.agentId, modelName);
+      const result = await compactor.maybeCompact(
+        requestId,
+        contextLimit,
+        signal,
+        ctx.agentId,
+        modelName,
+        triggerRatioOverride,
+      );
       if (result.compacted && result.layer === 2) {
         this._compactionFailures = 0;
       }
@@ -3061,13 +3062,20 @@ export class AgentLoop {
       let rendererTimer: ReturnType<typeof setTimeout> | undefined;
       let paneUnsub: (() => void) | null = null;
 
-      const settle = (approved: boolean) => {
+      const settle = (approved: boolean, cancelReason?: 'timeout' | 'aborted') => {
         if (resolved) return;
         resolved = true;
         ipcMain.removeListener('orchestrator:approval_response', handler);
         if (rendererTimer) clearTimeout(rendererTimer);
         paneUnsub?.();
         paneUnsub = null;
+        if (cancelReason) {
+          this.emit({
+            type: 'custom',
+            requestId,
+            data: { subType: 'approval_cancelled', approvalId, reason: cancelReason },
+          });
+        }
         resolve(approved);
       };
 
@@ -3113,12 +3121,12 @@ export class AgentLoop {
       };
       ipcMain.on('orchestrator:approval_response', handler);
 
-      // Auto-deny after 60 seconds
-      rendererTimer = setTimeout(() => settle(false), 60000);
+      // Auto-deny after 60 seconds and dismiss the card in the renderer
+      rendererTimer = setTimeout(() => settle(false, 'timeout'), 60000);
 
-      // Clean up on abort
+      // Clean up on abort and dismiss the card in the renderer
       if (signal && !signal.aborted) {
-        signal.addEventListener('abort', () => settle(false), { once: true });
+        signal.addEventListener('abort', () => settle(false, 'aborted'), { once: true });
       }
     });
   }

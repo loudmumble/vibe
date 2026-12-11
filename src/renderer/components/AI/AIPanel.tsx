@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import MarkdownMessage from '../shared/MarkdownMessage';
-import { useAIStore, trimMessagesByCharBudget, COMPACT_SYSTEM_PROMPT, AIProvider } from '../../stores/aiStore';
+import { useAIStore, trimMessagesByCharBudget, COMPACT_SYSTEM_PROMPT, PROVIDER_LABELS, AIProvider } from '../../stores/aiStore';
 import { useGameStore } from '../../stores/gameStore';
 import { useEditorStore } from '../../stores/editorStore';
 import { ClassicAgentPanel } from '../Agent/ClassicAgentPanel';
@@ -8,14 +8,7 @@ import { extractPastedImages, toImagePayload, type PastedImage } from '../Agent/
 
 declare const window: Window & { __anthropic?: unknown; __openai?: unknown };
 
-const PROVIDER_LABELS: Record<AIProvider, string> = {
-  ollama:     'Ollama',
-  llamacpp:   'llama.cpp',
-  anthropic:  'Anthropic',
-  openai:     'OpenAI',
-  openrouter: 'OpenRouter',
-};
-
+const PROVIDER_ORDER: AIProvider[] = ['ollama', 'llamacpp', 'anthropic', 'openai', 'google', 'openrouter'];
 
 const LOCAL_PROVIDERS: AIProvider[] = ['ollama', 'llamacpp'];
 
@@ -26,11 +19,13 @@ const streamOllama = async (
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>,
   systemPrompt: string,
   model: string,
+  isRequestActive: () => boolean,
   temperature?: number,
   maxTokens?: number,
   images?: Array<{ media_type: string; data: string }>,
 ): Promise<string> => {
   const unsub = window.electronAPI.onOllamaStreamChunk((accumulated: string) => {
+    if (!isRequestActive()) return;
     useAIStore.getState().updateMessage(sessionId, messageId, accumulated);
   });
   try {
@@ -42,6 +37,7 @@ const streamOllama = async (
       maxTokens,
       images,
     );
+    if (!isRequestActive()) return '';
     if (!result.success) throw new Error(result.error || 'Ollama streaming failed');
     const response = result.response ?? '';
     useAIStore.getState().updateMessage(sessionId, messageId, response);
@@ -77,6 +73,7 @@ const AIPanel: React.FC = () => {
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const messagesEnd                   = useRef<HTMLDivElement>(null);
   const textareaRef                   = useRef<HTMLTextAreaElement>(null);
+  const activeRequestRef              = useRef<{ requestId: string; sessionId: string; cancelled: boolean } | null>(null);
   const [exportStatus, setExportStatus] = useState('');
   const [simpleAgentMode, setSimpleAgentMode] = useState(false);
   const [localModel, setLocalModel]   = useState('');
@@ -90,7 +87,7 @@ const AIPanel: React.FC = () => {
     provider, model, setProvider, setModel,
     availableModels,
     ollamaStatus, anthropicConfigured, openaiConfigured,
-    systemPrompt, setSystemPrompt, temperature, maxTokens,
+    systemPrompt, temperature, maxTokens,
     localModelMode,
     getHistoryCharBudget,
     systemPromptPresets, activePresetId, setActivePreset,
@@ -129,11 +126,11 @@ const AIPanel: React.FC = () => {
   // Effective model: use localModel text if user edited it, else store model
   const effectiveModel = localModel.trim() || model;
 
-  const handleProviderChange = (p: AIProvider) => {
-    setProvider(p);
+  const handleProviderChange = (p: string) => {
+    setProvider(p as AIProvider);
     // Switch model to first suggested for this provider if available
     const suggested = ssotModels[p] ?? [];
-    const localOpts = availableModels[p] ?? [];
+    const localOpts = (availableModels as Record<string, string[] | undefined>)[p] ?? [];
     const firstModel = localOpts[0] ?? suggested[0] ?? '';
     if (firstModel) {
       setModel(firstModel);
@@ -146,11 +143,20 @@ const AIPanel: React.FC = () => {
   };
 
   const handlePresetChange = (presetId: string) => {
+    // setActivePreset(null) restores DEFAULT_SYSTEM_PROMPT instead of clearing to ''
     setActivePreset(presetId || null);
-    const preset = systemPromptPresets.find(p => p.id === presetId);
-    if (preset) setSystemPrompt(preset.prompt);
-    else setSystemPrompt('');
   };
+
+  const handleStop = useCallback(() => {
+    const active = activeRequestRef.current;
+    if (!active) return;
+    active.cancelled = true;
+    activeRequestRef.current = null;
+    if (provider === 'ollama' && typeof window.electronAPI.abortOllama === 'function') {
+      void window.electronAPI.abortOllama(active.requestId).catch(() => { /* best effort */ });
+    }
+    setSessionLoading(active.sessionId, false);
+  }, [provider, setSessionLoading]);
 
   const handleExportTrainingData = async () => {
     const msgData = messages.map(m => ({ role: m.role, content: m.content }));
@@ -206,6 +212,11 @@ const AIPanel: React.FC = () => {
     const sid = activeSessionId ?? createSession();
     if (!activeSessionId) setActiveSession(sid);
 
+    const requestId = crypto.randomUUID();
+    activeRequestRef.current = { requestId, sessionId: sid, cancelled: false };
+    const isRequestActive = () =>
+      activeRequestRef.current?.requestId === requestId && !activeRequestRef.current.cancelled;
+
     const userText = input.trim();
     setInput('');
     const imagePayload = pastedImages.length ? toImagePayload(pastedImages) : undefined;
@@ -250,38 +261,46 @@ const AIPanel: React.FC = () => {
     try {
       if (provider === 'ollama') {
         try {
-          await streamOllama(sid, assistantMsgId, historyMessages, effectivePrompt, sendModel, temperature, maxTokens, imagePayload);
+          await streamOllama(sid, assistantMsgId, historyMessages, effectivePrompt, sendModel, isRequestActive, temperature, maxTokens, imagePayload);
         } catch (_e: unknown) {
+          if (!isRequestActive()) return;
           const response = await callOllama(historyMessages, effectivePrompt, sendModel, temperature, maxTokens, imagePayload);
+          if (!isRequestActive()) return;
           updateMessage(sid, assistantMsgId, response);
         }
       } else {
-        // All cloud/compatible providers: anthropic, openai, openrouter, llamacpp
+        // All cloud/compatible providers: anthropic, openai, google, openrouter, llamacpp
         const allMessages = [
           { role: 'system' as const, content: effectivePrompt },
           ...historyMessages,
         ];
         const unsub = window.electronAPI.onCloudStreamChunk((accumulated: string) => {
+          if (!isRequestActive()) return;
           useAIStore.getState().updateMessage(sid, assistantMsgId, accumulated);
         });
         try {
           const result = await window.electronAPI.chatCloudStream(provider, allMessages, sendModel, temperature, maxTokens, imagePayload);
+          if (!isRequestActive()) return;
           if (!result.success) throw new Error(result.error || `${provider} streaming failed`);
         } finally {
           unsub();
         }
       }
-      addXP(10, 'AI response');
+      if (isRequestActive()) addXP(10, 'AI response');
     } catch (err: unknown) {
+      if (!isRequestActive()) return;
       const errMsg = err instanceof Error ? err.message : String(err);
       updateMessage(sid, assistantMsgId, `⚠️ Error: ${errMsg}`);
     } finally {
+      if (activeRequestRef.current?.requestId === requestId) {
+        activeRequestRef.current = null;
+      }
       setSessionLoading(sid, false);
     }
   }, [input, pastedImages, sessionLoading, activeSessionId, provider, effectiveModel, session, systemPrompt, temperature, maxTokens, localModelMode]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void handleSend(); }
   };
 
   const explainCode = () => {
@@ -293,12 +312,12 @@ const AIPanel: React.FC = () => {
     if (provider === 'ollama') return ollamaStatus === 'connected' ? '🟢' : '🔴';
     if (provider === 'anthropic') return anthropicConfigured ? '🟢' : '🔴';
     if (provider === 'openai') return openaiConfigured ? '🟢' : '🔴';
-    return '🟡'; // openrouter, llamacpp — optimistic
+    return '🟡'; // google, openrouter, llamacpp — optimistic
   };
 
   // Model suggestions for datalist
   const modelSuggestions = [
-    ...(availableModels[provider] ?? []),
+    ...((availableModels as Record<string, string[] | undefined>)[provider] ?? []),
     ...(ssotModels[provider] ?? []),
   ].filter((v, i, a) => a.indexOf(v) === i);
 
@@ -340,7 +359,7 @@ const AIPanel: React.FC = () => {
         <>
           {/* Provider selector */}
           <div className="flex items-center gap-1 px-2 py-1 border-b border-surface0 overflow-x-auto flex-shrink-0">
-            {(Object.keys(PROVIDER_LABELS) as AIProvider[]).map(p => (
+            {PROVIDER_ORDER.map(p => (
               <button
                 key={p}
                 onClick={() => handleProviderChange(p)}
@@ -350,7 +369,7 @@ const AIPanel: React.FC = () => {
                     : 'text-subtext0 hover:text-text hover:bg-surface0'
                 }`}
               >
-                {PROVIDER_LABELS[p]}
+                {PROVIDER_LABELS[p] ?? p}
               </button>
             ))}
           </div>
@@ -466,15 +485,25 @@ const AIPanel: React.FC = () => {
                   });
                 }}
                 onKeyDown={handleKeyDown}
-                placeholder={`Ask Vibe via ${PROVIDER_LABELS[provider]}… (Shift+Enter for newline)`}
+                placeholder={`Ask Vibe via ${PROVIDER_LABELS[provider] ?? provider}… (Shift+Enter for newline)`}
                 disabled={sessionLoading}
                 rows={2}
                 className="flex-1 input text-sm resize-none"
               />
-              <button onClick={handleSend} disabled={sessionLoading || !input.trim()}
-                className="btn-primary text-sm px-3 self-end">
-                {sessionLoading ? '⏳' : '➤'}
-              </button>
+              {sessionLoading ? (
+                <button
+                  onClick={handleStop}
+                  className="btn-danger text-sm px-3 self-end"
+                  title="Stop generation"
+                >
+                  ⏹
+                </button>
+              ) : (
+                <button onClick={() => void handleSend()} disabled={!input.trim()}
+                  className="btn-primary text-sm px-3 self-end">
+                  ➤
+                </button>
+              )}
             </div>
           </div>
         </>

@@ -19,17 +19,19 @@ interface ParsedFunction {
   decompiled: string;
 }
 
-/** Extract function blocks from objdump or Ghidra disassembly output */
+/** Extract function blocks from objdump or Ghidra disassembly/decompilation output */
 function parseFunctionsFromDisasm(disasm?: string): ParsedFunction[] {
   if (!disasm) return [];
   const lines = disasm.split('\n');
   const fns: ParsedFunction[] = [];
-  const headerRe = /^([0-9a-fA-F]+)\s+<([^>]+)>:/;
+  const objdumpRe = /^([0-9a-fA-F]+)\s+<([^>]+)>:/;
+  const ghidraRe  = /^\/\/\s*Function:\s*([^\s(@]+)(?:\s*(?:@|\()\s*(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\)?)?/;
 
   let current: { name: string; address?: string; lines: string[] } | null = null;
   for (const line of lines) {
-    const m = line.match(headerRe);
-    if (m) {
+    const om = line.match(objdumpRe);
+    const gm = om ? null : line.match(ghidraRe);
+    if (om || gm) {
       if (current) {
         fns.push({
           name: current.name,
@@ -37,8 +39,18 @@ function parseFunctionsFromDisasm(disasm?: string): ParsedFunction[] {
           decompiled: current.lines.join('\n').trim(),
         });
       }
-      const hex = m[1].replace(/^0+(?=[0-9a-fA-F])/, '');
-      current = { name: m[2], address: `0x${hex}`, lines: [line] };
+      if (om) {
+        const hex = om[1].replace(/^0+(?=[0-9a-fA-F])/, '');
+        current = { name: om[2], address: `0x${hex}`, lines: [line] };
+      } else if (gm) {
+        const rawAddr = gm[2];
+        const normalizedAddr = rawAddr
+          ? (rawAddr.startsWith('0x') || rawAddr.startsWith('0X')
+              ? rawAddr
+              : `0x${rawAddr.replace(/^0+(?=[0-9a-fA-F])/, '')}`)
+          : undefined;
+        current = { name: gm[1], address: normalizedAddr, lines: [line] };
+      }
     } else if (current) {
       current.lines.push(line);
     }
@@ -224,7 +236,8 @@ Be specific. Reference actual function names and addresses from the code.`;
         } finally {
           unsub();
         }
-      } else if (aiState.provider === 'anthropic' || aiState.provider === 'openai') {
+      } else {
+        // Supports anthropic, openai, openrouter, llamacpp, google
         const allMessages = [
           { role: 'system', content: effectivePrompt },
           { role: 'user', content: prompt },
@@ -243,8 +256,6 @@ Be specific. Reference actual function names and addresses from the code.`;
         } finally {
           unsub();
         }
-      } else {
-        setNarration('Narration available for Ollama and Anthropic providers.');
       }
 
       addXP(30, 'Binary narration generated');

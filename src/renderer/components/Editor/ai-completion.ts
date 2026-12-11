@@ -39,6 +39,9 @@ export function stripCodeFences(raw: string): string {
   return raw.replace(/^\s*```[a-zA-Z0-9]*\n?/, '').replace(/\n?```\s*$/, '');
 }
 
+import { useAIStore } from '../../stores/aiStore';
+import { useOrchestratorStore } from '../../stores/orchestratorStore';
+
 /** Strip markdown fences and cap the suggestion to a few lines (for ghost-text). */
 export function cleanCompletion(raw: string, maxLines = 6): string {
   let t = stripCodeFences(raw);
@@ -46,4 +49,63 @@ export function cleanCompletion(raw: string, maxLines = 6): string {
   if (lines.length > maxLines) t = lines.slice(0, maxLines).join('\n');
   // Trim trailing whitespace only (preserve the continuation's leading indentation).
   return t.replace(/\s+$/, '');
+}
+
+/**
+ * Route an editor AI request (InlineEdit, AI Review, Ghost-Text) through the
+ * currently active provider (Ollama via `chatOllama`, or cloud/llama.cpp via
+ * `chatCloudStream`), falling back to the orchestrator's configured default
+ * provider when AI Chat is on disconnected default Ollama.
+ */
+export async function callActiveAIProvider(
+  messages: Array<{ role: string; content: string }>,
+  opts: { temperature?: number; maxTokens?: number } = {},
+): Promise<{ success: boolean; text?: string; error?: string }> {
+  const aiState = useAIStore.getState();
+  const orchState = useOrchestratorStore.getState();
+
+  let provider: string = aiState.provider || 'ollama';
+  let model: string = aiState.model || '';
+
+  if (
+    provider === 'ollama' &&
+    aiState.ollamaStatus === 'disconnected' &&
+    orchState.defaultProvider &&
+    orchState.defaultModel
+  ) {
+    provider = orchState.defaultProvider;
+    model = orchState.defaultModel;
+  }
+
+  if (!model) {
+    model = orchState.defaultModel || 'qwen3-coder';
+  }
+
+  if (provider === 'ollama') {
+    const r = await window.electronAPI.chatOllama(
+      messages,
+      model,
+      undefined,
+      opts.temperature,
+      opts.maxTokens,
+    );
+    return {
+      success: Boolean(r?.success),
+      text: r?.response ?? (r as { text?: string })?.text,
+      error: r?.error,
+    };
+  }
+
+  const r = await window.electronAPI.chatCloudStream(
+    provider,
+    messages,
+    model,
+    opts.temperature,
+    opts.maxTokens,
+  );
+  return {
+    success: Boolean(r?.success),
+    text: (r as { text?: string })?.text ?? r?.response,
+    error: r?.error,
+  };
 }

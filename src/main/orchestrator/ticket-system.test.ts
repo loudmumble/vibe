@@ -328,4 +328,17 @@ describe('TicketSystem', () => {
       expect(dispatchable[0].title).toBe('Open');
     });
   });
+
+  describe('runAttempts', () => {
+    it('resets ticket status to open when a run attempt is cancelled', () => {
+      const ticket = system.createTicket({ title: 'Cancelable task' });
+      const attempt = system.startRunAttempt(ticket.id);
+      expect(attempt).toBeDefined();
+      expect(system.getTicket(ticket.id)?.status).toBe('in_progress');
+
+      const ended = system.endRunAttempt(ticket.id, attempt!.id, 'cancelled', 'Stopped by user');
+      expect(ended).toBe(true);
+      expect(system.getTicket(ticket.id)?.status).toBe('open');
+    });
+  });
 });

@@ -249,6 +249,21 @@ export type MultimodalAttachment =
   | { type: 'document'; name: string; source: { type: 'base64'; media_type: 'application/pdf'; data: string } }
   | { type: 'media'; name: string; source: { type: 'base64' | 'file_uri'; media_type: string; data: string } };
 
+/** Tool / path approval request queued in the persistent store (survives panel unmount) */
+export interface PendingApprovalRequest {
+  approvalId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  kind: 'tool' | 'path';
+  path?: string;
+  access: 'read' | 'write';
+  reason?: string;
+  warning?: string;
+  options: Array<{ id: string; label: string }>;
+  supportsScopes: boolean;
+  autoReleasable: boolean;
+}
+
 // ─── Store State ─────────────────────────────────────────────────────────────
 
 export interface OrchestratorState {
@@ -424,6 +439,8 @@ export interface OrchestratorState {
 
   // Initialization
   initialize: () => Promise<void>;
+  /** Reload agent list from main process (used after custom persona CRUD). */
+  refreshAgents: () => Promise<void>;
 
   // Agent actions
   sendMessage: (
@@ -432,6 +449,22 @@ export interface OrchestratorState {
     attachments?: MultimodalAttachment[],
   ) => Promise<void>;
   abort: () => Promise<void>;
+  pendingMessages: string[];
+  restoredInputDraft: string | null;
+  enqueuePendingMessage: (msg: string) => void;
+  removePendingMessageByText: (msg: string) => void;
+  shiftPendingMessage: () => string | undefined;
+  clearPendingMessages: () => string[];
+  consumeRestoredInputDraft: () => string | null;
+  /** Queued tool/path approval requests (managed in store so they survive panel unmount). */
+  pendingApprovals: PendingApprovalRequest[];
+  respondApproval: (
+    approvalId: string,
+    approved: boolean,
+    scope?: 'once' | 'run' | 'always',
+    optionId?: string,
+  ) => void;
+  clearPendingApprovals: () => void;
   switchAgent: (agentId: AgentId) => void;
   setActiveEngine: (engine: 'legacy' | 'pi' | 'mythos' | 'claude_code' | 'qwen_code' | 'hermes_agent') => void;
 
@@ -590,7 +623,7 @@ const initialState = {
   toolCalls: [] as ToolCallDisplay[],
   isRunning: false,
   currentIteration: 0,
-  maxIterations: 25,
+  maxIterations: 200,
   currentRequestId: null as string | null,
   streamingText: '',
   streamingThoughts: '',
@@ -677,6 +710,11 @@ const initialState = {
   // Graphify state
   graphifyStatus: null as OrchestratorState['graphifyStatus'],
   isGraphifyBuilding: false,
+  // Pending message queue (shared so App Emergency Stop & OrchestratorPanel Stop both clear it)
+  pendingMessages: [] as string[],
+  restoredInputDraft: null as string | null,
+  // Pending approval requests (persists across panel unmount/mode switch)
+  pendingApprovals: [] as PendingApprovalRequest[],
 };
 
 export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
@@ -802,7 +840,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           capabilities: {
             supportsTools: m.capabilities?.supportsTools ?? false,
             supportsThinking: m.capabilities?.supportsThinking ?? false,
-            contextLength: m.capabilities?.contextLength ?? 4096,
+            contextLength: m.capabilities?.contextLength ?? 32768,
             family: m.capabilities?.family ?? '',
             parameterSize: m.capabilities?.parameterSize ?? '',
             quantization: m.capabilities?.quantization ?? '',
@@ -983,11 +1021,43 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       get().loadBenchmarkHistory();
       get().loadLatestBenchmark();
 
+      // Sync reasoningFormat / prefillKvCache / stripThinkingFromHistory from main provider_settings.json if present
+      try {
+        const psRes = await window.electronAPI.orchestratorProviderSettings?.('get');
+        const ps = psRes?.success ? (psRes.settings as Record<string, unknown> | undefined) : undefined;
+        if (ps) {
+          const patch: Partial<OrchestratorState> = {};
+          if (ps.reasoningFormat === 'none' || ps.reasoningFormat === 'separate' || ps.reasoningFormat === 'auto') {
+            patch.reasoningFormat = ps.reasoningFormat;
+          }
+          if (typeof ps.prefillKvCache === 'boolean') {
+            patch.prefillKvCache = ps.prefillKvCache;
+          }
+          if (typeof ps.stripThinkingFromHistory === 'boolean') {
+            patch.stripThinkingFromHistory = ps.stripThinkingFromHistory;
+          }
+          if (Object.keys(patch).length > 0) set(patch);
+        }
+      } catch (_e: unknown) {
+        void _e;
+      }
+
       // Load graphify status
       get().fetchGraphifyStatus();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       set({ initialized: false, initError: message });
+    }
+  },
+
+  refreshAgents: async () => {
+    try {
+      const agentsResult = await window.electronAPI.orchestratorAgents();
+      if (agentsResult.success && agentsResult.agents) {
+        set({ agents: agentsResult.agents });
+      }
+    } catch (err: unknown) {
+      log.error('Failed to refresh agents:', err);
     }
   },
 
@@ -1034,7 +1104,11 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       sessionCitations: [],
       currentIteration: 0,
       toolCalls: [],
-      messages: [...s.messages.filter((m) => !m.awaitingUser), userMsg],
+      // Preserve <ask_user> prompt messages in chat history; only clear their awaitingUser flag
+      messages: [
+        ...s.messages.map((m) => (m.awaitingUser ? { ...m, awaitingUser: false } : m)),
+        userMsg,
+      ],
     }));
 
     try {
@@ -1057,7 +1131,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             }
           : undefined;
 
-      await window.electronAPI.orchestratorPrompt(
+      const promptResult = await window.electronAPI.orchestratorPrompt(
         text,
         activeAgent,
         timeoutMs,
@@ -1069,15 +1143,34 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         images && images.length ? images : undefined,
         extraOptions,
       );
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      clearStreamBuffer();
-        set({
+      if (promptResult && promptResult.success === false) {
+        const errMessage = promptResult.error || 'Failed to start orchestrator run';
+        clearStreamBuffer();
+        set((s) => ({
           isRunning: false,
           currentRequestId: null,
           streamingText: '',
           streamingThoughts: '',
-        });
+          messages: [
+            ...s.messages,
+            {
+              id: crypto.randomUUID().slice(0, 8),
+              role: 'system' as const,
+              content: 'Error: ' + errMessage,
+              timestamp: Date.now(),
+            },
+          ],
+        }));
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      clearStreamBuffer();
+      set({
+        isRunning: false,
+        currentRequestId: null,
+        streamingText: '',
+        streamingThoughts: '',
+      });
       const errorMsg: OrchestratorMessage = {
         id: crypto.randomUUID().slice(0, 8),
         role: 'system',
@@ -1088,7 +1181,83 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     }
   },
 
+  enqueuePendingMessage: (msg: string) => {
+    set((s) => ({ pendingMessages: [...s.pendingMessages, msg] }));
+  },
+
+  removePendingMessageByText: (msg: string) => {
+    set((s) => {
+      const idx = s.pendingMessages.indexOf(msg);
+      if (idx === -1) return s;
+      return {
+        pendingMessages: [
+          ...s.pendingMessages.slice(0, idx),
+          ...s.pendingMessages.slice(idx + 1),
+        ],
+      };
+    });
+  },
+
+  shiftPendingMessage: () => {
+    const current = get().pendingMessages;
+    if (current.length === 0) return undefined;
+    const [next, ...rest] = current;
+    set({ pendingMessages: rest });
+    return next;
+  },
+
+  clearPendingMessages: () => {
+    const current = get().pendingMessages;
+    set({ pendingMessages: [] });
+    return current;
+  },
+
+  consumeRestoredInputDraft: () => {
+    const draft = get().restoredInputDraft;
+    if (draft !== null) {
+      set({ restoredInputDraft: null });
+    }
+    return draft;
+  },
+
+  respondApproval: (
+    approvalId: string,
+    approved: boolean,
+    scope?: 'once' | 'run' | 'always',
+    optionId?: string,
+  ) => {
+    try {
+      window.electronAPI?.orchestratorApprovalResponse?.(approvalId, approved, scope, optionId);
+    } catch (err: unknown) {
+      log.error('Failed to send approval response:', err);
+    }
+    set((s) => ({
+      pendingApprovals: s.pendingApprovals.filter((a) => a.approvalId !== approvalId),
+    }));
+  },
+
+  clearPendingApprovals: () => {
+    set({ pendingApprovals: [] });
+  },
+
   abort: async () => {
+    // Clear any queued follow-up messages BEFORE aborting so neither the main
+    // loop nor OrchestratorPanel's auto-drain effect can restart the agent after Stop.
+    const queued = get().pendingMessages;
+    if (queued.length > 0) {
+      const joined = queued.join('\n\n');
+      set((s) => ({
+        pendingMessages: [],
+        restoredInputDraft: s.restoredInputDraft
+          ? `${s.restoredInputDraft}\n\n${joined}`
+          : joined,
+      }));
+    }
+    try {
+      await window.electronAPI.orchestratorClearQueuedMessages?.();
+    } catch (err: unknown) {
+      log.error('Failed to clear queued messages on abort:', err instanceof Error ? err.message : String(err));
+    }
     try {
       await window.electronAPI.orchestratorAbort();
     } catch (err: unknown) {
@@ -1114,6 +1283,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         streamingText: '',
         streamingThoughts: '',
         toolCalls: [],
+        pendingApprovals: [],
       });
     }, 10_000);
 
@@ -1171,6 +1341,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           streamingText: '',
           streamingThoughts: '',
           tasks: [],
+          sessionCostUsd: 0,
+          sessionCacheSavingsUsd: 0,
+          sessionCacheReadTokens: 0,
+          sessionCitations: [],
+          latestAuditReport: null,
+          pendingApprovals: [],
         });
         get().loadSessionContext();
       }
@@ -1200,6 +1376,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           streamingThoughts: '',
           currentIteration: 0,
           tasks: (result.tasks as TaskItem[]) || [],
+          sessionCostUsd: 0,
+          sessionCacheSavingsUsd: 0,
+          sessionCacheReadTokens: 0,
+          sessionCitations: [],
+          latestAuditReport: null,
+          pendingApprovals: [],
         });
         get().loadSessions();
       }
@@ -1221,6 +1403,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           streamingThoughts: '',
           currentIteration: 0,
           tasks: [],
+          sessionCostUsd: 0,
+          sessionCacheSavingsUsd: 0,
+          sessionCacheReadTokens: 0,
+          sessionCitations: [],
+          latestAuditReport: null,
+          pendingApprovals: [],
         });
         // Reload to pick up the fresh session created by the backend
         await get().loadSessions();
@@ -1403,7 +1591,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
               capabilities: {
                 supportsTools: m.capabilities?.supportsTools ?? false,
                 supportsThinking: m.capabilities?.supportsThinking ?? false,
-                contextLength: m.capabilities?.contextLength ?? 4096,
+                contextLength: m.capabilities?.contextLength ?? 32768,
                 family: m.capabilities?.family ?? '',
                 parameterSize: m.capabilities?.parameterSize ?? '',
                 quantization: m.capabilities?.quantization ?? '',
@@ -1415,6 +1603,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             agentThinkingOverrides: stateResult.state.agentThinkingOverrides ?? {},
             defaultProvider: stateResult.state.defaultProvider ?? 'ollama',
             defaultModel: stateResult.state.defaultModel ?? '',
+            ...(stateResult.state.contextLimit ? { contextLimit: stateResult.state.contextLimit } : {}),
           });
         }
         // Also refresh provider model list
@@ -1489,8 +1678,14 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   // ── Stream Event Handler ─────────────────────────────────────────────────
 
   handleStreamEvent: (event: StreamEvent) => {
+    const isForeignRequest = (): boolean => {
+      const curReqId = get().currentRequestId;
+      return Boolean(curReqId && event.requestId && event.requestId !== curReqId);
+    };
+
     switch (event.type) {
       case 'text': {
+        if (isForeignRequest()) break;
         if (typeof event.delta === 'string') {
           const base = pendingStreamingText !== null ? pendingStreamingText : get().streamingText;
           pendingStreamingText = base + event.delta;
@@ -1504,6 +1699,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       }
 
       case 'thought_delta': {
+        if (isForeignRequest()) break;
         if (typeof event.delta === 'string') {
           const base = pendingStreamingThoughts !== null ? pendingStreamingThoughts : get().streamingThoughts;
           pendingStreamingThoughts = base + event.delta;
@@ -1517,6 +1713,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       }
 
       case 'tool_call_start': {
+        if (isForeignRequest()) break;
         flushStreamBuffer();
         if (!event.toolCall) break;
         const tc: ToolCallDisplay = {
@@ -1528,6 +1725,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       }
 
       case 'tool_call_end': {
+        if (isForeignRequest()) break;
         if (!event.toolCallId) break;
         set((s) => {
           const matchedTc = s.toolCalls.find((tc) => tc.id === event.toolCallId);
@@ -1566,10 +1764,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         // own iteration events with their smaller maxIterations (e.g. 25). Without a
         // requestId filter these events clobber the parent run's displayed max.
         // Filter: ignore events whose requestId doesn't match the current run.
-        {
-          const curReqId = get().currentRequestId;
-          if (curReqId && event.requestId && event.requestId !== curReqId) break;
-        }
+        if (isForeignRequest()) break;
         // event.max from agent-loop already resolves maxIterOverride vs agent.maxIterations,
         // so it reflects the actual enforced limit. Always trust it for display.
         // Also track context usage in real-time for visibility.
@@ -1606,8 +1801,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         }
 
         // 2. Log model change mid-session for debug tracking
-        const curReqId = get().currentRequestId;
-        if (!curReqId || !event.requestId || event.requestId === curReqId) {
+        if (!isForeignRequest()) {
           const lastModel = get()._lastLoggedModel;
           if (event.model && event.model !== lastModel) {
             get().addDebugLog('session', '───────────────────────────────────────────────────────────────', {});
@@ -1620,20 +1814,21 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             get().addDebugLog('session', '───────────────────────────────────────────────────────────────', {});
 
             // Set toast notification for UI
+            const toastTs = Date.now();
             set({
               _lastLoggedModel: event.model,
               modelChangeToast: {
                 previousModel: lastModel || 'initial',
                 newModel: event.model,
                 provider: event.provider,
-                timestamp: Date.now(),
+                timestamp: toastTs,
               },
             });
 
             // Auto-clear toast after 5 seconds
             setTimeout(() => {
               const current = get().modelChangeToast;
-              if (current && current.timestamp === Date.now()) {
+              if (current && current.timestamp === toastTs) {
                 set({ modelChangeToast: null });
               }
             }, 5000);
@@ -1725,6 +1920,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         }
         break;
       case 'error': {
+        if (isForeignRequest()) break;
         flushStreamBuffer();
         const errText = 'Error: ' + (event.error ?? 'Unknown error');
         // Retry errors (fetch failed, HTTP 5xx) contain "(retry N/M" in their
@@ -1821,11 +2017,14 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
                           : null;
             const cacheRead = Math.max(0, u.cacheReadTokens ?? 0);
             const cacheWrite = Math.max(0, u.cacheCreationTokens ?? 0);
+            // Providers emit promptTokens inclusive of cached tokens; subtract cached
+            // read/write tokens (clamped at 0) so uncached input tokens aren't double-billed.
+            const uncachedPrompt = Math.max(0, (u.promptTokens ?? 0) - cacheRead - cacheWrite);
             updates.sessionCacheReadTokens = s.sessionCacheReadTokens + cacheRead;
             if (rates) {
               const [inp, out, cr, cw] = rates;
               const turnCost =
-                ((u.promptTokens ?? 0) / 1e6) * inp +
+                (uncachedPrompt / 1e6) * inp +
                 ((u.completionTokens ?? 0) / 1e6) * out +
                 (cacheRead / 1e6) * cr +
                 (cacheWrite / 1e6) * cw;
@@ -1941,10 +2140,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         // Filter sub-agent compaction events so they don't update the parent run's display.
         // Sub-agents use different models with different context limits; letting their
         // events through causes the displayed context window to flicker between model sizes.
-        {
-          const curReqId = get().currentRequestId;
-          if (curReqId && event.requestId && event.requestId !== curReqId) break;
-        }
+        if (isForeignRequest()) break;
         get().loadSessionContext();
         if (event.contextUsage !== undefined) {
           set({ contextUsage: event.contextUsage });
@@ -1962,17 +2158,47 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         break;
 
       case 'custom': {
-        // Mid-run queue injection: the engine picked up a queued user follow-up.
-        // Append it to the chat at the injection point so the conversation shown
-        // matches the actual session context. Other custom events (e.g.
-        // approval_request) are handled by OrchestratorPanel's own listener.
-        const data = (event as unknown as { data?: { subType?: string; message?: string } }).data;
-        if (data?.subType === 'queued_message_injected') {
+        const data = (event as unknown as { data?: Record<string, unknown> }).data;
+        if (data?.subType === 'approval_request' && typeof data.approvalId === 'string') {
+          const options = Array.isArray(data.options)
+            ? (data.options as unknown[]).filter(
+                (o): o is { id: string; label: string } =>
+                  !!o &&
+                  typeof (o as { id?: unknown }).id === 'string' &&
+                  typeof (o as { label?: unknown }).label === 'string',
+              )
+            : [];
+          const req: PendingApprovalRequest = {
+            approvalId: data.approvalId,
+            toolName: typeof data.toolName === 'string' ? data.toolName : 'tool',
+            args: (data.args && typeof data.args === 'object' ? (data.args as Record<string, unknown>) : {}),
+            kind: data.kind === 'path' ? 'path' : 'tool',
+            path: typeof data.path === 'string' ? data.path : undefined,
+            access: data.access === 'write' ? 'write' : 'read',
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            warning: typeof data.warning === 'string' ? data.warning : undefined,
+            options,
+            supportsScopes: data.supportsScopes === true,
+            autoReleasable: data.autoReleasable !== false,
+          };
+          set((s) => {
+            if (s.pendingApprovals.some((a) => a.approvalId === req.approvalId)) return s;
+            return { pendingApprovals: [...s.pendingApprovals, req] };
+          });
+        } else if (data?.subType === 'approval_cancelled' && typeof data.approvalId === 'string') {
+          const cancelledId = data.approvalId;
+          set((s) => ({
+            pendingApprovals: s.pendingApprovals.filter((a) => a.approvalId !== cancelledId),
+          }));
+        } else if (data?.subType === 'queued_message_injected') {
+          if (typeof data.message === 'string') {
+            get().removePendingMessageByText(data.message);
+          }
           // The engine appended the message to the backend session BEFORE emitting
           // this event, so loadSessionContext() will fetch it with the correct ID.
-          // Creating a synthetic message here causes a permanent ID mismatch that
-          // pins the message at the bottom of the chat forever.
           get().loadSessionContext();
+        } else if (data?.subType === 'models_refreshed') {
+          get().loadProviderModels();
         }
         break;
       }
@@ -2040,7 +2266,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   setMaxIterOverride: (n: number) => {
-    set({ maxIterOverride: Math.min(1000, Math.max(0, n)) });
+    set({ maxIterOverride: Math.min(10000, Math.max(0, n)) });
   },
 
   setAutoApprove: (enabled: boolean) => {
@@ -2259,7 +2485,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         // Reload the list to stay in sync
         await get().loadCustomPersonas();
         // Also refresh agents list since custom personas appear there
-        await get().initialize();
+        await get().refreshAgents();
         return { success: true };
       }
       return { success: false, error: result.error };
@@ -2274,7 +2500,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       const result = await window.electronAPI.orchestratorUpdateCustomPersona(id, updates);
       if (result.success) {
         await get().loadCustomPersonas();
-        await get().initialize();
+        await get().refreshAgents();
         return { success: true };
       }
       return { success: false, error: result.error };
@@ -2289,7 +2515,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       const result = await window.electronAPI.orchestratorDeleteCustomPersona(id);
       if (result.success) {
         await get().loadCustomPersonas();
-        await get().initialize();
+        await get().refreshAgents();
         return { success: true };
       }
       return { success: false, error: result.error };
@@ -2347,10 +2573,43 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     try {
       const result = await window.electronAPI.orchestratorModels();
       if (result.success) {
-        set({
-          providerModels: result.models ?? [],
+        const models = result.models ?? [];
+        const updates: Partial<OrchestratorState> = {
+          providerModels: models,
           modelAssignments: result.assignments ?? [],
-        });
+          availableModels: models.map((m) => ({
+            name: m.id,
+            capabilities: {
+              supportsTools: m.supportsTools ?? false,
+              supportsThinking: m.supportsThinking ?? false,
+              contextLength: m.contextLength ?? 32768,
+              family: m.family ?? '',
+              parameterSize: m.metadata?.parameterSize ?? '',
+              quantization: m.metadata?.quantization ?? '',
+            },
+            isAvailable: true,
+          })),
+        };
+        try {
+          const stateResult = await window.electronAPI.orchestratorState?.();
+          if (stateResult?.success && stateResult.state) {
+            if (stateResult.state.contextLimit) {
+              updates.contextLimit = stateResult.state.contextLimit;
+            }
+            if (stateResult.state.defaultProvider !== undefined) {
+              updates.defaultProvider = stateResult.state.defaultProvider;
+            }
+            if (stateResult.state.defaultModel !== undefined) {
+              updates.defaultModel = stateResult.state.defaultModel;
+            }
+            if (stateResult.state.agentModelOverrides !== undefined) {
+              updates.agentModelOverrides = stateResult.state.agentModelOverrides;
+            }
+          }
+        } catch (_stateErr: unknown) {
+          // Keep existing state fields if state fetch fails
+        }
+        set(updates);
       }
     } catch (err: unknown) {
       log.error('Failed to load provider models:', err);
@@ -2468,16 +2727,46 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   setReasoningFormat: (format: 'none' | 'separate' | 'auto') => {
     set({ reasoningFormat: format });
     try { localStorage.setItem('vibe_reasoningFormat', JSON.stringify(format)); } catch (_e: unknown) { void _e; }
+    void (async () => {
+      try {
+        const res = await window.electronAPI.orchestratorProviderSettings?.('get');
+        if (res?.success && res.settings) {
+          await window.electronAPI.orchestratorProviderSettings('save', { ...res.settings, reasoningFormat: format });
+        }
+      } catch (err: unknown) {
+        log.error('Failed to persist reasoningFormat to provider_settings.json:', err);
+      }
+    })();
   },
 
   setPrefillKvCache: (enabled: boolean) => {
     set({ prefillKvCache: enabled });
     try { localStorage.setItem('vibe_prefillKvCache', JSON.stringify(enabled)); } catch (_e: unknown) { void _e; }
+    void (async () => {
+      try {
+        const res = await window.electronAPI.orchestratorProviderSettings?.('get');
+        if (res?.success && res.settings) {
+          await window.electronAPI.orchestratorProviderSettings('save', { ...res.settings, prefillKvCache: enabled });
+        }
+      } catch (err: unknown) {
+        log.error('Failed to persist prefillKvCache to provider_settings.json:', err);
+      }
+    })();
   },
 
   setStripThinkingFromHistory: (enabled: boolean) => {
     set({ stripThinkingFromHistory: enabled });
     try { localStorage.setItem('vibe_stripThinkingFromHistory', JSON.stringify(enabled)); } catch (_e: unknown) { void _e; }
+    void (async () => {
+      try {
+        const res = await window.electronAPI.orchestratorProviderSettings?.('get');
+        if (res?.success && res.settings) {
+          await window.electronAPI.orchestratorProviderSettings('save', { ...res.settings, stripThinkingFromHistory: enabled });
+        }
+      } catch (err: unknown) {
+        log.error('Failed to persist stripThinkingFromHistory to provider_settings.json:', err);
+      }
+    })();
   },
 
   setShowThinkingBubble: (enabled: boolean) => {
@@ -2513,7 +2802,19 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         settings.maxContextBudget = budget;
         const saveResult = await window.electronAPI.orchestratorProviderSettings('save', settings);
         if (saveResult.success) {
-          set({ maxContextBudget: budget });
+          let updatedLimit: number | undefined;
+          try {
+            const stateResult = await window.electronAPI.orchestratorState?.();
+            if (stateResult?.success && stateResult.state?.contextLimit) {
+              updatedLimit = stateResult.state.contextLimit;
+            }
+          } catch (_stateErr: unknown) {
+            // Fall through to optimistic update
+          }
+          set({
+            maxContextBudget: budget,
+            ...(updatedLimit ? { contextLimit: updatedLimit } : {}),
+          });
           return true;
         }
       }

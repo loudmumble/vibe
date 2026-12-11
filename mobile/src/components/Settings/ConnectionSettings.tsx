@@ -8,7 +8,15 @@ import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator 
 import { useConnectionStore } from '../../stores/connectionStore';
 import { useNetworkStatus } from '../../hooks/useNetworkStatus';
 import { enroll } from '../../services/darkwarden';
-import { getIdentity, clearIdentity, hasMtlsIdentity } from '../../services/identity';
+import {
+  getIdentity,
+  clearIdentity,
+  hasMtlsIdentity,
+  isIdentityExpired,
+  saveToken,
+  getToken,
+  NATIVE_MTLS_SUPPORTED,
+} from '../../services/identity';
 import { colors } from '../../theme/colors';
 
 export function ConnectionSettings() {
@@ -19,18 +27,41 @@ export function ConnectionSettings() {
   const [dwUrl, setDwUrl] = React.useState('');
   const [joinToken, setJoinToken] = React.useState('');
   const [enrolling, setEnrolling] = React.useState(false);
+  const [enrollError, setEnrollError] = React.useState<string | null>(null);
   const [idTick, setIdTick] = React.useState(0); // re-render after enroll/clear
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- idTick explicitly invalidates cached keystore read
   const identity = React.useMemo(() => getIdentity(), [idTick]);
+  const expired = React.useMemo(() => (identity ? isIdentityExpired() : false), [identity]);
+
+  // Sync hydrated keystore token into connectionStore if not yet populated
+  React.useEffect(() => {
+    const stored = getToken();
+    if (stored && !connection.token) {
+      setConnection({ token: stored });
+    }
+  }, [connection.token, setConnection]);
+
+  const handleTokenChange = (raw: string) => {
+    const token = raw.length ? raw : undefined;
+    setConnection({ token });
+    void saveToken(token ?? null);
+  };
 
   const handleEnroll = async () => {
     setEnrolling(true);
+    setEnrollError(null);
     const r = await enroll(dwUrl, joinToken);
     setEnrolling(false);
     setIdTick((t) => t + 1);
-    if (r.success) setJoinToken('');
+    if (r.success) {
+      setJoinToken('');
+    } else if (r.error) {
+      setEnrollError(r.error);
+    }
   };
   const handleClearIdentity = async () => {
     await clearIdentity();
+    setEnrollError(null);
     setIdTick((t) => t + 1);
   };
 
@@ -90,8 +121,8 @@ export function ConnectionSettings() {
         <TextInput
           style={styles.input}
           value={connection.token ?? ''}
-          onChangeText={(token) => setConnection({ token: token.length ? token : undefined })}
-          placeholder="(mTLS preferred)"
+          onChangeText={handleTokenChange}
+          placeholder={NATIVE_MTLS_SUPPORTED ? '(mTLS preferred)' : 'VIBE_API_TOKEN (required)'}
           placeholderTextColor={colors.overlay0}
           autoCapitalize="none"
           autoCorrect={false}
@@ -103,10 +134,18 @@ export function ConnectionSettings() {
     <View style={styles.section}>
       <View style={styles.sectionHead}>
         <Text style={styles.sectionLabel}>FLEET IDENTITY (mTLS)</Text>
-        <Text style={[styles.status, { color: identity ? colors.green : colors.overlay0 }]}>
-          {identity ? (hasMtlsIdentity() ? '● enrolled' : '● partial') : '○ none'}
+        <Text style={[styles.status, { color: identity ? (expired ? colors.red : colors.green) : colors.overlay0 }]}>
+          {identity ? (expired ? '● expired' : hasMtlsIdentity() ? '● enrolled' : '● partial') : '○ none'}
         </Text>
       </View>
+
+      {!NATIVE_MTLS_SUPPORTED && (
+        <Text style={styles.notice}>
+          Note: React Native fetch/SSE cannot attach client certificates natively yet. Keep an API token configured above for authenticated requests.
+        </Text>
+      )}
+
+      {enrollError && <Text style={styles.errorText}>{enrollError}</Text>}
 
       {identity ? (
         <>
@@ -114,6 +153,14 @@ export function ConnectionSettings() {
             <Text style={styles.label}>Identity</Text>
             <Text style={styles.settingValueText}>{identity.name ?? '(unnamed)'}</Text>
           </View>
+          {identity.notAfter && (
+            <View style={styles.row}>
+              <Text style={styles.label}>Expires</Text>
+              <Text style={[styles.settingValueText, expired && { color: colors.red }]}>
+                {new Date(identity.notAfter).toLocaleString()}
+              </Text>
+            </View>
+          )}
           <TouchableOpacity style={[styles.actionBtn, styles.actionDanger]} onPress={handleClearIdentity}>
             <Text style={styles.actionDangerText}>Clear identity</Text>
           </TouchableOpacity>
@@ -164,6 +211,8 @@ const styles = StyleSheet.create({
   sectionHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
   sectionLabel: { color: colors.overlay0, fontSize: 11, fontWeight: '700', letterSpacing: 1 },
   status: { fontSize: 11, fontWeight: '600' },
+  notice: { color: colors.yellow, fontSize: 11, lineHeight: 15, marginBottom: 8 },
+  errorText: { color: colors.red, fontSize: 11, marginBottom: 8 },
   row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 8 },
   label: { color: colors.text, fontSize: 13, flexShrink: 1 },
   input: { color: colors.text, fontSize: 13, backgroundColor: colors.surface0, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6, minWidth: 150, textAlign: 'right' },

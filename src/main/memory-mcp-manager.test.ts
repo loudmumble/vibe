@@ -6,7 +6,7 @@
  * (the real MCP round-trip is proven in scripts/prove-memory-mcp.ts).
  */
 import { describe, it, expect } from 'vitest';
-import { memoryMcpManager } from './memory-mcp-manager';
+import { memoryMcpManager, resolveMemoryMcpLaunch } from './memory-mcp-manager';
 import { processRegistry } from './process-registry';
 
 const pidAlive = (pid: number): boolean => {
@@ -22,6 +22,15 @@ const waitGone = async (pid: number, ms = 3000): Promise<boolean> => {
 };
 
 describe('MemoryMcpManager lifecycle + ProcessRegistry teardown', () => {
+  it('resolveMemoryMcpLaunch() points to compiled memory-mcp-server.js with ELECTRON_RUN_AS_NODE (D-53)', () => {
+    const spec = resolveMemoryMcpLaunch();
+    expect(spec.command).toBe(process.execPath);
+    expect(spec.args.length).toBe(1);
+    expect(spec.args[0].endsWith('memory-mcp-server.js')).toBe(true);
+    expect(spec.args[0].endsWith('.ts')).toBe(false);
+    expect(spec.env?.ELECTRON_RUN_AS_NODE).toBe('1');
+  });
+
   it('start() registers a live child; killAll() removes it (PID gone)', async () => {
     // A trivial long-lived node child stands in for the MCP server entry.
     const before = processRegistry.size;

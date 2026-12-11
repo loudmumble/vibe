@@ -6,6 +6,7 @@
  * loosely and surface whatever it returns.
  */
 import { useFleetStore } from '../stores/fleetStore';
+import { useConnectionStore } from '../stores/connectionStore';
 import { getToken } from './identity';
 
 export interface FleetProject {
@@ -38,7 +39,7 @@ function base(): string {
   return useFleetStore.getState().stateApiUrl.replace(/\/+$/, '');
 }
 function authHeaders(): Record<string, string> {
-  const t = getToken();
+  const t = getToken() ?? useConnectionStore.getState().connection.token;
   return t ? { Authorization: `Bearer ${t}` } : {};
 }
 function asArray<T>(v: unknown): T[] {

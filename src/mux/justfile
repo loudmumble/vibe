@@ -3,7 +3,7 @@
 # Run tests
 test:
     cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
-    python3 -m unittest scripts.test_changelog scripts.test_vendor_libghostty_vt
+    python3 -m unittest scripts.test_changelog
 
 # Run fast local lint checks
 lint:
@@ -16,7 +16,7 @@ ci: lint
 
 # Check formatting + run unit tests + maintenance script tests
 check: ci
-    python3 -m unittest scripts.test_changelog scripts.test_vendor_libghostty_vt
+    python3 -m unittest scripts.test_changelog
 
 # Install repo-local git hooks
 install-hooks:
@@ -31,10 +31,6 @@ build:
 # Build the website and documentation
 website-build:
     cd website && bun install --frozen-lockfile && bun run build
-
-# Build the vendored libghostty-vt source dist
-build-libghostty-vt:
-    scripts/build_vendored_libghostty_vt.sh
 
 # Check that public docs and changelog have been finalized from docs/next before release
 release-docs-check:

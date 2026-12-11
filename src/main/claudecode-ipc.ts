@@ -63,6 +63,16 @@ function readApiKey(): string {
   return '';
 }
 
+function sendToWindow(channel: string, ...args: unknown[]): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args);
+  }
+}
+
+export function setClaudeCodeWindow(window: BrowserWindow | null): void {
+  mainWindow = window;
+}
+
 function getOrCreateBridge(): ClaudeCodeBridge {
   if (!bridge) {
     bridge = new ClaudeCodeBridge();
@@ -75,28 +85,28 @@ function wireBridgeToWindow(): void {
   if (!bridge) return;
 
   bridge.on('event', (event: unknown) => {
-    mainWindow?.webContents.send('claudecode:event', event);
+    sendToWindow('claudecode:event', event);
   });
 
   bridge.on('raw', (text: string) => {
-    mainWindow?.webContents.send('claudecode:raw', text);
+    sendToWindow('claudecode:raw', text);
   });
 
   bridge.on('stderr', (text: string) => {
-    mainWindow?.webContents.send('claudecode:stderr', text);
+    sendToWindow('claudecode:stderr', text);
   });
 
   bridge.on('status', (status: unknown) => {
-    mainWindow?.webContents.send('claudecode:status', status);
+    sendToWindow('claudecode:status', status);
   });
 
   bridge.on('session-cleared', () => {
-    mainWindow?.webContents.send('claudecode:session-cleared');
+    sendToWindow('claudecode:session-cleared');
   });
 
   bridge.on('error', (err: Error) => {
     log.error('ClaudeCode IPC error:', err);
-    mainWindow?.webContents.send('claudecode:error', { message: err.message });
+    sendToWindow('claudecode:error', { message: err.message });
   });
 }
 
@@ -247,57 +257,63 @@ export function setupClaudeCodeIPC(window: BrowserWindow): void {
       }
     }
 
+    const cleanupTempPrompt = () => {
+      if (!tmpPath) return;
+      const toRemove = tmpPath;
+      tmpPath = null;
+      deleteSystemPromptFile(toRemove);
+      const args = b.config.extraArgs ?? [];
+      b.updateConfig({
+        extraArgs: args.filter((a, i) => {
+          if (a === '--system-prompt-file' && args[i + 1] === toRemove) return false;
+          if (a === toRemove && i > 0 && args[i - 1] === '--system-prompt-file') return false;
+          return true;
+        }),
+      });
+    };
+
     // 4. Wire result listener for verify + marker parsing
     const onResult = async (event: unknown) => {
       const ev = event as { type?: string; result?: string };
       if (ev.type !== 'result') return;
 
+      b.off('event', onResult);
+      b.off('status', onStopped);
+      cleanupTempPrompt();
+
       const resultText = ev.result ?? '';
 
       const { markers } = parseVibeMarkers(resultText);
       if (markers.length > 0) {
-        mainWindow?.webContents.send('claudecode:opt-chips', markers);
+        sendToWindow('claudecode:opt-chips', markers);
       }
 
       if (cpevEnabled && classify?.successCriteria) {
-        const verified = await verifyCpev(classify.successCriteria, resultText, cpevVerifyModel, apiKey);
-        mainWindow?.webContents.send('claudecode:opt-verify-result', {
-          pass: verified.pass,
-          reason: verified.reason,
-          successCriteria: classify.successCriteria,
-        });
+        try {
+          const verified = await verifyCpev(classify.successCriteria, resultText, cpevVerifyModel, apiKey);
+          sendToWindow('claudecode:opt-verify-result', {
+            pass: verified.pass,
+            reason: verified.reason,
+            successCriteria: classify.successCriteria,
+          });
+        } catch (verifyErr) {
+          log.warn('claudecode:send-optimized verifyCpev error:', verifyErr);
+        }
       }
-
-      deleteSystemPromptFile(tmpPath);
-
-      if (tmpPath) {
-        const args = b.config.extraArgs ?? [];
-        b.updateConfig({
-          extraArgs: args.filter((a, i) => {
-            if (a === '--system-prompt-file') return false;
-            if (i > 0 && args[i - 1] === '--system-prompt-file') return false;
-            return true;
-          }),
-        });
-        tmpPath = null;
-      }
-
-      b.off('event', onResult);
     };
 
-    b.on('event', onResult);
-
     // Safety net: if bridge process exits without emitting a 'result' event
-    // (crash, abort, or signal kill), clean up the listener and temp file.
+    // (crash, abort, or signal kill), clean up the listeners, temp file, and extraArgs.
     const onStopped = (status: unknown) => {
       const s = status as { running?: boolean };
       if (s.running === false) {
         b.off('event', onResult);
         b.off('status', onStopped);
-        deleteSystemPromptFile(tmpPath);
-        tmpPath = null;
+        cleanupTempPrompt();
       }
     };
+
+    b.on('event', onResult);
     b.on('status', onStopped);
 
     try {
@@ -306,7 +322,7 @@ export function setupClaudeCodeIPC(window: BrowserWindow): void {
     } catch (err) {
       b.off('event', onResult);
       b.off('status', onStopped);
-      deleteSystemPromptFile(tmpPath);
+      cleanupTempPrompt();
       log.error('claudecode:send-optimized', err);
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -332,118 +348,133 @@ export function setupClaudeCodeIPC(window: BrowserWindow): void {
     const apiKey = readApiKey();
     orchAbortFlag = false;
 
-    mainWindow?.webContents.send('claudecode:orch-running', true);
+    sendToWindow('claudecode:orch-running', true);
 
-    for (const task of tasks) {
-      if (orchAbortFlag) break;
-      mainWindow?.webContents.send('claudecode:orch-progress', { taskId: task.id, status: 'running', phase: 'classify' });
+    try {
+      for (const task of tasks) {
+        if (orchAbortFlag) break;
+        sendToWindow('claudecode:orch-progress', { taskId: task.id, status: 'running', phase: 'classify' });
 
-      if (taskSessionMode === 'independent') {
-        getOrCreateBridge().newSession();
+        if (taskSessionMode === 'independent') {
+          getOrCreateBridge().newSession();
+        }
+
+        const b = getOrCreateBridge();
+        const classify: CpevClassifyResult | null = await classifyCpev(task.text, cpevClassifyModel, apiKey);
+
+        let attempts = 0;
+        let lastFailReason = '';
+        let taskDone = false;
+
+        while (attempts < ralphMaxIterations && !taskDone && !orchAbortFlag) {
+          attempts++;
+          sendToWindow('claudecode:orch-progress', { taskId: task.id, status: 'running', phase: 'execute' });
+
+          const isRetry = attempts > 1;
+          let augmented = isRetry
+            ? buildRalphRetryMessage(task.text, lastFailReason, attempts, ralphMaxIterations)
+            : (gstackEnabled ? gstackTransform(task.text, '', allowedTools) : task.text);
+
+          const planHint = classify ? buildPlanHint(classify) : null;
+          const isResume = b.sessionId !== null && taskSessionMode === 'chain';
+          let tmpPath: string | null = null;
+
+          if (!isResume) {
+            tmpPath = writeSystemPromptFile('orchestrated', planHint ?? undefined);
+            if (tmpPath) {
+              b.updateConfig({ extraArgs: [...(b.config.extraArgs ?? []), '--system-prompt-file', tmpPath] });
+            }
+          } else if (planHint) {
+            augmented = `${planHint}\n\n${augmented}`;
+          }
+
+          let resultText = '';
+          try {
+            resultText = await new Promise<string>((resolve, reject) => {
+              const cleanup = () => {
+                b.off('event', onEv);
+                b.off('error', onErr);
+                b.off('status', onStatus);
+              };
+              const onEv = (event: unknown) => {
+                const ev = event as { type?: string; result?: string };
+                if (ev.type === 'result') {
+                  cleanup();
+                  resolve(ev.result ?? '');
+                }
+              };
+              const onErr = (err: unknown) => {
+                cleanup();
+                reject(err instanceof Error ? err : new Error(String(err)));
+              };
+              const onStatus = (status: unknown) => {
+                const s = status as { running?: boolean; aborted?: boolean };
+                if (s.running === false) {
+                  cleanup();
+                  resolve('');
+                }
+              };
+              b.on('event', onEv);
+              b.on('error', onErr);
+              b.on('status', onStatus);
+              b.send(augmented);
+            });
+          } finally {
+            if (tmpPath) {
+              const toRemove = tmpPath;
+              tmpPath = null;
+              deleteSystemPromptFile(toRemove);
+              const args = b.config.extraArgs ?? [];
+              b.updateConfig({
+                extraArgs: args.filter((a, i) => {
+                  if (a === '--system-prompt-file' && args[i + 1] === toRemove) return false;
+                  if (a === toRemove && i > 0 && args[i - 1] === '--system-prompt-file') return false;
+                  return true;
+                }),
+              });
+            }
+          }
+
+          const { markers } = parseVibeMarkers(resultText);
+          if (markers.length > 0) {
+            sendToWindow('claudecode:opt-chips', markers);
+          }
+
+          sendToWindow('claudecode:orch-progress', {
+            taskId: task.id, status: 'running', phase: 'verify', sessionId: b.sessionId ?? undefined,
+          });
+
+          const verified = classify?.successCriteria
+            ? await verifyCpev(classify.successCriteria, resultText, cpevVerifyModel, apiKey)
+            : { pass: true, reason: '' };
+
+          if (verified.pass) {
+            taskDone = true;
+            sendToWindow('claudecode:orch-progress', {
+              taskId: task.id, status: 'done', phase: 'verify', sessionId: b.sessionId ?? undefined,
+            });
+          } else {
+            lastFailReason = verified.reason;
+            if (attempts >= ralphMaxIterations) {
+              sendToWindow('claudecode:orch-progress', { taskId: task.id, status: 'failed', phase: 'verify' });
+            }
+          }
+        }
       }
 
-      const b = getOrCreateBridge();
-      const classify: CpevClassifyResult | null = await classifyCpev(task.text, cpevClassifyModel, apiKey);
-
-      let attempts = 0;
-      let lastFailReason = '';
-      let taskDone = false;
-
-      while (attempts < ralphMaxIterations && !taskDone && !orchAbortFlag) {
-        attempts++;
-        mainWindow?.webContents.send('claudecode:orch-progress', { taskId: task.id, status: 'running', phase: 'execute' });
-
-        const isRetry = attempts > 1;
-        let augmented = isRetry
-          ? buildRalphRetryMessage(task.text, lastFailReason, attempts, ralphMaxIterations)
-          : (gstackEnabled ? gstackTransform(task.text, '', allowedTools) : task.text);
-
-        const planHint = classify ? buildPlanHint(classify) : null;
-        const isResume = b.sessionId !== null && taskSessionMode === 'chain';
-        let tmpPath: string | null = null;
-
-        if (!isResume) {
-          tmpPath = writeSystemPromptFile('orchestrated', planHint ?? undefined);
-          if (tmpPath) {
-            b.updateConfig({ extraArgs: [...(b.config.extraArgs ?? []), '--system-prompt-file', tmpPath] });
-          }
-        } else if (planHint) {
-          augmented = `${planHint}\n\n${augmented}`;
-        }
-
-        const resultText = await new Promise<string>((resolve, reject) => {
-          const cleanup = () => {
-            b.off('event', onEv);
-            b.off('error', onErr);
-            b.off('status', onStatus);
-          };
-          const onEv = (event: unknown) => {
-            const ev = event as { type?: string; result?: string };
-            if (ev.type === 'result') {
-              cleanup();
-              resolve(ev.result ?? '');
-            }
-          };
-          const onErr = (err: unknown) => {
-            cleanup();
-            reject(err instanceof Error ? err : new Error(String(err)));
-          };
-          const onStatus = (status: unknown) => {
-            const s = status as { running?: boolean; aborted?: boolean };
-            if (s.running === false) {
-              cleanup();
-              resolve('');
-            }
-          };
-          b.on('event', onEv);
-          b.on('error', onErr);
-          b.on('status', onStatus);
-          b.send(augmented);
-        });
-
-        deleteSystemPromptFile(tmpPath);
-        if (tmpPath) {
-          const args = b.config.extraArgs ?? [];
-          b.updateConfig({
-            extraArgs: args.filter((a, i) => a !== '--system-prompt-file' && (i === 0 || args[i - 1] !== '--system-prompt-file')),
-          });
-        }
-
-        const { markers } = parseVibeMarkers(resultText);
-        if (markers.length > 0) {
-          mainWindow?.webContents.send('claudecode:opt-chips', markers);
-        }
-
-        mainWindow?.webContents.send('claudecode:orch-progress', {
-          taskId: task.id, status: 'running', phase: 'verify', sessionId: b.sessionId ?? undefined,
-        });
-
-        const verified = classify?.successCriteria
-          ? await verifyCpev(classify.successCriteria, resultText, cpevVerifyModel, apiKey)
-          : { pass: true, reason: '' };
-
-        if (verified.pass) {
-          taskDone = true;
-          mainWindow?.webContents.send('claudecode:orch-progress', {
-            taskId: task.id, status: 'done', phase: 'verify', sessionId: b.sessionId ?? undefined,
-          });
-        } else {
-          lastFailReason = verified.reason;
-          if (attempts >= ralphMaxIterations) {
-            mainWindow?.webContents.send('claudecode:orch-progress', { taskId: task.id, status: 'failed', phase: 'verify' });
-          }
-        }
-      }
+      return { success: true };
+    } catch (err) {
+      log.error('claudecode:orchestrate error:', err);
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      sendToWindow('claudecode:orch-running', false);
     }
-
-    mainWindow?.webContents.send('claudecode:orch-running', false);
-    return { success: true };
   });
 
   ipcMain.handle('claudecode:orchestrate-abort', () => {
     orchAbortFlag = true;
     getOrCreateBridge().abort();
-    mainWindow?.webContents.send('claudecode:orch-running', false);
+    sendToWindow('claudecode:orch-running', false);
     return { success: true };
   });
 
@@ -492,6 +523,8 @@ export function setupClaudeCodeIPC(window: BrowserWindow): void {
 
   ipcMain.handle('claudecode:write-claude-md', async (_e, payload: { path: string; content: string }) => {
     try {
+      const dir = path.dirname(payload.path);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(payload.path, payload.content, 'utf-8');
       return { success: true, charCount: payload.content.length };
     } catch (err) {
@@ -515,6 +548,8 @@ export function setupClaudeCodeIPC(window: BrowserWindow): void {
 
   ipcMain.handle('claudecode:write-hooks-config', async (_e, hooks: Record<string, unknown>) => {
     try {
+      const dir = path.dirname(SETTINGS_PATH);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       let settings: Record<string, unknown> = {};
       if (fs.existsSync(SETTINGS_PATH)) {
         settings = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8'));

@@ -5,6 +5,7 @@ export interface FileTab {
   content: string;
   language: string;
   isModified: boolean;
+  isRemote?: boolean;
 }
 
 export interface AIMessage {

@@ -129,7 +129,7 @@ const TUIPanel: React.FC<TUIPanelProps> = ({ initialCwd }) => {
         undefined,
         maxIter,
         undefined,
-        false,
+        undefined,
         'pi',
         useOrchestratorStore.getState().useFullSystemPrompt
       );
@@ -177,7 +177,7 @@ agentId: effectiveAgent,
         undefined,
         maxIter,
         undefined,
-        false,
+        undefined,
         'pi',
         useOrchestratorStore.getState().useFullSystemPrompt
       );
@@ -384,7 +384,7 @@ agentId: effectiveAgent,
               Max iterations <span className="text-mauve font-mono">{maxIterOverride || maxIterations}</span>
             </label>
             <input
-              type="range" min="1" max="1000" step="1"
+              type="range" min="1" max="10000" step="1"
               value={maxIterOverride || maxIterations}
               onChange={e => {
                 const v = parseInt(e.target.value, 10);
@@ -395,7 +395,7 @@ agentId: effectiveAgent,
               className="w-full accent-mauve"
             />
             <div className="flex justify-between text-overlay0 text-[9px]">
-              <span>1</span><span>200</span>
+              <span>1</span><span>10,000</span>
             </div>
           </div>
 

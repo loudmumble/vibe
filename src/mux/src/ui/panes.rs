@@ -319,7 +319,7 @@ pub(super) fn render_panes(app: &AppState, frame: &mut Frame, area: Rect) {
                     .border_set(border_set);
                 if let Some(title) = ws
                     .pane_state(info.id)
-                    .and_then(|pane| app.terminals.get(&pane.attached_terminal_id()))
+                    .and_then(|pane| app.terminals.get(pane.attached_terminal_id()))
                     .and_then(|terminal| {
                         terminal.border_label(app.show_agent_labels_on_pane_borders)
                     })

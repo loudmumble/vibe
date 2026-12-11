@@ -73,4 +73,58 @@ describe('MemoryStore (JSON fallback / deterministic degradation)', () => {
     expect(store.list().map((e) => e.content)).toContain('imported fact one');
     expect(existsSync(join(dir, '.vibe', 'memory.json'))).toBe(true); // backup kept
   });
+
+  it('learnPreference awaits persistence and never produces NaN confidence (D-53)', async () => {
+    const store = new MemoryStore(dir);
+    const first = await store.learnPreference('indent', '2 spaces', 0.6);
+    expect(first.content).toBe('indent: 2 spaces');
+    expect((first.metadata as Record<string, number>).confidence).toBe(0.6);
+
+    // Simulate a legacy entry whose metadata lacked confidence.
+    store.update(first.id, { metadata: {} });
+    const updated = await store.learnPreference('indent', 'tabs', 0.8);
+    expect(updated.content).toBe('indent: tabs');
+    const conf = (updated.metadata as Record<string, number>).confidence;
+    expect(Number.isFinite(conf)).toBe(true);
+    expect(conf).toBeCloseTo(0.62, 5);
+    expect(store.buildPreferenceProfile()).not.toContain('NaN');
+  });
+});
+
+describe('MemoryStore (SQLite multi-process concurrency, D-53)', () => {
+  let sqliteDir: string;
+
+  beforeEach(() => {
+    sqliteDir = mkdtempSync(join(tmpdir(), 'vibe-mem-sqlite-'));
+  });
+  afterEach(() => {
+    rmSync(sqliteDir, { recursive: true, force: true });
+  });
+
+  it('two MemoryStore instances sharing memory.db do not clobber each other and observe concurrent writes', async () => {
+    const storeA = new MemoryStore(sqliteDir);
+    const storeB = new MemoryStore(sqliteDir);
+    try {
+      expect(storeA.isSqliteBacked()).toBe(true);
+      expect(storeB.isSqliteBacked()).toBe(true);
+
+      await storeA.add({ type: 'preference', content: 'from process A', pinned: false });
+      await storeB.add({ type: 'project', content: 'from process B', pinned: false });
+      // Writing again from A must NOT delete B's row!
+      await storeA.add({ type: 'instruction', content: 'second from process A', pinned: true });
+
+      const contentsA = storeA.list().map((e) => e.content).sort();
+      const contentsB = storeB.list().map((e) => e.content).sort();
+      expect(contentsA).toEqual(['from process A', 'from process B', 'second from process A']);
+      expect(contentsB).toEqual(['from process A', 'from process B', 'second from process A']);
+
+      // Explicit delete from B removes only that row.
+      const rowB = storeB.list('project')[0];
+      expect(storeB.delete(rowB.id)).toBe(true);
+      expect(storeA.list().map((e) => e.content).sort()).toEqual(['from process A', 'second from process A']);
+    } finally {
+      storeA.close();
+      storeB.close();
+    }
+  });
 });

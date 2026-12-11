@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useGameStore } from '../../stores/gameStore';
 import { useTargetStore, parseGdbCrashOutput } from '../../stores/targetStore';
 
-interface Breakpoint { id: string; location: string; enabled: boolean }
+interface Breakpoint { id: string; gdbNum?: number; location: string; enabled: boolean }
 interface Register   { name: string; value: string }
 
 const QUICK_CMDS = ['info registers', 'bt', 'list', 'info breakpoints', 'x/32xg $rsp', 'x/s $rdi', 'info proc mappings'];
@@ -21,6 +21,9 @@ const GDBPanel: React.FC = () => {
   const [args, setArgs]               = useState('');
   const outputRef                     = useRef<HTMLDivElement>(null);
   const lastCrashKeyRef               = useRef<string>('');
+  const nextBpNumRef                  = useRef<number>(1);
+  const sessionActiveRef              = useRef<boolean>(false);
+  sessionActiveRef.current            = sessionActive;
   const { incrementAction, addXP }    = useGameStore();
 
   const storeBinaryPath   = useTargetStore(s => s.binaryPath);
@@ -32,6 +35,27 @@ const GDBPanel: React.FC = () => {
       setBinaryPath(storeBinaryPath);
     }
   }, [storeBinaryPath, binaryPath]);
+
+  // Listen for CodeLens / App.tsx "Debug function" events
+  useEffect(() => {
+    const handleDebugTarget = (e: Event) => {
+      const detail = (e as CustomEvent<{ filePath?: string; binaryPath?: string; funcName?: string }>).detail;
+      const targetPath = detail?.binaryPath || detail?.filePath;
+      if (targetPath) {
+        setBinaryPath(targetPath);
+        useTargetStore.getState().setTarget(targetPath);
+      }
+      if (detail?.funcName) {
+        setBpInput(detail.funcName);
+        useTargetStore.getState().addBreakpoint(detail.funcName);
+        if (sessionActiveRef.current) {
+          void window.electronAPI.gdbSend(`break ${detail.funcName}`);
+        }
+      }
+    };
+    window.addEventListener('vibe:gdb-debug-target', handleDebugTarget);
+    return () => window.removeEventListener('vibe:gdb-debug-target', handleDebugTarget);
+  }, []);
 
   // Subscribe to the persistent gdb session's streamed output.
   useEffect(() => {
@@ -45,14 +69,16 @@ const GDBPanel: React.FC = () => {
 
   useEffect(() => { outputRef.current?.scrollTo(0, outputRef.current.scrollHeight); }, [output]);
 
-  // Best-effort register sidebar + crash detection from accumulated GDB output.
+  // Best-effort register sidebar (deduplicated) + crash detection from accumulated GDB output.
   useEffect(() => {
-    const regs: Register[] = [];
+    const regMap = new Map<string, string>();
     for (const line of output.split('\n')) {
       const m = line.match(/^([a-z][a-z0-9]+)\s+(0x[0-9a-f]+)\b/);
-      if (m) regs.push({ name: m[1], value: m[2] });
+      if (m) regMap.set(m[1], m[2]);
     }
-    if (regs.length > 0) setRegisters(regs.slice(-24));
+    if (regMap.size > 0) {
+      setRegisters(Array.from(regMap.entries()).map(([name, value]) => ({ name, value })).slice(-24));
+    }
 
     const crash = parseGdbCrashOutput(output);
     if (crash) {
@@ -73,6 +99,8 @@ const GDBPanel: React.FC = () => {
     if (!binaryPath) { setOutput('[-] No binary loaded\n'); return false; }
     setOutput('');
     setRegisters([]);
+    setBreakpoints([]);
+    nextBpNumRef.current = 1;
     lastCrashKeyRef.current = '';
     useTargetStore.getState().setTarget(binaryPath);
     const r = await window.electronAPI.gdbStart(binaryPath, args, undefined);
@@ -93,10 +121,19 @@ const GDBPanel: React.FC = () => {
     if (!r.success) { setOutput(prev => prev + `[-] ${r.error}\n`); return; }
     const m = cmd.match(/^(?:break|b)\s+(.+)$/);
     if (m) {
-      setBreakpoints(prev => [...prev, { id: crypto.randomUUID(), location: m[1], enabled: true }]);
+      const gdbNum = nextBpNumRef.current++;
+      setBreakpoints(prev => [...prev, { id: crypto.randomUUID(), gdbNum, location: m[1], enabled: true }]);
       incrementAction('exploitsBuilt');
       addXP(25, 'Breakpoint set');
     }
+  };
+
+  const removeBreakpoint = async (bp: Breakpoint) => {
+    if (sessionActive) {
+      const delCmd = bp.gdbNum !== undefined ? `delete ${bp.gdbNum}` : `clear ${bp.location}`;
+      await send(delCmd);
+    }
+    setBreakpoints(bps => bps.filter(b => b.id !== bp.id));
   };
 
   const handleCommand = async () => {
@@ -274,7 +311,7 @@ const GDBPanel: React.FC = () => {
                   <div key={bp.id} className="flex items-center gap-1 px-2 py-0.5 hover:bg-surface0">
                     <span className="text-green">●</span>
                     <span className="truncate text-text">{bp.location}</span>
-                    <button onClick={() => setBreakpoints(bps => bps.filter(b => b.id !== bp.id))}
+                    <button onClick={() => void removeBreakpoint(bp)}
                       className="text-red ml-auto flex-shrink-0">×</button>
                   </div>
                 ))}

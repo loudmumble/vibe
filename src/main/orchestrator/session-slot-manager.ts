@@ -562,9 +562,20 @@ export class SessionSlotManager {
     }
 
     let diff: string;
+    const tempIndexPath = path.join(
+      os.tmpdir(),
+      `vibe-slot-idx-${slot.slotId}-${randomUUID().slice(0, 8)}`,
+    );
     try {
-      const { stdout } = await execFileAsync('git', ['diff', 'HEAD'], {
+      const env = { ...process.env, GIT_INDEX_FILE: tempIndexPath };
+      await execFileAsync('git', ['add', '-A'], {
         cwd: slot.worktreePath,
+        env,
+        maxBuffer: GIT_MAX_BUFFER,
+      });
+      const { stdout } = await execFileAsync('git', ['diff', '--cached', 'HEAD'], {
+        cwd: slot.worktreePath,
+        env,
         maxBuffer: GIT_MAX_BUFFER,
       });
       diff = stdout;
@@ -573,6 +584,12 @@ export class SessionSlotManager {
         success: false,
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      try {
+        fs.rmSync(tempIndexPath, { force: true });
+      } catch {
+        // Best-effort temp index cleanup
+      }
     }
 
     if (!diff || diff.trim().length === 0) {

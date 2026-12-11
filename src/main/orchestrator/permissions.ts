@@ -167,6 +167,73 @@ function toPrompt(toolName: string, args: Record<string, unknown>, extra: Omit<A
   return { toolName, args, ...extra, options: options.map(({ id, label }) => ({ id, label })) };
 }
 
+function extractRawPathArg(toolName: string, args: Record<string, unknown>): string {
+  const pathArgSpec = FILE_TOOL_PATH_ARG[toolName];
+  if (typeof pathArgSpec === 'string') {
+    return typeof args[pathArgSpec] === 'string' ? (args[pathArgSpec] as string).trim() : '';
+  }
+  if (Array.isArray(pathArgSpec)) {
+    for (const key of pathArgSpec) {
+      if (typeof args[key] === 'string' && (args[key] as string).trim()) {
+        return (args[key] as string).trim();
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Fast synchronous check for whether `authorizeToolCall` might open an
+ * interactive approval modal (`waitForApprovalDecision`). Used by
+ * `StreamingToolExecutor` and `executeToolCallBatch` so calls that need user
+ * approval NEVER run speculatively while the model is streaming or concurrently
+ * alongside other tools — execution strictly pauses until the user responds.
+ */
+export function mightRequireInteractiveApproval(req: {
+  toolName: string;
+  args: Record<string, unknown>;
+  runMode: ApprovalMode;
+  followsToggle: boolean;
+  agent?: AgentDefinition;
+  cwd: string;
+  pathJailOverride?: boolean;
+  sensitivePathReason?: (absPath: string) => string | null;
+}): boolean {
+  const { toolName, args } = req;
+  if (toolName === UPDATE_TASK_LIST_TOOL_ID) return false;
+
+  // 1. Exfiltration screen
+  if (mcpDefense.analyze(args).length > 0) return true;
+
+  // 2. Folder access outside allowed roots (excluding hard-blocked / malformed multiline paths)
+  const rawPath = extractRawPathArg(toolName, args);
+  if (rawPath && !/[\r\n]/.test(rawPath)) {
+    const absPath = path.resolve(req.cwd, expandHome(rawPath));
+    const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
+    const blocked = req.sensitivePathReason?.(absPath) ?? null;
+    if (!blocked && !isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
+      return true;
+    }
+  }
+
+  // 3. Tool approval by mode
+  const liveMode = currentApprovalMode(req.runMode, req.followsToggle);
+  if (liveMode === 'autoApproveAll') return false;
+
+  const risky = permissionStore.getRiskyTools();
+  const isUntrustedMcpTool =
+    toolName.startsWith('mcp__') &&
+    getMcpServer(toolName.split('__')[1] ?? '')?.trusted !== true;
+  const agentRequires = req.agent?.permissions?.requireConfirmation?.some((t) => t === toolName) ?? false;
+  const needsApproval = liveMode === 'allReqApproval' || permissionStore.getAskMode() === 'all' ||
+    risky.has(toolName) || isUntrustedMcpTool || agentRequires;
+  if (!needsApproval) return false;
+
+  const absPath = rawPath && !/[\r\n]/.test(rawPath) ? path.resolve(req.cwd, expandHome(rawPath)) : undefined;
+  const writePath = WRITE_FILE_TOOLS.has(toolName) ? absPath : undefined;
+  return permissionStore.findMatchingRule(toolName, args, writePath) === null;
+}
+
 export async function authorizeToolCall(req: AuthorizeRequest): Promise<AuthorizeResult> {
   const releases: Array<() => void> = [];
   const result = (allowed: boolean, outcome: AuthorizeOutcome, message?: string): AuthorizeResult => ({
@@ -201,17 +268,12 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   }
 
   // ── 2. Folder access ────────────────────────────────────────────────────
-  const pathArgSpec = FILE_TOOL_PATH_ARG[toolName];
-  let rawPath = '';
-  if (typeof pathArgSpec === 'string') {
-    rawPath = typeof args[pathArgSpec] === 'string' ? (args[pathArgSpec] as string) : '';
-  } else if (Array.isArray(pathArgSpec)) {
-    for (const key of pathArgSpec) {
-      if (typeof args[key] === 'string' && (args[key] as string).trim()) {
-        rawPath = args[key] as string;
-        break;
-      }
-    }
+  const rawPath = extractRawPathArg(toolName, args);
+  if (rawPath && /[\r\n]/.test(rawPath)) {
+    // Multiline text (e.g. a shell command or snippet) is never a valid filesystem path.
+    // Return a structured error to the model instead of popping a bogus Folder Access card.
+    return result(false, 'blocked',
+      `Invalid path argument for ${toolName}: path must be a single-line file or directory path, not multiline text.`);
   }
   const absPath = rawPath ? path.resolve(req.cwd, expandHome(rawPath)) : undefined;
   if (absPath) {

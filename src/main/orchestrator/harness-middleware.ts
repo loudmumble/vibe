@@ -32,6 +32,9 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from './local-inference-scheduler';
+import { isToolAllowedForAgent } from './tool-registry';
+import { isPlanModeAllowedTool } from './tool-pipeline';
+import { estimateCost } from './pricing-table';
 
 export const PLAN_MODE_PROMPT_BLOCK =
   '<plan_mode>\nPlan Mode (read-only) is active. Mutating tools are blocked by the harness until Plan Mode is exited.\n</plan_mode>';
@@ -170,6 +173,7 @@ export interface HarnessPromptContextParams<
   cwd: string;
   sessionId: string;
   allTools: T[];
+  agent?: import('./types').AgentDefinition;
   planMode?: boolean;
   compactionMode?: 'deterministic' | 'hybrid' | 'model';
   contextUsagePct?: number;
@@ -304,9 +308,19 @@ export function buildHarnessPromptContext<
     );
   }
 
+  let eligibleTools = params.allTools;
+  if (params.agent) {
+    eligibleTools = eligibleTools.filter(
+      (t) => isToolAllowedForAgent(params.agent, t.id, { compactionMode: params.compactionMode }).allowed,
+    );
+  }
+  if (params.planMode) {
+    eligibleTools = eligibleTools.filter((t) => isPlanModeAllowedTool(t.id));
+  }
+
   const { activeTools, deferredTools } = partitionToolsForSession(
     params.sessionId,
-    params.allTools,
+    eligibleTools,
   );
   const deferredCatalog = buildDeferredToolCatalog(deferredTools);
   if (deferredCatalog) {
@@ -415,6 +429,7 @@ export async function runSharedPostTurnAudit(
         try {
           // Strictly read-only: NO tools passed to the Auditor provider.
           let text = '';
+          let costUsd = 0;
           for await (const chunk of audProvider.stream({
             model: req.model,
             messages: [
@@ -428,11 +443,13 @@ export async function runSharedPostTurnAudit(
             if (req.signal?.aborted) break;
             if (chunk.type === 'text') {
               text += chunk.text;
+            } else if (chunk.type === 'done' && chunk.usage) {
+              costUsd += estimateCost(req.model, chunk.usage, req.provider).costUsd;
             } else if (chunk.type === 'error') {
               throw new Error(chunk.error || 'Auditor stream error');
             }
           }
-          return { text };
+          return { text, costUsd };
         } finally {
           gpuPermit?.release();
         }

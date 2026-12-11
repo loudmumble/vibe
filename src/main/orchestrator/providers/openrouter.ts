@@ -200,6 +200,21 @@ export class OpenRouterProvider implements AIProvider {
     if (tools && Array.isArray(tools) && tools.length > 0) {
       body.tools = tools;
     }
+    if (request.format === 'json') {
+      body.response_format = { type: 'json_object' };
+    } else if (request.format && typeof request.format === 'object') {
+      body.response_format = {
+        type: 'json_schema',
+        json_schema: {
+          name: 'vibe_structured',
+          strict: true,
+          schema: request.format,
+        },
+      };
+    }
+    if (request.enableWebSearch) {
+      body.plugins = [{ id: 'web' }];
+    }
     // OpenRouter has one way to ask any model to reason: `reasoning`. It turns that into
     // whatever the model behind it wants (an effort, or a budget of tokens).
     if (request.reasoningEffort !== undefined) {
@@ -296,6 +311,18 @@ export class OpenRouterProvider implements AIProvider {
     request: ProviderRequest,
   ): Array<Record<string, unknown>> {
     const messages: Array<Record<string, unknown>> = [];
+    let pendingToolImages: Array<Record<string, unknown>> = [];
+    const flushPendingToolImages = (): void => {
+      if (pendingToolImages.length === 0) return;
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: '[Tool screenshot attachment]' },
+          ...pendingToolImages,
+        ],
+      });
+      pendingToolImages = [];
+    };
 
     for (const msg of request.messages) {
       if (msg.role === 'tool') {
@@ -305,8 +332,20 @@ export class OpenRouterProvider implements AIProvider {
           tool_call_id: msg.toolCallId ?? '',
           content: msg.content,
         });
+        if (msg.contentParts && msg.contentParts.length > 0) {
+          for (const part of msg.contentParts) {
+            if (part.type === 'image' && part.source.data) {
+              pendingToolImages.push({
+                type: 'image_url',
+                image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` },
+              });
+            }
+          }
+        }
         continue;
       }
+
+      flushPendingToolImages();
 
       if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
         // Assistant message with tool calls
@@ -354,6 +393,8 @@ export class OpenRouterProvider implements AIProvider {
         });
       }
     }
+
+    flushPendingToolImages();
 
     return messages;
   }

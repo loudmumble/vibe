@@ -10,11 +10,11 @@ describe('pricing-table', () => {
     expect(est.isLocal).toBe(true);
   });
 
-  it('computes accurate Claude Sonnet cost and prompt-cache savings', () => {
+  it('computes accurate Claude Sonnet cost and prompt-cache savings without double-billing cached tokens (D-13)', () => {
     const est = estimateCost(
       'claude-sonnet-4-5',
       {
-        promptTokens: 100_000,
+        promptTokens: 1_000_000, // total input tokens inclusive of 900k cache read
         completionTokens: 10_000,
         cacheReadTokens: 900_000,
         cacheCreationTokens: 0,

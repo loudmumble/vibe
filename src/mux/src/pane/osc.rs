@@ -4,7 +4,7 @@ use tracing::info;
 
 use crate::layout::PaneId;
 
-use super::terminal::GhosttyPaneCore;
+use super::terminal::VtPaneCore;
 
 #[derive(Debug, Default)]
 pub(super) struct DefaultColorOscTracker {
@@ -97,9 +97,9 @@ enum Osc52ForwarderState {
 }
 
 /// Reconstructs OSC 52 clipboard-write sequences from raw PTY bytes so the
-/// main loop can re-emit them. `libghostty-vt` drops `.clipboard_contents`,
-/// so child clipboard writes never reach the host terminal unless we forward
-/// them ourselves.
+/// main loop can re-emit them. The in-house VT emulator leaves OSC 52
+/// clipboard writes unhandled at the VT layer, so child clipboard writes only
+/// reach the host terminal when forwarded here.
 #[derive(Debug, Default)]
 pub(super) struct Osc52Forwarder {
     state: Osc52ForwarderState,
@@ -291,7 +291,7 @@ pub(super) fn should_restore_host_terminal_theme(
 }
 
 pub(super) fn write_host_terminal_theme(
-    terminal: &mut crate::ghostty::Terminal,
+    terminal: &mut crate::vt::Terminal,
     theme: crate::terminal_theme::TerminalTheme,
 ) {
     if let Some(color) = theme.foreground {
@@ -311,7 +311,7 @@ pub(super) fn write_host_terminal_theme(
 }
 
 pub(super) fn restore_host_terminal_theme_if_needed(
-    core: &mut GhosttyPaneCore,
+    core: &mut VtPaneCore,
     pane_id: PaneId,
     shell_pid: u32,
     alternate_screen: bool,
@@ -345,10 +345,10 @@ mod tests {
     use crate::layout::PaneId;
 
     fn pane_default_theme(
-        pane: &super::super::GhosttyPaneTerminal,
+        pane: &super::super::VtPaneTerminal,
     ) -> crate::terminal_theme::TerminalTheme {
         let mut core = pane.core.lock().unwrap();
-        let super::super::terminal::GhosttyPaneCore {
+        let super::super::terminal::VtPaneCore {
             terminal,
             render_state,
             ..
@@ -657,8 +657,8 @@ mod tests {
     #[test]
     fn restore_host_terminal_theme_reapplies_cached_colors() {
         let (tx, _rx) = mpsc::channel(4);
-        let terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
-        let pane = super::super::GhosttyPaneTerminal::new(terminal, tx).unwrap();
+        let terminal = crate::vt::Terminal::new(80, 24, 0).unwrap();
+        let pane = super::super::VtPaneTerminal::new(terminal, tx).unwrap();
         let pane_id = PaneId::from_raw(1);
         let shell_pid = 7;
         let host_theme = crate::terminal_theme::TerminalTheme {

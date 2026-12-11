@@ -50,78 +50,178 @@ export interface SearchHit {
 const MAX_BYTES = 3_000_000;
 const TIMEOUT_MS = 20_000;
 
-function isBlockedIp(rawIp: string): boolean {
-  let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
-
-  if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map(Number);
-    if (parts.length !== 4 || parts.some(n => Number.isNaN(n))) return true;
-    const [a, b] = parts;
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 0) return true; // 0.0.0.0/8 unspecified
-    if (a === 10) return true; // 10.0.0.0/8 RFC1918
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
-    return false;
-  }
-
-  if (net.isIPv6(ip)) {
-    if (ip === '::1' || ip === '::') return true; // loopback / unspecified
-    const firstHextet = ip.split(':')[0];
-    if (/^fe[89ab][0-9a-f]?$/i.test(firstHextet)) return true; // fe80::/10 link-local
-    if (/^f[cd][0-9a-f]{2}$/i.test(firstHextet)) return true; // fc00::/7 ULA
-    return false;
-  }
-
+function isBlockedIpv4Parts(parts: number[]): boolean {
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / shared address space
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255 broadcast
   return false;
 }
 
-async function assertPublicTarget(target: URL): Promise<void> {
+function expandIpv6(ip: string): number[] | null {
+  let addr = ip;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const v4 = addr.slice(lastColon + 1);
+    if (!net.isIPv4(v4)) return null;
+    const p = v4.split('.').map(Number);
+    const hi = ((p[0] << 8) | p[1]).toString(16);
+    const lo = ((p[2] << 8) | p[3]).toString(16);
+    addr = `${addr.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    nums.push(parseInt(g, 16));
+  }
+  return nums;
+}
+
+export function isBlockedIp(rawIp: string): boolean {
+  let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+
+  if (net.isIPv4(ip)) {
+    return isBlockedIpv4Parts(ip.split('.').map(Number));
+  }
+
+  if (net.isIPv6(ip)) {
+    const h = expandIpv6(ip);
+    if (!h) return true;
+    // :: (unspecified) and ::1 (loopback)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) {
+      return true;
+    }
+    // IPv4-mapped IPv6 (::ffff:0:0/96) — covers both ::ffff:127.0.0.1 and ::ffff:7f00:1
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      return isBlockedIpv4Parts([(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff]);
+    }
+    // IPv4-translated (::ffff:0:0:0/96)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+      return isBlockedIpv4Parts([(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff]);
+    }
+    // IPv4-compatible IPv6 (::/96)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return isBlockedIpv4Parts([(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff]);
+    }
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return isBlockedIpv4Parts([(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff]);
+    }
+    // fe80::/10 link-local
+    if ((h[0] & 0xffc0) === 0xfe80) return true;
+    // fc00::/7 ULA
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    // ff00::/8 multicast
+    if ((h[0] & 0xff00) === 0xff00) return true;
+    // 100::/64 discard-only
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    // 2001:db8::/32 documentation
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+    return false;
+  }
+
+  return true;
+}
+
+interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+async function assertPublicTarget(target: URL): Promise<PinnedAddress> {
   const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (process.env.VITEST && process.env.VIBE_LIBRARY_ALLOW_LOOPBACK === '1' && (host === '127.0.0.1' || host === '::1' || host === 'localhost')) {
-    return;
+    return host === '::1' ? { address: '::1', family: 6 } : { address: '127.0.0.1', family: 4 };
   }
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
     throw new Error(`Refused to fetch local or private address "${target.hostname}".`);
   }
-  if (net.isIP(host) !== 0) {
+  const ipVersion = net.isIP(host);
+  if (ipVersion !== 0) {
     if (isBlockedIp(host)) {
       throw new Error(`Refused to fetch local or private IP "${host}".`);
     }
-    return;
+    return { address: host, family: ipVersion as 4 | 6 };
   }
+  let records: dns.LookupAddress[];
   try {
-    const records = await dns.promises.lookup(host, { all: true });
-    for (const rec of records) {
-      if (isBlockedIp(rec.address)) {
-        throw new Error(`Refused to fetch "${target.hostname}" because it resolves to a local or private IP.`);
-      }
-    }
+    records = await dns.promises.lookup(host, { all: true });
   } catch (err: unknown) {
-    if (err instanceof Error && err.message.startsWith('Refused to fetch')) throw err;
-    // If DNS lookup fails here, let the actual HTTP request surface the normal network error.
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not resolve "${target.hostname}": ${msg}`);
   }
+  if (!records || records.length === 0) {
+    throw new Error(`Could not resolve "${target.hostname}".`);
+  }
+  for (const rec of records) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error(`Refused to fetch "${target.hostname}" because it resolves to a local or private IP.`);
+    }
+  }
+  return { address: records[0].address, family: records[0].family as 4 | 6 };
 }
 
 async function get(url: string, options: { method?: string; body?: string; headers?: Record<string, string>; timeoutMs?: number } = {}, hops = 0): Promise<{ status: number; type: string; body: string; url: string }> {
   let target: URL;
   try { target = new URL(url); } catch { throw new Error(`"${url}" is not a web address.`); }
   if (target.protocol !== 'http:' && target.protocol !== 'https:') throw new Error('Only http and https addresses can be fetched.');
-  await assertPublicTarget(target);
+  const pinned = await assertPublicTarget(target);
+
+  const pinnedLookup = (
+    _hostname: string,
+    lookupOpts: dns.LookupOptions | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+    cb?: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void,
+  ) => {
+    if (typeof lookupOpts === 'function') {
+      lookupOpts(null, pinned.address, pinned.family);
+      return;
+    }
+    if (lookupOpts && lookupOpts.all) {
+      (cb as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
+    }
+    (cb as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(null, pinned.address, pinned.family);
+  };
 
   return new Promise((resolve, reject) => {
     const lib = target.protocol === 'https:' ? https : http;
     const req = lib.request(target, {
       method: options.method || 'GET',
+      lookup: pinnedLookup as http.RequestOptions['lookup'],
       headers: { 'User-Agent': 'Vibe-Library/1 (a desktop reference reader; fetched at a person\'s request)', Accept: 'text/html,text/plain,application/json;q=0.9,*/*;q=0.5', ...(options.headers || {}) },
     }, res => {
       const status = res.statusCode || 0;
       if (status >= 300 && status < 400 && res.headers.location) {
         res.resume();
         if (hops >= 5) return reject(new Error('That address redirects too many times.'));
-        return resolve(get(new URL(res.headers.location, target).toString(), options, hops + 1));
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(res.headers.location, target).toString();
+        } catch {
+          return reject(new Error('That address redirected to an invalid web address.'));
+        }
+        return resolve(get(nextUrl, options, hops + 1));
       }
       const chunks: Buffer[] = [];
       let size = 0;

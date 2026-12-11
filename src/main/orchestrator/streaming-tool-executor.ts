@@ -24,8 +24,10 @@ export interface StreamingToolExecutorOptions {
   maxConcurrency?: number;
   /** Execution function for a single tool call at its original enqueue index. */
   execute: (tc: ToolCallInput, index: number) => Promise<ToolCallPipelineResult>;
-  /** Predicate deciding whether a tool name is read-only / parallel-safe. Defaults to `isParallelSafeTool`. */
-  isParallelSafe?: (toolName: string) => boolean;
+  /** Predicate deciding whether a tool call is read-only / parallel-safe (and will not prompt for approval). Defaults to `isParallelSafeTool`. */
+  isParallelSafe?: (toolName: string, tc: ToolCallInput) => boolean;
+  /** Optional abort signal: aborting immediately cancels unstarted queued calls. */
+  signal?: AbortSignal;
 }
 
 interface PreBarrierPending {
@@ -44,7 +46,9 @@ interface PostBarrierItem {
 export class StreamingToolExecutor {
   private readonly maxConcurrency: number;
   private readonly executeFn: (tc: ToolCallInput, index: number) => Promise<ToolCallPipelineResult>;
-  private readonly isParallelSafeFn: (toolName: string) => boolean;
+  private readonly isParallelSafeFn: (toolName: string, tc: ToolCallInput) => boolean;
+  private readonly signal?: AbortSignal;
+  private readonly onSignalAbort?: () => void;
 
   private nextIndex = 0;
   private barrierHit = false;
@@ -62,7 +66,16 @@ export class StreamingToolExecutor {
   constructor(options: StreamingToolExecutorOptions) {
     this.maxConcurrency = Math.max(1, Math.floor(options.maxConcurrency ?? 4));
     this.executeFn = options.execute;
-    this.isParallelSafeFn = options.isParallelSafe ?? isParallelSafeTool;
+    this.isParallelSafeFn = options.isParallelSafe ?? ((name) => isParallelSafeTool(name));
+    this.signal = options.signal;
+    if (this.signal) {
+      if (this.signal.aborted) {
+        this.aborted = true;
+      } else {
+        this.onSignalAbort = () => this.abort();
+        this.signal.addEventListener('abort', this.onSignalAbort, { once: true });
+      }
+    }
   }
 
   /**
@@ -75,7 +88,7 @@ export class StreamingToolExecutor {
       return index;
     }
 
-    const safe = this.isParallelSafeFn(tc.function.name);
+    const safe = this.isParallelSafeFn(tc.function.name, tc);
 
     if (!this.barrierHit && safe) {
       let resolve!: (result: ToolCallPipelineResult | undefined) => void;
@@ -117,7 +130,11 @@ export class StreamingToolExecutor {
    */
   async finish(): Promise<ToolCallPipelineResult[]> {
     this.finished = true;
+    if (this.signal?.aborted) {
+      this.abort();
+    }
     const results: Array<ToolCallPipelineResult | undefined> = new Array(this.nextIndex);
+    try {
 
     // 1. Harvest all pre-started parallel-safe promises.
     if (this.preBarrierPromises.length > 0) {
@@ -174,11 +191,14 @@ export class StreamingToolExecutor {
             while (true) {
               const pos = cursor++;
               if (pos >= segment.items.length) return;
-              if (this.aborted) return;
+              if (this.aborted || this.signal?.aborted) {
+                this.aborted = true;
+                return;
+              }
               const item = segment.items[pos];
               const outcome = await this.executeFn(item.tc, item.index);
               results[item.index] = outcome;
-              if (outcome.aborted) {
+              if (outcome.aborted || this.signal?.aborted) {
                 this.aborted = true;
               }
             }
@@ -191,6 +211,11 @@ export class StreamingToolExecutor {
     }
 
     return results.filter((r): r is ToolCallPipelineResult => r !== undefined);
+    } finally {
+      if (this.signal && this.onSignalAbort) {
+        this.signal.removeEventListener('abort', this.onSignalAbort);
+      }
+    }
   }
 
   private pumpPreBarrier(): void {

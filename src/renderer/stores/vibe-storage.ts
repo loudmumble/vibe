@@ -26,11 +26,11 @@ function ensureDir() {
 }
 
 const vibeStorage = {
-  getItem: (name: string) => {
+  getItem: (name: string): string | null => {
     try {
       const filePath = path.join(STORAGE_DIR, `${name}.json`);
       if (!fs.existsSync(filePath)) return null;
-      return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      return fs.readFileSync(filePath, 'utf-8');
     } catch {
       return null;
     }

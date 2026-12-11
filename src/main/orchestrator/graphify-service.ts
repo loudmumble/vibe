@@ -16,10 +16,12 @@
  *   - Graph builds omit `--backend` by default; set graphifyBackend in settings to enable.
  */
 
-import { ChildProcess, spawn } from 'child_process';
-import { existsSync, readFileSync, statSync } from 'fs';
-import { join } from 'path';
+import { ChildProcess, spawn, execFileSync } from 'child_process';
+import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
+import { homedir } from 'os';
+import { dirname, join } from 'path';
 import log from 'electron-log';
+import { processRegistry } from '../process-registry';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -104,8 +106,17 @@ const QUERY_TIMEOUT_MS = 30000;
 
 // ─── GraphifyService ──────────────────────────────────────────────────────────
 
+export interface GraphifyServiceOptions {
+  /** Optional override for launching the MCP server (used in tests or custom environments). */
+  mcpCommand?: { command: string; args: string[] };
+}
+
 export class GraphifyService {
   private mcpProcess: ChildProcess | null = null;
+  private mcpInitialized = false;
+  private stopping = false;
+  private restartTimer: NodeJS.Timeout | null = null;
+  private startingPromise: Promise<boolean> | null = null;
   private requestId = 0;
   private pendingRequests = new Map<number, { resolve: (value: unknown) => void; reject: (reason: unknown) => void; timer: NodeJS.Timeout }>();
   private buffer = '';
@@ -117,12 +128,66 @@ export class GraphifyService {
   private graphPath: string | null = null;
   private cwd: string;
   private installed: boolean | null = null; // null = not checked yet
+  private mcpCommandOverride?: { command: string; args: string[] };
   // God nodes cached after the first successful fetch so the agent-loop run path
   // can inject them synchronously without spawning the MCP server or blocking.
   private godNodesCache: GraphNode[] = [];
 
-  constructor(cwd: string) {
+  constructor(cwd: string, options?: GraphifyServiceOptions) {
     this.cwd = cwd;
+    this.mcpCommandOverride = options?.mcpCommand;
+  }
+
+  /**
+   * Resolve the Python executable from graphify's own virtualenv (e.g. uv tool venv)
+   * so `python -m graphify.serve` runs in the environment where `graphify` is installed.
+   */
+  resolveGraphifyPython(): { command: string; prefixArgs: string[] } {
+    // 1. Locate graphify CLI on PATH or ~/.local/bin/graphify and inspect its venv/shebang.
+    const candidates: string[] = [];
+    try {
+      const whichOut = execFileSync('which', ['graphify'], { encoding: 'utf-8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (whichOut) candidates.push(whichOut);
+    } catch { /* not on PATH */ }
+    const localBin = join(homedir(), '.local', 'bin', 'graphify');
+    if (existsSync(localBin)) candidates.push(localBin);
+
+    for (const binPath of candidates) {
+      try {
+        const resolvedBin = realpathSync(binPath);
+        const binDir = dirname(resolvedBin);
+        for (const pyName of ['python3', 'python']) {
+          const siblingPy = join(binDir, pyName);
+          if (existsSync(siblingPy)) {
+            return { command: siblingPy, prefixArgs: ['-m', 'graphify.serve'] };
+          }
+        }
+        // Inspect shebang line of the graphify entrypoint script (`#!/path/to/venv/bin/python`).
+        const head = readFileSync(resolvedBin, 'utf-8').slice(0, 256);
+        const firstLine = head.split('\n')[0] || '';
+        const shebangMatch = /^#!\s*(\S+)/.exec(firstLine);
+        if (shebangMatch && shebangMatch[1] && !shebangMatch[1].endsWith('/env') && existsSync(shebangMatch[1])) {
+          return { command: shebangMatch[1], prefixArgs: ['-m', 'graphify.serve'] };
+        }
+      } catch { /* try next candidate */ }
+    }
+
+    // 2. Check standard uv tool venv locations directly.
+    const uvVenvDirs = [
+      join(homedir(), '.local', 'share', 'uv', 'tools', 'graphifyy', 'bin'),
+      join(homedir(), '.local', 'share', 'uv', 'tools', 'graphify', 'bin'),
+    ];
+    for (const dir of uvVenvDirs) {
+      for (const pyName of ['python3', 'python']) {
+        const py = join(dir, pyName);
+        if (existsSync(py)) {
+          return { command: py, prefixArgs: ['-m', 'graphify.serve'] };
+        }
+      }
+    }
+
+    // 3. Fallback to system python3.
+    return { command: 'python3', prefixArgs: ['-m', 'graphify.serve'] };
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -206,6 +271,7 @@ export class GraphifyService {
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: BUILD_TIMEOUT_MS,
       });
+      processRegistry.register(proc);
 
       let stdout = '';
       let stderr = '';
@@ -223,6 +289,7 @@ export class GraphifyService {
       });
 
       proc.on('close', (code) => {
+        processRegistry.unregister(proc);
         if (code === 0 && existsSync(graphFile)) {
           // Parse graph.json for stats
           try {
@@ -268,11 +335,11 @@ export class GraphifyService {
             });
           }
         } else {
-          // Build failed — try without backend as fallback
+          // Build failed — try without backend as fallback, preserving incremental flag
           if (backend !== 'none' && code !== 0) {
             log.warn(`[GraphifyService] Build with --backend ${backend} failed, retrying without backend (code-only extraction)`);
             onProgress?.(`Retrying without --backend (code-only extraction)...`);
-            resolve(this.buildGraph('none', onProgress));
+            resolve(this.buildGraph('none', onProgress, incremental));
             return;
           }
 
@@ -292,6 +359,7 @@ export class GraphifyService {
       });
 
       proc.on('error', (err: Error) => {
+        processRegistry.unregister(proc);
         log.error(`[GraphifyService] Build error: ${err.message}`);
         resolve({
           success: false,
@@ -312,8 +380,8 @@ export class GraphifyService {
   // ═══════════════════════════════════════════════════════════════════════════
 
   /**
-   * Start the Graphify MCP server as a subprocess.
-   * Communicates via stdio JSON-RPC.
+   * Start the Graphify MCP server as a subprocess and perform the MCP
+   * `initialize` + `notifications/initialized` handshake.
    */
   async startMcpServer(): Promise<boolean> {
     const graphFile = this.graphPath || join(this.cwd, GRAPHIFY_OUT_DIR, GRAPH_JSON);
@@ -323,109 +391,192 @@ export class GraphifyService {
       return false;
     }
 
-    if (this.mcpProcess && this.mcpProcess.exitCode === null) {
+    if (this.mcpProcess && this.mcpProcess.exitCode === null && this.mcpInitialized) {
       log.info('[GraphifyService] MCP server already running');
       return true;
     }
 
-    return new Promise((resolve) => {
-      log.info(`[GraphifyService] Starting MCP server: python -m graphify.serve ${graphFile}`);
-      // Resolve exactly once — the spawn-grace path, the close path, and the
-      // fallback timeout all race; whichever settles first wins.
+    if (this.startingPromise) {
+      return this.startingPromise;
+    }
+
+    this.startingPromise = this.spawnAndInitializeMcpServer(graphFile).finally(() => {
+      this.startingPromise = null;
+    });
+    return this.startingPromise;
+  }
+
+  private async spawnAndInitializeMcpServer(graphFile: string): Promise<boolean> {
+    this.stopping = false;
+    this.mcpInitialized = false;
+    this.buffer = '';
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+
+    const launch = this.mcpCommandOverride
+      ? { command: this.mcpCommandOverride.command, args: [...this.mcpCommandOverride.args, graphFile] }
+      : (() => {
+          const resolved = this.resolveGraphifyPython();
+          return { command: resolved.command, args: [...resolved.prefixArgs, graphFile] };
+        })();
+
+    log.info(`[GraphifyService] Starting MCP server: ${launch.command} ${launch.args.join(' ')}`);
+
+    const proc = spawn(launch.command, launch.args, {
+      cwd: this.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.mcpProcess = proc;
+    processRegistry.register(proc);
+
+    proc.stdout?.on('data', (data: Buffer) => {
+      this.handleMcpData(data.toString());
+    });
+
+    proc.stderr?.on('data', (data: Buffer) => {
+      const msg = data.toString().trim();
+      if (msg) {
+        log.debug(`[GraphifyService MCP stderr] ${msg}`);
+      }
+    });
+
+    const spawnedOk = await new Promise<boolean>((resolve) => {
       let settled = false;
-      const settle = (ok: boolean) => {
+      const done = (ok: boolean) => {
         if (settled) return;
         settled = true;
-        if (ok) {
-          this.restartAttempts = 0; // Reset on successful start
-          log.info('[GraphifyService] MCP server started successfully');
-        }
         resolve(ok);
       };
 
-      this.mcpProcess = spawn('python3', ['-m', 'graphify.serve', graphFile], {
-        cwd: this.cwd,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      this.mcpProcess.stdout?.on('data', (data: Buffer) => {
-        this.handleMcpData(data.toString());
-      });
-
-      this.mcpProcess.stderr?.on('data', (data: Buffer) => {
-        const msg = data.toString().trim();
-        if (msg) {
-          log.debug(`[GraphifyService MCP stderr] ${msg}`);
+      proc.once('spawn', () => done(true));
+      proc.once('error', (err: Error) => {
+        log.error(`[GraphifyService] MCP server spawn error: ${err.message}`);
+        processRegistry.unregister(proc);
+        if (this.mcpProcess === proc) {
+          this.mcpProcess = null;
+          this.mcpInitialized = false;
         }
+        done(false);
       });
-
-      // Fast-path: if the process is still alive shortly after spawn, consider it
-      // started. The old fixed 15s wait blocked every first query for 15 seconds
-      // even when the server came up instantly.
-      this.mcpProcess.on('spawn', () => {
-        setTimeout(() => {
-          if (this.mcpProcess && this.mcpProcess.exitCode === null) {
-            settle(true);
-          }
-        }, 1500);
-      });
-
-      this.mcpProcess.on('close', (code) => {
-        log.info(`[GraphifyService] MCP server exited with code ${code}`);
-        this.mcpProcess = null;
-        settle(false);
-
-        // Auto-restart with exponential backoff
-        if (this.restartAttempts < MAX_RESTART_ATTEMPTS) {
-          const delay = RESTART_BASE_DELAY_MS * Math.pow(2, this.restartAttempts);
-          this.restartAttempts++;
-          log.info(`[GraphifyService] Restarting MCP server in ${delay}ms (attempt ${this.restartAttempts}/${MAX_RESTART_ATTEMPTS})`);
-          setTimeout(() => {
-            this.startMcpServer();
-          }, delay);
-        }
-      });
-
-      this.mcpProcess.on('error', (err: Error) => {
-        log.error(`[GraphifyService] MCP server error: ${err.message}`);
-        this.mcpProcess = null;
-        settle(false);
-      });
-
-      // Fallback: hard deadline so the promise can never hang
-      setTimeout(() => {
-        settle(this.mcpProcess !== null && this.mcpProcess.exitCode === null);
-      }, MCP_STARTUP_TIMEOUT_MS);
+      proc.once('close', () => done(false));
     });
+
+    if (!spawnedOk) {
+      return false;
+    }
+
+    proc.on('close', (code) => {
+      processRegistry.unregister(proc);
+      log.info(`[GraphifyService] MCP server exited with code ${code}`);
+      const wasActive = this.mcpProcess === proc;
+      if (wasActive) {
+        this.mcpProcess = null;
+        this.mcpInitialized = false;
+        this.rejectAllPending(new Error(`MCP server exited unexpectedly (code ${code ?? 'signal'})`));
+      }
+
+      // Auto-restart with exponential backoff ONLY if not intentionally stopping
+      if (!this.stopping && wasActive && this.restartAttempts < MAX_RESTART_ATTEMPTS) {
+        const delay = RESTART_BASE_DELAY_MS * Math.pow(2, this.restartAttempts);
+        this.restartAttempts++;
+        log.info(`[GraphifyService] Restarting MCP server in ${delay}ms (attempt ${this.restartAttempts}/${MAX_RESTART_ATTEMPTS})`);
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null;
+          if (!this.stopping) {
+            void this.startMcpServer();
+          }
+        }, delay);
+        this.restartTimer.unref?.();
+      }
+    });
+
+    proc.on('error', (err: Error) => {
+      processRegistry.unregister(proc);
+      log.error(`[GraphifyService] MCP server error: ${err.message}`);
+      if (this.mcpProcess === proc) {
+        this.mcpProcess = null;
+        this.mcpInitialized = false;
+      }
+    });
+
+    // Perform mandatory MCP initialize + notifications/initialized handshake.
+    try {
+      await this.sendJsonRpcRequest(
+        'initialize',
+        {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'vibe', version: '1.0.0' },
+        },
+        MCP_STARTUP_TIMEOUT_MS,
+      );
+      this.sendJsonRpcNotification('notifications/initialized', {});
+      this.mcpInitialized = true;
+      this.restartAttempts = 0;
+      log.info('[GraphifyService] MCP server initialized successfully');
+      return true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error(`[GraphifyService] MCP initialize handshake failed: ${msg}`);
+      // Prevent restart loop from our own teardown on failed handshake.
+      const prevStopping = this.stopping;
+      this.stopping = true;
+      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      processRegistry.unregister(proc);
+      if (this.mcpProcess === proc) {
+        this.mcpProcess = null;
+        this.mcpInitialized = false;
+      }
+      this.stopping = prevStopping;
+      return false;
+    }
   }
 
   /**
    * Stop the MCP server subprocess.
    */
   async stopMcpServer(): Promise<void> {
-    if (this.mcpProcess && this.mcpProcess.exitCode === null) {
-      log.info('[GraphifyService] Stopping MCP server');
-      this.mcpProcess.kill('SIGTERM');
+    this.stopping = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
 
-      // Wait for graceful exit
+    const proc = this.mcpProcess;
+    if (proc && proc.exitCode === null) {
+      log.info('[GraphifyService] Stopping MCP server');
       await new Promise<void>((resolve) => {
         const timeout = setTimeout(() => {
-          this.mcpProcess?.kill('SIGKILL');
+          try { proc.kill('SIGKILL'); } catch { /* already gone */ }
           resolve();
         }, 5000);
 
-        this.mcpProcess?.on('close', () => {
+        proc.once('close', () => {
           clearTimeout(timeout);
           resolve();
         });
+
+        try { proc.kill('SIGTERM'); } catch {
+          clearTimeout(timeout);
+          resolve();
+        }
       });
     }
 
+    if (proc) {
+      processRegistry.unregister(proc);
+    }
     this.mcpProcess = null;
-    // Reject all pending requests
+    this.mcpInitialized = false;
+    this.rejectAllPending(new Error('MCP server stopped'));
+  }
+
+  private rejectAllPending(err: Error): void {
     for (const [, pending] of this.pendingRequests) {
       clearTimeout(pending.timer);
-      pending.reject(new Error('MCP server stopped'));
+      pending.reject(err);
     }
     this.pendingRequests.clear();
   }
@@ -434,30 +585,34 @@ export class GraphifyService {
   // MCP Tool Calls (JSON-RPC over stdio)
   // ═══════════════════════════════════════════════════════════════════════════
 
-  /**
-   * Send a JSON-RPC request to the MCP server and wait for a response.
-   */
-  private async callMcpTool(toolName: string, args: Record<string, unknown>): Promise<unknown> {
-    if (!this.mcpProcess || this.mcpProcess.exitCode !== null) {
-      const started = await this.startMcpServer();
-      if (!started) {
-        throw new Error('Knowledge graph server is not available. Rebuild the graph or ensure graphify is installed.');
-      }
+  private sendJsonRpcNotification(method: string, params?: Record<string, unknown>): void {
+    if (!this.mcpProcess?.stdin) return;
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    };
+    this.mcpProcess.stdin.write(JSON.stringify(notification) + '\n');
+  }
+
+  private sendJsonRpcRequest(method: string, params?: Record<string, unknown>, timeoutMs = QUERY_TIMEOUT_MS): Promise<unknown> {
+    if (!this.mcpProcess?.stdin || this.mcpProcess.exitCode !== null) {
+      return Promise.reject(new Error('MCP server process is not running'));
     }
 
     const id = ++this.requestId;
     const request: JsonRpcRequest = {
       jsonrpc: '2.0',
       id,
-      method: 'tools/call',
-      params: { name: toolName, arguments: args },
+      method,
+      ...(params !== undefined ? { params } : {}),
     };
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
-        reject(new Error(`MCP request timed out after ${QUERY_TIMEOUT_MS}ms`));
-      }, QUERY_TIMEOUT_MS);
+        reject(new Error(`MCP request "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
       this.pendingRequests.set(id, { resolve, reject, timer });
 
@@ -469,6 +624,20 @@ export class GraphifyService {
         reject(new Error(`Failed to send MCP request: ${err instanceof Error ? err.message : String(err)}`));
       }
     });
+  }
+
+  /**
+   * Send a JSON-RPC request to the MCP server and wait for a response.
+   */
+  private async callMcpTool(toolName: string, args: Record<string, unknown>): Promise<unknown> {
+    if (!this.mcpProcess || this.mcpProcess.exitCode !== null || !this.mcpInitialized) {
+      const started = await this.startMcpServer();
+      if (!started) {
+        throw new Error('Knowledge graph server is not available. Rebuild the graph or ensure graphify is installed.');
+      }
+    }
+
+    return this.sendJsonRpcRequest('tools/call', { name: toolName, arguments: args }, QUERY_TIMEOUT_MS);
   }
 
   /**
@@ -510,6 +679,29 @@ export class GraphifyService {
   // Query API (high-level wrappers)
   // ═══════════════════════════════════════════════════════════════════════════
 
+  private parseNodeRecord(raw: Record<string, unknown>): GraphNode {
+    return {
+      id: String(raw.id ?? raw.node_id ?? raw.label ?? ''),
+      label: String(raw.label ?? raw.name ?? raw.id ?? ''),
+      fileType: String(raw.file_type ?? raw.fileType ?? 'unknown'),
+      sourceFile: String(raw.source_file ?? raw.sourceFile ?? ''),
+      sourceLocation: raw.source_location !== undefined
+        ? String(raw.source_location)
+        : (raw.sourceLocation !== undefined ? String(raw.sourceLocation) : undefined),
+      community: raw.community as string | number | undefined,
+    };
+  }
+
+  private parseEdgeRecord(raw: Record<string, unknown>): GraphEdge {
+    return {
+      source: String(raw.source ?? raw.from ?? ''),
+      target: String(raw.target ?? raw.to ?? ''),
+      relation: String(raw.relation ?? raw.type ?? ''),
+      confidence: String(raw.confidence ?? 'INFERRED'),
+      sourceFile: String(raw.source_file ?? raw.sourceFile ?? ''),
+    };
+  }
+
   /**
    * Query the knowledge graph with a natural language question.
    */
@@ -535,11 +727,33 @@ export class GraphifyService {
         ? result.content.filter((c: { type: string }) => c.type === 'text').map((c: { text: string }) => c.text).join('\n')
         : typeof result === 'string' ? result : JSON.stringify(result, null, 2);
 
-      return {
-        nodes: [],
-        edges: [],
-        summary: text,
-      };
+      let nodes: GraphNode[] = [];
+      let edges: GraphEdge[] = [];
+      let summary = text;
+
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          if (Array.isArray(parsed.nodes)) {
+            nodes = parsed.nodes
+              .filter((n): n is Record<string, unknown> => !!n && typeof n === 'object')
+              .map(n => this.parseNodeRecord(n));
+          }
+          const rawEdges = Array.isArray(parsed.edges)
+            ? parsed.edges
+            : (Array.isArray(parsed.links) ? parsed.links : []);
+          edges = rawEdges
+            .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object')
+            .map(e => this.parseEdgeRecord(e));
+          if (typeof parsed.summary === 'string') {
+            summary = parsed.summary;
+          }
+        }
+      } catch {
+        // Plain-text / markdown response from graphify: keep raw text as summary.
+      }
+
+      return { nodes, edges, summary };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.warn(`[GraphifyService] queryGraph failed: ${msg}`);
@@ -570,10 +784,64 @@ export class GraphifyService {
         ? result.content.filter((c: { type: string }) => c.type === 'text').map((c: { text: string }) => c.text).join('\n')
         : typeof result === 'string' ? result : JSON.stringify(result, null, 2);
 
+      const pathIds: string[] = [];
+      const labels: Record<string, string> = {};
+
+      // Try structured JSON first
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          const rawPath = Array.isArray(parsed.path)
+            ? parsed.path
+            : (Array.isArray(parsed.nodes) ? parsed.nodes : null);
+
+          if (rawPath) {
+            for (const item of rawPath) {
+              if (typeof item === 'string') {
+                pathIds.push(item);
+                labels[item] = item;
+              } else if (item && typeof item === 'object') {
+                const rec = item as Record<string, unknown>;
+                const id = String(rec.id ?? rec.label ?? '');
+                const label = String(rec.label ?? rec.name ?? id);
+                if (id) {
+                  pathIds.push(id);
+                  labels[id] = label;
+                }
+              }
+            }
+          }
+          if (parsed.labels && typeof parsed.labels === 'object' && !Array.isArray(parsed.labels)) {
+            for (const [k, v] of Object.entries(parsed.labels as Record<string, unknown>)) {
+              labels[k] = String(v);
+            }
+          }
+          const found = typeof parsed.found === 'boolean' ? parsed.found : pathIds.length > 0;
+          return { path: pathIds, labels, found };
+        }
+      } catch {
+        // Fall through to plain-text parsing
+      }
+
+      if (!text || /\bno path\b|\bnot found\b/i.test(text)) {
+        return { path: [], labels: {}, found: false };
+      }
+
+      // Parse arrow-delimited chains like "AuthService -> SessionManager -> DB" or "A → B → C"
+      const arrowLine = text.split('\n').find((line) => /(?:->|→|=>)/.test(line));
+      if (arrowLine) {
+        const cleanedLine = arrowLine.replace(/^[^:]*:\s*/, '').trim();
+        const parts = cleanedLine.split(/\s*(?:->|→|=>)\s*/).map(s => s.trim()).filter(Boolean);
+        for (const p of parts) {
+          pathIds.push(p);
+          labels[p] = p;
+        }
+      }
+
       return {
-        path: [],
-        labels: {},
-        found: text.length > 0 && !text.toLowerCase().includes('no path'),
+        path: pathIds,
+        labels,
+        found: pathIds.length > 0,
       };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

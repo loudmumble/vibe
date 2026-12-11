@@ -37,6 +37,7 @@ import { ToolRegistry } from './tool-registry';
 import { SessionManager } from './session-manager';
 import { SessionDB } from './session-db';
 import { ModelManager } from './model-manager';
+import { resolveEffectiveContextLimit } from './context-limit';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry, parseCommandArgs } from './prompt-templates';
 import { getPromptFeedbackEngine, type FrameworkType, type PromptCategory } from './prompt-feedback-engine';
@@ -83,6 +84,10 @@ import { refreshDiscoveredTools, getDiscoveredTools } from './cli-tool-discovery
 import { AttackPathEngine } from './security/attack-path-engine';
 import { ExploitGuidanceEngine } from './security/exploit-guidance-engine';
 import { ATLASMasteryEngine } from './security/atlas-mastery-engine';
+import { cleanupSessionSpills } from './tools/output-spiller';
+import { fileStateTracker } from './tools/file-state-tracker';
+import { clearHydratedToolsForSession } from './tools/tool-search';
+import { resetComputerUseLoopState } from './tools/computer-use';
 import { RedTeamProbeEngine } from './security/probes-engine';
 import { AdaptiveEvasionEngine } from './security/adaptive-evasion-engine';
 import { AthenaIngestor } from './knowledge/athena-ingestor';
@@ -502,6 +507,18 @@ export async function initializeOrchestrator(
   pt.loadSpecKitTemplates();
   templateRegistry = pt;
 
+  // 2b. Initialize UndoManager, MemoryStore, and PassiveOptimizer before OrchestratorManager
+  // so every engine (Pi, Legacy, Mythos, AgentLoop) receives live instances on startup.
+  undoManager = new UndoManager();
+  memoryStore = new MemoryStore(cwd);
+  try {
+    const { createCompileBrainTool } = require('./tools/compile-brain');
+    tr.register(createCompileBrainTool(memoryStore));
+  } catch (err: unknown) {
+    log.warn('[orchestrator] Failed to register compile-brain tool during init:', err instanceof Error ? err.message : String(err));
+  }
+  passiveOptimizer = new PassiveOptimizer();
+
   // 3. Initialize OrchestratorManager early with these "base" services.
   orchestratorManager = new OrchestratorManager({
     window,
@@ -511,14 +528,21 @@ export async function initializeOrchestrator(
     providerRegistry: pr,
     skillRegistry: sr,
     templateRegistry: pt,
-    undoManager: undoManager ?? undefined,
-    memoryStore: memoryStore ?? undefined,
-    passiveOptimizer: passiveOptimizer ?? undefined,
+    undoManager,
+    memoryStore,
+    passiveOptimizer,
     cwd,
   });
 
   // 3b. Initialize ModelProbeEngine
   modelProbeEngine = new ModelProbeEngine(window, pr);
+
+  // 3c. Wire ProviderRegistry into EmailService so AI email features have access to configured providers (D-50).
+  try {
+    getEmailService().setProviders(pr);
+  } catch (emailErr: unknown) {
+    log.debug('[orchestrator] EmailService provider wiring skipped:', emailErr instanceof Error ? emailErr.message : String(emailErr));
+  }
 
   // 4. Background slow loading/refresh tasks.
   // This allows the app to stay responsive while models are probed and extensions are loaded.
@@ -571,7 +595,17 @@ export async function initializeOrchestrator(
       log.debug('[orchestrator] seedLoadedModelFromPs failed (non-critical):', seedErr instanceof Error ? seedErr.message : String(seedErr));
     }
 
-    return mm.refresh();
+    await mm.refresh();
+    if (pr.consumeSettingsReconciled()) {
+      saveProviderSettings(pr.getSettings());
+    }
+    if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+      orchestratorWindow.webContents.send('orchestrator:stream', {
+        type: 'custom',
+        requestId: 'system',
+        data: { subType: 'models_refreshed' },
+      });
+    }
   }).catch(err => {
     log.error('[orchestrator] GPU detection or model refresh failed during init:', err);
   });
@@ -595,8 +629,7 @@ export async function initializeOrchestrator(
   benchmarkRunner = new BenchmarkRunner(pr, mm, window);
   metaHarnessRunner = new MetaHarnessRunner(window, toolRegistry!, modelManager!, providerRegistry, skillRegistry!, templateRegistry!, cwd);
 
-  // 5b. Initialize Passive Optimizer (background learning system)
-  passiveOptimizer = new PassiveOptimizer();
+  // 5b. Wire Passive Optimizer callback (instance already created before OrchestratorManager)
   passiveOptimizer.onOptimizationNeeded(async (agentId) => {
     if (!metaHarnessRunner) return;
     log.info('[PassiveOptimizer] Auto-triggering optimization for agent: ' + agentId);
@@ -812,7 +845,7 @@ export async function initializeOrchestrator(
 
   // 13. Wire orchestrator functions to the mobile API server
   wireOrchestrator({
-    run: async (agentIdParam: string, prompt: string, _sessionIdParam?: string) => {
+    run: async (agentIdParam: string, prompt: string, sessionIdParam?: string) => {
       if (!orchestratorManager) {
         return { error: 'Orchestrator not initialized' };
       }
@@ -826,32 +859,51 @@ export async function initializeOrchestrator(
       }
       let resolveLock: () => void = () => {};
       runLock = new Promise<void>((r) => { resolveLock = r; });
+      let initRequestId: string | undefined;
+      let runCountedForPermissions = false;
       try {
         isRunning = true;
         currentIteration = 0;
         activeRequestAbort = new AbortController();
+        permissionStore.beginRun();
+        runCountedForPermissions = true;
+
+        if (sessionIdParam && /^[a-zA-Z0-9._-]+$/.test(sessionIdParam) && sessionIdParam !== sessionManager.getSessionId()) {
+          const sessionFile = join(SESSIONS_DIR, sessionIdParam + '.jsonl');
+          if (existsSync(sessionFile)) {
+            const loaded = SessionManager.loadSession(sessionFile);
+            if (sessionDb) loaded.setSessionDb(sessionDb);
+            sessionManager = loaded;
+            rebuildAgentLoop();
+          }
+        }
+
+        const activeLoop = orchestratorManager.getEngine(activeEngine);
+        if (!activeLoop) {
+          return { error: 'Engine not available: ' + activeEngine };
+        }
 
         if (agentIdParam) {
           try {
             getAgent(agentIdParam);
             activeAgent = agentIdParam as AgentId;
           } catch (agentErr: unknown) {
-            isRunning = false;
-            activeRequestAbort = null;
             return { error: agentErr instanceof Error ? agentErr.message : String(agentErr) };
           }
         }
 
-        const initRequestId = randomUUID();
+        initRequestId = randomUUID();
         if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
           orchestratorWindow.webContents.send('orchestrator:stream', { type: 'run_start', requestId: initRequestId });
         }
-        await loop.run({
+        await activeLoop.run({
           userMessage: prompt,
           agentId: activeAgent,
           requestId: initRequestId,
           signal: activeRequestAbort.signal,
           autoApprove: false,
+          approvalMode: 'destructiveReqConfirm',
+          approvalFollowsToggle: false,
           ralphLoop: ralphLoopEnabled,
           ultraworkEnabled,
           gstackEnabled,
@@ -860,16 +912,22 @@ export async function initializeOrchestrator(
 
         return { sessionId: sessionManager.getSessionId() || undefined };
       } catch (err: unknown) {
-        return { error: err instanceof Error ? err.message : String(err) };
+        const msg = err instanceof Error ? err.message : String(err);
+        if (initRequestId && orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId: initRequestId, error: 'Internal error: ' + msg });
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId: initRequestId, doneReason: 'error' });
+        }
+        return { error: msg };
       } finally {
         const wasAborted = !!activeRequestAbort?.signal.aborted;
+        if (runCountedForPermissions) permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
         runLock = null;
         resolveLock();
         // Drop any queued mid-run messages that were never injected — the renderer
         // keeps its own pending copy and re-sends leftovers as a normal prompt.
-        userMessageQueue.clear();
+        userMessageQueue.clear('main');
         // Only compile brain if the run completed naturally (not aborted)
         // to avoid racing against partial session state.
         if (!wasAborted) tryAutoCompileBrain();
@@ -930,6 +988,10 @@ function registerOrchestratorHandlers(): void {
       if (isRunning || runLock) {
         return { success: false, error: 'Agent loop already running' };
       }
+      const selectedLoop = orchestratorManager.getEngine(engine);
+      if (!selectedLoop) {
+        return { success: false, error: 'Engine not available: ' + engine };
+      }
       let resolveLock: () => void = () => {};
       runLock = new Promise<void>((r) => { resolveLock = r; });
 
@@ -966,6 +1028,7 @@ function registerOrchestratorHandlers(): void {
         mainRunAgent = activeAgent;
 
         requestId = randomUUID();
+        activeEngine = engine;
 
         // Emit run_start BEFORE the loop starts so the renderer can sync
         // its currentRequestId. Without this, the renderer's placeholder ID
@@ -975,12 +1038,14 @@ function registerOrchestratorHandlers(): void {
           orchestratorWindow.webContents.send('orchestrator:stream', { type: 'run_start', requestId });
         }
 
-        activeEngine = engine;
-        const selectedLoop = orchestratorManager.getEngine(engine);
-        if (!selectedLoop) {
-          return { success: false, error: 'Engine not available: ' + engine };
+        if (typeof autoApprove === 'boolean' && autoApprove !== autoApproveEnabled) {
+          autoApproveEnabled = autoApprove;
+          if (providerRegistry) {
+            const settings = providerRegistry.getSettings();
+            settings.autoApprove = autoApproveEnabled;
+            saveProviderSettings(settings);
+          }
         }
-
         const approvalMode: import('./providers/types').ApprovalMode =
           autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
@@ -1005,6 +1070,7 @@ function registerOrchestratorHandlers(): void {
           // Legacy AgentLoop reads options.autoApprove (boolean).
           // Pi/Mythos read options.approvalMode (enum). Both must be set so
           // YOLO mode is honoured across ALL engines without engine-specific branching.
+          // Always follow the live bottom-bar toggle so flipping it mid-run takes effect immediately.
           autoApprove: autoApproveEnabled,
           approvalMode,
           approvalFollowsToggle: true,
@@ -1041,7 +1107,7 @@ function registerOrchestratorHandlers(): void {
         resolveLock();
         // Drop any queued mid-run messages that were never injected — the renderer
         // keeps its own pending copy and re-sends leftovers as a normal prompt.
-        userMessageQueue.clear();
+        userMessageQueue.clear('main');
 
         // On abort, move any still-in_progress tasks to the terminal 'aborted'
         // state so they don't linger as orphaned in_progress entries.
@@ -1146,37 +1212,36 @@ function registerOrchestratorHandlers(): void {
     if (!isRunning && !runLock) {
       return { success: false, error: 'No active run — send the message normally' };
     }
-    const position = userMessageQueue.enqueue(message);
+    const position = userMessageQueue.enqueue(message, 'main');
     log.info(`[orchestrator:queue-message] Queued mid-run message (position ${position})`);
     return { success: true, position };
   });
 
   ipcMain.handle('orchestrator:queued-messages', async () => {
-    return { success: true, messages: userMessageQueue.list() };
+    return { success: true, messages: userMessageQueue.list('main') };
   });
 
   ipcMain.handle('orchestrator:clear-queued-messages', async () => {
-    userMessageQueue.clear();
+    userMessageQueue.clear('main');
     return { success: true };
   });
 
   // ── orchestrator:abort ─────────────────────────────────────────────────
   ipcMain.handle('orchestrator:abort', async () => {
+    // Always clear any mid-run queued follow-ups on Stop so they cannot be
+    // injected into a winding-down turn.
+    userMessageQueue.clear('main');
+
     if (!activeRequestAbort) {
+      // Idempotent: treat rapid double-clicks on Stop or already-finished runs as success.
       log.info('[orchestrator:abort] Stop pressed, but no run is active');
-      return { success: false, error: 'No active request to abort' };
+      return { success: true, alreadyIdle: true };
     }
     log.info('[orchestrator:abort] Stop pressed — signalling the running ' + activeEngine + ' run to stop');
 
-    // Only fire the abort signal. The prompt handler's finally block handles
+    // Fire the abort signal. The prompt/ticket handler's finally block handles
     // clearing isRunning, activeRequestAbort, and runLock after the agent loop
-    // actually exits. Setting isRunning=false here prematurely would cause
-    // stale state if the orchestrator:state endpoint is queried before the
-    // loop finishes unwinding.
-    if (!activeRequestAbort) {
-      // Nothing running — idempotent: treat as success (e.g. rapid double-click on Stop)
-      return { success: true };
-    }
+    // actually exits.
     activeRequestAbort.abort();
 
     return { success: true };
@@ -1230,7 +1295,14 @@ function registerOrchestratorHandlers(): void {
       localModelMode: settings.localModelMode,
       ollamaParallelSlots: settings.ollamaParallelSlots,
       contextUsage: sm.getTokenUsage(),
-      contextLimit: mm.getModel(mm.getAssignment('build')?.modelName ?? '')?.contextLength ?? 32000,
+      contextLimit: (() => {
+        const activeAssign = mm.getAssignment(activeAgent) ?? mm.getAssignment('build');
+        return resolveEffectiveContextLimit({
+          modelInfo: activeAssign ? mm.getModel(activeAssign.modelName) : undefined,
+          providerId: activeAssign?.provider ?? settings.defaultProvider,
+          settings,
+        });
+      })(),
       ralphLoopEnabled,
       ultraworkEnabled,
       gstackEnabled,
@@ -1242,7 +1314,7 @@ function registerOrchestratorHandlers(): void {
       tierProvider1: settings.tierProvider1 ?? '',
       tierModel2: settings.tierModel2 ?? '',
       tierProvider2: settings.tierProvider2 ?? '',
-      autoApprove: settings.autoApprove ?? false,
+      autoApprove: autoApproveEnabled,
       pathJailOverride: settings.pathJailOverride ?? false,
       maxIterOverride: settings.maxIterOverride ?? 0,
       agentTimeoutOverrides: settings.agentTimeoutOverrides ?? {},
@@ -1572,7 +1644,7 @@ function registerOrchestratorHandlers(): void {
       binaryPath: config.binaryPath ?? '',
       args: config.args ?? [],
       cwd: config.cwd,
-      contextSize: config.contextSize ?? 4096,
+      contextSize: config.contextSize ?? settings.providers.llamacpp.llamacpp?.contextSize ?? 32768,
       flashAttention: config.flashAttention ?? true,
       kvCacheType: config.kvCacheType,
       parallelSlots: config.parallelSlots,
@@ -1598,6 +1670,9 @@ function registerOrchestratorHandlers(): void {
         await providerRegistry.refreshProviderModels('llamacpp');
         if (modelManager) {
           modelManager.assignModelsToAgents();
+        }
+        if (providerRegistry.consumeSettingsReconciled()) {
+          saveProviderSettings(providerRegistry.getSettings());
         }
       } catch (refreshErr: unknown) {
         const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
@@ -1767,6 +1842,7 @@ function registerOrchestratorHandlers(): void {
 
     const pt = new PromptTemplateRegistry();
     pt.loadDefaults(resolvedCwd);
+    pt.loadSpecKitTemplates();
     templateRegistry = pt;
 
     undoManager = new UndoManager();
@@ -1783,6 +1859,12 @@ function registerOrchestratorHandlers(): void {
     'orchestrator:load-session',
     async (_event, sessionId: string) => {
       try {
+        if (!sessionId || !/^[a-zA-Z0-9._-]+$/.test(sessionId)) {
+          return {
+            success: false,
+            error: 'Invalid session ID: ' + String(sessionId),
+          };
+        }
         const sessionFile = join(SESSIONS_DIR, sessionId + '.jsonl');
         if (!existsSync(sessionFile)) {
           return {
@@ -1840,6 +1922,19 @@ function registerOrchestratorHandlers(): void {
       } catch (e) {
         log.warn('[IPC] Failed to extract pending tasks for new session:', e);
       }
+    }
+
+    // Clean up ephemeral per-session state (spill files, read tracker, hydrated tools, computer-use loop state) (D-24, D-61)
+    try {
+      const outgoingSessionId = sm.getSessionId();
+      if (outgoingSessionId) {
+        cleanupSessionSpills(outgoingSessionId);
+        fileStateTracker.clearSession(outgoingSessionId);
+        clearHydratedToolsForSession(outgoingSessionId);
+      }
+      resetComputerUseLoopState();
+    } catch (cleanErr: unknown) {
+      log.debug('[IPC] Outgoing session cleanup warning:', cleanErr instanceof Error ? cleanErr.message : String(cleanErr));
     }
 
     // Summarize outgoing session before creating new one
@@ -1947,7 +2042,11 @@ function registerOrchestratorHandlers(): void {
       const activeAgentDef = getAgent(activeAgent);
       const assignment = mm?.getAssignment(activeAgent);
       const modelName = assignment?.modelName ?? activeAgentDef.defaultModel ?? 'unknown';
-      const contextLimit = mm?.getModel(modelName)?.contextLength ?? 32000;
+      const contextLimit = resolveEffectiveContextLimit({
+        modelInfo: mm?.getModel(modelName),
+        providerId: assignment?.provider ?? providerRegistry?.getSettings().defaultProvider,
+        settings: providerRegistry?.getSettings(),
+      });
 
       if (typeof loop.forceCompact === 'function') {
         await loop.forceCompact(requestId, contextLimit, abort.signal, activeAgent);
@@ -2121,8 +2220,17 @@ function registerOrchestratorHandlers(): void {
       if (!memoryStore) {
         return { success: false, error: 'Memory store not initialized' };
       }
-      const dir = memoryDir || join(homedir(), '.claude', 'projects', '-home-user', 'memory');
-      if (!fs.existsSync(dir)) {
+      const encodeClaudeProjectSlug = (p: string): string =>
+        p.replace(/[\\/]+/g, '-').replace(/^-+/, '-');
+      let dir = memoryDir;
+      if (!dir) {
+        const candidates = [
+          orchestratorCwd ? join(homedir(), '.claude', 'projects', encodeClaudeProjectSlug(orchestratorCwd), 'memory') : '',
+          join(homedir(), '.claude', 'projects', encodeClaudeProjectSlug(homedir()), 'memory'),
+        ].filter(Boolean);
+        dir = candidates.find((c) => fs.existsSync(c)) || candidates[0];
+      }
+      if (!dir || !fs.existsSync(dir)) {
         return { success: false, error: `Memory directory not found: ${dir}` };
       }
 
@@ -2428,6 +2536,9 @@ function registerOrchestratorHandlers(): void {
 
     try {
       await mm.refresh();
+      if (providerRegistry?.consumeSettingsReconciled()) {
+        saveProviderSettings(providerRegistry.getSettings());
+      }
       return { success: true };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2709,14 +2820,27 @@ function registerOrchestratorHandlers(): void {
         if (!settings.agentThinkingOverrides || Object.keys(settings.agentThinkingOverrides).length === 0) {
           settings.agentThinkingOverrides = existingThinking;
         }
+        // Preserve live autoApprove toggle state — managed via orchestrator:set-auto-approve
+        // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
+        settings.autoApprove = autoApproveEnabled;
 
+        const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         pr.updateSettings(settings);
+        if (maxContextChanged) {
+          const ollamaP = pr.getProvider('ollama');
+          if (ollamaP && 'resetLoadedContext' in ollamaP) {
+            (ollamaP as { resetLoadedContext: () => void }).resetLoadedContext();
+          }
+        }
         saveProviderSettings(settings);
 
         try {
           await pr.refreshAllModels();
           if (modelManager) {
             modelManager.assignModelsToAgents();
+          }
+          if (pr.consumeSettingsReconciled()) {
+            saveProviderSettings(pr.getSettings());
           }
         } catch (refreshErr: unknown) {
           const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
@@ -2747,8 +2871,17 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: msg };
       }
 
+      const pid = providerId as ProviderId;
+      if (!pr.findProviderModel(pid, modelId) && (pid === 'ollama' || pid === 'llamacpp')) {
+        try {
+          await pr.refreshProviderModels(pid);
+        } catch (_err: unknown) {
+          // Proceed even if provider is busy
+        }
+      }
+
       const override: AgentModelOverride = {
-        provider: providerId as ProviderId,
+        provider: pid,
         model: modelId,
       };
 
@@ -2950,7 +3083,16 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: 'Orchestrator not initialized' };
       }
 
-      pr.setDefaultProvider(providerId as ProviderId);
+      const pid = providerId as ProviderId;
+      if (!pr.findProviderModel(pid, modelId) && (pid === 'ollama' || pid === 'llamacpp')) {
+        try {
+          await pr.refreshProviderModels(pid);
+        } catch (_err: unknown) {
+          // Proceed even if server is busy loading the model
+        }
+      }
+
+      pr.setDefaultProvider(pid);
       pr.setDefaultModel(modelId);
       mm.assignModelsToAgents();
 
@@ -4785,13 +4927,32 @@ function registerOrchestratorHandlers(): void {
     return { success: true, removed };
   });
 
+  const getLastAssistantMessageText = (sm: SessionManager): string => {
+    const msgs = sm.buildSessionContext().messages;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'assistant' && msgs[i].content?.trim()) {
+        return msgs[i].content;
+      }
+    }
+    return '';
+  };
+
   // ── orchestrator:tickets:execute ─────────────────────────────────────────
   // Launch an agent session to work on a ticket
   ipcMain.handle('orchestrator:tickets:execute', async (_event, ticketId: string, options?: { agentId?: string; engine?: string }) => {
     if (!orchestratorManager || !sessionManager) {
       return { success: false, error: 'Orchestrator not initialized' };
     }
-    
+    if (isRunning || runLock) {
+      return { success: false, error: 'Another agent run is in progress' };
+    }
+
+    const targetEngine = (options?.engine || activeEngine || 'pi') as OrchestratorEngine;
+    const selectedLoop = orchestratorManager.getEngine(targetEngine);
+    if (!selectedLoop) {
+      return { success: false, error: 'Engine not available: ' + targetEngine };
+    }
+
     const system = getTicketSystem(orchestratorCwd || process.cwd());
     const ticket = system.getTicket(ticketId);
     if (!ticket) {
@@ -4807,7 +4968,7 @@ function registerOrchestratorHandlers(): void {
     // Get or create workspace
     const workspacePath = system.getWorkspacePath(ticketId);
 
-    // Start run attempt
+    // Start run attempt (only after verifying orchestrator is idle and engine exists)
     const agentId = options?.agentId || 'sisyphus';
     const runAttempt = system.startRunAttempt(ticketId);
     if (!runAttempt) {
@@ -4843,16 +5004,16 @@ function registerOrchestratorHandlers(): void {
     taskContext += `### Workspace\nWork in: ${workspacePath}\n\n`;
     taskContext += `### Instructions\nComplete this ticket. Update the ticket status when done. Work in the designated workspace directory.`;
 
+    let resolveLock: () => void = () => {};
+    runLock = new Promise<void>((r) => { resolveLock = r; });
+
     // Send to orchestrator
     try {
-      if (isRunning) {
-        return { success: false, error: 'Another agent run is in progress' };
-      }
-
       isRunning = true;
       currentIteration = 0;
       activeRequestAbort = new AbortController();
       activeAgent = agentId as AgentId;
+      activeEngine = targetEngine;
 
       const requestId = randomUUID();
 
@@ -4864,15 +5025,6 @@ function registerOrchestratorHandlers(): void {
           ticketId,
           ticketNumber: ticket.number 
         });
-      }
-
-      activeEngine = (options?.engine || activeEngine || 'pi') as OrchestratorEngine;
-      const selectedLoop = orchestratorManager.getEngine(activeEngine);
-      if (!selectedLoop) {
-        system.endRunAttempt(ticketId, runAttempt.id, 'failed', 'Engine not available');
-        isRunning = false;
-        activeRequestAbort = null;
-        return { success: false, error: 'Engine not available: ' + activeEngine };
       }
 
       const approvalMode: import('./providers/types').ApprovalMode =
@@ -4905,7 +5057,6 @@ function registerOrchestratorHandlers(): void {
         const doneReason = ticketRunDoneReasons.get(requestId);
         if (runSignal.aborted || doneReason === 'aborted') {
           system.endRunAttempt(ticketId, runAttempt.id, 'cancelled', 'Stopped by user');
-          system.updateTicket(ticketId, { status: 'open' });
           log.info(`[TicketSystem] Ticket #${ticket.number} execution stopped by user`);
         } else if (doneReason === 'error') {
           system.endRunAttempt(ticketId, runAttempt.id, 'failed', 'The agent run ended with an error (see the chat for details)');
@@ -4918,6 +5069,10 @@ function registerOrchestratorHandlers(): void {
         const msg = err instanceof Error ? err.message : String(err);
         system.endRunAttempt(ticketId, runAttempt.id, 'failed', msg);
         log.error(`[TicketSystem] Ticket #${ticket.number} execution failed:`, msg);
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId, error: 'Internal error: ' + msg });
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId, doneReason: 'error' });
+        }
       }).finally(() => {
         ticketRunRequestIds.delete(requestId);
         ticketRunDoneReasons.delete(requestId);
@@ -4925,6 +5080,8 @@ function registerOrchestratorHandlers(): void {
         isRunning = false;
         activeRequestAbort = null;
         runLock = null;
+        resolveLock();
+        userMessageQueue.clear('main');
       });
 
       return { success: true, requestId, workspacePath, runAttemptId: runAttempt.id };
@@ -4933,6 +5090,8 @@ function registerOrchestratorHandlers(): void {
       system.endRunAttempt(ticketId, runAttempt.id, 'failed', msg);
       isRunning = false;
       activeRequestAbort = null;
+      runLock = null;
+      resolveLock();
       return { success: false, error: msg };
     }
   });
@@ -4989,6 +5148,15 @@ function registerOrchestratorHandlers(): void {
     if (!orchestratorManager || !sessionManager) {
       return { success: false, error: 'Orchestrator not initialized' };
     }
+    if (isRunning || runLock) {
+      return { success: false, error: 'Another agent run is in progress' };
+    }
+
+    const engine = activeEngine || 'pi';
+    const selectedLoop = orchestratorManager.getEngine(engine);
+    if (!selectedLoop) {
+      return { success: false, error: 'Engine not available' };
+    }
     
     const system = getTicketSystem(orchestratorCwd || process.cwd());
     const ticket = system.getTicket(ticketId);
@@ -5017,10 +5185,14 @@ function registerOrchestratorHandlers(): void {
     researchPrompt += `Provide a summary of findings that can guide implementation.\n`;
 
     const requestId = randomUUID();
+    let resolveLock: () => void = () => {};
+    runLock = new Promise<void>((r) => { resolveLock = r; });
     
     try {
       isRunning = true;
       activeRequestAbort = new AbortController();
+      const runSignal = activeRequestAbort.signal;
+      permissionStore.beginRun();
       
       if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
         orchestratorWindow.webContents.send('orchestrator:stream', { 
@@ -5032,39 +5204,48 @@ function registerOrchestratorHandlers(): void {
         });
       }
 
-      const engine = activeEngine || 'pi';
-      const selectedLoop = orchestratorManager.getEngine(engine);
-      if (!selectedLoop) {
-        isRunning = false;
-        activeRequestAbort = null;
-        return { success: false, error: 'Engine not available' };
-      }
+      const approvalMode: import('./providers/types').ApprovalMode =
+        autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
       const runOptions: EngineRunOptions = {
         userMessage: researchPrompt,
         agentId: 'manus',
         requestId,
-        signal: activeRequestAbort.signal,
+        signal: runSignal,
         autoApprove: autoApproveEnabled,
+        approvalMode,
+        approvalFollowsToggle: true,
       };
 
-      selectedLoop.run(runOptions).then(async () => {
-        system.addNote(ticketId, `Auto-research completed for implementation guidance`);
-        system.updateTicket(ticketId, { status: 'in_progress' });
-        isRunning = false;
-        activeRequestAbort = null;
+      selectedLoop.run(runOptions).then(() => {
+        if (!runSignal.aborted) {
+          system.addNote(ticketId, `Auto-research completed for implementation guidance`);
+          system.updateTicket(ticketId, { status: 'in_progress' });
+        }
       }).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         system.addNote(ticketId, `Auto-research failed: ${msg}`);
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId, error: 'Internal error: ' + msg });
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId, doneReason: 'error' });
+        }
+      }).finally(() => {
+        permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
+        runLock = null;
+        resolveLock();
+        userMessageQueue.clear('main');
       });
 
       return { success: true, requestId };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      permissionStore.endRun();
       isRunning = false;
       activeRequestAbort = null;
+      runLock = null;
+      resolveLock();
       return { success: false, error: msg };
     }
   });
@@ -5098,6 +5279,15 @@ function registerOrchestratorHandlers(): void {
     if (!orchestratorManager || !sessionManager) {
       return { success: false, error: 'Orchestrator not initialized' };
     }
+    if (isRunning || runLock) {
+      return { success: false, error: 'Another agent run is in progress' };
+    }
+
+    const engine = activeEngine || 'pi';
+    const selectedLoop = orchestratorManager.getEngine(engine);
+    if (!selectedLoop) {
+      return { success: false, error: 'Engine not available' };
+    }
     
     const system = getTicketSystem(orchestratorCwd || process.cwd());
     const ticket = system.getTicket(ticketId);
@@ -5128,10 +5318,17 @@ function registerOrchestratorHandlers(): void {
     breakdownPrompt += `Format:\n1. [First subtask description]\n2. [Second subtask description]\n...`;
 
     const requestId = randomUUID();
+    let resolveLock: () => void = () => {};
+    runLock = new Promise<void>((r) => { resolveLock = r; });
+    let handoffToSubtask = false;
+    let runCounted = false;
     
     try {
       isRunning = true;
       activeRequestAbort = new AbortController();
+      const breakdownSignal = activeRequestAbort.signal;
+      permissionStore.beginRun();
+      runCounted = true;
       
       if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
         orchestratorWindow.webContents.send('orchestrator:stream', { 
@@ -5143,27 +5340,25 @@ function registerOrchestratorHandlers(): void {
         });
       }
 
-      const engine = activeEngine || 'pi';
-      const selectedLoop = orchestratorManager.getEngine(engine);
-      if (!selectedLoop) {
-        isRunning = false;
-        activeRequestAbort = null;
-        return { success: false, error: 'Engine not available' };
-      }
+      const approvalMode: import('./providers/types').ApprovalMode =
+        autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
       const runOptions: EngineRunOptions = {
         userMessage: breakdownPrompt,
         agentId: 'sisyphus',
         requestId,
-        signal: activeRequestAbort.signal,
+        signal: breakdownSignal,
         autoApprove: autoApproveEnabled,
+        approvalMode,
+        approvalFollowsToggle: true,
       };
 
-      const result = await selectedLoop.run(runOptions);
-      isRunning = false;
-      activeRequestAbort = null;
+      await selectedLoop.run(runOptions);
+      if (breakdownSignal.aborted) {
+        return { success: false, error: 'Breakdown cancelled by user' };
+      }
 
-      const breakdownResult = typeof result === 'string' ? result : JSON.stringify(result);
+      const breakdownResult = getLastAssistantMessageText(sessionManager);
       const subtaskMatches = breakdownResult.match(/^\d+\.\s+(.+)$/gm) || [];
       const newSubtasks = subtaskMatches.map((m: string) => m.replace(/^\d+\.\s+/, '').trim()).filter(Boolean);
       
@@ -5202,17 +5397,41 @@ function registerOrchestratorHandlers(): void {
         const executePrompt = `Execute this subtask: ${firstSubtask}\n\nContext: Part of breaking down "${ticket.title}"`;
         
         const execRequestId = randomUUID();
+        activeRequestAbort = new AbortController();
+        const execSignal = activeRequestAbort.signal;
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', {
+            type: 'run_start',
+            requestId: execRequestId,
+            ticketId,
+            ticketNumber: ticket.number,
+          });
+        }
         const execOptions: EngineRunOptions = {
           userMessage: executePrompt,
           agentId: 'sisyphus',
           requestId: execRequestId,
-          signal: new AbortController().signal,
+          signal: execSignal,
           autoApprove: autoApproveEnabled,
+          approvalMode,
+          approvalFollowsToggle: true,
         };
-        
+
+        handoffToSubtask = true;
         selectedLoop.run(execOptions).catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           system.addNote(ticketId, `Execution failed: ${msg}`);
+          if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+            orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId: execRequestId, error: 'Internal error: ' + msg });
+            orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId: execRequestId, doneReason: 'error' });
+          }
+        }).finally(() => {
+          permissionStore.endRun();
+          isRunning = false;
+          activeRequestAbort = null;
+          runLock = null;
+          resolveLock();
+          userMessageQueue.clear('main');
         });
         
         return { 
@@ -5231,9 +5450,20 @@ function registerOrchestratorHandlers(): void {
       
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      isRunning = false;
-      activeRequestAbort = null;
+      if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+        orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId, error: 'Internal error: ' + msg });
+        orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId, doneReason: 'error' });
+      }
       return { success: false, error: msg };
+    } finally {
+      if (!handoffToSubtask) {
+        if (runCounted) permissionStore.endRun();
+        isRunning = false;
+        activeRequestAbort = null;
+        runLock = null;
+        resolveLock();
+        userMessageQueue.clear('main');
+      }
     }
   });
 
@@ -5307,6 +5537,15 @@ function registerOrchestratorHandlers(): void {
     if (!orchestratorManager || !sessionManager) {
       return { success: false, error: 'Orchestrator not initialized' };
     }
+    if (isRunning || runLock) {
+      return { success: false, error: 'Another agent run is in progress' };
+    }
+
+    const targetEngine = (options.engine || activeEngine || 'pi') as OrchestratorEngine;
+    const selectedLoop = orchestratorManager.getEngine(targetEngine);
+    if (!selectedLoop) {
+      return { success: false, error: 'Engine not available' };
+    }
     
     const system = getTicketSystem(orchestratorCwd || process.cwd());
     const ticket = system.getTicket(ticketId);
@@ -5354,10 +5593,15 @@ function registerOrchestratorHandlers(): void {
     contextPrompt += `If testing an alternative, implement it as a variant that can run alongside the original.\n`;
 
     const requestId = randomUUID();
+    let resolveLock: () => void = () => {};
+    runLock = new Promise<void>((r) => { resolveLock = r; });
     
     try {
       isRunning = true;
       activeRequestAbort = new AbortController();
+      const runSignal = activeRequestAbort.signal;
+      activeEngine = targetEngine;
+      permissionStore.beginRun();
       
       if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
         orchestratorWindow.webContents.send('orchestrator:stream', { 
@@ -5369,39 +5613,47 @@ function registerOrchestratorHandlers(): void {
         });
       }
 
-      activeEngine = (options.engine || activeEngine || 'pi') as OrchestratorEngine;
-      const selectedLoop = orchestratorManager.getEngine(activeEngine);
-      if (!selectedLoop) {
-        isRunning = false;
-        activeRequestAbort = null;
-        return { success: false, error: 'Engine not available' };
-      }
-
+      const approvalMode: import('./providers/types').ApprovalMode =
+        autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
       const agentId = (options.agentId || activeAgent || 'sisyphus') as AgentId;
       const runOptions: EngineRunOptions = {
         userMessage: contextPrompt,
         agentId,
         requestId,
-        signal: activeRequestAbort.signal,
+        signal: runSignal,
         autoApprove: autoApproveEnabled,
+        approvalMode,
+        approvalFollowsToggle: true,
       };
 
       selectedLoop.run(runOptions).then(() => {
-        system.addNote(ticketId, `Variant run completed with prompt: "${options.prompt.slice(0, 100)}..."`);
-        isRunning = false;
-        activeRequestAbort = null;
+        if (!runSignal.aborted) {
+          system.addNote(ticketId, `Variant run completed with prompt: "${options.prompt.slice(0, 100)}..."`);
+        }
       }).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         system.addNote(ticketId, `Variant run failed: ${msg}`);
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId, error: 'Internal error: ' + msg });
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId, doneReason: 'error' });
+        }
+      }).finally(() => {
+        permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
+        runLock = null;
+        resolveLock();
+        userMessageQueue.clear('main');
       });
 
       return { success: true, requestId };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      permissionStore.endRun();
       isRunning = false;
       activeRequestAbort = null;
+      runLock = null;
+      resolveLock();
       return { success: false, error: msg };
     }
   });
@@ -5414,6 +5666,15 @@ function registerOrchestratorHandlers(): void {
   }) => {
     if (!orchestratorManager || !sessionManager) {
       return { success: false, error: 'Orchestrator not initialized' };
+    }
+    if (isRunning || runLock) {
+      return { success: false, error: 'Another agent run is in progress' };
+    }
+
+    const targetEngine = (options.engine || activeEngine || 'pi') as OrchestratorEngine;
+    const selectedLoop = orchestratorManager.getEngine(targetEngine);
+    if (!selectedLoop) {
+      return { success: false, error: 'Engine not available' };
     }
     
     const system = getTicketSystem(orchestratorCwd || process.cwd());
@@ -5456,10 +5717,15 @@ function registerOrchestratorHandlers(): void {
 
     const requestId = randomUUID();
     const primaryTicketId = options.ticketIds[0];
+    let resolveLock: () => void = () => {};
+    runLock = new Promise<void>((r) => { resolveLock = r; });
     
     try {
       isRunning = true;
       activeRequestAbort = new AbortController();
+      const runSignal = activeRequestAbort.signal;
+      activeEngine = targetEngine;
+      permissionStore.beginRun();
       
       if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
         orchestratorWindow.webContents.send('orchestrator:stream', { 
@@ -5471,42 +5737,51 @@ function registerOrchestratorHandlers(): void {
         });
       }
 
-      activeEngine = (options.engine || activeEngine || 'pi') as OrchestratorEngine;
-      const selectedLoop = orchestratorManager.getEngine(activeEngine);
-      if (!selectedLoop) {
-        isRunning = false;
-        activeRequestAbort = null;
-        return { success: false, error: 'Engine not available' };
-      }
+      const approvalMode: import('./providers/types').ApprovalMode =
+        autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
       const runOptions: EngineRunOptions = {
         userMessage: groupContext,
         agentId: (options.agentId || activeAgent || 'sisyphus') as AgentId,
         requestId,
-        signal: activeRequestAbort.signal,
+        signal: runSignal,
         autoApprove: autoApproveEnabled,
+        approvalMode,
+        approvalFollowsToggle: true,
       };
 
       selectedLoop.run(runOptions).then(() => {
-        for (const ticket of tickets) {
-          if (ticket) system.addNote(ticket.id, `Group run completed: ${options.prompt.slice(0, 80)}...`);
+        if (!runSignal.aborted) {
+          for (const ticket of tickets) {
+            if (ticket) system.addNote(ticket.id, `Group run completed: ${options.prompt.slice(0, 80)}...`);
+          }
         }
-        isRunning = false;
-        activeRequestAbort = null;
       }).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         for (const ticket of tickets) {
           if (ticket) system.addNote(ticket.id, `Group run failed: ${msg}`);
         }
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId, error: 'Internal error: ' + msg });
+          orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId, doneReason: 'error' });
+        }
+      }).finally(() => {
+        permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
+        runLock = null;
+        resolveLock();
+        userMessageQueue.clear('main');
       });
 
       return { success: true, requestId, ticketCount: tickets.length };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      permissionStore.endRun();
       isRunning = false;
       activeRequestAbort = null;
+      runLock = null;
+      resolveLock();
       return { success: false, error: msg };
     }
   });
@@ -5521,6 +5796,14 @@ function registerOrchestratorHandlers(): void {
   }) => {
     if (!orchestratorManager || !sessionManager) {
       return { success: false, error: 'Orchestrator not initialized' };
+    }
+    if (isRunning || runLock) {
+      return { success: false, error: 'Another agent run is in progress' };
+    }
+
+    const selectedLoop = orchestratorManager.getEngine(activeEngine);
+    if (!selectedLoop) {
+      return { success: false, error: 'Engine not available' };
     }
     
     const system = getTicketSystem(orchestratorCwd || process.cwd());
@@ -5542,11 +5825,15 @@ function registerOrchestratorHandlers(): void {
     researchContext += `Specific research focus: ${options.prompt}\n`;
 
     const requestId = randomUUID();
-    const shouldForward = options.forwardToOrchestrator && options.forwardPrompt;
+    const shouldForward = Boolean(options.forwardToOrchestrator && options.forwardPrompt);
+    let resolveLock: () => void = () => {};
+    runLock = new Promise<void>((r) => { resolveLock = r; });
     
     try {
       isRunning = true;
       activeRequestAbort = new AbortController();
+      const runSignal = activeRequestAbort.signal;
+      permissionStore.beginRun();
       
       if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
         orchestratorWindow.webContents.send('orchestrator:stream', { 
@@ -5558,22 +5845,24 @@ function registerOrchestratorHandlers(): void {
         });
       }
 
-      const selectedLoop = orchestratorManager.getEngine(activeEngine);
-      if (!selectedLoop) {
-        isRunning = false;
-        activeRequestAbort = null;
-        return { success: false, error: 'Engine not available' };
-      }
+      const approvalMode: import('./providers/types').ApprovalMode =
+        autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
-      const researchResult = await selectedLoop.run({
+      await selectedLoop.run({
         userMessage: researchContext,
         agentId: (options.agentId || 'manus') as AgentId,
         requestId,
-        signal: activeRequestAbort.signal,
-        autoApprove: true,
+        signal: runSignal,
+        autoApprove: autoApproveEnabled,
+        approvalMode,
+        approvalFollowsToggle: true,
       });
 
-      const researchText = typeof researchResult === 'string' ? researchResult : JSON.stringify(researchResult);
+      if (runSignal.aborted) {
+        return { success: false, error: 'Research cancelled by user' };
+      }
+
+      const researchText = getLastAssistantMessageText(sessionManager);
       
       for (const ticket of tickets) {
         if (ticket) system.addNote(ticket.id, `Autoresearch completed: ${options.prompt.slice(0, 80)}...`);
@@ -5583,7 +5872,13 @@ function registerOrchestratorHandlers(): void {
         const delay = options.forwardDelayMs || 0;
         
         if (delay > 0) {
-          await new Promise(resolve => setTimeout(resolve, delay));
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, delay);
+            runSignal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+          });
+        }
+        if (runSignal.aborted) {
+          return { success: false, error: 'Research forward cancelled by user' };
         }
 
         const forwardRequestId = randomUUID();
@@ -5605,32 +5900,41 @@ function registerOrchestratorHandlers(): void {
           });
         }
 
-        isRunning = true;
-        
         await selectedLoop.run({
           userMessage: orchestratorContext,
           agentId: activeAgent || 'sisyphus',
           requestId: forwardRequestId,
-          signal: activeRequestAbort.signal,
+          signal: runSignal,
           autoApprove: autoApproveEnabled,
+          approvalMode,
+          approvalFollowsToggle: true,
         });
 
-        for (const ticket of tickets) {
-          if (ticket) system.addNote(ticket.id, `Auto-forwarded to orchestrator after research: ${options.forwardPrompt?.slice(0, 80)}...`);
+        if (!runSignal.aborted) {
+          for (const ticket of tickets) {
+            if (ticket) system.addNote(ticket.id, `Auto-forwarded to orchestrator after research: ${options.forwardPrompt?.slice(0, 80)}...`);
+          }
         }
       }
 
-      isRunning = false;
-      activeRequestAbort = null;
       return { success: true, requestId, ticketCount: tickets.length, forwarded: shouldForward };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       for (const ticket of tickets) {
         if (ticket) system.addNote(ticket.id, `Autoresearch/forward failed: ${msg}`);
       }
+      if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+        orchestratorWindow.webContents.send('orchestrator:stream', { type: 'error', requestId, error: 'Internal error: ' + msg });
+        orchestratorWindow.webContents.send('orchestrator:stream', { type: 'done', requestId, doneReason: 'error' });
+      }
+      return { success: false, error: msg };
+    } finally {
+      permissionStore.endRun();
       isRunning = false;
       activeRequestAbort = null;
-      return { success: false, error: msg };
+      runLock = null;
+      resolveLock();
+      userMessageQueue.clear('main');
     }
   });
 

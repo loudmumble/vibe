@@ -1,6 +1,6 @@
 import { logger } from '../../utils/logger';
 const log = logger;
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import NumberInput from '../common/NumberInput';
 import type { Ticket, TicketSubtask, SessionRecord, TrackedTask } from '../../types/electron';
 
@@ -40,7 +40,7 @@ const getSessionTaskStats = (session: SessionRecord): string => {
 type GroupMode = 'orchestrator' | 'research';
 
 const TicketPanel: React.FC = () => {
-  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [rawTickets, setRawTickets] = useState<Ticket[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [filter, setFilter] = useState<TicketFilter>('all');
   const [typeFilter, setTypeFilter] = useState<TicketTypeFilter>('all');
@@ -65,32 +65,16 @@ const TicketPanel: React.FC = () => {
   const [stats, setStats] = useState<{ total: number; completionRate: number } | null>(null);
   const [executing, setExecuting] = useState<Record<string, boolean>>({});
 
-const loadTickets = useCallback(async () => {
+  const loadTickets = useCallback(async () => {
     try {
       const filterObj: Record<string, string> = {};
       if (filter !== 'all' && filter !== 'orphan') filterObj.status = filter;
       if (typeFilter !== 'all') filterObj.type = typeFilter;
       const result = await window.electronAPI.ticketList(Object.keys(filterObj).length > 0 ? filterObj : undefined);
       if (result.success && result.tickets) {
-        let filtered = [...result.tickets];
-        // Orphan filter: tickets with no linked sessions
-        if (filter === 'orphan') {
-          const linkedIds = new Set(sessions.map(s => s.parentTicketId).filter(Boolean));
-          filtered = filtered.filter(t => !linkedIds.has(t.id));
-        }
-        const sorted = filtered.sort((a, b) => {
-          if (sortBy === 'priority') {
-            const pOrder = { critical: 0, high: 1, medium: 2, low: 3 };
-            return (pOrder[a.priority] ?? 99) - (pOrder[b.priority] ?? 99);
-          }
-          if (sortBy === 'created') return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-          if (sortBy === 'updated') return new Date(b.updatedAt).getTime() - new Date(a.createdAt).getTime();
-          return b.number - a.number;
-        });
-        setTickets(sorted);
-        
+        setRawTickets([...result.tickets]);
         const runningTickets: Record<string, boolean> = {};
-        for (const ticket of sorted) {
+        for (const ticket of result.tickets) {
           const isActive = ticket.runAttempts?.some(a => a.status === 'running' || a.status === 'preparing');
           if (isActive) runningTickets[ticket.id] = true;
         }
@@ -99,7 +83,25 @@ const loadTickets = useCallback(async () => {
     } catch (err) {
       log.error('Failed to load tickets:', err);
     }
-  }, [filter, typeFilter, sortBy, sessions]);
+  }, [filter, typeFilter]);
+
+  const tickets = useMemo(() => {
+    let filtered = [...rawTickets];
+    // Orphan filter: tickets with no linked sessions
+    if (filter === 'orphan') {
+      const linkedIds = new Set(sessions.map(s => s.parentTicketId).filter(Boolean));
+      filtered = filtered.filter(t => !linkedIds.has(t.id));
+    }
+    return filtered.sort((a, b) => {
+      if (sortBy === 'priority') {
+        const pOrder = { critical: 0, high: 1, medium: 2, low: 3 };
+        return (pOrder[a.priority] ?? 99) - (pOrder[b.priority] ?? 99);
+      }
+      if (sortBy === 'created') return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      if (sortBy === 'updated') return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+      return b.number - a.number;
+    });
+  }, [rawTickets, filter, sortBy, sessions]);
 
   const loadStats = useCallback(async () => {
     try {
@@ -124,10 +126,13 @@ const loadTickets = useCallback(async () => {
   }, []);
 
   useEffect(() => {
-    loadTickets();
-    loadStats();
-    loadSessions();
-  }, [loadTickets, loadStats, loadSessions]);
+    void loadStats();
+    void loadSessions();
+  }, [loadStats, loadSessions]);
+
+  useEffect(() => {
+    void loadTickets();
+  }, [loadTickets]);
 
   const createTicket = async () => {
     if (!newTitle.trim()) return;

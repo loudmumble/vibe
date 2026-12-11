@@ -61,18 +61,23 @@ const STEPS: Step[] = [
   },
 ];
 
-const WalkthroughOverlay: React.FC = () => {
+interface WalkthroughOverlayProps {
+  enabled?: boolean;
+}
+
+const WalkthroughOverlay: React.FC<WalkthroughOverlayProps> = ({ enabled = true }) => {
   const [step, setStep]       = useState(0);
   const [visible, setVisible] = useState(false);
   const [exiting, setExiting] = useState(false);
 
   useEffect(() => {
+    if (!enabled) return;
     if (!localStorage.getItem(STORAGE_KEY)) {
       // Small delay so the app fully renders before the overlay appears
       const t = setTimeout(() => setVisible(true), 900);
       return () => clearTimeout(t);
     }
-  }, []);
+  }, [enabled]);
 
   const dismiss = useCallback(() => {
     setExiting(true);

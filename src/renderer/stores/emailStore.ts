@@ -99,11 +99,12 @@ export const useEmailStore = create<EmailState>((set, get) => ({
       const result = await window.electronAPI.emailListAccounts();
       if (result.success && result.accounts) {
         set({ accounts: (result.accounts as unknown) as EmailAccountInfo[] });
-        const { selectedAccountId, accounts } = get();
+        const { selectedAccountId, accounts, selectedFolder } = get();
         if (!selectedAccountId && accounts.length > 0) {
           const primary = accounts.find(a => a.isPrimary) || accounts[0];
           set({ selectedAccountId: primary.id });
-          get().loadFolders(primary.id);
+          void get().loadFolders(primary.id);
+          void get().loadEmails(primary.id, selectedFolder);
         }
       }
     } catch (err: unknown) {
@@ -132,10 +133,18 @@ export const useEmailStore = create<EmailState>((set, get) => ({
     try {
       const result = await window.electronAPI.emailRemoveAccount(accountId);
       if (result.success) {
-        await get().loadAccounts();
-        const { selectedAccountId } = get();
-        if (selectedAccountId === accountId) {
+        const wasSelected = get().selectedAccountId === accountId;
+        if (wasSelected) {
           set({ selectedAccountId: null, emails: [], folders: [], selectedEmail: null });
+        }
+        await get().loadAccounts();
+        // If loadAccounts didn't already select a fallback (e.g. if selectedAccountId was stale), select one
+        if (wasSelected && !get().selectedAccountId) {
+          const remaining = get().accounts;
+          if (remaining.length > 0) {
+            const fallback = remaining.find(a => a.isPrimary) || remaining[0];
+            get().selectAccount(fallback.id);
+          }
         }
         return true;
       }
@@ -149,8 +158,22 @@ export const useEmailStore = create<EmailState>((set, get) => ({
   },
 
   testConnection: async (accountId) => {
-    const result = await window.electronAPI.emailTestConnection(accountId);
-    return { imap: false, smtp: false, error: result.error } as { imap: boolean; smtp: boolean; error?: string };
+    try {
+      const result = await window.electronAPI.emailTestConnection(accountId) as {
+        success?: boolean;
+        imap?: boolean;
+        smtp?: boolean;
+        error?: string;
+      };
+      return {
+        imap: Boolean(result?.imap),
+        smtp: Boolean(result?.smtp),
+        error: result?.error,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { imap: false, smtp: false, error: msg };
+    }
   },
 
   loadFolders: async (accountId) => {
@@ -239,7 +262,11 @@ export const useEmailStore = create<EmailState>((set, get) => ({
 
   markRead: async (accountId, folder, uids) => {
     try {
-      await window.electronAPI.emailMarkRead(accountId, folder, uids);
+      const result = await window.electronAPI.emailMarkRead(accountId, folder, uids);
+      if (!result?.success) {
+        set({ error: result?.error || 'Failed to mark emails as read' });
+        return;
+      }
       set(state => ({
         emails: state.emails.map(e =>
           uids.includes(e.uid) ? { ...e, flags: [...e.flags.filter(f => f !== '\\Seen'), '\\Seen'] } : e
@@ -248,12 +275,17 @@ export const useEmailStore = create<EmailState>((set, get) => ({
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       logger.error('[EmailStore] markRead failed:', msg);
+      set({ error: msg });
     }
   },
 
   markUnread: async (accountId, folder, uids) => {
     try {
-      await window.electronAPI.emailMarkUnread(accountId, folder, uids);
+      const result = await window.electronAPI.emailMarkUnread(accountId, folder, uids);
+      if (!result?.success) {
+        set({ error: result?.error || 'Failed to mark emails as unread' });
+        return;
+      }
       set(state => ({
         emails: state.emails.map(e =>
           uids.includes(e.uid) ? { ...e, flags: e.flags.filter(f => f !== '\\Seen') } : e
@@ -262,12 +294,17 @@ export const useEmailStore = create<EmailState>((set, get) => ({
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       logger.error('[EmailStore] markUnread failed:', msg);
+      set({ error: msg });
     }
   },
 
   moveEmail: async (accountId, folder, uid, target) => {
     try {
-      await window.electronAPI.emailMove(accountId, folder, uid, target);
+      const result = await window.electronAPI.emailMove(accountId, folder, uid, target);
+      if (!result?.success) {
+        set({ error: result?.error || 'Failed to move email' });
+        return;
+      }
       set(state => ({
         emails: state.emails.filter(e => e.uid !== uid),
         selectedEmail: state.selectedEmail?.uid === uid ? null : state.selectedEmail,
@@ -280,7 +317,11 @@ export const useEmailStore = create<EmailState>((set, get) => ({
 
   deleteEmails: async (accountId, folder, uids) => {
     try {
-      await window.electronAPI.emailDelete(accountId, folder, uids);
+      const result = await window.electronAPI.emailDelete(accountId, folder, uids);
+      if (!result?.success) {
+        set({ error: result?.error || 'Failed to delete emails' });
+        return;
+      }
       set(state => ({
         emails: state.emails.filter(e => !uids.includes(e.uid)),
         selectedEmail: state.selectedEmail && uids.includes(state.selectedEmail.uid) ? null : state.selectedEmail,

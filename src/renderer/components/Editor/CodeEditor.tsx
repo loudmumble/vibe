@@ -25,8 +25,8 @@ import { registerSymbolProviders, extractSymbols } from './symbol-provider';
 import { EXTERNAL_FORMATTERS, configureDiagnostics, publishDiagnostics, parseDiagnostics } from './language-features';
 import { computeLineChanges } from './git-gutter';
 import { parseBlame, findHunkAtLine, buildSingleHunkPatch, type BlameLine } from './git-ops';
-import { buildFimPrompt, sliceAroundCursor, cleanCompletion } from './ai-completion';
-import { useAIStore } from '../../stores/aiStore';
+import { buildFimPrompt, sliceAroundCursor, cleanCompletion, callActiveAIProvider } from './ai-completion';
+import { shellQuote } from '../../utils/shellQuote';
 import { InlineEdit } from './InlineEdit';
 import { registerLspProviders, lspDiagnosticsToMarkers, type LspCtx, type LspDiagnostic } from './lsp-client';
 
@@ -158,6 +158,7 @@ interface CodeEditorProps {
 const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
   const editorRef    = useRef<any>(null);
   const monacoRef    = useRef<Monaco | null>(null);
+  const [monacoReady, setMonacoReady] = useState(false);
   const completionRef= useRef<any>(null);
   const handleSaveRef = useRef<() => Promise<void>>(async () => {});
   const formatRef = useRef<() => Promise<void>>(async () => {});
@@ -181,6 +182,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
   const aiReviewRef = useRef<() => Promise<void>>(async () => {});
   const aiRefactorRef = useRef<() => void>(() => {});
   const [reviewing, setReviewing] = useState(false);
+  const [reviewError, setReviewError] = useState<string>('');
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const [saveError, setSaveError] = useState<string>('');
 
@@ -218,13 +220,13 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
   // Register LSP-backed Monaco providers when enabled (disposed when off).
   useEffect(() => {
     const monaco = monacoRef.current;
-    if (!monaco) return;
+    if (!monaco || !monacoReady) return;
     lspProviderRef.current?.dispose();
     lspProviderRef.current = null;
     if (!lspServersEnabled) return;
     lspProviderRef.current = registerLspProviders(monaco, () => lspCtxRef.current);
     return () => { lspProviderRef.current?.dispose(); lspProviderRef.current = null; };
-  }, [lspServersEnabled]);
+  }, [lspServersEnabled, monacoReady]);
 
   // Ensure a server is running + sync the document (debounced) when enabled.
   useEffect(() => {
@@ -268,7 +270,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
   useEffect(() => {
     const ed = editorRef.current;
     const monaco = monacoRef.current;
-    if (!ed || !monaco) return;
+    if (!ed || !monaco || !monacoReady) return;
     if (gutterTimerRef.current) clearTimeout(gutterTimerRef.current);
     gutterTimerRef.current = setTimeout(() => {
       if (headContent === null || !activeFile || activeFile.binaryInfo) {
@@ -283,7 +285,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
       gutterDecorationsRef.current = ed.deltaDecorations(gutterDecorationsRef.current, decos);
     }, 300);
     return () => { if (gutterTimerRef.current) clearTimeout(gutterTimerRef.current); };
-  }, [headContent, activeFile?.content, activeFile?.id, activeFile?.binaryInfo]);
+  }, [headContent, activeFile?.content, activeFile?.id, activeFile?.binaryInfo, monacoReady]);
 
   // Phase 5 / G2: fetch blame when toggled on.
   useEffect(() => {
@@ -332,13 +334,22 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
     const model = ed.getModel();
     if (!model) return;
     setReviewing(true);
+    setReviewError('');
     try {
-      const aiModel = useAIStore.getState().model || 'qwen3-coder';
       const prompt = `Review this ${activeFile.language} code for bugs, errors, and risky patterns. Respond with ONLY a JSON array of {"line": <number>, "severity": "error"|"warning"|"info", "message": <string>}. Use [] if there are no issues.\n\nCode:\n${activeFile.content}`;
-      const r = await window.electronAPI.chatOllama([{ role: 'user', content: prompt }], aiModel, undefined, 0.1, 1024);
-      const diags = (r.success && r.response) ? parseDiagnostics(r.response) : [];
+      const r = await callActiveAIProvider([{ role: 'user', content: prompt }], { temperature: 0.1, maxTokens: 1024 });
+      if (!r.success || !r.text) {
+        setReviewError(r.error || 'AI review failed — active provider returned no response');
+        setTimeout(() => setReviewError(''), 5000);
+        return;
+      }
+      const diags = parseDiagnostics(r.text);
       publishDiagnostics(monaco, model, diags, 'vibe-ai');
-    } catch { /* leave existing markers */ } finally {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'AI review failed';
+      setReviewError(msg);
+      setTimeout(() => setReviewError(''), 5000);
+    } finally {
       setReviewing(false);
     }
   }, [activeFile]);
@@ -385,13 +396,14 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
     const extFmt = EXTERNAL_FORMATTERS[activeFile.language];
     if (extFmt && activeFile.path) {
       try {
-        const ext = activeFile.path.split('.').pop() || 'txt';
+        const rawExt = activeFile.path.split('.').pop() || 'txt';
+        const ext = rawExt.replace(/[^a-zA-Z0-9_-]/g, '') || 'txt';
         const tmp = `/tmp/vibe-fmt-${Date.now()}.${ext}`;
         const original = ed.getValue();
         await window.electronAPI.writeFile(tmp, original);
         await window.electronAPI.execute(extFmt(tmp), '/tmp');
         const back = await window.electronAPI.readFile(tmp);
-        void window.electronAPI.execute(`rm -f "${tmp}"`, '/tmp');
+        void window.electronAPI.execute(`rm -f ${shellQuote(tmp)}`, '/tmp');
         if (back.success && back.content !== undefined && back.content !== original) {
           const pos = ed.getPosition();
           const model = ed.getModel();
@@ -408,11 +420,25 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
     if (!activeFile) return;
     setSaveState('saving');
     try {
-      if (formatOnSave) { try { await formatActiveFile(); } catch { /* save unformatted */ } }
+      let targetPath = activeFile.path;
+      const isNewPath = !targetPath;
+      if (isNewPath) {
+        const dlg = await window.electronAPI.saveFileDialog({ defaultPath: activeFile.name || 'Untitled' });
+        if (dlg.canceled || !dlg.filePath) {
+          setSaveState('idle');
+          return;
+        }
+        targetPath = dlg.filePath;
+      }
+      if (formatOnSave && !isNewPath) { try { await formatActiveFile(); } catch { /* save unformatted */ } }
       const content = editorRef.current?.getValue() ?? activeFile.content;
-      const r = await window.electronAPI.writeFile(activeFile.path, content);
+      const r = await window.electronAPI.writeFile(targetPath, content);
       if (r.success) {
-        setFileModified(activeFile.id, false);
+        if (isNewPath) {
+          useEditorStore.getState().updateFilePath(activeFile.id, targetPath);
+        } else {
+          setFileModified(activeFile.id, false);
+        }
         setSaveState('saved');
         setSaveError('');
         incrementAction('codeWritten');
@@ -440,6 +466,11 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
   const handleMount: OnMount = useCallback((editor, monaco) => {
     editorRef.current  = editor;
     monacoRef.current  = monaco;
+    setMonacoReady(true);
+    const getCurrentFile = () =>
+      splitFileId
+        ? useEditorStore.getState().files.find(f => f.id === splitFileId)
+        : useEditorStore.getState().getActiveFile();
     monaco.editor.defineTheme('vibe-dark', CATPPUCCIN_MOCHA_THEME);
     monaco.editor.setTheme('vibe-dark');
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
@@ -521,8 +552,9 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           if (!selection) return;
           const text = ed.getModel()?.getValueInRange(selection) ?? '';
           if (!text.trim()) return;
+          const curFile = getCurrentFile();
           useOrchestratorStore.getState().sendMessage(
-            `Please analyze this code block from \`${activeFile?.path}\`:\n\n\`\`\`${activeFile?.language}\n${text}\n\`\`\``
+            `Please analyze this code block from \`${curFile?.path}\`:\n\n\`\`\`${curFile?.language}\n${text}\n\`\`\``
           );
         },
       });
@@ -537,8 +569,9 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           if (!selection) return;
           const text = ed.getModel()?.getValueInRange(selection) ?? '';
           if (!text.trim()) return;
+          const curFile = getCurrentFile();
           useOrchestratorStore.getState().sendMessage(
-            `I want to modify this code block in \`${activeFile?.path}\`. Please suggest improvements or changes:\n\n\`\`\`${activeFile?.language}\n${text}\n\`\`\``
+            `I want to modify this code block in \`${curFile?.path}\`. Please suggest improvements or changes:\n\n\`\`\`${curFile?.language}\n${text}\n\`\`\``
           );
         },
       });
@@ -553,8 +586,9 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           if (!selection) return;
           const text = ed.getModel()?.getValueInRange(selection) ?? '';
           if (!text.trim()) return;
+          const curFile = getCurrentFile();
           useOrchestratorStore.getState().sendMessage(
-            `Please refactor this code block for better readability and performance:\n\n\`\`\`${activeFile?.language}\n${text}\n\`\`\``
+            `Please refactor this code block for better readability and performance:\n\n\`\`\`${curFile?.language}\n${text}\n\`\`\``
           );
         },
       });
@@ -572,16 +606,17 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
         run: (ed) => {
           const selection = ed.getSelection();
           const text = selection ? ed.getModel()?.getValueInRange(selection) ?? '' : '';
+          const curFile = getCurrentFile();
           if (!text.trim()) {
             // If no selection, use entire file
             const fullText = ed.getModel()?.getValue() ?? '';
             if (!fullText.trim()) return;
             useOrchestratorStore.getState().sendMessage(
-              `🎓 **UNDERSTAND MODE** - Explain this entire file:\n\n\`\`\`${activeFile?.language || 'text'}\n${fullText}\n\`\`\`\n\nPlease explain:\n1. What this code does (high-level summary)\n2. Key concepts and patterns used\n3. How the pieces fit together\n4. Potential improvements or concerns`
+              `🎓 **UNDERSTAND MODE** - Explain this entire file:\n\n\`\`\`${curFile?.language || 'text'}\n${fullText}\n\`\`\`\n\nPlease explain:\n1. What this code does (high-level summary)\n2. Key concepts and patterns used\n3. How the pieces fit together\n4. Potential improvements or concerns`
             );
           } else {
             useOrchestratorStore.getState().sendMessage(
-              `🎓 **UNDERSTAND MODE** - Explain this code block:\n\n\`\`\`${activeFile?.language || 'text'}\n${text}\n\`\`\`\n\nFor a ${localStorage.getItem('mentor_level') || 'intermediate'} developer, explain:\n1. What this code does\n2. Key concepts demonstrated\n3. Why it's written this way\n4. Common variations or alternatives`
+              `🎓 **UNDERSTAND MODE** - Explain this code block:\n\n\`\`\`${curFile?.language || 'text'}\n${text}\n\`\`\`\n\nFor a ${localStorage.getItem('mentor_level') || 'intermediate'} developer, explain:\n1. What this code does\n2. Key concepts demonstrated\n3. Why it's written this way\n4. Common variations or alternatives`
             );
           }
           window.dispatchEvent(new CustomEvent('vibe:switch-panel', { detail: { panel: 'agent' } }));
@@ -597,7 +632,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
         run: (ed) => {
           const selection = ed.getSelection();
           const text = selection ? ed.getModel()?.getValueInRange(selection) ?? '' : '';
-          const language = activeFile?.language || 'typescript';
+          const language = getCurrentFile()?.language || 'typescript';
 
           if (text.trim()) {
             // Wrap selected code with scaffolding
@@ -625,7 +660,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           if (!selection) return;
           const text = ed.getModel()?.getValueInRange(selection) ?? '';
           if (!text.trim()) return;
-          const language = activeFile?.language || 'typescript';
+          const language = getCurrentFile()?.language || 'typescript';
 
           useOrchestratorStore.getState().sendMessage(
             `🎓 **OPTIMIZE MODE** - Generate alternative implementations\n\n\`\`\`${language}\n${text}\n\`\`\`\n\nPlease provide:\n\n## A) Same Output, Better Implementation\n[More efficient, readable, or idiomatic version that produces identical results]\n\n## B) Enhanced Functionality\n[Version with additional features while preserving core behavior]\n\n## C) Security & Performance Optimized\n[Version hardened against vulnerabilities and optimized for performance]\n\nFor each alternative:\n1. Explain the improvements made\n2. Show the code with comments\n3. Note any trade-offs\n4. Suggest when to use each approach`
@@ -644,7 +679,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           const selection = ed.getSelection();
           const text = selection ? ed.getModel()?.getValueInRange(selection) ?? '' : '';
           if (!text.trim()) return;
-          const language = activeFile?.language || 'typescript';
+          const language = getCurrentFile()?.language || 'typescript';
 
           useOrchestratorStore.getState().sendMessage(
             `🎓 **LINE-BY-LINE MODE** - Explain each line:\n\n\`\`\`${language}\n${text}\n\`\`\`\n\nPlease explain EACH line individually:\n1. What the line does\n2. Why it's written this way\n3. What would happen if it was different\n4. Any gotchas or hidden behaviors\n\nFormat as a numbered list matching the code lines.`
@@ -663,7 +698,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           const selection = ed.getSelection();
           const text = selection ? ed.getModel()?.getValueInRange(selection) ?? '' : '';
           if (!text.trim()) return;
-          const language = activeFile?.language || 'typescript';
+          const language = getCurrentFile()?.language || 'typescript';
 
           useOrchestratorStore.getState().sendMessage(
             `🎓 **DEBUG MODE** - Help me understand what's wrong:\n\n\`\`\`${language}\n${text}\n\`\`\`\n\nAs my mentor, help me:\n1. Identify any bugs or issues\n2. Explain WHY these are problems\n3. Show me how to fix them properly\n4. Teach me how to avoid similar bugs\n\nRemember: I want to understand, not just get the answer.`
@@ -682,7 +717,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           const selection = ed.getSelection();
           const text = selection ? ed.getModel()?.getValueInRange(selection) ?? '' : '';
           if (!text.trim()) return;
-          const language = activeFile?.language || 'typescript';
+          const language = getCurrentFile()?.language || 'typescript';
 
           useOrchestratorStore.getState().sendMessage(
             `🎓 **BEST PRACTICES CHECK** - Review for quality:\n\n\`\`\`${language}\n${text}\n\`\`\`\n\nReview against ${localStorage.getItem('mentor_level') || 'industry'} best practices:\n\n## Code Quality\n- Naming conventions\n- Function/variable naming clarity\n- Code organization\n- Comment quality\n\n## Security\n- Input validation\n- Error handling\n- Potential vulnerabilities\n- Authentication/authorization\n\n## Performance\n- Time/space complexity\n- Unnecessary operations\n- Memory usage\n- Caching opportunities\n\n## Maintainability\n- Testability\n- Documentation\n- Modularity\n- Future extensibility`
@@ -695,7 +730,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
       // BUILDING BLOCKS QUICK INSERT (Group 4)
       // ═══════════════════════════════════════════════════════════════════════════
 
-      const insertSnippet = (ed: any, snippet: string, label: string) => {
+      const insertSnippet = (ed: any, snippet: string, _label: string) => {
         const selection = ed.getSelection();
         if (selection) {
           ed.executeEdits('building-block', [{ range: selection, text: snippet, forceMoveMarkers: true }]);
@@ -807,11 +842,12 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
         if (!selection) return;
         const text = ed.getModel()?.getValueInRange(selection) ?? '';
         if (!text.trim()) return;
+        const curFile = getCurrentFile();
         const title = text.split('\n')[0].slice(0, 80) || 'Task from editor selection';
         try {
           await window.electronAPI.ticketCreate({
             title,
-            description: `Selected code from ${activeFile?.path || 'editor'}:\n\n\`\`\`${activeFile?.language || 'text'}\n${text}\n\`\`\``,
+            description: `Selected code from ${curFile?.path || 'editor'}:\n\n\`\`\`${curFile?.language || 'text'}\n${text}\n\`\`\``,
             priority: 3,
           });
         } catch (err) {
@@ -830,13 +866,14 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
         if (!selection) return;
         const text = ed.getModel()?.getValueInRange(selection) ?? '';
         if (!text.trim()) return;
+        const curFile = getCurrentFile();
         useOrchestratorStore.getState().sendMessage(
-          `Explain this code from \`${activeFile?.path}\`:\n\n\`\`\`${activeFile?.language}\n${text}\n\`\`\``
+          `Explain this code from \`${curFile?.path}\`:\n\n\`\`\`${curFile?.language}\n${text}\n\`\`\``
         );
         window.dispatchEvent(new CustomEvent('vibe:switch-panel', { detail: { panel: 'agent' } }));
       },
     });
-  }, [activeFile, aiActionsEnabled]);
+  }, [splitFileId, aiActionsEnabled]);
 
   // Update editor options when settings change
   useEffect(() => {
@@ -875,7 +912,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
   // Register/deregister autocomplete
   useEffect(() => {
     const monaco = monacoRef.current;
-    if (!monaco) return;
+    if (!monaco || !monacoReady) return;
     if (completionRef.current) { completionRef.current.dispose(); completionRef.current = null; }
     if (!autocompleteEnabled) return;
 
@@ -910,14 +947,14 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
     });
 
     return () => { completionRef.current?.dispose(); completionRef.current = null; };
-  }, [autocompleteEnabled, userSnippets]);
+  }, [autocompleteEnabled, userSnippets, monacoReady]);
 
-  // AI inline (ghost-text) completions — Phase 7 / A1. Local-first via the isolated,
-  // non-streaming chatOllama IPC; debounced + cancellation-checked + cached so it never
-  // blocks typing and never contends with the chat stream. Opt-in via "AI Autocomplete".
+  // AI inline (ghost-text) completions — Phase 7 / A1. Routes through the active
+  // AI provider (Ollama, llama.cpp, or cloud); debounced + cancellation-checked +
+  // cached so it never blocks typing. Opt-in via "AI Autocomplete".
   useEffect(() => {
     const monaco = monacoRef.current;
-    if (!monaco || !autocompleteEnabled) return;
+    if (!monaco || !monacoReady || !autocompleteEnabled) return;
     if (typeof monaco.languages.registerInlineCompletionsProvider !== 'function') return;
 
     const cache = new Map<string, string>();
@@ -945,10 +982,9 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
         if (token.isCancellationRequested) return { items: [] };
 
         try {
-          const aiModel = useAIStore.getState().model || 'qwen3-coder';
           const prompt = buildFimPrompt(prefix, suffix, model.getLanguageId());
-          const r = await window.electronAPI.chatOllama([{ role: 'user', content: prompt }], aiModel, undefined, 0.1, 96);
-          const completion = (r.success && r.response) ? cleanCompletion(r.response) : '';
+          const r = await callActiveAIProvider([{ role: 'user', content: prompt }], { temperature: 0.1, maxTokens: 96 });
+          const completion = (r.success && r.text) ? cleanCompletion(r.text) : '';
           cache.set(key, completion);
           if (cache.size > 200) cache.clear();
           if (token.isCancellationRequested || !completion) return { items: [] };
@@ -961,12 +997,12 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
     }));
 
     return () => providers.forEach(p => p.dispose());
-  }, [autocompleteEnabled, lspCompletionsEnabled]);
+  }, [autocompleteEnabled, lspCompletionsEnabled, monacoReady]);
 
   // Code lens: ▶ Run in Terminal / 🐛 Debug above functions (multi-language via the symbol provider).
   useEffect(() => {
     const monaco = monacoRef.current;
-    if (!monaco) return;
+    if (!monaco || !monacoReady) return;
     if (codeLensRef.current) { codeLensRef.current.dispose(); codeLensRef.current = null; }
 
     codeLensRef.current = monaco.languages.registerCodeLensProvider(
@@ -1009,7 +1045,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
     );
 
     return () => { codeLensRef.current?.dispose(); codeLensRef.current = null; };
-  }, []); // register once — code lens provider is model-scoped
+  }, [monacoReady]);
 
   if (!activeFile) {
     const recentSessions = orchSessions.slice(0, 5);
@@ -1040,7 +1076,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
               </button>
               <button onClick={() => window.electronAPI.openProjectDialog()} className="bg-surface0 rounded-lg p-3 border border-surface1 hover:border-mauve/60 transition-colors text-left">
                 <p className="text-xs font-semibold text-text mb-1">📁 Open Project</p>
-                <kbd className="text-[10px] bg-mantle px-1.5 py-0.5 rounded text-subtext0">Ctrl+Shift+O</kbd>
+                <kbd className="text-[10px] bg-mantle px-1.5 py-0.5 rounded text-subtext0">Ctrl+Alt+O</kbd>
               </button>
             </div>
           </div>
@@ -1074,10 +1110,18 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
               <p className="text-[10px] uppercase tracking-widest text-subtext0/60 font-bold mb-2">Recent Sessions</p>
               <div className="space-y-1">
                 {recentSessions.map((s: SessionInfo) => (
-                  <div key={s.id} className="flex items-center justify-between bg-surface0/50 rounded px-3 py-1.5 text-xs">
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => {
+                      void useOrchestratorStore.getState().loadSession(s.id);
+                      window.dispatchEvent(new CustomEvent('vibe:switch-panel', { detail: { panel: 'agent' } }));
+                    }}
+                    className="w-full flex items-center justify-between bg-surface0/50 hover:bg-surface0 border border-transparent hover:border-mauve/40 rounded px-3 py-1.5 text-xs text-left transition-colors cursor-pointer"
+                  >
                     <span className="text-text truncate flex-1">{s.name ?? s.id.slice(0, 12)}</span>
                     <span className="text-subtext0 flex-shrink-0 ml-2">{new Date(s.modified).toLocaleDateString()}</span>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -1089,14 +1133,15 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
 
   return (
     <div className="flex-1 flex flex-col min-h-0 relative">
-      {/* Save state indicator */}
-      {saveState !== 'idle' && (
+      {/* Save state / AI review error indicator */}
+      {(saveState !== 'idle' || reviewError) && (
         <div className={`absolute top-2 right-2 z-10 text-xs px-2 py-1 rounded ${
+          reviewError            ? 'bg-red/20 text-red' :
           saveState === 'saving' ? 'bg-yellow/20 text-yellow' :
           saveState === 'saved'  ? 'bg-green/20 text-green' :
                                    'bg-red/20 text-red'
         }`}>
-          {saveState === 'saving' ? '⏳ Saving...' : saveState === 'saved' ? '✓ Saved' : `✗ ${saveError || 'Error'}`}
+          {reviewError ? `✗ ${reviewError}` : saveState === 'saving' ? '⏳ Saving...' : saveState === 'saved' ? '✓ Saved' : `✗ ${saveError || 'Error'}`}
         </div>
       )}
       {/* Breadcrumb bar (Phase 2 / C4): file path + enclosing symbol */}

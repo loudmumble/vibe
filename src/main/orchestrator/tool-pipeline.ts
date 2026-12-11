@@ -15,6 +15,7 @@
  *  10. Release one-call grants in `finally` and return structured result + timing
  */
 
+import * as os from 'os';
 import * as path from 'path';
 import type { BrowserWindow } from 'electron';
 import log from 'electron-log';
@@ -22,11 +23,19 @@ import type { AgentDefinition, ToolContext, ToolResult } from './types';
 import type { ApprovalMode } from './providers/types';
 import { ToolRegistry, isToolAllowedForAgent } from './tool-registry';
 import { deniedToolMessage } from './approval-gate';
-import { authorizeToolCall, notRunError, type AuthorizeOutcome } from './permissions';
+import { authorizeToolCall, mightRequireInteractiveApproval, notRunError, type AuthorizeOutcome } from './permissions';
 import type { UndoManager } from './undo-manager';
 import { fileStateTracker } from './tools/file-state-tracker';
 import { maybeSpillToolOutput } from './tools/output-spiller';
 import { runQuickFileDiagnostics } from './tools/code-intelligence';
+
+function expandHomePath(p: string): string {
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
 
 /** File-mutating tools whose target file should be snapshotted before execution. */
 const MUTATING_FILE_TOOLS: ReadonlySet<string> = new Set(['write_file', 'edit_file']);
@@ -51,7 +60,6 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'graphify_explain',
   'binary_analyze',
   'decompile',
-  'delegate',
   'tool_search',
   'get_diagnostics',
   'find_references',
@@ -120,6 +128,7 @@ export interface ExecuteSingleToolCallOptions {
     parsedArgs: Record<string, unknown>,
   ) => Promise<{
     deny?: boolean;
+    allow?: boolean;
     reason?: string;
     additionalContext?: string;
     modifiedInput?: Record<string, unknown>;
@@ -139,6 +148,7 @@ export interface ExecuteSingleToolCallOptions {
 }
 
 export interface ToolCallPipelineResult {
+  toolCallId?: string;
   normalizedId: string;
   parsedArgs: Record<string, unknown>;
   result: ToolResult;
@@ -217,12 +227,26 @@ export async function executeSingleToolCall(
   const normalizedId = toolRegistry.normalizeToolName(rawToolName);
   const now = Date.now();
 
+  if (signal?.aborted) {
+    return {
+      toolCallId: toolCall.id,
+      normalizedId,
+      parsedArgs: {},
+      result: { success: false, output: 'Aborted by user.', error: 'Aborted', terminate: false },
+      denied: true,
+      aborted: true,
+      durationMs: 0,
+      startedAt: now,
+    };
+  }
+
   // 1. Enforce per-agent tool and capability restrictions before parsing or executing.
   const agentCheck = isToolAllowedForAgent(agent, normalizedId, { compactionMode });
   if (!agentCheck.allowed) {
     const errOut = `Permission denied: ${agentCheck.reason ?? `Tool "${normalizedId}" is not allowed for this agent.`}`;
     log.warn(`${logPrefix} Blocked unauthorized tool call: ${errOut}`);
     return {
+      toolCallId: toolCall.id,
       normalizedId,
       parsedArgs: {},
       result: { success: false, output: errOut, error: 'AgentToolDenied', terminate: false },
@@ -238,6 +262,7 @@ export async function executeSingleToolCall(
     const errOut = `Plan Mode (read-only) is active: mutating tool "${normalizedId}" is blocked until you exit Plan Mode.`;
     log.warn(`${logPrefix} Blocked mutating tool in Plan Mode: ${normalizedId}`);
     return {
+      toolCallId: toolCall.id,
       normalizedId,
       parsedArgs: {},
       result: { success: false, output: errOut, error: 'PlanModeReadOnly', terminate: false },
@@ -253,6 +278,7 @@ export async function executeSingleToolCall(
   if (!parsed.ok) {
     log.warn(`${logPrefix} ${parsed.error}`);
     return {
+      toolCallId: toolCall.id,
       normalizedId,
       parsedArgs: {},
       result: { success: false, output: parsed.error, error: 'MalformedArgs', terminate: false },
@@ -269,6 +295,7 @@ export async function executeSingleToolCall(
   if (!toolDef) {
     const errOut = `Error: Tool "${rawToolName}" not found`;
     return {
+      toolCallId: toolCall.id,
       normalizedId,
       parsedArgs,
       result: { success: false, output: errOut, error: 'ToolNotFound', terminate: false },
@@ -287,6 +314,7 @@ export async function executeSingleToolCall(
       const errOut = `Error: ${reason}. You called \`${rawToolName}\` with empty or missing arguments.`;
       log.warn(`${logPrefix} Tool call rejected: ${rawToolName} — ${reason}`);
       return {
+        toolCallId: toolCall.id,
         normalizedId,
         parsedArgs,
         result: { success: false, output: errOut, error: 'MissingArgs', terminate: false },
@@ -298,15 +326,65 @@ export async function executeSingleToolCall(
     }
   }
 
-  // 5. Exfiltration screen, folder access, and tool approval.
+  // 5. Run PreToolUse hooks BEFORE authorization so any hook-rewritten arguments
+  // (modifiedInput) are screened by authorizeToolCall (exfiltration, folder jail,
+  // sensitive paths, and approval gating) rather than bypassing security checks.
+  let effectiveArgs = parsedArgs;
+  let preContext: string | undefined;
+  let hookAllowsApproval = false;
+  if (onPreToolUse) {
+    const preStartedAt = Date.now();
+    const preOutcome = await onPreToolUse(normalizedId, effectiveArgs);
+    if (preOutcome?.deny) {
+      const durationMs = Date.now() - preStartedAt;
+      const errOut = preOutcome.reason ?? `Tool "${normalizedId}" denied by PreToolUse hook.`;
+      log.warn(`${logPrefix} PreToolUse hook denied ${normalizedId}: ${errOut}`);
+      return {
+        toolCallId: toolCall.id,
+        normalizedId,
+        parsedArgs: effectiveArgs,
+        result: { success: false, output: errOut, error: 'HookDenied', terminate: false },
+        denied: true,
+        aborted: Boolean(signal?.aborted),
+        durationMs,
+        startedAt: preStartedAt,
+      };
+    }
+    if (preOutcome?.modifiedInput && typeof preOutcome.modifiedInput === 'object' && !Array.isArray(preOutcome.modifiedInput)) {
+      effectiveArgs = { ...effectiveArgs, ...preOutcome.modifiedInput };
+    }
+    if (preOutcome?.additionalContext) {
+      preContext = preOutcome.additionalContext;
+    }
+    if (preOutcome?.allow === true) {
+      hookAllowsApproval = true;
+    }
+  }
+
+  if (signal?.aborted) {
+    return {
+      toolCallId: toolCall.id,
+      normalizedId,
+      parsedArgs: effectiveArgs,
+      result: { success: false, output: 'Aborted by user.', error: 'Aborted', terminate: false },
+      denied: true,
+      aborted: true,
+      durationMs: 0,
+      startedAt: Date.now(),
+    };
+  }
+
+  // 6. Exfiltration screen, folder access, and tool approval on effectiveArgs.
+  // Note: hookAllowsApproval may relax interactive confirmation ONLY, never
+  // hard-blocked paths or exfiltration screens (authorizeToolCall always runs).
   const auth = await authorize({
     window,
     requestId,
     toolName: normalizedId,
-    args: parsedArgs,
+    args: effectiveArgs,
     signal,
-    runMode: approvalMode,
-    followsToggle,
+    runMode: hookAllowsApproval ? 'autoApproveAll' : approvalMode,
+    followsToggle: hookAllowsApproval ? false : followsToggle,
     agent,
     cwd,
     pathJailOverride: toolCtx.pathJailOverride,
@@ -317,8 +395,9 @@ export async function executeSingleToolCall(
     const errOut = auth.message ?? deniedToolMessage(normalizedId, 'denied');
     log.info(`${logPrefix} Tool "${normalizedId}" not run: ${auth.outcome}`);
     return {
+      toolCallId: toolCall.id,
       normalizedId,
-      parsedArgs,
+      parsedArgs: effectiveArgs,
       result: {
         success: false,
         output: errOut,
@@ -326,47 +405,20 @@ export async function executeSingleToolCall(
         terminate: false,
       },
       denied: true,
-      aborted: auth.outcome === 'aborted',
+      aborted: auth.outcome === 'aborted' || Boolean(signal?.aborted),
       authOutcome: auth.outcome,
       durationMs: 0,
       startedAt: Date.now(),
     };
   }
 
-  // 6. Notify caller before execution (e.g. to emit tool_call_start).
-  onBeforeExecute?.(normalizedId, parsedArgs);
+  // 7. Notify caller before execution (e.g. to emit tool_call_start).
+  onBeforeExecute?.(normalizedId, effectiveArgs);
 
-  // 7. Snapshot mutating file targets & execute via ToolRegistry.
+  // 8. Snapshot mutating file targets & execute via ToolRegistry.
   const execStartedAt = Date.now();
-  let effectiveArgs = parsedArgs;
   try {
-    let preContext: string | undefined;
-    if (onPreToolUse) {
-      const preOutcome = await onPreToolUse(normalizedId, effectiveArgs);
-      if (preOutcome?.deny) {
-        const durationMs = Date.now() - execStartedAt;
-        const errOut = preOutcome.reason ?? `Tool "${normalizedId}" denied by PreToolUse hook.`;
-        log.warn(`${logPrefix} PreToolUse hook denied ${normalizedId}: ${errOut}`);
-        return {
-          normalizedId,
-          parsedArgs: effectiveArgs,
-          result: { success: false, output: errOut, error: 'HookDenied', terminate: false },
-          denied: true,
-          aborted: false,
-          authOutcome: auth.outcome,
-          durationMs,
-          startedAt: execStartedAt,
-        };
-      }
-      if (preOutcome?.modifiedInput) {
-        effectiveArgs = preOutcome.modifiedInput;
-      }
-      if (preOutcome?.additionalContext) {
-        preContext = preOutcome.additionalContext;
-      }
-    }
-
-    const rawTargetPath = typeof effectiveArgs.path === 'string' ? effectiveArgs.path : undefined;
+    const rawTargetPath = typeof effectiveArgs.path === 'string' ? expandHomePath(effectiveArgs.path) : undefined;
     const resolvedTargetPath = rawTargetPath
       ? (path.isAbsolute(rawTargetPath) ? rawTargetPath : path.resolve(toolCtx.cwd, rawTargetPath))
       : undefined;
@@ -377,6 +429,7 @@ export async function executeSingleToolCall(
         const durationMs = Date.now() - execStartedAt;
         log.warn(`${logPrefix} Blocked stale ${normalizedId} on ${resolvedTargetPath}`);
         return {
+          toolCallId: toolCall.id,
           normalizedId,
           parsedArgs: effectiveArgs,
           result: {
@@ -414,7 +467,7 @@ export async function executeSingleToolCall(
     }
 
     let postContext: string | undefined;
-    if (onPostToolUse) {
+    if (onPostToolUse && !signal?.aborted) {
       const postOutcome = await onPostToolUse(normalizedId, effectiveArgs, rawResult);
       if (postOutcome?.additionalContext) {
         postContext = postOutcome.additionalContext;
@@ -434,8 +487,10 @@ export async function executeSingleToolCall(
     const finalMetadata = spilled.spilled
       ? { ...(rawResult.metadata ?? {}), spillPath: spilled.spillPath, originalChars: spilled.originalChars }
       : rawResult.metadata;
+    const wasAborted = Boolean(signal?.aborted || rawResult.metadata?.aborted);
 
     return {
+      toolCallId: toolCall.id,
       normalizedId,
       parsedArgs: effectiveArgs,
       result: {
@@ -447,7 +502,7 @@ export async function executeSingleToolCall(
         terminate: rawResult.terminate ?? false,
       },
       denied: false,
-      aborted: false,
+      aborted: wasAborted,
       authOutcome: auth.outcome,
       durationMs,
       startedAt: execStartedAt,
@@ -457,11 +512,12 @@ export async function executeSingleToolCall(
     const errOut = `Error: ${msg}`;
     const durationMs = Date.now() - execStartedAt;
     return {
+      toolCallId: toolCall.id,
       normalizedId,
       parsedArgs: effectiveArgs,
       result: { success: false, output: errOut, error: msg, terminate: false },
       denied: false,
-      aborted: false,
+      aborted: Boolean(signal?.aborted),
       authOutcome: auth.outcome,
       durationMs,
       startedAt: execStartedAt,
@@ -504,11 +560,28 @@ export async function executeToolCallBatch(
   const prepared: PreparedItem[] = toolCalls.map((tc, index) => {
     const opts = buildOptions(tc, index);
     const normalizedId = opts.toolRegistry.normalizeToolName(tc.function.name);
+    let parallelSafe = isParallelSafeTool(normalizedId);
+    if (parallelSafe && (!opts.authorize || opts.authorize === authorizeToolCall)) {
+      const parsed = parseToolArguments(tc.function.arguments, tc.function.name);
+      if (parsed.ok) {
+        const needsPrompt = mightRequireInteractiveApproval({
+          toolName: normalizedId,
+          args: parsed.args,
+          runMode: opts.approvalMode ?? 'destructiveReqConfirm',
+          followsToggle: opts.followsToggle ?? false,
+          agent: opts.agent,
+          cwd: opts.cwd,
+          pathJailOverride: opts.toolCtx.pathJailOverride,
+          sensitivePathReason: (p) => opts.toolRegistry.sensitivePathReason(p, opts.cwd),
+        });
+        if (needsPrompt) parallelSafe = false;
+      }
+    }
     return {
       tc,
       index,
       opts,
-      parallelSafe: isParallelSafeTool(normalizedId),
+      parallelSafe,
     };
   });
 

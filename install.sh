@@ -23,6 +23,7 @@ VIBE_VERSION="v$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/
 [ "$VIBE_VERSION" = "v" ] && VIBE_VERSION="v0.0.0"
 NODE_MIN_MAJOR=20
 NODE_MAX_MAJOR=22
+ZIG_VERSION="${ZIG_VERSION:-0.15.2}"
 REQUIRED_CMDS_BUILD=(g++ make python3)
 OLLAMA_MODELS_RECOMMENDED=(
     "qwen3-coder"
@@ -35,7 +36,7 @@ OLLAMA_MODELS_OPTIONAL=(
     "llama-scout"
 )
 LOG_FILE="${SCRIPT_DIR}/.install.log"
-TOTAL_PHASES=12
+TOTAL_PHASES=13
 CURRENT_PHASE=0
 
 # ─── Colors & Output ────────────────────────────────────────────────────────
@@ -713,7 +714,168 @@ install_nodejs() {
     fi
 }
 
-# ─── Phase 3: Project Dependencies ──────────────────────────────────────────
+# ─── Phase 4: Zig Toolchain ─────────────────────────────────────────────────
+
+_ensure_local_bin_on_path() {
+    local local_bin="${HOME}/.local/bin"
+    mkdir -p "${local_bin}"
+    case ":${PATH}:" in
+        *":${local_bin}:"*) ;;
+        *) export PATH="${local_bin}:${PATH}" ;;
+    esac
+
+    local shell_rc=""
+    if [[ -n "${ZSH_VERSION:-}" ]] || [[ "${SHELL:-}" == */zsh ]]; then
+        shell_rc="${HOME}/.zshrc"
+    elif [[ -f "${HOME}/.bashrc" ]] || [[ "${SHELL:-}" == */bash ]]; then
+        shell_rc="${HOME}/.bashrc"
+    elif [[ -f "${HOME}/.profile" ]]; then
+        shell_rc="${HOME}/.profile"
+    fi
+
+    if [[ -n "$shell_rc" ]] && ! grep -q '# vibe-local-bin-path' "$shell_rc" 2>/dev/null; then
+        {
+            printf '\n# vibe-local-bin-path\n'
+            printf 'export PATH="$HOME/.local/bin:$PATH"\n'
+        } >> "$shell_rc" 2>/dev/null || true
+    fi
+}
+
+_zig_version_gte() {
+    local current="$1"
+    local required="$2"
+    # Strip any dev/pre-release suffix (e.g. 0.15.2-dev.1 -> 0.15.2)
+    current="${current%%-*}"
+    required="${required%%-*}"
+    local IFS='.'
+    local -a cur_parts req_parts
+    read -ra cur_parts <<< "$current"
+    read -ra req_parts <<< "$required"
+    local i c r
+    for i in 0 1 2; do
+        c="${cur_parts[$i]:-0}"
+        r="${req_parts[$i]:-0}"
+        [[ "$c" =~ ^[0-9]+$ ]] || return 1
+        [[ "$r" =~ ^[0-9]+$ ]] || return 1
+        if (( c > r )); then return 0; fi
+        if (( c < r )); then return 1; fi
+    done
+    return 0
+}
+
+install_zig() {
+    step "Zig Toolchain"
+
+    _ensure_local_bin_on_path
+
+    if command -v zig &>/dev/null; then
+        local current_zig_ver
+        current_zig_ver="$(zig version 2>/dev/null || echo "0.0.0")"
+        if _zig_version_gte "$current_zig_ver" "$ZIG_VERSION"; then
+            success "Zig ${current_zig_ver} already installed at $(command -v zig)"
+            return 0
+        fi
+        info "Found Zig ${current_zig_ver} — upgrading to ${ZIG_VERSION}..."
+    else
+        info "Zig not found — installing Zig ${ZIG_VERSION}..."
+    fi
+
+    local os_raw arch_raw zig_os zig_arch
+    os_raw="$(uname -s)"
+    arch_raw="$(uname -m)"
+
+    case "$os_raw" in
+        Linux)  zig_os="linux" ;;
+        Darwin) zig_os="macos" ;;
+        *)
+            warn "Unsupported OS '${os_raw}' for automatic Zig install — skipping"
+            return 0
+            ;;
+    esac
+
+    case "$arch_raw" in
+        x86_64|amd64)  zig_arch="x86_64" ;;
+        aarch64|arm64) zig_arch="aarch64" ;;
+        *)
+            warn "Unsupported architecture '${arch_raw}' for automatic Zig install — skipping"
+            return 0
+            ;;
+    esac
+
+    local install_base="${HOME}/.local/share/zig"
+    local install_dir="${install_base}/zig-${zig_arch}-${zig_os}-${ZIG_VERSION}"
+    local local_bin="${HOME}/.local/bin"
+
+    if [[ -x "${install_dir}/zig" ]]; then
+        ln -sf "${install_dir}/zig" "${local_bin}/zig"
+        hash -r 2>/dev/null || true
+        success "Linked existing Zig ${ZIG_VERSION} to ${local_bin}/zig"
+        return 0
+    fi
+
+    local tarball="zig-${zig_arch}-${zig_os}-${ZIG_VERSION}.tar.xz"
+    local url="https://ziglang.org/download/${ZIG_VERSION}/${tarball}"
+    local zig_tmp
+    zig_tmp="$(mktemp -d)"
+
+    info "Downloading Zig ${ZIG_VERSION} (${zig_arch}-${zig_os})..."
+    if ! run_with_spinner "Downloading ${tarball}" curl -fsSL "$url" -o "${zig_tmp}/${tarball}"; then
+        warn "Failed to download Zig ${ZIG_VERSION} from ${url} — skipping"
+        rm -rf "${zig_tmp}"
+        return 0
+    fi
+
+    # Verify SHA-256 against official ziglang.org/download/index.json
+    local sha_cmd=""
+    if command -v sha256sum &>/dev/null; then
+        sha_cmd="sha256sum"
+    elif command -v shasum &>/dev/null; then
+        sha_cmd="shasum -a 256"
+    fi
+
+    if [[ -n "$sha_cmd" ]] && command -v python3 &>/dev/null; then
+        local expected_sha
+        expected_sha="$(curl -fsSL https://ziglang.org/download/index.json 2>/dev/null | ZIG_VER="$ZIG_VERSION" ZIG_TARGET="${zig_arch}-${zig_os}" python3 -c "
+import json, os, sys
+try:
+    idx = json.load(sys.stdin)
+    print(idx[os.environ['ZIG_VER']][os.environ['ZIG_TARGET']]['shasum'])
+except Exception:
+    pass
+" || true)"
+        if [[ -n "$expected_sha" ]]; then
+            local actual_sha
+            actual_sha="$($sha_cmd "${zig_tmp}/${tarball}" | awk '{print $1}')"
+            if [[ "$actual_sha" != "$expected_sha" ]]; then
+                error "Zig ${ZIG_VERSION} SHA-256 mismatch (expected ${expected_sha}, got ${actual_sha})"
+                rm -rf "${zig_tmp}"
+                return 1
+            fi
+            success "Verified Zig ${ZIG_VERSION} SHA-256 checksum"
+        else
+            warn "Could not fetch Zig checksum index — skipping SHA-256 verification"
+        fi
+    fi
+
+    mkdir -p "${install_dir}" "${local_bin}"
+    if ! run_with_spinner "Extracting Zig ${ZIG_VERSION}" tar -xf "${zig_tmp}/${tarball}" -C "${install_dir}" --strip-components=1; then
+        error "Failed to extract Zig ${ZIG_VERSION}"
+        rm -rf "${zig_tmp}" "${install_dir}"
+        return 1
+    fi
+    rm -rf "${zig_tmp}"
+
+    ln -sf "${install_dir}/zig" "${local_bin}/zig"
+    hash -r 2>/dev/null || true
+
+    if command -v zig &>/dev/null; then
+        success "Zig $(zig version) installed to ${local_bin}/zig"
+    else
+        warn "Zig extracted to ${install_dir}/zig, but 'zig' is not yet on PATH"
+    fi
+}
+
+# ─── Phase 5: Project Dependencies ──────────────────────────────────────────
 
 install_project_deps() {
     step "Project Dependencies"
@@ -743,99 +905,29 @@ install_project_deps() {
 
 install_vibe_mux() {
     step "Vibe-Mux Native TUI"
-    
-    if command -v vibe-mux &>/dev/null; then
-        success "vibe-mux is already installed at $(command -v vibe-mux)"
+
+    local MUX_RELEASE_BIN="${SCRIPT_DIR}/src/mux/target/release/vibe-mux"
+    if [ -x "${MUX_RELEASE_BIN}" ] && command -v vibe-mux &>/dev/null; then
+        success "vibe-mux is already built (${MUX_RELEASE_BIN}) and installed at $(command -v vibe-mux)"
         return
     fi
 
-    info "Compiling vibe-mux (Agent Multiplexer TUI)..."
+    info "Compiling vibe-mux (pure-Rust Agent Multiplexer TUI)..."
     if ! command -v cargo &>/dev/null; then
         warn "Cargo not found, skipping vibe-mux compilation. Please install Rust."
         return
     fi
 
-    local ZIG_VER="0.15.2"
-    local NEED_ZIG=true
-    if command -v zig &>/dev/null; then
-        local CURRENT_ZIG_VER
-        CURRENT_ZIG_VER=$(zig version 2>/dev/null || echo "0.0.0")
-        if [[ "$CURRENT_ZIG_VER" == "$ZIG_VER" ]]; then
-            NEED_ZIG=false
-            info "Found system Zig $ZIG_VER"
-        else
-            info "System Zig is version $CURRENT_ZIG_VER, but Vibe-Mux requires $ZIG_VER"
-        fi
-    fi
-
-    if [ "$NEED_ZIG" = true ]; then
-        local LOCAL_ZIG_DIR="${SCRIPT_DIR}/.zig-bootstrap"
-        if [ ! -f "${LOCAL_ZIG_DIR}/zig" ]; then
-            local ARCH
-            ARCH="$(uname -m)"
-            case "$ARCH" in
-                x86_64|aarch64) ;;
-                *)
-                    warn "Unsupported architecture '${ARCH}' for Zig bootstrap — skipping vibe-mux build"
-                    return 0
-                    ;;
-            esac
-            info "Downloading Zig $ZIG_VER (${ARCH}) for vibe-mux native compilation..."
-            mkdir -p "${LOCAL_ZIG_DIR}"
-            local TARBALL="zig-${ARCH}-linux-${ZIG_VER}.tar.xz"
-            local URL="https://ziglang.org/download/${ZIG_VER}/${TARBALL}"
-            local ZIG_TMP
-            ZIG_TMP="$(mktemp -d)"
-
-            if ! curl -fsSL "$URL" -o "${ZIG_TMP}/${TARBALL}"; then
-                error "Failed to download Zig $ZIG_VER"
-                rm -rf "${ZIG_TMP}"
-                return 1
-            fi
-
-            # Verify SHA-256 against official ziglang.org/download/index.json when sha256sum is available
-            if command -v sha256sum &>/dev/null && command -v python3 &>/dev/null; then
-                local EXPECTED_SHA
-                EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json 2>/dev/null | ZIG_VER="$ZIG_VER" ZIG_ARCH="${ARCH}-linux" python3 -c "
-import json, os, sys
-try:
-    idx = json.load(sys.stdin)
-    print(idx[os.environ['ZIG_VER']][os.environ['ZIG_ARCH']]['shasum'])
-except Exception:
-    pass
-" || true)"
-                if [[ -n "$EXPECTED_SHA" ]]; then
-                    local ACTUAL_SHA
-                    ACTUAL_SHA="$(sha256sum "${ZIG_TMP}/${TARBALL}" | awk '{print $1}')"
-                    if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-                        error "Zig $ZIG_VER SHA-256 mismatch (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
-                        rm -rf "${ZIG_TMP}" "${LOCAL_ZIG_DIR}"
-                        return 1
-                    fi
-                    success "Verified Zig $ZIG_VER SHA-256 checksum"
-                else
-                    warn "Could not fetch Zig checksum index — skipping SHA-256 verification"
-                fi
-            fi
-
-            if ! tar -xf "${ZIG_TMP}/${TARBALL}" -C "${LOCAL_ZIG_DIR}" --strip-components=1; then
-                error "Failed to extract Zig $ZIG_VER"
-                rm -rf "${ZIG_TMP}" "${LOCAL_ZIG_DIR}"
-                return 1
-            fi
-            rm -rf "${ZIG_TMP}"
-            success "Zig $ZIG_VER bootstrap successfully installed locally"
-        fi
-        export PATH="${LOCAL_ZIG_DIR}:$PATH"
-    fi
-
-    if run_with_output "cd src/mux && cargo install --path . --locked" bash -c "cd src/mux && cargo install --path . --locked"; then
-        success "vibe-mux installed successfully"
-        # cargo install puts binaries in ~/.cargo/bin by default; ensure it's findable
-        local CARGO_BIN="${HOME}/.cargo/bin"
-        if [ -f "${CARGO_BIN}/vibe-mux" ] && ! command -v vibe-mux &>/dev/null; then
-            export PATH="${CARGO_BIN}:${PATH}"
-            info "Added ~/.cargo/bin to PATH for vibe-mux"
+    # Build in-tree release binary so electron-builder extraResources and dev runs find src/mux/target/release/vibe-mux
+    if run_with_output "cargo build --release --manifest-path src/mux/Cargo.toml --locked" \
+        cargo build --release --manifest-path "${SCRIPT_DIR}/src/mux/Cargo.toml" --locked; then
+        local LOCAL_BIN="${HOME}/.local/bin"
+        mkdir -p "${LOCAL_BIN}"
+        install -m 755 "${MUX_RELEASE_BIN}" "${LOCAL_BIN}/vibe-mux"
+        success "vibe-mux built (${MUX_RELEASE_BIN}) and installed to ${LOCAL_BIN}/vibe-mux"
+        if ! command -v vibe-mux &>/dev/null; then
+            export PATH="${LOCAL_BIN}:${PATH}"
+            info "Added ~/.local/bin to PATH for vibe-mux"
         fi
     else
         warn "vibe-mux compilation failed. Check ${LOG_FILE}"
@@ -1601,6 +1693,15 @@ final_verification() {
     fi
 
     ((checks_total++))
+    if command -v zig &>/dev/null; then
+        success "Zig $(zig version 2>/dev/null || echo 'installed')"
+        ((checks_passed++))
+    else
+        warn "Zig not found on PATH (expected ~/.local/bin/zig)"
+        ((checks_passed++))  # non-blocking on unsupported arch/offline
+    fi
+
+    ((checks_total++))
     if [[ -d node_modules/electron ]]; then
         success "node_modules (electron present)"
         ((checks_passed++))
@@ -1763,16 +1864,17 @@ main() {
     check_dns                   # DNS sanity check
     install_system_deps         # Phase 2
     install_nodejs              # Phase 3
-    install_project_deps        # Phase 4
-    install_vibe_mux            # Phase 4.1
-    build_project               # Phase 5
-    setup_tool_runner           # Phase 5.5: vibe-agent service account
-    package_project             # Phase 6
-    setup_ollama                # Phase 7
-    configure_ollama_performance # Phase 8
+    install_zig                 # Phase 4
+    install_project_deps        # Phase 5
+    install_vibe_mux            # Phase 6
+    build_project               # Phase 7
+    setup_tool_runner           # Phase 8: vibe-agent service account
+    package_project             # Phase 9
+    setup_ollama                # Phase 10
+    configure_ollama_performance # Phase 11
     write_baseline_config        # Write ~/.vibe_config.json with defaults
-    install_optional_tools      # Phase 9
-    final_verification          # Phase 10
+    install_optional_tools      # Phase 12
+    final_verification          # Phase 13
     print_summary
 }
 

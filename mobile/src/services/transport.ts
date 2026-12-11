@@ -30,11 +30,33 @@ export function apiBase(c: ServerConnection = conn()): string {
 }
 
 export function wsBase(c: ServerConnection = conn()): string {
-  return `${c.useSSL ? 'wss' : 'ws'}://${c.host}:${c.wsPort}`;
+  // Desktop api-server attaches wss:// onto the HTTPS server (apiPort) when TLS is enabled,
+  // and runs standalone ws:// on wsPort when plain HTTP is used.
+  const port = c.useSSL ? c.apiPort : c.wsPort;
+  return `${c.useSSL ? 'wss' : 'ws'}://${c.host}:${port}`;
 }
 
-export function wsUrl(path = ''): string {
-  return `${wsBase()}${path.startsWith('/') ? path : `/${path}`}`;
+export function resolveAuthToken(c: ServerConnection = conn()): string | undefined {
+  return getToken() ?? (c.token && c.token.length > 0 ? c.token : undefined);
+}
+
+/** Redacted WebSocket URL (without ?token=) safe for UI labels and terminal banners. */
+export function wsDisplayUrl(path = '', c: ServerConnection = conn()): string {
+  const normalizedPath = path ? (path.startsWith('/') ? path : `/${path}`) : '';
+  return `${wsBase(c)}${normalizedPath}`;
+}
+
+/**
+ * Full WebSocket URL including `?token=` when a bearer token is configured
+ * (browser/WebView WebSocket constructors cannot set custom Authorization headers).
+ */
+export function wsUrl(path = '', c: ServerConnection = conn()): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = `${wsBase(c)}${normalizedPath}`;
+  const token = resolveAuthToken(c);
+  if (!token) return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}token=${encodeURIComponent(token)}`;
 }
 
 export function eventsUrl(c: ServerConnection = conn()): string {
@@ -48,7 +70,7 @@ export function eventsUrl(c: ServerConnection = conn()): string {
  * certificate (carried by the native mTLS layer) — the token is then belt-and-suspenders.
  */
 function authHeaders(c: ServerConnection = conn()): Record<string, string> {
-  const token = getToken() ?? c.token;
+  const token = resolveAuthToken(c);
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 

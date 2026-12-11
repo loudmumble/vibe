@@ -47,8 +47,9 @@ import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt } from '../agents';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
+import { resolveEffectiveContextLimit } from '../context-limit';
 import { AgentLoop } from '../agent-loop';
-import { ContextCompactor, getCompactionThreshold, capToolOutput } from '../compaction';
+import { ContextCompactor, getCompactionThreshold, capToolOutput, clampProviderMessagesToBudget } from '../compaction';
 import { TaskPersistence } from '../task-persistence';
 import type { TaskItem } from '../task-persistence';
 import { userMessageQueue } from '../user-message-queue';
@@ -57,6 +58,9 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from '../local-inference-scheduler';
+import { getGstackDirective, detectModelTier } from '../gstack-directives';
+import type { UndoManager } from '../undo-manager';
+import type { PassiveOptimizer } from '../passive-optimizer';
 
 /** Markdown checkbox regex for task list parsing */
 const MD_CHECKBOX_REGEX = /^[-*]\s+\[[ xX→>✓✔]\]\s+/m;
@@ -83,10 +87,15 @@ export class MythosAgentLoop {
   private readonly taskPersistence: TaskPersistence;
   private readonly onEvent?: (event: OrchestratorStreamEvent) => void;
   private parallelSlotId?: string;
+  private readonly undoManager?: UndoManager;
+  private readonly passiveOptimizer?: PassiveOptimizer;
   private memoryStore: import('../memory-store').MemoryStore | null;
   private lastTaskHash = '';
   private forceFullPrompt = false;
   private currentContextLimit = 32768;
+  private currentUltrawork = false;
+  private currentGstack = false;
+  private currentEnableWebSearch = false;
 
   constructor(options: {
     window: BrowserWindow;
@@ -98,6 +107,8 @@ export class MythosAgentLoop {
     templateRegistry: PromptTemplateRegistry;
     cwd: string;
     memoryStore?: import('../memory-store').MemoryStore;
+    undoManager?: UndoManager;
+    passiveOptimizer?: PassiveOptimizer;
     parallelSlotId?: string;
     onEvent?: (event: OrchestratorStreamEvent) => void;
   }) {
@@ -110,6 +121,8 @@ export class MythosAgentLoop {
     this.templateRegistry = options.templateRegistry;
     this.cwd = options.cwd;
     this.memoryStore = options.memoryStore ?? null;
+    this.undoManager = options.undoManager;
+    this.passiveOptimizer = options.passiveOptimizer;
     this.parallelSlotId = options.parallelSlotId;
     this.onEvent = options.onEvent;
     this.taskPersistence = new TaskPersistence(options.cwd);
@@ -145,18 +158,40 @@ export class MythosAgentLoop {
     let ralphIteration = 0;
     let truncationContinuationCount = 0;
 
+    // Reset per-run loop-guard state so prior runs never poison a new run.
+    this.recentToolSignatures = [];
+    this.consecutiveErrorCount = 0;
+    this.consecutiveReadOnlyIters = 0;
+    this.consecutiveCodaTextOnlyIters = 0;
+    this.lastTaskHash = '';
+    const runSettings = this.providerRegistry.getSettings();
+    this.currentUltrawork = Boolean(options.ultraworkEnabled || runSettings.ultraworkEnabled);
+    this.currentGstack = Boolean(options.gstackEnabled || runSettings.gstackEnabled);
+    this.currentEnableWebSearch = Boolean(options.enableWebSearch);
+
     // Resolve approvalMode: prefer value passed from IPC handler (stable for run);
     // fall back to provider settings, then safe default.
     const approvalMode: ApprovalMode = options.approvalMode ??
       (options.autoApprove === true
         ? 'autoApproveAll'
-        : (this.providerRegistry.getSettings().autoApprove
-            ? 'autoApproveAll'
-            : 'destructiveReqConfirm'));
+        : options.autoApprove === false
+          ? 'destructiveReqConfirm'
+          : (runSettings.autoApprove
+              ? 'autoApproveAll'
+              : 'destructiveReqConfirm'));
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
 
     log.info(`[OpenMythos] Starting Recurrent-Depth run ${requestId} (n_loops=${n_loops})`);
+
+    const agent = getAgent(agentId);
+    const assignment = this.modelManager.getAssignment(agentId);
+    if (!assignment) throw new Error(`No model for ${agentId}`);
+
+    const providerId = assignment.provider as ProviderId;
+    const modelName = assignment.modelName;
+    const provider = this.providerRegistry.getProvider(providerId);
+    if (!provider || !provider.isConfigured()) throw new Error(`Provider ${providerId} not configured`);
 
     const sessionId = this.sessionManager.getSessionId();
     registerCompactionSession(sessionId, this.sessionManager, (ev) => this.emit(ev));
@@ -168,43 +203,58 @@ export class MythosAgentLoop {
       prompt: userMessage,
     });
 
-    const agent = getAgent(agentId);
-    const assignment = this.modelManager.getAssignment(agentId);
-    if (!assignment) throw new Error(`No model for ${agentId}`);
-
-    const providerId = assignment.provider as ProviderId;
-    const modelName = assignment.modelName;
-    const provider = this.providerRegistry.getProvider(providerId);
-
     // Append user message — use requestId as the message ID so the renderer's
     // double-echo prevention in the run_start handler can match and deduplicate it.
-    this.sessionManager.appendMessage({
+    const parentLeafId = this.sessionManager.getLeafId();
+    const hasImages = Boolean(options.userImages && options.userImages.length > 0);
+    const hasAttachments = Boolean(options.attachments && options.attachments.length > 0);
+    const userContentParts = hasImages || hasAttachments
+      ? [
+          { type: 'text' as const, text: userMessage },
+          ...(options.userImages ?? []).map((im) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: im.media_type, data: im.data } })),
+          ...(options.attachments ?? []),
+        ]
+      : undefined;
+    const userEntry = this.sessionManager.appendMessage({
       id: requestId,
       role: 'user',
       content: userMessage,
-      ...(options.userImages && options.userImages.length
-        ? { contentParts: [
-            { type: 'text' as const, text: userMessage },
-            ...options.userImages.map((im) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: im.media_type, data: im.data } })),
-          ] }
-        : {}),
+      ...(userContentParts ? { contentParts: userContentParts } : {}),
       agentId,
       timestamp: Date.now(),
     });
+    if (this.undoManager) {
+      this.undoManager.startTurn(userEntry?.id ?? requestId, parentLeafId);
+    }
 
     let currentIteration = 0;
-    const maxGlobalIterations = options.mythosLoopCount
+    const minGlobalIterations = options.mythosLoopCount
       ? (options.n_loops ?? options.mythosLoopCount) + 6  // recurrence depth + buffer
       : (options.n_loops ?? n_loops) + 6;
-    // Floor at 15 so single-shot requests always have room, cap at agent definition.
-    const effectiveMaxIter = Math.max(15, Math.min(maxGlobalIterations, agent.maxIterations ?? 50));
+    // Honor explicit maxIterOverride / maxIterations; otherwise use agent.maxIterations (default 200)
+    // with a floor of minGlobalIterations so recurrence passes always have sufficient budget.
+    const effectiveMaxIter = options.maxIterOverride && options.maxIterOverride > 0
+      ? options.maxIterOverride
+      : options.maxIterations && options.maxIterations > 0
+        ? options.maxIterations
+        : Math.max(minGlobalIterations, agent.maxIterations ?? 200);
     // Ralph-Loop uses the agent's maxIterations as its continuation budget.
     // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
     const ralphMaxIterations = options.ralphMaxIterations ?? effectiveMaxIter;
     let lastUsage: TokenUsage | undefined;
-    const modelInfo = this.modelManager.getModel(modelName);
-    const contextLimit = modelInfo?.contextLength ?? 4096;
+    const settings = this.providerRegistry.getSettings();
+    let modelInfo = this.modelManager.getModel(modelName);
+    if (!modelInfo && (providerId === 'ollama' || providerId === 'llamacpp') && typeof this.providerRegistry.refreshProviderModels === 'function') {
+      try {
+        await this.providerRegistry.refreshProviderModels(providerId);
+        modelInfo = this.modelManager.getModel(modelName);
+      } catch (_refreshErr: unknown) {
+        // Proceed with configured budget fallback
+      }
+    }
+    const contextLimit = resolveEffectiveContextLimit({ modelInfo, providerId, settings });
     this.currentContextLimit = contextLimit;
+    const queueScope = this.parallelSlotId ?? 'main';
 
     // Track whether we just executed tool calls. If so, skip Prelude+Recurrence
     // on the next iteration — the reasoning was already done, just continue with Coda.
@@ -250,7 +300,7 @@ export class MythosAgentLoop {
       // Inject any user follow-ups queued while the run is in flight. The wrapper
       // tells the model to keep its current task list unless the follow-up
       // actually changes the requirements.
-      for (const queued of userMessageQueue.drain()) {
+      for (const queued of userMessageQueue.drain(queueScope)) {
         log.info('[OpenMythos] Injecting queued user message mid-run');
         this.sessionManager.appendMessage({
           id: crypto.randomUUID(),
@@ -262,42 +312,30 @@ export class MythosAgentLoop {
         this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
       }
 
-      const currentUsage = this.sessionManager.getTokenUsage();
-      this.emit({
-        type: 'iteration',
-        requestId,
-        current: currentIteration + 1,
-        max: maxGlobalIterations,
-        contextUsage: currentUsage,
-        contextLimit,
-      });
-
-      // Pre-compaction queue drain: catch any messages that arrived after
-      // the iteration-start drain so they are included in the compaction summary.
-      for (const queued of userMessageQueue.drain()) {
-        log.info('[OpenMythos] Injecting queued user message before compaction');
-        this.sessionManager.appendMessage({
-          id: crypto.randomUUID(),
-          role: 'user',
-          content: `[User follow-up — received mid-run]\n${queued}\n\n(Incorporate this into your current work. Only modify your task list if this changes the requirements; otherwise continue the current task list and address it at the appropriate point.)`,
-          agentId,
-          timestamp: Date.now(),
-        });
-        this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
-      }
-
       // Proactive compaction — model-aware threshold (matches Pi engine)
-      const modelInfo = this.modelManager.getModel(modelName);
+      const currentUsage = this.sessionManager.getTokenUsage();
+      const iterModelInfo = this.modelManager.getModel(modelName);
       const compactionRatio = getCompactionThreshold(
-        modelInfo ? { contextLength: contextLimit, provider: modelInfo.provider } : undefined,
+        iterModelInfo ? { contextLength: contextLimit, provider: iterModelInfo.provider } : undefined,
         modelName,
       );
       const proactiveRatio = Math.max(0.40, compactionRatio - 0.15);
       const proactiveThreshold = Math.floor(contextLimit * proactiveRatio);
       if (currentUsage > proactiveThreshold) {
         log.info(`[Mythos] Context at ${Math.round(currentUsage / contextLimit * 100)}% — proactive compaction before iteration ${currentIteration + 1}`);
-        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName, proactiveRatio);
+        if (signal?.aborted) break;
       }
+
+      // Emit iteration telemetry AFTER proactive compaction so UI shows post-compaction usage
+      this.emit({
+        type: 'iteration',
+        requestId,
+        current: currentIteration + 1,
+        max: effectiveMaxIter,
+        contextUsage: this.sessionManager.getTokenUsage(),
+        contextLimit,
+      });
 
       try {
       // ──────────────────────────────────────────────────────────────────────────
@@ -309,6 +347,7 @@ export class MythosAgentLoop {
         fullRunText = `\n[Mythos: Prelude Stage]\n`;
         this.emit({ type: 'text', requestId, accumulated: fullRunText });
         preludeResponse = await this.executeReasoningPass(requestId, agent, provider, modelName, 'Analyze the request and outline a deep reasoning path. DO NOT call tools or finalize yet.', fullRunText, signal, undefined, planMode);
+        if (signal?.aborted) break;
         fullRunText += preludeResponse;
 
         // ──────────────────────────────────────────────────────────────────────────
@@ -333,9 +372,11 @@ export class MythosAgentLoop {
             reasoningChain,
             planMode,
           );
+          if (signal?.aborted) break;
           reasoningChain += `\n\n${loopResponse}`;
           fullRunText += loopResponse;
         }
+        if (signal?.aborted) break;
         preludeResponse = reasoningChain; // carry the full chain into the Coda below
       } else {
         // Skip reasoning — we just executed tools, continue directly to Coda
@@ -345,12 +386,15 @@ export class MythosAgentLoop {
         skipReasoningPass = false; // Reset for next time
       }
 
+      if (signal?.aborted) break;
+
       // ──────────────────────────────────────────────────────────────────────────
       // 3. CODA — Final implementation / tool calls
       // ──────────────────────────────────────────────────────────────────────────
       fullRunText += `\n\n[Mythos: Coda Stage]\n`;
       this.emit({ type: 'text', requestId, accumulated: fullRunText });
       const finalResult = await this.executeFinalPass(requestId, agent, provider, modelName, fullRunText, signal, planMode);
+      if (signal?.aborted) break;
 
       // Capture usage from final pass
       if (finalResult.usage) {
@@ -391,6 +435,9 @@ export class MythosAgentLoop {
         // Doom-loop detection BEFORE execution — avoids running bad tools an extra time
         if (this.isDoomLoop(finalResult.toolCalls)) {
           log.warn('[OpenMythos] Doom loop detected — identical tool calls repeated. Stopping.');
+          for (const tc of finalResult.toolCalls) {
+            this.sessionManager.appendToolResult(tc.id, '[Blocked: doom loop detected — identical tool call repeated]');
+          }
           this.emit({ type: 'error', requestId, error: 'Doom loop: identical tool calls repeated. Stopping.' });
           this.emit({ type: 'done', requestId, doneReason: 'doom_loop' });
           return;
@@ -403,6 +450,9 @@ export class MythosAgentLoop {
           this.consecutiveReadOnlyIters++;
           if (this.consecutiveReadOnlyIters >= MythosAgentLoop.READ_ONLY_LOOP_THRESHOLD) {
             log.warn(`[OpenMythos] Read-only loop detected (${this.consecutiveReadOnlyIters} iters) — stopping`);
+            for (const tc of finalResult.toolCalls) {
+              this.sessionManager.appendToolResult(tc.id, '[Blocked: read-only loop threshold reached]');
+            }
             this.emit({ type: 'error', requestId, error: 'Read-only loop detected' });
             this.emit({ type: 'done', requestId, doneReason: 'read_only_loop' });
             return;
@@ -417,24 +467,30 @@ export class MythosAgentLoop {
         lastTextOnlyResponse = '';
         this.consecutiveCodaTextOnlyIters = 0; // real progress also resets the Coda stall guard
 
+        for (const res of results) {
+          this.sessionManager.appendToolResult(res.toolCallId, capToolOutput(res.output, contextLimit, this.sessionManager.getTokenUsage()), res.metadata);
+        }
+
+        if (signal?.aborted) break;
+
         const allTerminated = results.length > 0 && results.every(r => r.terminate);
         if (allTerminated) {
           log.info(`[OpenMythos] Tools returned terminate: true — stopping`);
           break;
         }
 
-        for (const res of results) {
-          this.sessionManager.appendToolResult(res.toolCallId, capToolOutput(res.output, contextLimit, this.sessionManager.getTokenUsage()), res.metadata);
-        }
-
-        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId);
+        await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName);
+        if (signal?.aborted) break;
 
         const postToolTokens = this.sessionManager.getTokenUsage();
         const postToolCompactionMode = this.providerRegistry.getSettings().compactionMode ?? 'hybrid';
-        const guardThreshold = Math.floor(contextLimit * (postToolCompactionMode === 'model' ? 0.90 : 0.75));
+        const guardRatio = postToolCompactionMode === 'model' ? 0.90 : compactionRatio;
+        const guardThreshold = Math.floor(contextLimit * guardRatio);
         if (postToolTokens > guardThreshold) {
           log.info(`[Mythos] Post-tool context at ${Math.round(postToolTokens / contextLimit * 100)}% — guard-rail compaction`);
-          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, 0.50);
+          const aggressiveRatio = Math.max(0.40, compactionRatio - 0.25);
+          await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, modelName, aggressiveRatio);
+          if (signal?.aborted) break;
         }
 
         // Truncation continuation: if the Coda was cut off mid-tool-call, inject a
@@ -537,6 +593,10 @@ export class MythosAgentLoop {
       currentIteration++;
       continue;
       } catch (err: unknown) {
+        if (signal?.aborted) {
+          log.info(`[OpenMythos] Run ${requestId} stopped by user`);
+          break;
+        }
         const msg = describeError(err);
         log.error(`[OpenMythos] Provider error: ${msg}`);
         this.consecutiveErrorCount++;
@@ -547,7 +607,7 @@ export class MythosAgentLoop {
           return;
         }
         const isRetryable = msg.includes('HTTP 500') || msg.includes('HTTP 503') || msg.includes('fetch failed');
-        if (isRetryable && currentIteration < maxGlobalIterations - 1) {
+        if (isRetryable && currentIteration < effectiveMaxIter - 1) {
           this.emit({ type: 'error', requestId, error: msg + ` (retry ${this.consecutiveErrorCount}/5)` });
           await new Promise<void>(r => { const t = setTimeout(r, 3000); signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true }); });
           if (signal?.aborted) break;
@@ -572,13 +632,27 @@ export class MythosAgentLoop {
         signal,
         emit: (ev) => this.emit(ev),
         logPrefix: '[OpenMythos]',
+        runAuthorTurn: async (remediationPrompt) => {
+          const prevLen = this.sessionManager.buildSessionContext().messages.length;
+          await this.run({
+            ...options,
+            requestId: `${requestId}-rem-${Date.now()}`,
+            userMessage: remediationPrompt,
+            autoAudit: false,
+            ralphLoop: false,
+            maxIterOverride: Math.min(8, effectiveMaxIter),
+          });
+          const msgs = this.sessionManager.buildSessionContext().messages.slice(prevLen);
+          const lastAsst = [...msgs].reverse().find((m) => m.role === 'assistant');
+          return lastAsst?.content ?? '';
+        },
       });
     }
 
     this.emit({
       type: 'done',
       requestId,
-      doneReason: 'stop',
+      doneReason: signal?.aborted ? 'aborted' : 'stop',
       contextUsage: this.sessionManager.getTokenUsage(),
       contextLimit,
       usage: lastUsage ? {
@@ -647,6 +721,7 @@ export class MythosAgentLoop {
       cwd: this.cwd,
       sessionId: this.sessionManager.getSessionId(),
       allTools: [],
+      agent,
       planMode,
     });
     // CRITICAL: Strip tool calls from reasoning pass history. The model sees previous
@@ -672,11 +747,13 @@ export class MythosAgentLoop {
 
     // Get settings for llama-server options
     const settings = this.providerRegistry.getSettings();
+    clampProviderMessagesToBudget(messages, this.currentContextLimit, settings.compactionMode ?? 'hybrid', '[Mythos:Reasoning]');
 
     const request: ProviderRequest = {
       model,
       messages,
       temperature: settings.temperatureOverride ?? 0.7, // slightly warmer for reasoning exploration
+      contextLength: this.currentContextLimit,
       signal,
     };
 
@@ -778,10 +855,17 @@ export class MythosAgentLoop {
       cwd: this.cwd,
       sessionId: this.sessionManager.getSessionId(),
       allTools: allAgentTools,
+      agent,
       planMode,
       compactionMode,
       contextUsagePct,
     });
+    if (this.currentUltrawork) {
+      supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');
+    }
+    if (this.currentGstack) {
+      supplementaryBlocks.push(getGstackDirective(detectModelTier(model)));
+    }
 
     const unifiedTools: UnifiedToolDef[] = activeTools.map((tool) => ({
       name: tool.id,
@@ -812,12 +896,17 @@ export class MythosAgentLoop {
 
     // Get settings for llama-server options
     const settings = this.providerRegistry.getSettings();
+    clampProviderMessagesToBudget(providerMessages, this.currentContextLimit, compactionMode, '[Mythos:Coda]');
+    const thinkingOverride = settings.agentThinkingOverrides?.[agent.id];
 
     const request: ProviderRequest = {
       model,
       messages: providerMessages,
       tools: unifiedTools,
       temperature: settings.temperatureOverride ?? 1.0,
+      contextLength: this.currentContextLimit,
+      ...(thinkingOverride && thinkingOverride > 0 ? { enableThinking: true, thinkingBudget: thinkingOverride } : {}),
+      ...(this.currentEnableWebSearch ? { enableWebSearch: true } : {}),
       signal,
     };
 
@@ -845,6 +934,7 @@ export class MythosAgentLoop {
     }
 
     let responseText = '';
+    let accumulatedCodaThoughts = '';
     let toolCalls: ToolCallRef[] = [];
     let usage: TokenUsage | undefined;
     let doneReason: string | undefined;
@@ -870,10 +960,15 @@ export class MythosAgentLoop {
         if (chunk.type === 'text') {
           responseText += chunk.text;
           this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
+        } else if (chunk.type === 'thinking') {
+          accumulatedCodaThoughts += chunk.text;
+          this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedCodaThoughts });
+        } else if (chunk.type === 'citations' && chunk.citations?.length) {
+          this.emit({ type: 'citations', requestId, citations: chunk.citations });
         } else if (chunk.type === 'tool_calls') {
           const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
             id: tc.id,
-            function: { name: tc.name, arguments: JSON.stringify(tc.arguments) }
+            function: { name: tc.name, arguments: tc.arguments },
           }));
           toolCalls.push(...newCalls);
           this.emit({ type: 'tool_calls', requestId, toolCalls });
@@ -893,6 +988,10 @@ export class MythosAgentLoop {
       }
     } finally {
       finalPermit?.release();
+    }
+
+    if (signal?.aborted) {
+      return { text: '', toolCalls: [], usage, doneReason: 'aborted' };
     }
 
     if (toolCalls.length === 0 && responseText.length > 0) {
@@ -964,6 +1063,7 @@ export class MythosAgentLoop {
         approvalMode,
         followsToggle: this.currentRunFollowsToggle,
         signal,
+        undoManager: this.undoManager,
         compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
         ...harnessCallbacks,
         logPrefix: '[OpenMythos]',
@@ -973,9 +1073,31 @@ export class MythosAgentLoop {
       }),
     });
 
+    const outcomeById = new Map<string, (typeof outcomes)[number]>();
     for (let i = 0; i < outcomes.length; i++) {
-      const tc = toolCalls[i];
-      const { result } = outcomes[i];
+      const id = outcomes[i].toolCallId ?? toolCalls[i]?.id;
+      if (id) outcomeById.set(id, outcomes[i]);
+    }
+
+    for (const tc of toolCalls) {
+      const outcome = outcomeById.get(tc.id);
+      if (!outcome) {
+        const abortedOutput = 'Aborted by user.';
+        results.push({
+          toolCallId: tc.id,
+          output: abortedOutput,
+          success: false,
+          terminate: false,
+        });
+        this.emit({
+          type: 'tool_call_end',
+          requestId,
+          toolCallId: tc.id,
+          result: { output: abortedOutput, error: 'Aborted' },
+        });
+        continue;
+      }
+      const { result } = outcome;
       results.push({
         toolCallId: tc.id,
         output: result.output ?? '',
@@ -1052,7 +1174,16 @@ export class MythosAgentLoop {
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
-      await subLoop.run({ requestId: crypto.randomUUID().slice(0, 8), agentId: subAgentId, userMessage: task, signal, autoApprove: currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle) === 'autoApproveAll' });
+      const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle);
+      await subLoop.run({
+        requestId: crypto.randomUUID().slice(0, 8),
+        agentId: subAgentId,
+        userMessage: task,
+        signal,
+        autoApprove: liveMode === 'autoApproveAll',
+        approvalMode: liveMode,
+        approvalFollowsToggle: this.currentRunFollowsToggle,
+      });
     } finally {
       unregisterCompactionSession(subSessionId, subSession);
     }

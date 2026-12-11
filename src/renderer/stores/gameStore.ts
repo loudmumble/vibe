@@ -65,6 +65,19 @@ export interface GameStats {
     filesOpened: number;
     ctfToolsUsed: number;
   };
+  /** ISO Monday date (YYYY-MM-DD) for the active weekly quest period */
+  weekStartDate?: string;
+  /** Per-week action counts — reset on week change, used for weekly quest thresholds */
+  weeklyActionsCount?: {
+    codeWritten: number;
+    bugsFixed: number;
+    aiInteractions: number;
+    binariesAnalyzed: number;
+    exploitsBuilt: number;
+    terminalCommands: number;
+    filesOpened: number;
+    ctfToolsUsed: number;
+  };
 }
 
 const ACHIEVEMENTS: Achievement[] = [
@@ -192,6 +205,25 @@ interface GameState {
   }) => void;
 }
 
+const emptyActionsCount = (): GameStats['actionsCount'] => ({
+  codeWritten: 0,
+  bugsFixed: 0,
+  aiInteractions: 0,
+  binariesAnalyzed: 0,
+  exploitsBuilt: 0,
+  terminalCommands: 0,
+  filesOpened: 0,
+  ctfToolsUsed: 0,
+});
+
+const getWeekStartDate = (date = new Date()): string => {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const day = d.getUTCDay(); // 0 = Sun, 1 = Mon, ...
+  const diff = (day + 6) % 7; // Days since Monday
+  d.setUTCDate(d.getUTCDate() - diff);
+  return d.toISOString().split('T')[0];
+};
+
 const getDefaultStats = (): GameStats => ({
   xp: 0,
   totalXpEarned: 0,
@@ -199,29 +231,13 @@ const getDefaultStats = (): GameStats => ({
   quests: DEFAULT_QUESTS,
   streak: 0,
   lastActiveDate: new Date().toISOString().split('T')[0],
+  weekStartDate: getWeekStartDate(),
   solvedChallenges: [],
   unlockedSkills: [],
   usedProviders: [],
-  actionsCount: {
-    codeWritten: 0,
-    bugsFixed: 0,
-    aiInteractions: 0,
-    binariesAnalyzed: 0,
-    exploitsBuilt: 0,
-    terminalCommands: 0,
-    filesOpened: 0,
-    ctfToolsUsed: 0,
-  },
-  dailyActionsCount: {
-    codeWritten: 0,
-    bugsFixed: 0,
-    aiInteractions: 0,
-    binariesAnalyzed: 0,
-    exploitsBuilt: 0,
-    terminalCommands: 0,
-    filesOpened: 0,
-    ctfToolsUsed: 0,
-  },
+  actionsCount: emptyActionsCount(),
+  dailyActionsCount: emptyActionsCount(),
+  weeklyActionsCount: emptyActionsCount(),
   gems: 0,
   masteries: {
     'malware_dev': 0,
@@ -241,11 +257,15 @@ export const useGameStore = create<GameState>()(
   newAchievement: null,
 
   addXP: (amount, source) => {
+    let didLevelUp = false;
+    let reachedLevel = 1;
     set((state) => {
       const newXP = state.stats.xp + amount;
       const { level: newLevel } = calculateLevel(newXP);
       const { level: oldLevel } = calculateLevel(state.stats.xp);
       const leveledUp = newLevel > oldLevel;
+      didLevelUp = leveledUp;
+      reachedLevel = newLevel;
 
       const newStats = { ...state.stats, xp: newXP, totalXpEarned: state.stats.totalXpEarned + amount };
       // Auto-unlock any skills whose XP threshold + prerequisites are now satisfied.
@@ -266,13 +286,17 @@ export const useGameStore = create<GameState>()(
       return {
         stats: newStats,
         recentXPGain: { amount, source, timestamp: Date.now() },
-        showLevelUp: leveledUp,
+        showLevelUp: state.showLevelUp || leveledUp,
         levelUpLevel: leveledUp ? newLevel : state.levelUpLevel,
       };
     });
-    // Reward Gems on level up
-    if (get().showLevelUp) {
-       get().addGems(50, `Level Up to ${get().levelUpLevel}`);
+    // Reward Gems only when this XP gain actually triggered a level up
+    if (didLevelUp) {
+      get().addGems(50, `Level Up to ${reachedLevel}`);
+    }
+    // Evaluate weekly_master ("Reach level 5 this week")
+    if (reachedLevel >= 5 && !get().stats.quests.find(q => q.id === 'weekly_master')?.completed) {
+      get().completeQuest('weekly_master');
     }
   },
 
@@ -286,7 +310,7 @@ export const useGameStore = create<GameState>()(
   },
 
   incrementAction: (action) => {
-    // Increment both lifetime and daily counters
+    // Increment lifetime, daily, and weekly counters
     set((state) => ({
       stats: {
         ...state.stats,
@@ -297,6 +321,10 @@ export const useGameStore = create<GameState>()(
         dailyActionsCount: {
           ...state.stats.dailyActionsCount,
           [action]: (state.stats.dailyActionsCount?.[action] ?? 0) + 1,
+        },
+        weeklyActionsCount: {
+          ...(state.stats.weeklyActionsCount ?? emptyActionsCount()),
+          [action]: (state.stats.weeklyActionsCount?.[action] ?? 0) + 1,
         },
       },
     }));
@@ -314,31 +342,42 @@ export const useGameStore = create<GameState>()(
     if (action === 'filesOpened'     && counts.filesOpened >= 100)    unlockAchievement('file_hoarder');
     if (action === 'ctfToolsUsed'    && counts.ctfToolsUsed >= 20)   unlockAchievement('ctf_champion');
 
-    // Reset daily quests AND daily counters on day change (must run BEFORE completion checks)
+    // Reset daily & weekly quests/counters on date rollover (must run BEFORE completion checks)
     const todayStr = new Date().toISOString().split('T')[0];
+    const currentWeekStr = getWeekStartDate();
     const { stats: currentStats } = get();
     if (currentStats.lastActiveDate !== todayStr) {
+      const freshDaily = emptyActionsCount();
+      freshDaily[action] = 1;
       set((state) => ({
         stats: {
           ...state.stats,
           quests: state.stats.quests.map(q => q.daily ? { ...q, completed: false } : q),
-          dailyActionsCount: {
-            codeWritten: action === 'codeWritten' ? 1 : 0,
-            bugsFixed: action === 'bugsFixed' ? 1 : 0,
-            aiInteractions: action === 'aiInteractions' ? 1 : 0,
-            binariesAnalyzed: action === 'binariesAnalyzed' ? 1 : 0,
-            exploitsBuilt: action === 'exploitsBuilt' ? 1 : 0,
-            terminalCommands: action === 'terminalCommands' ? 1 : 0,
-            filesOpened: action === 'filesOpened' ? 1 : 0,
-            ctfToolsUsed: action === 'ctfToolsUsed' ? 1 : 0,
-          },
+          dailyActionsCount: freshDaily,
         },
       }));
     }
+    if (currentStats.weekStartDate && currentStats.weekStartDate !== currentWeekStr) {
+      const freshWeekly = emptyActionsCount();
+      freshWeekly[action] = 1;
+      set((state) => ({
+        stats: {
+          ...state.stats,
+          weekStartDate: currentWeekStr,
+          quests: state.stats.quests.map(q => !q.daily ? { ...q, completed: false } : q),
+          weeklyActionsCount: freshWeekly,
+        },
+      }));
+    } else if (!currentStats.weekStartDate) {
+      set((state) => ({
+        stats: { ...state.stats, weekStartDate: currentWeekStr },
+      }));
+    }
 
-    // Quest auto-completion checks use daily counts (run after daily reset so new-day quests are fresh)
+    // Quest auto-completion checks use daily counts for daily quests & weekly counts for weekly quests
     const { stats: updatedStats, completeQuest } = get();
     const dailyCounts = updatedStats.dailyActionsCount ?? updatedStats.actionsCount;
+    const weeklyCounts = updatedStats.weeklyActionsCount ?? updatedStats.actionsCount;
 
     if (action === 'aiInteractions' && dailyCounts.aiInteractions >= 5 &&
         !updatedStats.quests.find(q => q.id === 'daily_ai')?.completed) {
@@ -356,7 +395,7 @@ export const useGameStore = create<GameState>()(
         !updatedStats.quests.find(q => q.id === 'daily_code')?.completed) {
       completeQuest('daily_code');
     }
-    if (action === 'binariesAnalyzed' && dailyCounts.binariesAnalyzed >= 3 &&
+    if (action === 'binariesAnalyzed' && weeklyCounts.binariesAnalyzed >= 3 &&
         !updatedStats.quests.find(q => q.id === 'weekly_binary')?.completed) {
       completeQuest('weekly_binary');
     }
@@ -457,12 +496,61 @@ export const useGameStore = create<GameState>()(
 
   loadStats: (incoming) => {
     set((state) => {
-      // Merge incoming stats with defaults, preserving any existing local state
-      const merged: GameStats = { ...getDefaultStats(), ...state.stats, ...incoming };
-      // Preserve achievements array structure (avoid replacing with partial)
-      if (incoming.achievements) {
-        merged.achievements = incoming.achievements;
-      }
+      const defaults = getDefaultStats();
+      const local = state.stats;
+      const merged: GameStats = {
+        ...defaults,
+        ...local,
+        ...incoming,
+        xp: Math.max(local.xp ?? 0, incoming.xp ?? 0),
+        totalXpEarned: Math.max(local.totalXpEarned ?? 0, incoming.totalXpEarned ?? 0),
+        gems: Math.max(local.gems ?? 0, incoming.gems ?? 0),
+        streak: Math.max(local.streak ?? 0, incoming.streak ?? 0),
+        actionsCount: {
+          ...defaults.actionsCount,
+          ...(incoming.actionsCount ?? {}),
+          ...Object.fromEntries(
+            (Object.keys(defaults.actionsCount) as Array<keyof GameStats['actionsCount']>).map((k) => [
+              k,
+              Math.max(local.actionsCount?.[k] ?? 0, incoming.actionsCount?.[k] ?? 0),
+            ]),
+          ),
+        } as GameStats['actionsCount'],
+        dailyActionsCount: {
+          ...defaults.dailyActionsCount,
+          ...(local.dailyActionsCount ?? {}),
+          ...(incoming.dailyActionsCount ?? {}),
+        },
+        weeklyActionsCount: {
+          ...defaults.weeklyActionsCount!,
+          ...(local.weeklyActionsCount ?? {}),
+          ...(incoming.weeklyActionsCount ?? {}),
+        },
+        solvedChallenges: Array.from(new Set([...(local.solvedChallenges ?? []), ...(incoming.solvedChallenges ?? [])])),
+        unlockedSkills: Array.from(new Set([...(local.unlockedSkills ?? []), ...(incoming.unlockedSkills ?? [])])),
+        usedProviders: Array.from(new Set([...(local.usedProviders ?? []), ...(incoming.usedProviders ?? [])])),
+      };
+
+      // Merge achievements by id so stale main data never locks locally unlocked achievements or drops definitions
+      const localAchMap = new Map((local.achievements ?? []).map((a) => [a.id, a]));
+      const incomingAchMap = new Map((incoming.achievements ?? []).map((a) => [a.id, a]));
+      merged.achievements = ACHIEVEMENTS.map((def) => {
+        const l = localAchMap.get(def.id);
+        const inc = incomingAchMap.get(def.id);
+        const unlocked = Boolean(l?.unlocked || inc?.unlocked);
+        const unlockedAt = l?.unlockedAt ?? inc?.unlockedAt;
+        return { ...def, unlocked, ...(unlockedAt !== undefined ? { unlockedAt } : {}) };
+      });
+
+      // Merge quests by id so locally completed quests aren't reverted by stale main snapshots
+      const localQuestMap = new Map((local.quests ?? []).map((q) => [q.id, q]));
+      const incomingQuestMap = new Map((incoming.quests ?? []).map((q) => [q.id, q]));
+      merged.quests = DEFAULT_QUESTS.map((def) => {
+        const l = localQuestMap.get(def.id);
+        const inc = incomingQuestMap.get(def.id);
+        return { ...def, completed: Boolean(l?.completed || inc?.completed) };
+      });
+
       return { stats: merged };
     });
   },

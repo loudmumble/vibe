@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback, Suspense, lazy, useRef } from 
 import { useEditorStore } from './stores/editorStore';
 import { useAIStore, AIProvider } from './stores/aiStore';
 import { useGameStore } from './stores/gameStore';
+import { useTargetStore } from './stores/targetStore';
 import { crashReporter } from './utils/crashReporter';
 
 import Sidebar from './components/Sidebar/Sidebar';
@@ -257,6 +258,10 @@ const App: React.FC = () => {
   const [bottomPanelHeight, setBottomPanelHeight] = useState(() => loadPanelSize('bottom', 280));
   const [showBottom,        setShowBottom]        = useState(false);
   const [bottomPanel,       setBottomPanel]       = useState<BottomPanel>('terminal');
+  const showBottomRef = useRef(showBottom);
+  const bottomPanelRef = useRef(bottomPanel);
+  showBottomRef.current = showBottom;
+  bottomPanelRef.current = bottomPanel;
   const [showRight,         setShowRight]         = useState(true);
   const [showSidebar,       setShowSidebar]       = useState(true);
   const [rightPanel,        setRightPanel]        = useState<RightPanel>('agent');
@@ -264,6 +269,10 @@ const App: React.FC = () => {
   const [currentPath,       setCurrentPath]       = useState<string | null>(null);
   const [showQuickOpen,     setShowQuickOpen]     = useState(false);
   const [showShortcuts,     setShowShortcuts]     = useState(false);
+  const [firstRunDismissed, setFirstRunDismissed] = useState(() => {
+    try { return localStorage.getItem('vibe_setup_complete_v1') === 'true'; }
+    catch { return false; }
+  });
   const [draggingResize,    setDraggingResize]    = useState<'sidebar' | 'right' | 'bottom' | 'topsplit' | null>(null);
   const [layoutMode,       setLayoutMode]        = useState<LayoutMode>(loadLayoutMode);
   const [topSplitHeight,   setTopSplitHeight]    = useState(() => loadPanelSize('topsplit', Math.round(window.innerHeight * 0.45)));
@@ -286,7 +295,8 @@ const App: React.FC = () => {
   const { createSession }                      = useAIStore();
   const { loadStats, incrementAction }         = useGameStore();
   const isOrchestratorActive = useOrchestratorStore(selectIsOrchestratorActive);
-  const { isRunning, abort } = useOrchestratorStore();
+  const { isRunning, abort, defaultModel: orchDefaultModel } = useOrchestratorStore();
+  const firstRunComplete = firstRunDismissed || Boolean(orchDefaultModel);
 
   // Reactive selector — avoids stale closure bug from getState().activeFileId
   const activeFileId = useEditorStore(s => s.activeFileId);
@@ -337,7 +347,7 @@ const App: React.FC = () => {
     if (r.canceled || !r.filePath) return;
     const writeResult = await window.electronAPI.writeFile(r.filePath, fileToSave.content);
     if (writeResult.success) {
-      useEditorStore.getState().setFileModified(fileToSave.id, false);
+      useEditorStore.getState().updateFilePath(fileToSave.id, r.filePath);
     }
   }, []);
 
@@ -390,10 +400,10 @@ const App: React.FC = () => {
   // or created, automatically sync the File Browser root to that session's cwd.
   const orchestratorCwd = useOrchestratorStore((s) => s.cwd);
   useEffect(() => {
-    if (orchestratorCwd && orchestratorCwd !== currentPath) {
-      setCurrentPath(orchestratorCwd);
+    if (orchestratorCwd) {
+      setCurrentPath((prev) => (prev === orchestratorCwd ? prev : orchestratorCwd));
     }
-  }, [orchestratorCwd, currentPath]);
+  }, [orchestratorCwd]);
 
   // Ctrl+P → quick-open (go to file). Only when a project is loaded.
   useEffect(() => {
@@ -407,18 +417,21 @@ const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handler);
   }, [currentPath]);
 
-  // Ctrl+/ or ? (outside editable inputs) → toggle keyboard shortcuts modal
+  // Ctrl+/ (outside Monaco) or ? (outside editable inputs) → toggle keyboard shortcuts modal
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === '/') {
+        if (target?.closest('.monaco-editor')) {
+          return;
+        }
         e.preventDefault();
         setShowShortcuts(v => !v);
         return;
       }
       if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const target = e.target as HTMLElement | null;
         const tag = target?.tagName?.toLowerCase();
-        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable || target?.closest('.monaco-editor')) {
           return;
         }
         e.preventDefault();
@@ -497,16 +510,22 @@ const App: React.FC = () => {
       void useEditorStore.getState().restoreSession();
     })();
 
-    // IPC event listeners
-    window.electronAPI.onFileOpen(handleFileOpen);
-    window.electronAPI.onFolderOpen((p) => { void openProject(p); });
-    window.electronAPI.onAITogglePanel(() => {
+    // IPC event listeners — capture unsubscribe functions returned by preload
+    const unsubs: Array<unknown> = [];
+    unsubs.push(window.electronAPI.onFileOpen(handleFileOpen));
+    unsubs.push(window.electronAPI.onFolderOpen((p) => { void openProject(p); }));
+    unsubs.push(window.electronAPI.onAITogglePanel(() => {
       if (rightPanelRef.current === 'ai') setShowRight(s => !s);
       else switchRightPanel('ai');
-    });
-    window.electronAPI.onToggleAutocomplete(() => toggleAutocomplete());
-    window.electronAPI.onTerminalNew(() => switchBottomPanel('terminal'));
-    window.electronAPI.onDecompilerOpen((_p) => switchBottomPanel('decompiler'));
+    }));
+    unsubs.push(window.electronAPI.onToggleAutocomplete(() => toggleAutocomplete()));
+    unsubs.push(window.electronAPI.onTerminalNew(() => switchBottomPanel('terminal')));
+    unsubs.push(window.electronAPI.onDecompilerOpen((p) => {
+      if (typeof p === 'string' && p.trim()) {
+        useTargetStore.getState().setTarget(p);
+      }
+      switchBottomPanel('decompiler');
+    }));
 
     // Handle panel switch events (routes bottom panels & 'gdb' alias to bottom panel)
     const handlePanelSwitch = (e: Event) => {
@@ -574,39 +593,41 @@ const App: React.FC = () => {
     window.addEventListener('vibe:debug-function', handleDebugFunction);
 
     // Handle menu:new-file
-    window.electronAPI.onMenuNewFile(() => handleNewFile());
+    unsubs.push(window.electronAPI.onMenuNewFile(() => handleNewFile()));
 
     // Handle menu:save-as — Save As dialog
-    window.electronAPI.onMenuSaveAs(() => void handleSaveAs());
+    unsubs.push(window.electronAPI.onMenuSaveAs(() => void handleSaveAs()));
 
     // Handle menu:close-tab
-    window.electronAPI.onMenuCloseTab(() => {
+    unsubs.push(window.electronAPI.onMenuCloseTab(() => {
       const { files: f, activeFileId: aid, removeFile: rm } = useEditorStore.getState();
       if (aid && f.length > 0) rm(aid);
-    });
+    }));
 
     // Handle view shortcuts from Electron menu
-    window.electronAPI.onViewToggleSidebar(() => setShowSidebar(s => !s));
-    window.electronAPI.onViewToggleTerminal(() => {
-      // Toggle: if terminal is showing, hide bottom panel; otherwise open terminal
-      setShowBottom(prev => {
-        if (prev) return false;
+    unsubs.push(window.electronAPI.onViewToggleSidebar(() => setShowSidebar(s => !s)));
+    unsubs.push(window.electronAPI.onViewToggleTerminal(() => {
+      // Toggle: if terminal is currently visible, hide bottom panel; otherwise open/switch to terminal
+      if (showBottomRef.current && bottomPanelRef.current === 'terminal') {
+        setShowBottom(false);
+      } else {
         setVisitedBottom(v => new Set([...v, 'terminal']));
         setBottomPanel('terminal');
-        return true;
-      });
-    });
-    window.electronAPI.onViewSearchPanel(() => switchRightPanel('search'));
-    window.electronAPI.onViewGotoLine(() => document.dispatchEvent(new CustomEvent('vibe:goto-line')));
+        setShowBottom(true);
+      }
+    }));
+    unsubs.push(window.electronAPI.onViewSearchPanel(() => switchRightPanel('search')));
+    unsubs.push(window.electronAPI.onViewGotoLine(() => document.dispatchEvent(new CustomEvent('vibe:goto-line'))));
 
-    // Handle menu:save — delegate to Monaco editor (for format-on-save) with direct-save fallback
-    window.electronAPI.onMenuSave(() => {
+    // Handle menu:save — delegate to Monaco editor (for format-on-save) with direct-save / Save As fallback
+    unsubs.push(window.electronAPI.onMenuSave(() => {
       const saveEvent = new CustomEvent('vibe:editor-save', { cancelable: true });
       const notHandledByEditor = window.dispatchEvent(saveEvent);
       if (!notHandledByEditor) return;
       const { files: storeFiles, activeFileId: currentActiveId } = useEditorStore.getState();
       const fileToSave = storeFiles.find(f => f.id === currentActiveId);
-      if (fileToSave?.path) {
+      if (!fileToSave) return;
+      if (fileToSave.path) {
         window.electronAPI.writeFile(fileToSave.path, fileToSave.content)
           .then(r => {
             if (r.success) {
@@ -614,26 +635,17 @@ const App: React.FC = () => {
             }
           })
           .catch(err => console.error('[App] Failed to save file:', err));
+      } else {
+        void handleSaveAs();
       }
-    });
+    }));
 
     return () => {
-      [
-        'file:open',
-        'folder:open',
-        'ai:toggle-panel',
-        'editor:toggle-autocomplete',
-        'terminal:new',
-        'decompiler:open',
-        'menu:save',
-        'menu:save-as',
-        'menu:new-file',
-        'menu:close-tab',
-        'view:toggle-sidebar',
-        'view:toggle-terminal',
-        'view:search-panel',
-        'view:goto-line',
-      ].forEach(ch => window.electronAPI.removeAllListeners(ch));
+      for (const unsub of unsubs) {
+        if (typeof unsub === 'function') {
+          (unsub as () => void)();
+        }
+      }
       window.removeEventListener('vibe:switch-panel', handlePanelSwitch);
       window.removeEventListener('vibe:close-right-panel', handleCloseRightPanel);
       window.removeEventListener('vibe:open-terminal', handleOpenTerminal);
@@ -678,16 +690,16 @@ const App: React.FC = () => {
   // ── ── Re-clamp panel widths on window resize ── ──
   useEffect(() => {
     const onResize = () => {
-      setSidebarWidth(prev => {
-        const clamped = clampSidebarWidth(prev);
-        if (clamped !== prev) savePanelSize('sidebar', clamped);
-        return clamped;
-      });
-      setRightPanelWidth(prev => {
-        const clamped = clampRightPanelWidth(prev, sidebarWidthRef.current);
-        if (clamped !== prev) savePanelSize('right', clamped);
-        return clamped;
-      });
+      const clampedSidebar = clampSidebarWidth(sidebarWidthRef.current);
+      if (clampedSidebar !== sidebarWidthRef.current) {
+        setSidebarWidth(clampedSidebar);
+        savePanelSize('sidebar', clampedSidebar);
+      }
+      const clampedRight = clampRightPanelWidth(rightPanelWidthRef.current, clampedSidebar);
+      if (clampedRight !== rightPanelWidthRef.current) {
+        setRightPanelWidth(clampedRight);
+        savePanelSize('right', clampedRight);
+      }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -1214,7 +1226,13 @@ const App: React.FC = () => {
               {LAYOUT_MODES.map(lm => (
                 <button
                   key={lm.id}
-                  onClick={() => { setLayoutMode(lm.id); saveLayoutMode(lm.id); setRightPanelWidth(prev => clampRightPanelWidth(prev, sidebarWidth)); }}
+                  onClick={() => {
+                    setLayoutMode(lm.id);
+                    saveLayoutMode(lm.id);
+                    const targetWidth = clampRightPanelWidth(getDefaultRightWidth(lm.id), sidebarWidthRef.current);
+                    setRightPanelWidth(targetWidth);
+                    savePanelSize('right', targetWidth);
+                  }}
                   className={`px-1.5 py-0.5 text-xs rounded transition-colors ${layoutMode === lm.id ? 'text-mauve' : 'text-subtext0 hover:text-text'}`}
                   title={lm.title}
                 >
@@ -1300,9 +1318,8 @@ const App: React.FC = () => {
               {/* Resize handle between agent and editor — hidden when expanded */}
               {!orchExpanded && <div className="resize-handle-h cursor-row-resize" onMouseDown={() => setDraggingResize('topsplit')} />}
 
-              {/* Bottom: Editor + tools — hidden when orchestrator is expanded */}
-              {!orchExpanded && (
-                <div className="flex-1 flex flex-col min-h-0">
+              {/* Bottom: Editor + tools — kept mounted via CSS display:none when orchestrator is expanded */}
+              <div className="flex-1 flex flex-col min-h-0" style={{ display: orchExpanded ? 'none' : undefined }}>
                 <TabBar />
                 <div className="flex-1 flex min-h-0">
                   {/* Main editor pane — shows Tutor when tutor tab active, BinaryAnalysisPanel for binaries, else CodeEditor */}
@@ -1341,43 +1358,41 @@ const App: React.FC = () => {
                     </div>
                   )}
                 </div>
-                  <BottomPanelComponent
-                    isOpen={showBottom}
-                    activeTab={bottomPanel}
-                    height={bottomPanelHeight}
-                    isDragging={draggingResize === 'bottom'}
-                    tabs={BOTTOM_TABS}
-                    onTabSelect={switchBottomPanel}
-                    onClose={() => setShowBottom(false)}
-                    onResizeStart={() => setDraggingResize('bottom')}
-                    onLaunchTmuxTerminal={() => {
-                      setShowBottom(true);
-                      switchBottomPanel('terminal');
-                      setTimeout(() => window.dispatchEvent(new CustomEvent('launch-tmux-terminal-tab')), 100);
-                    }}
-                  >
-                    {renderBottom()}
-                  </BottomPanelComponent>
-                </div>
-              )}
+                <BottomPanelComponent
+                  isOpen={showBottom}
+                  activeTab={bottomPanel}
+                  height={bottomPanelHeight}
+                  isDragging={draggingResize === 'bottom'}
+                  tabs={BOTTOM_TABS}
+                  onTabSelect={switchBottomPanel}
+                  onClose={() => setShowBottom(false)}
+                  onResizeStart={() => setDraggingResize('bottom')}
+                  onLaunchTmuxTerminal={() => {
+                    setShowBottom(true);
+                    switchBottomPanel('terminal');
+                    setTimeout(() => window.dispatchEvent(new CustomEvent('launch-tmux-terminal-tab')), 100);
+                  }}
+                >
+                  {renderBottom()}
+                </BottomPanelComponent>
+              </div>
+            </div>
 
-
-              {/* Secondary tool panel — smooth width transition */}
-              {(showRight && rightPanel !== 'agent') && <div className="resize-handle" onMouseDown={() => setDraggingResize('right')} />}
-              <div
-                className="flex-shrink-0 overflow-hidden"
-                style={{
-                  width: (showRight && rightPanel !== 'agent') ? rightPanelWidth : 0,
-                  overflow: 'hidden',
-                  display: (showRight && rightPanel !== 'agent') ? undefined : 'none',
-                  transition: draggingResize === 'right' ? 'none' : 'width 220ms cubic-bezier(0.4,0,0.2,1)',
-                  minWidth: 0,
-                }}
-              >
-                <div className="border-l border-surface0 flex flex-col h-full" style={{ width: rightPanelWidth }}>
-                  {renderRightPanelHeader(() => setShowRight(false))}
-                  <div className="flex-1 overflow-hidden">{renderRight()}</div>
-                </div>
+            {/* Secondary tool panel — sibling to main column so it sits side-by-side */}
+            {(showRight && rightPanel !== 'agent') && <div className="resize-handle" onMouseDown={() => setDraggingResize('right')} />}
+            <div
+              className="flex-shrink-0 overflow-hidden"
+              style={{
+                width: (showRight && rightPanel !== 'agent') ? rightPanelWidth : 0,
+                overflow: 'hidden',
+                display: (showRight && rightPanel !== 'agent') ? undefined : 'none',
+                transition: draggingResize === 'right' ? 'none' : 'width 220ms cubic-bezier(0.4,0,0.2,1)',
+                minWidth: 0,
+              }}
+            >
+              <div className="border-l border-surface0 flex flex-col h-full" style={{ width: rightPanelWidth }}>
+                {renderRightPanelHeader(() => setShowRight(false))}
+                <div className="flex-1 overflow-hidden">{renderRight()}</div>
               </div>
             </div>
           </>
@@ -1457,51 +1472,29 @@ const App: React.FC = () => {
               <div className="resize-handle" onMouseDown={() => setDraggingResize('right')} />
             )}
 
-            {/* Right Panel — toggleable across all modes (windsurf includes compact reopen button) */}
-            {layoutMode === 'windsurf' ? (
-              <>
-                <div
-                  className="flex-shrink-0 border-l border-surface0 flex flex-col"
-                  style={{ width: rightPanelWidth, display: showRight ? undefined : 'none' }}
-                >
-                  {renderRightPanelHeader(() => setShowRight(false))}
-                  <div className="flex-1 overflow-hidden">{renderRight()}</div>
-                </div>
-                {!showRight && (
-                  <button
-                    onClick={() => setShowRight(true)}
-                    className="flex-shrink-0 w-6 bg-mantle border-l border-surface0 flex items-center justify-center text-subtext0 hover:text-text hover:bg-surface0 relative"
-                    title={isOrchestratorActive ? 'Show panels (⚡ Orchestrator running)' : 'Show panels'}
-                  >
-                    ‹
-                    {isOrchestratorActive && <span className="absolute top-1 right-0.5 w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: 'var(--vibe-accent)' }} />}
-                  </button>
-                )}
-              </>
-            ) : (
-              <>
-                {showRight && (
-                  <div
-                    className="flex-shrink-0 overflow-hidden border-l border-surface0"
-                    style={{
-                      width: rightPanelWidth,
-                      overflow: 'hidden',
-                      transition: draggingResize === 'right' ? 'none' : 'width 220ms cubic-bezier(0.4,0,0.2,1)',
-                    }}
-                  >
-                    <div className="flex flex-col h-full" style={{ width: rightPanelWidth }}>
-{renderRightPanelHeader(() => setShowRight(false))}
-                      <div className="flex-1 overflow-hidden">{renderRight()}</div>
-                    </div>
-                  </div>
-                )}
-                {!showRight && layoutMode === 'cursor' && (
-                  <button onClick={() => setShowRight(true)} className="flex-shrink-0 w-6 bg-mantle border-l border-surface0 flex items-center justify-center text-subtext0 hover:text-text hover:bg-surface0 relative" title={isOrchestratorActive ? 'Show panels (⚡ Orchestrator running)' : 'Show panels'}>
-                    ‹
-                    {isOrchestratorActive && <span className="absolute top-1 right-0.5 w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: 'var(--vibe-accent)' }} />}
-                  </button>
-                )}
-              </>
+            {/* Right Panel — kept mounted via CSS display:none across all horizontal modes with reopen chevron */}
+            <div
+              className="flex-shrink-0 overflow-hidden border-l border-surface0"
+              style={{
+                width: showRight ? rightPanelWidth : 0,
+                display: showRight ? undefined : 'none',
+                transition: (draggingResize === 'right' || layoutMode === 'windsurf') ? 'none' : 'width 220ms cubic-bezier(0.4,0,0.2,1)',
+              }}
+            >
+              <div className="flex flex-col h-full" style={{ width: rightPanelWidth }}>
+                {renderRightPanelHeader(() => setShowRight(false))}
+                <div className="flex-1 overflow-hidden">{renderRight()}</div>
+              </div>
+            </div>
+            {!showRight && (
+              <button
+                onClick={() => setShowRight(true)}
+                className="flex-shrink-0 w-6 bg-mantle border-l border-surface0 flex items-center justify-center text-subtext0 hover:text-text hover:bg-surface0 relative"
+                title={isOrchestratorActive ? 'Show panels (⚡ Orchestrator running)' : 'Show panels'}
+              >
+                ‹
+                {isOrchestratorActive && <span className="absolute top-1 right-0.5 w-2 h-2 rounded-full animate-pulse" style={{ backgroundColor: 'var(--vibe-accent)' }} />}
+              </button>
             )}
           </>
         )}
@@ -1542,8 +1535,8 @@ const App: React.FC = () => {
     </div>
       <KeyboardShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
       <SessionSwitcher />
-      <FirstRunSetup />
-      <WalkthroughOverlay />
+      <FirstRunSetup onComplete={() => setFirstRunDismissed(true)} />
+      <WalkthroughOverlay enabled={firstRunComplete} />
     </ToastProvider>
   );
 };

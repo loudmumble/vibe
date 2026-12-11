@@ -1037,6 +1037,7 @@ impl AppState {
         self.runtime_for_pane_in_workspace(ws_idx, pane_id)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn orchestrator_runtime_for_pane(
         &self,
         ws_idx: usize,
@@ -1263,7 +1264,7 @@ impl AppState {
         for ws in &self.workspaces {
             for tab in &ws.tabs {
                 for pane in tab.panes.values() {
-                    if !self.terminals.contains_key(&pane.attached_terminal_id()) {
+                    if !self.terminals.contains_key(pane.attached_terminal_id()) {
                         let cwd = ws.identity_cwd.clone();
                         self.terminals.insert(
                             pane.attached_terminal_id().clone(),

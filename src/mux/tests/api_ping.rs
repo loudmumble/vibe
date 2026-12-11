@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use support::{
-    cleanup_test_base, register_runtime_dir, register_spawned_vibe-mux_pid,
-    unregister_spawned_vibe-mux_pid,
+    cleanup_test_base, register_runtime_dir, register_spawned_vibe_mux_pid,
+    unregister_spawned_vibe_mux_pid,
 };
 
 fn unique_test_dir() -> PathBuf {
@@ -44,12 +44,12 @@ impl Drop for SpawnedVibeMux {
                 thread::sleep(Duration::from_millis(20));
             }
 
-            unregister_spawned_vibe-mux_pid(Some(pid));
+            unregister_spawned_vibe_mux_pid(Some(pid));
         }
     }
 }
 
-fn cleanup_spawned_vibe-mux(spawned: SpawnedVibeMux, base: PathBuf) {
+fn cleanup_spawned_vibe_mux(spawned: SpawnedVibeMux, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
 }
@@ -72,11 +72,11 @@ fn wait_for_socket(path: &Path, timeout: Duration) {
     panic!("socket did not appear at {}", path.display());
 }
 
-fn spawn_vibe-mux(config_home: &Path, runtime_dir: &Path, socket_path: &Path) -> SpawnedVibeMux {
-    spawn_vibe-mux_with_path(config_home, runtime_dir, socket_path, None)
+fn spawn_vibe_mux(config_home: &Path, runtime_dir: &Path, socket_path: &Path) -> SpawnedVibeMux {
+    spawn_vibe_mux_with_path(config_home, runtime_dir, socket_path, None)
 }
 
-fn spawn_vibe-mux_with_path(
+fn spawn_vibe_mux_with_path(
     config_home: &Path,
     runtime_dir: &Path,
     socket_path: &Path,
@@ -113,7 +113,7 @@ fn spawn_vibe-mux_with_path(
     }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
-    register_spawned_vibe-mux_pid(child.process_id());
+    register_spawned_vibe_mux_pid(child.process_id());
 
     SpawnedVibeMux {
         _master: pair.master,
@@ -215,7 +215,7 @@ fn ping_over_socket_returns_version() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let value = send_request(
@@ -229,7 +229,7 @@ fn ping_over_socket_returns_version() {
     // Changing this value means old clients/servers are no longer compatible.
     assert_eq!(value["result"]["protocol"], 6);
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -241,7 +241,7 @@ fn workspace_list_and_create_round_trip() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let empty = send_request(
@@ -427,7 +427,7 @@ fn workspace_list_and_create_round_trip() {
     );
     assert_eq!(timeout["error"]["code"], "timeout");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -439,7 +439,7 @@ fn tab_methods_round_trip_over_socket() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -546,7 +546,7 @@ fn tab_methods_round_trip_over_socket() {
     );
     assert_eq!(closed["result"]["type"], "ok");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -558,7 +558,7 @@ fn agent_start_creates_named_terminal_over_socket() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let started = send_request(
@@ -602,7 +602,7 @@ fn agent_start_creates_named_terminal_over_socket() {
         .unwrap()
         .contains(&terminal_id));
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[test]
@@ -613,7 +613,7 @@ fn agent_methods_round_trip_over_socket() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -766,7 +766,7 @@ fn agent_methods_round_trip_over_socket() {
     assert_eq!(focused["result"]["agent"]["tab_id"], second_tab_id);
     assert_eq!(focused["result"]["agent"]["focused"], true);
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[test]
@@ -777,7 +777,7 @@ fn tab_create_with_no_focus_preserves_active_tab() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -824,7 +824,7 @@ fn tab_create_with_no_focus_preserves_active_tab() {
     assert_eq!(tabs[1]["tab_id"], second_tab_id);
     assert_eq!(tabs[1]["focused"], false);
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -854,7 +854,7 @@ fn events_subscribe_streams_workspace_tab_and_agent_events() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_vibe-mux_with_path(
+    let child = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -958,7 +958,7 @@ fn events_subscribe_streams_workspace_tab_and_agent_events() {
     assert_eq!(renamed_event["data"]["tab_id"], second_tab_id);
     assert_eq!(renamed_event["data"]["label"], "logs");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -970,7 +970,7 @@ fn events_subscribe_streams_pane_split_and_close_events() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -1032,7 +1032,7 @@ fn events_subscribe_streams_pane_split_and_close_events() {
     );
     assert_eq!(pane_closed["data"]["pane_id"], split_pane_id);
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1044,7 +1044,7 @@ fn events_subscribe_streams_tab_and_workspace_close_events() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
 
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -1104,7 +1104,7 @@ fn events_subscribe_streams_tab_and_workspace_close_events() {
     let workspace_closed = wait_for_event(&mut reader, "workspace_closed", Duration::from_secs(2));
     assert_eq!(workspace_closed["data"]["workspace_id"], workspace_id);
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1131,7 +1131,7 @@ fn pane_report_agent_updates_effective_state() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_vibe-mux_with_path(
+    let child = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -1206,7 +1206,7 @@ fn pane_report_agent_updates_effective_state() {
     assert_eq!(pane["result"]["pane"]["agent"], "pi");
     assert_eq!(pane["result"]["pane"]["agent_status"], "working");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1217,7 +1217,7 @@ fn pane_report_agent_accepts_unknown_agent_labels() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("vibe-mux.sock");
-    let child = spawn_vibe-mux(&config_home, &runtime_dir, &socket_path);
+    let child = spawn_vibe_mux(&config_home, &runtime_dir, &socket_path);
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
     let created = send_request(
@@ -1251,7 +1251,7 @@ fn pane_report_agent_accepts_unknown_agent_labels() {
     assert_eq!(pane["result"]["pane"]["agent"], "hermes");
     assert_eq!(pane["result"]["pane"]["agent_status"], "working");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1285,7 +1285,7 @@ fn pane_release_agent_suppresses_reacquire_during_graceful_exit() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_vibe-mux_with_path(
+    let child = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -1399,7 +1399,7 @@ fn pane_release_agent_suppresses_reacquire_during_graceful_exit() {
         thread::sleep(Duration::from_millis(50));
     }
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1425,7 +1425,7 @@ fn pane_clear_agent_authority_restores_fallback_state() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_vibe-mux_with_path(
+    let child = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -1521,7 +1521,7 @@ fn pane_clear_agent_authority_restores_fallback_state() {
     assert_eq!(pane["result"]["pane"]["agent"], "pi");
     assert_eq!(pane["result"]["pane"]["agent_status"], fallback_status);
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[test]
@@ -1550,7 +1550,7 @@ fn events_subscribe_streams_output_and_agent_status_events() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_vibe-mux_with_path(
+    let child = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -1640,7 +1640,7 @@ fn events_subscribe_streams_output_and_agent_status_events() {
     assert_eq!(agent_idle["data"]["agent_status"], "idle");
     assert_eq!(agent_idle["data"]["agent"], "pi");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }
 
 #[test]
@@ -1669,7 +1669,7 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_vibe-mux_with_path(
+    let child = spawn_vibe_mux_with_path(
         &config_home,
         &runtime_dir,
         &socket_path,
@@ -1764,5 +1764,5 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
     );
     assert_eq!(pane_after_focus["result"]["pane"]["agent_status"], "idle");
 
-    cleanup_spawned_vibe-mux(child, base);
+    cleanup_spawned_vibe_mux(child, base);
 }

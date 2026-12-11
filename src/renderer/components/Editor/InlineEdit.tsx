@@ -1,12 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { DiffEditor } from '@monaco-editor/react';
-import { useAIStore } from '../../stores/aiStore';
-import { stripCodeFences } from './ai-completion';
+import { stripCodeFences, callActiveAIProvider } from './ai-completion';
 
 /**
  * AI inline quick-edit (Ctrl+K) — Phase 8 / A2.
  * Prompt over a selection → model edits it → diff preview → accept/reject.
- * Local-first via the isolated non-streaming chatOllama IPC.
+ * Routes through the active provider (Ollama, llama.cpp, or cloud).
  */
 export const InlineEdit: React.FC<{
   code: string;
@@ -27,11 +26,10 @@ export const InlineEdit: React.FC<{
     setLoading(true);
     setError('');
     try {
-      const aiModel = useAIStore.getState().model || 'qwen3-coder';
       const prompt = `Edit the following ${language} code according to the instruction. Return ONLY the edited code — no explanation, no markdown fences.\n\nInstruction: ${instruction}\n\nCode:\n${code}`;
-      const r = await window.electronAPI.chatOllama([{ role: 'user', content: prompt }], aiModel, undefined, 0.2, 2048);
-      if (r.success && r.response) setResult(stripCodeFences(r.response));
-      else setError(r.error || 'No response from the model. Is a local model running?');
+      const r = await callActiveAIProvider([{ role: 'user', content: prompt }], { temperature: 0.2, maxTokens: 2048 });
+      if (r.success && r.text) setResult(stripCodeFences(r.text));
+      else setError(r.error || 'No response from the active AI provider.');
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Edit failed');
     } finally {

@@ -1,4 +1,5 @@
 import type { Monaco } from '@monaco-editor/react';
+import { shellQuote } from '../../utils/shellQuote';
 
 /**
  * Phase 3 language features: external formatters, built-in diagnostics tuning,
@@ -7,11 +8,11 @@ import type { Monaco } from '@monaco-editor/react';
 
 /** External formatters that rewrite a temp file in place. Maps language id → shell command. */
 export const EXTERNAL_FORMATTERS: Record<string, (tmp: string) => string> = {
-  python: (t) => `black -q "${t}" 2>&1`,
-  go: (t) => `gofmt -w "${t}" 2>&1`,
-  rust: (t) => `rustfmt "${t}" 2>&1`,
-  c: (t) => `clang-format -i "${t}" 2>&1`,
-  cpp: (t) => `clang-format -i "${t}" 2>&1`,
+  python: (t) => `black -q ${shellQuote(t)} 2>&1`,
+  go: (t) => `gofmt -w ${shellQuote(t)} 2>&1`,
+  rust: (t) => `rustfmt ${shellQuote(t)} 2>&1`,
+  c: (t) => `clang-format -i ${shellQuote(t)} 2>&1`,
+  cpp: (t) => `clang-format -i ${shellQuote(t)} 2>&1`,
 };
 
 /**

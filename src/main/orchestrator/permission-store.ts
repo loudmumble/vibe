@@ -75,14 +75,46 @@ function isWithin(child: string, root: string): boolean {
   return child === root || child.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
 
+/**
+ * Fold standard POSIX backslash-newline line continuations (`\` followed by `\n`)
+ * outside single quotes so multiline single commands match saved command rules
+ * while genuine multi-command newlines (`cmd1\ncmd2`) remain compound.
+ */
+function foldLineContinuations(command: string): string {
+  let out = '';
+  let inSingle = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'" && (i === 0 || command[i - 1] !== '\\')) {
+      inSingle = !inSingle;
+      out += ch;
+      continue;
+    }
+    if (!inSingle && ch === '\\') {
+      if (command[i + 1] === '\n') {
+        i += 1;
+        out += ' ';
+        continue;
+      }
+      if (command[i + 1] === '\r' && command[i + 2] === '\n') {
+        i += 2;
+        out += ' ';
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 /** True when `command` is a single simple command (no chaining, pipes, redirects or substitution). */
 export function isSimpleCommand(command: string): boolean {
-  return !COMPOUND_COMMAND.test(command);
+  return !COMPOUND_COMMAND.test(foldLineContinuations(command));
 }
 
 /** The prefix an "always allow commands like this" rule should use, or null for compound commands. */
 export function suggestCommandPrefix(command: string): string | null {
-  const trimmed = command.trim();
+  const trimmed = foldLineContinuations(command).trim();
   if (!trimmed || !isSimpleCommand(trimmed)) return null;
   const tokens = trimmed.split(/\s+/);
   const first = tokens[0];
@@ -99,7 +131,7 @@ export function suggestCommandPrefix(command: string): string | null {
 
 /** Does `command` fall under a command rule with `prefix`? */
 export function commandMatchesPrefix(command: string, prefix: string): boolean {
-  const cmd = command.trim();
+  const cmd = foldLineContinuations(command).trim();
   const pre = prefix.trim();
   if (!pre || !isSimpleCommand(cmd)) return false;
   return cmd === pre || cmd.startsWith(pre + ' ') || cmd.startsWith(pre + '\t');

@@ -129,7 +129,7 @@ fn toast_message_from_state_change(
                 let pane = tab.panes.get(&pane_id)?;
                 let agent_label = state
                     .terminals
-                    .get(&pane.attached_terminal_id())
+                    .get(pane.attached_terminal_id())
                     .and_then(|terminal| terminal.effective_agent_label())?;
                 Some(format!(
                     "{} {}: {}",
@@ -845,7 +845,7 @@ impl HeadlessServer {
                     self.app
                         .state
                         .terminals
-                        .get(&pane.attached_terminal_id())
+                        .get(pane.attached_terminal_id())
                         .map(|terminal| terminal.state)
                 })
             })
@@ -1586,7 +1586,7 @@ impl HeadlessServer {
                     ws.tabs.iter().flat_map(move |tab| {
                         tab.panes.iter().filter_map(move |(&pane_id, pane)| {
                             terminals
-                                .get(&pane.attached_terminal_id())
+                                .get(pane.attached_terminal_id())
                                 .map(|terminal| (ws_idx, pane_id, terminal.state))
                         })
                     })
@@ -1642,7 +1642,7 @@ impl HeadlessServer {
                 .app
                 .state
                 .terminals
-                .get(&pane_after.attached_terminal_id())
+                .get(pane_after.attached_terminal_id())
             else {
                 continue;
             };
@@ -1679,7 +1679,7 @@ impl HeadlessServer {
                         .app
                         .state
                         .terminals
-                        .get(&pane_after.attached_terminal_id())
+                        .get(pane_after.attached_terminal_id())
                         .and_then(|terminal| terminal.effective_agent_label())
                     {
                         let event_text = match kind {

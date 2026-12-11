@@ -25,6 +25,10 @@ import { QwenCodeBridge, QC_READ_TOOLS, QC_WRITE_TOOLS, QC_EXEC_TOOLS, type Qwen
 import { readQwenCodeConfig, qwenModel } from '../../qwencode-settings';
 import { cliToolsFor, cliApproval } from './cli-tools';
 import { getAgent } from '../agents';
+import { ContextCompactor } from '../compaction';
+import type { SessionManager } from '../session-manager';
+import type { ModelManager } from '../model-manager';
+import type { ProviderRegistry } from '../providers/registry';
 
 const DOOM_LOOP_THRESHOLD = 3;
 const MAX_DOOM_RECOVERIES = 2;
@@ -38,19 +42,29 @@ const QC_READ_ONLY_TOOLS = new Set([
 export class QwenCodeEngine {
   private readonly window: BrowserWindow;
   private readonly cwd: string;
+  private readonly sessionManager?: SessionManager;
+  private readonly modelManager?: ModelManager;
+  private readonly providerRegistry?: ProviderRegistry;
   private bridge: QwenCodeBridge | null = null;
   private _lastSignatures: string[] = [];
   private _doomRecoveries = 0;
   private _consecutiveReadOnlyIters = 0;
   private _resultFailed = false;
+  private _lastContextUsage: number | undefined;
 
   constructor(options: {
     window: BrowserWindow;
     cwd: string;
+    sessionManager?: SessionManager;
+    modelManager?: ModelManager;
+    providerRegistry?: ProviderRegistry;
     [key: string]: unknown;
   }) {
     this.window = options.window;
     this.cwd = options.cwd;
+    this.sessionManager = options.sessionManager;
+    this.modelManager = options.modelManager;
+    this.providerRegistry = options.providerRegistry;
   }
 
   async run(options: EngineRunOptions): Promise<void> {
@@ -62,11 +76,16 @@ export class QwenCodeEngine {
     this._doomRecoveries = 0;
     this._consecutiveReadOnlyIters = 0;
     this._resultFailed = false;
+    this._lastContextUsage = undefined;
 
     const agent = getAgent(agentId);
+    const maxSessionTurns = options.maxIterOverride && options.maxIterOverride > 0
+      ? options.maxIterOverride
+      : options.maxIterations && options.maxIterations > 0
+        ? options.maxIterations
+        : agent.maxIterations;
     const permissionMode = options.approvalMode === 'autoApproveAll' ? 'yolo'
-      : options.approvalMode === 'allReqApproval' ? 'default'
-      : 'auto-edit';
+      : 'default';
 
     // The same local model the Qwen Code panel uses (Vibe's Ollama settings), when there
     // is one; otherwise qwen's own account. The agent's tools are Vibe's own names, so the
@@ -80,6 +99,7 @@ export class QwenCodeEngine {
       allowedTools: cliToolsFor(agent.tools, { read: QC_READ_TOOLS, write: QC_WRITE_TOOLS, exec: QC_EXEC_TOOLS }, cliApproval(options.approvalMode)),
       model,
       enableThinking: (agent.thinkingBudget ?? 0) > 0,
+      maxSessionTurns,
     };
 
     this.bridge = new QwenCodeBridge(config);
@@ -104,7 +124,7 @@ export class QwenCodeEngine {
       this.emit({ type: 'error', requestId, error: err.message });
     });
 
-    this.emit({ type: 'run_start', requestId, agentId, model: model ?? 'qwen (the CLI\'s default model)' });
+    // NOTE: run_start is already emitted by orchestrator:prompt IPC before calling run() (D-59).
 
     const bridge = this.bridge;
     await new Promise<void>((resolve) => {
@@ -126,6 +146,7 @@ export class QwenCodeEngine {
       type: 'done',
       requestId,
       doneReason: signal?.aborted ? 'aborted' : (failed || this._resultFailed) ? 'error' : 'stop',
+      ...(this._lastContextUsage !== undefined ? { contextUsage: this._lastContextUsage } : {}),
     });
   }
 
@@ -134,8 +155,23 @@ export class QwenCodeEngine {
     this.bridge?.abort();
   }
 
-  async forceCompact(_requestId: string, _contextLimit: number, _signal: AbortSignal, _agentId: AgentId): Promise<void> {
-    log.debug('[QwenCodeEngine] forceCompact called — no-op for CLI bridge');
+  async forceCompact(requestId: string, contextLimit: number, signal: AbortSignal, agentId: AgentId): Promise<void> {
+    if (this.sessionManager && this.modelManager && this.providerRegistry) {
+      const compactor = new ContextCompactor({
+        sessionManager: this.sessionManager,
+        modelManager: this.modelManager,
+        providerRegistry: this.providerRegistry,
+        emit: (evt) => this.emit(evt),
+      });
+      await compactor.forceCompact(requestId, contextLimit, signal, agentId);
+      return;
+    }
+    this.emit({
+      type: 'compaction',
+      requestId,
+      summary: '(QwenCode CLI manages its own internal session context)',
+      contextUsage: this._lastContextUsage ?? 0,
+    });
   }
 
   private handleBridgeEvent(event: QwenCodeEvent, requestId: string, agentId: AgentId): void {
@@ -184,6 +220,7 @@ export class QwenCodeEngine {
               this._doomRecoveries++;
               if (this._doomRecoveries > MAX_DOOM_RECOVERIES) {
                 log.warn('[QwenCodeEngine] Doom loop hard-stop');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Doom loop detected' });
                 return;
@@ -196,6 +233,7 @@ export class QwenCodeEngine {
               this._consecutiveReadOnlyIters++;
               if (this._consecutiveReadOnlyIters >= READ_ONLY_LOOP_THRESHOLD) {
                 log.warn('[QwenCodeEngine] Read-only loop detected');
+                this._resultFailed = true;
                 this.bridge?.abort();
                 this.emit({ type: 'error', requestId, error: 'Read-only loop detected' });
                 return;
@@ -233,6 +271,9 @@ export class QwenCodeEngine {
 
       case 'result': {
         const resEvent = event as import('../../qwencode-bridge').QCResultEvent;
+        if (resEvent.usage && typeof resEvent.usage.input_tokens === 'number' && resEvent.usage.input_tokens > 0) {
+          this._lastContextUsage = resEvent.usage.input_tokens;
+        }
         if (resEvent.is_error) {
           this._resultFailed = true;
           this.emit({ type: 'error', requestId, error: resEvent.error_message || resEvent.result || 'Qwen Code ended the run with an error.' });

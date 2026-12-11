@@ -176,7 +176,7 @@ export const toolSearchTool: ToolDefinition = {
       : 8;
     const limit = Math.max(1, Math.min(25, requestedLimit));
 
-    const catalog = catalogProvider ? catalogProvider() : [];
+    let catalog = catalogProvider ? catalogProvider() : [];
 
     if (!rawQuery) {
       return {
@@ -184,6 +184,19 @@ export const toolSearchTool: ToolDefinition = {
         output: 'Error: `query` must be a non-empty search string.',
         error: 'InvalidQuery',
       };
+    }
+
+    // Filter out tools forbidden for the calling agent so tool_search never
+    // hydrates or exposes schemas the agent is not permitted to invoke.
+    if (ctx?.agentId) {
+      try {
+        const { getAgent } = require('../agents') as typeof import('../agents');
+        const { isToolAllowedForAgent } = require('../tool-registry') as typeof import('../tool-registry');
+        const agent = getAgent(ctx.agentId);
+        catalog = catalog.filter((tool) => isToolAllowedForAgent(agent, tool.id).allowed);
+      } catch {
+        // Unknown or synthetic test agent ID — fall back to full catalog
+      }
     }
 
     const tokens = rawQuery.split(/[\s,/_-]+/).filter(Boolean);

@@ -40,7 +40,7 @@ describe('tool-pipeline parallel batch execution', () => {
     registry = new ToolRegistry();
   });
 
-  it('classifies strictly read-only / delegate tools as parallel-safe and mutating tools as barriers', () => {
+  it('classifies strictly read-only tools as parallel-safe and mutating/delegate tools as barriers', () => {
     const expectedSafe = [
       'read_file',
       'list_dir',
@@ -57,14 +57,13 @@ describe('tool-pipeline parallel batch execution', () => {
       'graphify_explain',
       'binary_analyze',
       'decompile',
-      'delegate',
     ];
     for (const id of expectedSafe) {
       expect(PARALLEL_SAFE_TOOLS.has(id)).toBe(true);
       expect(isParallelSafeTool(id)).toBe(true);
     }
 
-    for (const mutating of ['write_file', 'edit_file', 'bash', 'update_task_list', 'task_complete']) {
+    for (const mutating of ['write_file', 'edit_file', 'bash', 'delegate', 'update_task_list', 'task_complete']) {
       expect(isParallelSafeTool(mutating)).toBe(false);
     }
   });

@@ -53,24 +53,40 @@ export const useAutoResearchStore = create<AutoResearchStore>()(
       setEngineState: (s) => set({ engineState: s }),
 
       handleProgress: (p) => {
-        set(s => ({
-          progress: p,
-          progressLog: [...s.progressLog.slice(-199), `[${p.phase}] ${p.message}`],
-          engineState: s.engineState
-            ? {
-                ...s.engineState,
-                iteration: p.iteration,
-                bestMetric: p.bestMetric,
-                baselineMetric: p.baselineMetric,
-                status: p.phase === 'done' || p.phase === 'error'
-                  ? (p.phase === 'error' ? 'error' : 'stopped')
-                  : 'running',
-                experiments: p.currentExperiment
-                  ? [...(s.engineState?.experiments ?? []).filter(e => e.id !== p.currentExperiment!.id), p.currentExperiment]
-                  : (s.engineState?.experiments ?? []),
-              }
-            : null,
-        }));
+        set(s => {
+          const baseState: AutoResearchState = s.engineState ?? {
+            status: 'running',
+            config: s.configForm as AutoResearchConfig,
+            baselineMetric: p.baselineMetric ?? null,
+            bestMetric: p.bestMetric ?? null,
+            iteration: p.iteration ?? 0,
+            experiments: [],
+            startedAt: Date.now(),
+            stoppedAt: null,
+            lastError: null,
+          };
+          const nextStatus = p.phase === 'done'
+            ? 'stopped'
+            : p.phase === 'error'
+              ? 'error'
+              : 'running';
+          return {
+            progress: p,
+            progressLog: [...s.progressLog.slice(-199), `[${p.phase}] ${p.message}`],
+            engineState: {
+              ...baseState,
+              iteration: p.iteration,
+              bestMetric: p.bestMetric,
+              baselineMetric: p.baselineMetric,
+              status: nextStatus,
+              stoppedAt: nextStatus === 'running' ? null : Date.now(),
+              lastError: p.phase === 'error' ? p.message : baseState.lastError,
+              experiments: p.currentExperiment
+                ? [...(baseState.experiments ?? []).filter(e => e.id !== p.currentExperiment!.id), p.currentExperiment]
+                : (baseState.experiments ?? []),
+            },
+          };
+        });
       },
 
       resetSession: () => set({ engineState: null, progress: null, progressLog: [] }),
@@ -78,36 +94,93 @@ export const useAutoResearchStore = create<AutoResearchStore>()(
       start: async () => {
         const { configForm, resetSession } = get();
         resetSession();
-        const result = await window.electronAPI.autoresearchStart(configForm as Record<string, unknown>);
-        if (result?.success) {
-          set({
+        try {
+          const result = await window.electronAPI.autoresearchStart(configForm as Record<string, unknown>);
+          if (result?.success) {
+            set({
+              engineState: {
+                status: 'running',
+                config: configForm as AutoResearchConfig,
+                baselineMetric: null,
+                bestMetric: null,
+                iteration: 0,
+                experiments: [],
+                startedAt: Date.now(),
+                stoppedAt: null,
+                lastError: null,
+              },
+            });
+          } else {
+            const errMsg = result?.error || 'Failed to start AutoResearch';
+            set((s) => ({
+              engineState: {
+                status: 'error',
+                config: configForm as AutoResearchConfig,
+                baselineMetric: null,
+                bestMetric: null,
+                iteration: 0,
+                experiments: [],
+                startedAt: Date.now(),
+                stoppedAt: Date.now(),
+                lastError: errMsg,
+              },
+              progressLog: [...s.progressLog.slice(-199), `[error] ${errMsg}`],
+            }));
+          }
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          set((s) => ({
             engineState: {
-              status: 'running',
+              status: 'error',
               config: configForm as AutoResearchConfig,
               baselineMetric: null,
               bestMetric: null,
               iteration: 0,
               experiments: [],
               startedAt: Date.now(),
-              stoppedAt: null,
-              lastError: null,
+              stoppedAt: Date.now(),
+              lastError: errMsg,
             },
-          });
+            progressLog: [...s.progressLog.slice(-199), `[error] ${errMsg}`],
+          }));
         }
       },
 
       stop: async () => {
-        await window.electronAPI.autoresearchStop();
+        try {
+          const result = await window.electronAPI.autoresearchStop();
+          if (result && result.success === false && result.error) {
+            set((s) => ({
+              progressLog: [...s.progressLog.slice(-199), `[error] ${result.error}`],
+            }));
+          }
+          set((s) => s.engineState ? {
+            engineState: { ...s.engineState, status: 'stopped', stoppedAt: Date.now() },
+          } : {});
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          set((s) => ({
+            progressLog: [...s.progressLog.slice(-199), `[error] ${errMsg}`],
+          }));
+        }
       },
 
       loadHistory: async () => {
-        const r = await window.electronAPI.autoresearchHistory();
-        return ((r as unknown as { experiments?: Experiment[] })?.experiments) ?? [];
+        try {
+          const r = await window.electronAPI.autoresearchHistory();
+          return ((r as unknown as { experiments?: Experiment[] })?.experiments) ?? [];
+        } catch {
+          return [];
+        }
       },
 
       readProgramMd: async (workspacePath) => {
-        const r = await window.electronAPI.autoresearchReadProgramMd(workspacePath);
-        return (r?.content as string) ?? '';
+        try {
+          const r = await window.electronAPI.autoresearchReadProgramMd(workspacePath);
+          return (r?.content as string) ?? '';
+        } catch {
+          return '';
+        }
       },
 
       writeProgramMd: async (workspacePath, content) => {

@@ -43,9 +43,9 @@ const DEFAULT_VIBE_AGENT_SOCKET = '/run/vibe-agent/runner.sock';
 
 const BACKEND_PREFERENCE_ORDER: readonly ResolvedSandboxBackend[] = [
   'bwrap',
-  'vibe-agent',
   'podman',
   'docker',
+  'vibe-agent',
   'host',
 ];
 
@@ -241,7 +241,11 @@ function isForbiddenBindPath(candidatePath: string, homeDir: string): boolean {
     path.resolve(resolvedHome, '.gnupg'),
     path.resolve(resolvedHome, '.aws'),
     path.resolve(resolvedHome, '.vibe'),
+    path.resolve(resolvedHome, '.vibe_config.json'),
     path.resolve('/etc/shadow'),
+    path.resolve('/etc/gshadow'),
+    path.resolve('/etc/passwd'),
+    path.resolve('/etc/ssh'),
     path.resolve('/etc/sudoers'),
     path.resolve('/etc/sudoers.d'),
   ];
@@ -331,6 +335,10 @@ export function buildSandboxCommand(
     options.profile === 'agent-workspace' ? (options.allowNetwork ?? true) : false;
 
   const safeGrantedPaths = filterGrantedPaths(options.grantedPaths, resolvedCwd);
+
+  if ((backend === 'bwrap' || backend === 'podman' || backend === 'docker') && isForbiddenBindPath(resolvedCwd, os.homedir())) {
+    throw new Error(`Sandbox refused to bind forbidden working directory: ${resolvedCwd}`);
+  }
 
   if (backend === 'bwrap') {
     const bwrapArgs: string[] = [
@@ -461,12 +469,13 @@ export function buildSandboxCommand(
     };
   }
 
-  // 'host' or 'vibe-agent'
+  // Direct host spawn (neither 'host' nor 'vibe-agent' here isolates via bwrap/container;
+  // vibe-agent socket isolation is handled by ToolRunnerClient).
   return {
     executable,
     args: [...args],
     backend,
-    isolated: backend === 'vibe-agent',
+    isolated: false,
     env,
   };
 }
@@ -485,6 +494,23 @@ export function execSandboxed(
 }> {
   const configuredBackend = options.backend ?? getSandboxConfig().backend;
   const resolvedBackend = resolveSandboxBackend(configuredBackend);
+
+  // Fail closed when the caller explicitly configured an isolated container/namespace
+  // backend ('bwrap' | 'podman' | 'docker') and that backend is unavailable.
+  if (
+    (configuredBackend === 'bwrap' || configuredBackend === 'podman' || configuredBackend === 'docker') &&
+    resolvedBackend !== configuredBackend
+  ) {
+    return Promise.resolve({
+      stdout: '',
+      stderr: `Sandbox refused: configured backend "${configuredBackend}" is unavailable (will not silently fall back to host).`,
+      exitCode: -1,
+      timedOut: false,
+      backend: configuredBackend,
+      isolated: false,
+    });
+  }
+
   const cmd = buildSandboxCommand(executable, args, {
     ...options,
     backend: resolvedBackend,

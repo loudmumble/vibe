@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
 import { useEditorStore } from '../../stores/editorStore';
+import { shellQuote } from '../../utils/shellQuote';
+
+const SEARCH_EXTENSIONS = [
+  'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'c', 'cpp', 'h',
+  'java', 'rb', 'sh', 'md', 'json', 'yaml', 'yml', 'toml',
+];
+
+const EXCLUDE_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', 'target'];
 
 interface SearchResult { file: string; line: number; content: string }
 
@@ -15,7 +23,7 @@ const GlobalSearch: React.FC<Props> = ({ rootPath }) => {
   const [replaceVal, setReplaceVal] = useState('');
   const [replaceMsg, setReplaceMsg] = useState('');
   const [isReplacing, setIsReplacing] = useState(false);
-  const { addFile, setActiveFile, files, updateFileContent, setFileModified } = useEditorStore();
+  const { addFile, setActiveFile, files, updateFileContent, setFileModified, setSelection } = useEditorStore();
 
   const buildRegex = (): RegExp => {
     const pattern = useRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -25,32 +33,44 @@ const GlobalSearch: React.FC<Props> = ({ rootPath }) => {
   const replaceAll = async () => {
     const fileList = Object.keys(grouped);
     if (!query || fileList.length === 0) return;
+    // Validate regex before prompting or entering replacing state
+    try {
+      buildRegex();
+    } catch (err) {
+      setReplaceMsg(`Invalid regex: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     if (!window.confirm(`Replace all "${query}" with "${replaceVal}" across ${fileList.length} file(s)? This writes to disk.`)) return;
     setIsReplacing(true);
     setReplaceMsg('');
-    // Literal replacement: escape $ so backreferences only apply in regex mode.
-    const rep = useRegex ? replaceVal : replaceVal.replace(/\$/g, '$$$$');
-    let changedFiles = 0, total = 0;
-    for (const file of fileList) {
-      const r = await window.electronAPI.readFile(file);
-      if (!r.success || r.content === undefined || r.isBinary) continue;
-      // Count via match, then replace with a STRING replacer so $-substitution works
-      // (literal mode escapes $ in `rep`; regex mode keeps $1… backreferences live).
-      const matches = r.content.match(buildRegex());
-      const count = matches ? matches.length : 0;
-      if (count === 0) continue;
-      const newContent = r.content.replace(buildRegex(), rep);
-      if (newContent === r.content) continue;
-      const w = await window.electronAPI.writeFile(file, newContent);
-      if (w.success) {
-        changedFiles++; total += count;
-        const open = files.find(f => f.path === file);
-        if (open) { updateFileContent(open.id, newContent); setFileModified(open.id, false); }
+    try {
+      // Literal replacement: escape $ so backreferences only apply in regex mode.
+      const rep = useRegex ? replaceVal : replaceVal.replace(/\$/g, '$$$$');
+      let changedFiles = 0, total = 0;
+      for (const file of fileList) {
+        const r = await window.electronAPI.readFile(file);
+        if (!r.success || r.content === undefined || r.isBinary) continue;
+        // Count via match, then replace with a STRING replacer so $-substitution works
+        // (literal mode escapes $ in `rep`; regex mode keeps $1… backreferences live).
+        const matches = r.content.match(buildRegex());
+        const count = matches ? matches.length : 0;
+        if (count === 0) continue;
+        const newContent = r.content.replace(buildRegex(), rep);
+        if (newContent === r.content) continue;
+        const w = await window.electronAPI.writeFile(file, newContent);
+        if (w.success) {
+          changedFiles++; total += count;
+          const open = files.find(f => f.path === file);
+          if (open) { updateFileContent(open.id, newContent); setFileModified(open.id, false); }
+        }
       }
+      setReplaceMsg(`Replaced ${total} occurrence(s) in ${changedFiles} file(s)`);
+      void search();
+    } catch (err) {
+      setReplaceMsg(`Replace failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsReplacing(false);
     }
-    setReplaceMsg(`Replaced ${total} occurrence(s) in ${changedFiles} file(s)`);
-    setIsReplacing(false);
-    void search();
   };
 
   const search = async () => {
@@ -58,38 +78,65 @@ const GlobalSearch: React.FC<Props> = ({ rootPath }) => {
       if (!rootPath) alert('Open a folder first to search');
       return;
     }
+    if (useRegex) {
+      try {
+        buildRegex();
+      } catch (err) {
+        setReplaceMsg(`Invalid regex: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
     setIsSearching(true);
     setResults([]);
+    setReplaceMsg('');
 
-    const flags = [
-      caseSensitive ? '' : '-i',
-      useRegex ? '-E' : '-F',
-      '--binary-files=without-match',
-      '-r',
-      `-m ${maxResults}`,
-      '--include=*.{ts,tsx,js,jsx,py,go,rs,c,cpp,h,java,rb,sh,md,json,yaml,yml,toml}',
-    ].filter(Boolean).join(' ');
+    try {
+      const includeFlags = SEARCH_EXTENSIONS.map(ext => `--include=${shellQuote(`*.${ext}`)}`);
+      const excludeFlags = EXCLUDE_DIRS.map(dir => `--exclude-dir=${shellQuote(dir)}`);
+      const flags = [
+        caseSensitive ? '' : '-i',
+        useRegex ? '-E' : '-F',
+        '--binary-files=without-match',
+        '-r',
+        '-n',
+        `-m ${maxResults}`,
+        ...excludeFlags,
+        ...includeFlags,
+      ].filter(Boolean).join(' ');
 
-    const r = await window.electronAPI.execute(
-      `grep ${flags} -n ${JSON.stringify(query)} ${JSON.stringify(rootPath)} 2>/dev/null | head -${maxResults}`,
-      '/tmp'
-    );
+      const r = await window.electronAPI.execute(
+        `grep ${flags} -- ${shellQuote(query)} ${shellQuote(rootPath)} 2>/dev/null | head -n ${maxResults}`,
+        '/tmp'
+      );
 
-    if (r.success && r.stdout) {
-      const parsed: SearchResult[] = r.stdout.split('\n').filter(Boolean).map(line => {
-        const m = line.match(/^(.+?):(\d+):(.*)$/);
-        if (!m) return null;
-        return { file: m[1], line: parseInt(m[2]), content: m[3] };
-      }).filter(Boolean) as SearchResult[];
-      setResults(parsed);
+      if (r.success && r.stdout) {
+        const parsed: SearchResult[] = r.stdout.split('\n').filter(Boolean).map(line => {
+          const m = line.match(/^(.+?):(\d+):(.*)$/);
+          if (!m) return null;
+          return { file: m[1], line: parseInt(m[2], 10), content: m[3] };
+        }).filter(Boolean) as SearchResult[];
+        setResults(parsed);
+      }
+    } finally {
+      setIsSearching(false);
     }
+  };
 
-    setIsSearching(false);
+  const jumpToLine = (file: string, line: number) => {
+    setSelection({ start: line, end: line });
+    setTimeout(() => {
+      document.dispatchEvent(new CustomEvent('vibe:goto-line', { detail: { file, line } }));
+      window.dispatchEvent(new CustomEvent('vibe:goto-line', { detail: { file, line } }));
+    }, 60);
   };
 
   const openResult = async (result: SearchResult) => {
     const existing = files.find(f => f.path === result.file);
-    if (existing) { setActiveFile(existing.id); return; }
+    if (existing) {
+      setActiveFile(existing.id);
+      jumpToLine(result.file, result.line);
+      return;
+    }
     const r = await window.electronAPI.readFile(result.file);
     if (r.success && r.content !== undefined) {
       const name = result.file.split('/').pop() || 'file';
@@ -106,6 +153,7 @@ const GlobalSearch: React.FC<Props> = ({ rootPath }) => {
         });
       } else {
         addFile({ name, path: result.file, content: r.content, isModified: false, language: '' });
+        jumpToLine(result.file, result.line);
       }
     }
   };

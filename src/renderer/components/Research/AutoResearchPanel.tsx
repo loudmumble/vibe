@@ -55,15 +55,18 @@ function FieldHint({ children }: { children: React.ReactNode }) {
 const INPUT_CLS = 'w-full px-2 py-1.5 text-xs bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors';
 const SELECT_CLS = 'w-full px-2 py-1.5 text-xs bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors';
 
-function ExperimentRow({ exp, expanded, onToggle }: {
+function ExperimentRow({ exp, expanded, onToggle, metricDirection }: {
   exp: Experiment;
   expanded: boolean;
   onToggle: () => void;
+  metricDirection: 'lower' | 'higher';
 }) {
   const delta = exp.metricBefore !== null && exp.metricAfter !== null
     ? (exp.metricAfter - exp.metricBefore).toFixed(4)
     : null;
-  const improved = delta !== null && parseFloat(delta) < 0; // lower-is-better default visual
+  const numericDelta = delta !== null ? parseFloat(delta) : null;
+  const improved = numericDelta !== null && (metricDirection === 'higher' ? numericDelta > 0 : numericDelta < 0);
+  const regressed = numericDelta !== null && (metricDirection === 'higher' ? numericDelta < 0 : numericDelta > 0);
   return (
     <div className={`border rounded overflow-hidden text-xs transition-colors ${exp.kept ? 'border-emerald-500/20' : 'border-[var(--border-primary)]'}`}>
       <button
@@ -76,8 +79,8 @@ function ExperimentRow({ exp, expanded, onToggle }: {
         <span className="text-[var(--text-muted)] w-5 shrink-0 text-[10px]">#{exp.iteration}</span>
         <span className="flex-1 truncate text-[var(--text-primary)]">{exp.agentProposal}</span>
         {delta !== null && (
-          <span className={`shrink-0 font-mono text-[10px] ${improved ? 'text-emerald-400' : parseFloat(delta) > 0 ? 'text-red-400' : 'text-[var(--text-muted)]'}`}>
-            {parseFloat(delta) > 0 ? '+' : ''}{delta}
+          <span className={`shrink-0 font-mono text-[10px] ${improved ? 'text-emerald-400' : regressed ? 'text-red-400' : 'text-[var(--text-muted)]'}`}>
+            {numericDelta !== null && numericDelta > 0 ? '+' : ''}{delta}
           </span>
         )}
         <span className="text-[var(--text-muted)] shrink-0 text-[9px]">{expanded ? '▾' : '▸'}</span>
@@ -486,7 +489,7 @@ export const AutoResearchPanel: React.FC = () => {
             {/* Phase pipeline strip */}
             {phase !== 'idle' && (
               <div className="flex items-center px-3 py-1.5 gap-1 border-b border-[var(--border-primary)] bg-[var(--bg-secondary)] shrink-0 overflow-x-auto">
-                {(['baseline', 'proposing', 'evaluating', 'committing'] as const).map((p, i) => (
+                {(['baseline', 'proposing', 'evaluating', phase === 'reverting' ? 'reverting' : 'committing'] as const).map((p, i) => (
                   <React.Fragment key={p}>
                     {i > 0 && <span className="text-[var(--text-muted)] text-[9px] shrink-0">→</span>}
                     <span className={`text-[9px] px-1.5 py-0.5 rounded transition-all shrink-0 ${
@@ -498,14 +501,6 @@ export const AutoResearchPanel: React.FC = () => {
                     </span>
                   </React.Fragment>
                 ))}
-                {(phase === 'committing' || phase === 'reverting') && (
-                  <>
-                    <span className="text-[var(--text-muted)] text-[9px] shrink-0">→</span>
-                    <span className={`text-[9px] px-1.5 py-0.5 rounded border shrink-0 ${PHASE_BG[phase] ?? ''} font-medium`}>
-                      {PHASE_LABELS[phase]}
-                    </span>
-                  </>
-                )}
               </div>
             )}
 
@@ -537,6 +532,7 @@ export const AutoResearchPanel: React.FC = () => {
                   exp={exp}
                   expanded={expandedExp === exp.id}
                   onToggle={() => setExpandedExp(expandedExp === exp.id ? null : exp.id)}
+                  metricDirection={store.configForm.metricDirection ?? DEFAULT_CONFIG.metricDirection}
                 />
               ))}
             </div>
@@ -558,6 +554,7 @@ export const AutoResearchPanel: React.FC = () => {
                 exp={exp}
                 expanded={expandedExp === exp.id}
                 onToggle={() => setExpandedExp(expandedExp === exp.id ? null : exp.id)}
+                metricDirection={store.configForm.metricDirection ?? DEFAULT_CONFIG.metricDirection}
               />
             ))}
             {historyExps.length > 0 && (

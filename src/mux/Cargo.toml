@@ -2,7 +2,6 @@
 name = "vibe-mux"
 version = "0.5.10"
 edition = "2021"
-build = "build.rs"
 description = "terminal workspace manager for AI coding agents"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/ogulcancelik/vibe-mux"

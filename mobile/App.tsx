@@ -21,10 +21,10 @@ import { ErrorBoundary } from './src/components/Common/ErrorBoundary';
 import { useNetworkStatus } from './src/hooks/useNetworkStatus';
 import { useShareIntent } from './src/hooks/useShareIntent';
 import { useEditorStore } from './src/stores/editorStore';
-import { useTerminalStore } from './src/stores/terminalStore';
 import { useAIStore } from './src/stores/aiStore';
+import { useConnectionStore } from './src/stores/connectionStore';
 import { ConnectionSettings } from './src/components/Settings/ConnectionSettings';
-import { hydrateIdentity, isIdentityExpired } from './src/services/identity';
+import { hydrateIdentity, isIdentityExpired, getToken } from './src/services/identity';
 import { registerForPush, notify } from './src/services/notifications';
 import { colors } from './src/theme/colors';
 
@@ -62,8 +62,8 @@ function EditorView() {
 
 function SettingsView() {
   const { fontSize, setFontSize, wordWrap, setWordWrap } = useEditorStore();
-  const termStore = useTerminalStore();
   const aiStore = useAIStore();
+  const conn = useConnectionStore((s) => s.connection);
 
   return (
     <View style={styles.settingsContainer}>
@@ -103,8 +103,8 @@ function SettingsView() {
           <Text style={styles.settingValue}>{aiStore.model}</Text>
         </View>
         <View style={styles.settingRow}>
-          <Text style={styles.settingLabel}>Host</Text>
-          <Text style={styles.settingValue}>{aiStore.connection.host}:{aiStore.connection.port}</Text>
+          <Text style={styles.settingLabel}>Desktop Bridge</Text>
+          <Text style={styles.settingValue}>{conn.host}:{conn.apiPort}</Text>
         </View>
       </View>
     </View>
@@ -124,11 +124,16 @@ export default function App() {
   // Handle share intents from other apps
   useShareIntent();
 
-  // Load persisted AI chat history + hydrate the fleet identity from the secure keystore +
+  // Load persisted AI chat history + hydrate the fleet identity & API token from the secure keystore +
   // register for fleet/kill push alerts.
   React.useEffect(() => {
     loadHistory();
-    void hydrateIdentity();
+    void hydrateIdentity().then(() => {
+      const savedToken = getToken();
+      if (savedToken && !useConnectionStore.getState().connection.token) {
+        useConnectionStore.getState().setConnection({ token: savedToken });
+      }
+    });
     void registerForPush();
   }, [loadHistory]);
 
@@ -140,6 +145,10 @@ export default function App() {
     const sub = AppState.addEventListener('change', (next) => {
       if (next !== 'active') return;
       void hydrateIdentity().then(() => {
+        const savedToken = getToken();
+        if (savedToken && !useConnectionStore.getState().connection.token) {
+          useConnectionStore.getState().setConnection({ token: savedToken });
+        }
         if (isIdentityExpired()) {
           void notify('Fleet identity expired', 'Your device certificate has expired — re-enroll in Settings → Fleet.');
         }
@@ -218,7 +227,9 @@ export default function App() {
               <>
                 {activeTab === 'editor' && <EditorView />}
                 {activeTab === 'ai' && <AIPanel />}
-                {activeTab === 'files' && <FileBrowser />}
+                {activeTab === 'files' && (
+                  <FileBrowser onFileOpened={() => { setOverlayPanel(null); setActiveTab('editor'); }} />
+                )}
                 {activeTab === 'terminal' && (
                   <OfflineGuard networkState={networkState} panelName="Terminal">
                     <RemoteTerminal />

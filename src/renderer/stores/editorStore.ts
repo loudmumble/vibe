@@ -63,6 +63,8 @@ export interface EditorState {
   lspServersEnabled: boolean;
   /** Paths of files that were open last session — used to restore tabs on launch. */
   openPaths: string[];
+  /** Whether restoreSession() has finished — prevents startup edits from wiping persisted openPaths. */
+  sessionRestored: boolean;
   /** User-defined snippets fed into the completion provider. */
   userSnippets: UserSnippet[];
 
@@ -100,6 +102,7 @@ export interface EditorState {
   removeFile: (id: string) => void;
   setActiveFile: (id: string) => void;
   updateFileContent: (id: string, content: string) => void;
+  updateFilePath: (id: string, newPath: string) => void;
   setFileModified: (id: string, modified: boolean) => void;
   getActiveFile: () => FileTab | undefined;
   getLanguageFromPath: (filePath: string) => string;
@@ -176,13 +179,16 @@ export const useEditorStore = create<EditorState>()(
       formatOnSave: false,
       lspServersEnabled: false,
       openPaths: [],
+      sessionRestored: false,
       userSnippets: [],
 
       addFile: (file) => {
-        const existing = get().files.find(f => f.path === file.path);
-        if (existing) {
-          set({ activeFileId: existing.id });
-          return existing.id;
+        if (file.path) {
+          const existing = get().files.find(f => f.path === file.path);
+          if (existing) {
+            set({ activeFileId: existing.id });
+            return existing.id;
+          }
         }
         const id = crypto.randomUUID();
         const newFile: FileTab = {
@@ -203,7 +209,8 @@ export const useEditorStore = create<EditorState>()(
           const newActiveId = state.activeFileId === id
             ? (newFiles[newFiles.length - 1]?.id ?? null)
             : state.activeFileId;
-          return { files: newFiles, activeFileId: newActiveId };
+          const newSplitId = state.splitFileId === id ? null : state.splitFileId;
+          return { files: newFiles, activeFileId: newActiveId, splitFileId: newSplitId };
         });
       },
 
@@ -212,6 +219,14 @@ export const useEditorStore = create<EditorState>()(
       updateFileContent: (id, content) => {
         set((state) => ({
           files: state.files.map(f => f.id === id ? { ...f, content, isModified: true } : f),
+        }));
+      },
+
+      updateFilePath: (id, newPath) => {
+        const name = newPath.split(/[/\\]/).pop() || 'Untitled';
+        const language = getLanguageFromPath(newPath);
+        set((state) => ({
+          files: state.files.map(f => f.id === id ? { ...f, path: newPath, name, language, isModified: false } : f),
         }));
       },
 
@@ -272,7 +287,7 @@ export const useEditorStore = create<EditorState>()(
 
       saveFile: async (id: string): Promise<boolean> => {
         const file = get().files.find(f => f.id === id);
-        if (!file || !file.isModified) return false;
+        if (!file || !file.path || !file.isModified) return false;
         try {
           const result = await window.electronAPI.writeFile(file.path, file.content);
           if (result.success) {
@@ -315,12 +330,16 @@ export const useEditorStore = create<EditorState>()(
       setLspServersEnabled: (enabled) => set({ lspServersEnabled: enabled }),
 
       restoreSession: async () => {
-        const paths = get().openPaths;
-        if (!paths || paths.length === 0) return;
-        for (const p of paths) {
-          if (!p) continue;
-          try { await get().openFileByPath(p); }
-          catch (e) { log.warn('[editorStore] restoreSession: failed to reopen', p, e); }
+        try {
+          const paths = get().openPaths;
+          if (!paths || paths.length === 0) return;
+          for (const p of paths) {
+            if (!p) continue;
+            try { await get().openFileByPath(p); }
+            catch (e) { log.warn('[editorStore] restoreSession: failed to reopen', p, e); }
+          }
+        } finally {
+          set({ sessionRestored: true });
         }
       },
 
@@ -328,17 +347,27 @@ export const useEditorStore = create<EditorState>()(
         files: state.files.map(f => f.id === id ? { ...f, pinned: !f.pinned } : f),
       })),
 
-      closeOtherFiles: (id) => set((state) => ({
-        files: state.files.filter(f => f.id === id || f.pinned),
-        activeFileId: id,
-      })),
+      closeOtherFiles: (id) => set((state) => {
+        const kept = state.files.filter(f => f.id === id || f.pinned);
+        const splitStillOpen = kept.some(f => f.id === state.splitFileId);
+        return {
+          files: kept,
+          activeFileId: id,
+          splitFileId: splitStillOpen ? state.splitFileId : null,
+        };
+      }),
 
       closeFilesToRight: (id) => set((state) => {
         const idx = state.files.findIndex(f => f.id === id);
         if (idx === -1) return {};
         const kept = state.files.filter((f, i) => i <= idx || f.pinned);
         const stillActive = kept.some(f => f.id === state.activeFileId);
-        return { files: kept, activeFileId: stillActive ? state.activeFileId : id };
+        const splitStillOpen = kept.some(f => f.id === state.splitFileId);
+        return {
+          files: kept,
+          activeFileId: stillActive ? state.activeFileId : id,
+          splitFileId: splitStillOpen ? state.splitFileId : null,
+        };
       }),
 
       reorderFiles: (fromId, toId) => set((state) => {
@@ -411,7 +440,9 @@ export const useEditorStore = create<EditorState>()(
         autocompleteEnabled: state.autocompleteEnabled,
         aiActionsEnabled: state.aiActionsEnabled,
         lspCompletionsEnabled: state.lspCompletionsEnabled,
-        recentPaths: (state.files || []).slice(0, 10).map(f => f.path).filter(Boolean),
+        recentPaths: state.sessionRestored
+          ? (state.files || []).slice(0, 10).map(f => f.path).filter(Boolean)
+          : state.recentPaths,
         autoSaveMode: state.autoSaveMode,
         autoSaveDelayMs: state.autoSaveDelayMs,
         stickyScroll: state.stickyScroll,
@@ -420,8 +451,11 @@ export const useEditorStore = create<EditorState>()(
         formatOnSave: state.formatOnSave,
         lspServersEnabled: state.lspServersEnabled,
         userSnippets: state.userSnippets,
-        // Persist the set of open file paths so the session can be restored on launch.
-        openPaths: (state.files || []).map(f => f.path).filter(Boolean),
+        // Defer persisting openPaths until restoreSession() has finished so startup
+        // settings changes before restore do not wipe the saved session tab list.
+        openPaths: state.sessionRestored
+          ? (state.files || []).map(f => f.path).filter(Boolean)
+          : state.openPaths,
       }),
     }
   )

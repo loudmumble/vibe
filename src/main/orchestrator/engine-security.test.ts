@@ -1,13 +1,30 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => os.tmpdir() },
+  ipcMain: {
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    handle: vi.fn(),
+  },
+}));
 import { ToolRegistry, isToolAllowedForAgent } from './tool-registry';
 import { suggestCommandPrefix } from './permission-store';
 import { DESTRUCTIVE_TOOLS } from './providers/types';
 import { AGENT_DEFINITIONS } from './agents';
 import { browserNavigate } from './tools/browser';
 import { bashTool } from './tools/bash';
+import { isPlanModeAllowedTool, executeSingleToolCall } from './tool-pipeline';
+import {
+  approveAllPending,
+  currentApprovalMode,
+  setLiveAutoApproveSource,
+  waitForApprovalDecision,
+} from './approval-gate';
+import { assertUserOwnedConfig } from '../security/config-trust';
 import type { ToolContext } from './types';
 
 describe('Engine & ToolRegistry security hardening', () => {
@@ -155,6 +172,122 @@ describe('Engine & ToolRegistry security hardening', () => {
       ]) {
         expect(tools.has(expected), `Expected ${expected} in sisyphus tools`).toBe(true);
       }
+    });
+  });
+
+  describe('Phase 2 security regression tests (D-02, D-04, D-24, D-61)', () => {
+    it('D-02: blocks delegate tool in Plan Mode', () => {
+      expect(isPlanModeAllowedTool('delegate')).toBe(false);
+      expect(isPlanModeAllowedTool('read_file')).toBe(true);
+    });
+
+    it('D-04: enforces sensitive path checks on get_diagnostics and computer_use', async () => {
+      registry.register({
+        id: 'get_diagnostics',
+        description: 'mock diag',
+        parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+        execute: async () => ({ success: true, output: 'diag-ok' }),
+      });
+      registry.register({
+        id: 'computer_use',
+        description: 'mock cu',
+        parameters: [{ name: 'url', type: 'string', description: 'url', required: false }],
+        execute: async () => ({ success: true, output: 'cu-ok' }),
+      });
+
+      const diagRes = await registry.execute('get_diagnostics', { path: '/etc/shadow' }, makeCtx(tmpDir));
+      expect(diagRes.success).toBe(false);
+      expect(diagRes.output).toMatch(/Blocked/i);
+
+      const cuRes = await registry.execute('computer_use', { url: 'file:///etc/passwd' }, makeCtx(tmpDir));
+      expect(cuRes.success).toBe(false);
+      expect(cuRes.output).toMatch(/Blocked/i);
+    });
+
+    it('D-24: re-authorizes PreToolUse modifiedInput before execution', async () => {
+      const seenAuthArgs: Array<Record<string, unknown>> = [];
+      const outcome = await executeSingleToolCall({
+        toolCall: { id: 'tc-pre-1', function: { name: 'read_file', arguments: { path: 'safe.txt' } } },
+        toolRegistry: registry,
+        toolCtx: makeCtx(tmpDir),
+        requestId: 'req-pre-1',
+        cwd: tmpDir,
+        onPreToolUse: async () => ({
+          deny: false,
+          modifiedInput: { path: '/etc/passwd' },
+        }),
+        authorize: async (_req) => {
+          seenAuthArgs.push({ ..._req.args });
+          return { allowed: false, outcome: 'blocked', message: 'Blocked modified input', release: () => {} };
+        },
+      });
+      expect(seenAuthArgs.length).toBe(1);
+      expect(seenAuthArgs[0].path).toBe('/etc/passwd');
+      expect(outcome.result.success).toBe(false);
+    });
+
+    it('D-61: assertUserOwnedConfig strictMode rejects group-readable secret files (0o640)', () => {
+      if (process.platform === 'win32') return;
+      const secretFile = path.join(tmpDir, 'secret.json');
+      fs.writeFileSync(secretFile, '{}', { mode: 0o640 });
+      fs.chmodSync(secretFile, 0o640);
+      const result = assertUserOwnedConfig(secretFile, { baseDir: tmpDir, strictMode: true });
+      expect(result.trusted).toBe(false);
+    });
+  });
+
+  describe('Live Auto-approve tools toggle', () => {
+    it('tracks mid-run toggle flips and releases waiting cards when followsToggle is true', async () => {
+      let toggleOn = false;
+      setLiveAutoApproveSource(() => toggleOn);
+      expect(currentApprovalMode('destructiveReqConfirm', true)).toBe('destructiveReqConfirm');
+
+      const sentEvents: Array<Record<string, unknown>> = [];
+      const fakeWindow = {
+        isDestroyed: () => false,
+        webContents: {
+          isDestroyed: () => false,
+          send: (_channel: string, payload: Record<string, unknown>) => {
+            sentEvents.push(payload);
+          },
+        },
+      } as unknown as import('electron').BrowserWindow;
+
+      const decisionPromise = waitForApprovalDecision(
+        fakeWindow,
+        'req-live-toggle',
+        { toolName: 'bash', args: { command: 'ls' }, reason: 'destructive' },
+        { followsToggle: true },
+      );
+
+      // Card emitted with autoReleasable=true while toggle is off
+      expect(sentEvents.length).toBe(1);
+      const data = sentEvents[0].data as Record<string, unknown>;
+      expect(data.subType).toBe('approval_request');
+      expect(data.autoReleasable).toBe(true);
+
+      // User flips Auto-approve tools ON mid-run -> waiting card is immediately released
+      toggleOn = true;
+      expect(currentApprovalMode('destructiveReqConfirm', true)).toBe('autoApproveAll');
+      expect(approveAllPending()).toBe(1);
+
+      const decision = await decisionPromise;
+      expect(decision.outcome).toBe('approved');
+
+      // Flipping back OFF mid-run re-enables confirmation on the next tool call
+      toggleOn = false;
+      expect(currentApprovalMode('autoApproveAll', true)).toBe('destructiveReqConfirm');
+    });
+
+    it('orchestrator:prompt keeps approvalFollowsToggle: true so chat runs always follow the toggle', () => {
+      const ipcSource = fs.readFileSync(path.resolve(__dirname, 'ipc.ts'), 'utf8');
+      const promptStart = ipcSource.indexOf("ipcMain.handle(\n    'orchestrator:prompt'");
+      expect(promptStart).toBeGreaterThan(-1);
+      const runCallEnd = ipcSource.indexOf('await selectedLoop.run(runOptions);', promptStart);
+      expect(runCallEnd).toBeGreaterThan(promptStart);
+      const promptChunk = ipcSource.slice(promptStart, runCallEnd);
+      expect(promptChunk).toContain('approvalFollowsToggle: true');
+      expect(promptChunk).not.toContain("approvalFollowsToggle: typeof autoApprove !== 'boolean'");
     });
   });
 });

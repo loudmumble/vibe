@@ -3,8 +3,7 @@ import {
   View, Text, TextInput, TouchableOpacity, FlatList,
   StyleSheet, ActivityIndicator, Platform,
 } from 'react-native';
-import { useTerminalStore } from '../../stores/terminalStore';
-import { apiFetch, subscribeEvents } from '../../services/transport';
+import { apiFetch, rpc, subscribeEvents } from '../../services/transport';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
 
@@ -25,30 +24,45 @@ interface AgentDef {
   description: string;
 }
 
-const AGENTS: AgentDef[] = [
+export const AGENTS: AgentDef[] = [
   { id: 'sisyphus',   name: 'Sisyphus',   icon: '🪨', description: 'General-purpose orchestrator' },
   { id: 'build',      name: 'Build',      icon: '🔨', description: 'Code generation & compilation' },
   { id: 'atlas',      name: 'ATLAS',      icon: '🗺️', description: 'Attack surface mapping' },
   { id: 'junior',     name: 'Junior',     icon: '👶', description: 'Simple tasks, fast execution' },
-  { id: 'review',     name: 'Review',     icon: '👁️', description: 'Code review & analysis' },
-  { id: 'exploit',    name: 'Exploit',    icon: '💣', description: 'Exploit development assistance' },
+  { id: 'security',   name: 'Security',   icon: '🛡️', description: 'Security review & vulnerability analysis' },
+  { id: 'oracle',     name: 'Oracle',     icon: '🔮', description: 'Deep reasoning & architecture' },
 ];
+
+export interface OrchestratorStreamEvent {
+  type?: string;
+  accumulated?: string;
+  text?: string;
+  content?: string;
+  error?: string;
+  message?: string;
+  sessionId?: string;
+  toolName?: string;
+  toolCall?: { id?: string; toolId?: string; input?: unknown };
+}
 
 // ─── Remote API ────────────────────────────────────────────────────
 
 async function agentAPI(
   endpoint: string,
   body?: Record<string, unknown>,
-): Promise<{ success: boolean; data?: unknown; error?: string }> {
+): Promise<{ success: boolean; status?: number; data?: unknown; error?: string }> {
   try {
     const res = await apiFetch(`/api/orchestrator/${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!res.ok) return { success: false, error: `HTTP ${res.status}` };
-    const data = await res.json();
-    return { success: true, data };
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const errMsg = (data as { error?: string })?.error;
+      return { success: false, status: res.status, error: errMsg || `HTTP ${res.status}` };
+    }
+    return { success: true, status: res.status, data };
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -57,7 +71,6 @@ async function agentAPI(
 // ─── Component ─────────────────────────────────────────────────────
 
 export function AgentPanel() {
-  const { connection } = useTerminalStore();
   const { host, apiPort } = useConnectionStore((s) => s.connection);
   const [selectedAgent, setSelectedAgent] = useState<string>('sisyphus');
   const [messages, setMessages] = useState<AgentMessage[]>([]);
@@ -67,6 +80,7 @@ export function AgentPanel() {
   const [showAgentPicker, setShowAgentPicker] = useState(false);
   const [error, setError] = useState('');
   const [streamingText, setStreamingText] = useState('');
+  const streamingTextRef = useRef('');
   const listRef = useRef<FlatList>(null);
 
 
@@ -79,18 +93,55 @@ export function AgentPanel() {
     setMessages(prev => [...prev, newMsg]);
   }, []);
 
-  // Live transcript over the bridge events while a run is in flight. ADDITIVE — the final
-  // session messages still arrive via agentAPI('run'); this only shows progress as it streams.
+  // Live transcript over the bridge SSE events. POST /api/orchestrator/run returns HTTP 202
+  // fire-and-forget, so SSE drives streaming text, tool events, errors, and finalization on `done`.
   useEffect(() => {
     const off = subscribeEvents((e) => {
       if (e.channel !== 'orchestrator:stream') return;
-      const ev = e.args[0] as { type?: string; accumulated?: string } | undefined;
+      const ev = e.args[0] as OrchestratorStreamEvent | undefined;
       if (!ev) return;
-      if (ev.type === 'done') setStreamingText('');
-      else if (typeof ev.accumulated === 'string') setStreamingText(ev.accumulated);
+
+      if (ev.type === 'done') {
+        if (ev.sessionId) setSessionId(ev.sessionId);
+        const finalContent = streamingTextRef.current.trim();
+        if (finalContent) {
+          addMessage({ role: 'assistant', content: finalContent });
+        }
+        streamingTextRef.current = '';
+        setStreamingText('');
+        setIsRunning(false);
+        return;
+      }
+
+      if (ev.type === 'error') {
+        const errText = ev.error || ev.message || 'Orchestrator error';
+        setError(errText);
+        addMessage({ role: 'system', content: `Error: ${errText}` });
+        streamingTextRef.current = '';
+        setStreamingText('');
+        setIsRunning(false);
+        return;
+      }
+
+      if (ev.type === 'tool_call_start') {
+        const toolName = ev.toolCall?.toolId || ev.toolName || 'tool';
+        addMessage({ role: 'tool', toolName, content: `Running ${toolName}...` });
+        return;
+      }
+
+      if (typeof ev.accumulated === 'string') {
+        streamingTextRef.current = ev.accumulated;
+        setStreamingText(ev.accumulated);
+      } else if (ev.type === 'text') {
+        const delta = ev.text ?? ev.content ?? '';
+        if (delta) {
+          streamingTextRef.current += delta;
+          setStreamingText(streamingTextRef.current);
+        }
+      }
     });
     return off;
-  }, []);
+  }, [addMessage]);
 
   const sendPrompt = useCallback(async () => {
     const text = input.trim();
@@ -100,6 +151,7 @@ export function AgentPanel() {
     setError('');
     addMessage({ role: 'user', content: text });
     setIsRunning(true);
+    streamingTextRef.current = '';
     setStreamingText('');
 
     const result = await agentAPI('run', {
@@ -110,12 +162,21 @@ export function AgentPanel() {
 
     if (result.success && result.data) {
       const data = result.data as {
+        success?: boolean;
         sessionId?: string;
         messages?: Array<{ role: string; content: string; toolName?: string }>;
         error?: string;
       };
       if (data.sessionId) setSessionId(data.sessionId);
-      if (data.messages) {
+      if (data.error || data.success === false) {
+        const errMsg = data.error || 'Orchestrator rejected prompt';
+        setError(errMsg);
+        addMessage({ role: 'system', content: `Error: ${errMsg}` });
+        setIsRunning(false);
+        return;
+      }
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        // Synchronous response payload (e.g. non-streaming server/mock)
         for (const msg of data.messages) {
           addMessage({
             role: msg.role as AgentMessage['role'],
@@ -123,24 +184,33 @@ export function AgentPanel() {
             toolName: msg.toolName,
           });
         }
+        setIsRunning(false);
+        streamingTextRef.current = '';
+        setStreamingText('');
       }
-      if (data.error) setError(data.error);
+      // For HTTP 202 async runs, keep isRunning: true until SSE emits `done` or `error`.
     } else {
       setError(result.error || 'Failed to connect to orchestrator');
       addMessage({
         role: 'system',
         content: `Connection error: ${result.error || 'Unable to reach desktop Vibe'}`,
       });
+      setIsRunning(false);
+      streamingTextRef.current = '';
+      setStreamingText('');
     }
-
-    setIsRunning(false);
-    setStreamingText('');
   }, [input, isRunning, selectedAgent, sessionId, addMessage]);
+
+  const abortRun = useCallback(async () => {
+    await rpc('orchestrator:abort');
+  }, []);
 
   const clearSession = useCallback(() => {
     setMessages([]);
     setSessionId(null);
     setError('');
+    streamingTextRef.current = '';
+    setStreamingText('');
   }, []);
 
   // Auto-scroll on new messages
@@ -247,9 +317,13 @@ export function AgentPanel() {
           </View>
         }
         ListFooterComponent={
-          isRunning && streamingText ? (
+          isRunning ? (
             <View style={styles.streamingBubble}>
-              <Text style={styles.streamingText}>{streamingText}</Text>
+              {streamingText ? (
+                <Text style={styles.streamingText}>{streamingText}</Text>
+              ) : (
+                <Text style={styles.streamingText}>Thinking...</Text>
+              )}
               <ActivityIndicator size="small" color={colors.mauve} style={{ marginTop: 6 }} />
             </View>
           ) : null
@@ -270,15 +344,11 @@ export function AgentPanel() {
           editable={!isRunning}
         />
         <TouchableOpacity
-          style={[styles.sendBtn, isRunning && styles.sendBtnDisabled]}
-          onPress={sendPrompt}
-          disabled={isRunning}
+          style={[styles.sendBtn, isRunning && { backgroundColor: colors.red }]}
+          onPress={isRunning ? abortRun : sendPrompt}
+          accessibilityLabel={isRunning ? 'Stop agent' : 'Send prompt'}
         >
-          {isRunning ? (
-            <ActivityIndicator size="small" color={colors.crust} />
-          ) : (
-            <Text style={styles.sendBtnText}>{'▶'}</Text>
-          )}
+          <Text style={styles.sendBtnText}>{isRunning ? '■' : '▶'}</Text>
         </TouchableOpacity>
       </View>
     </View>

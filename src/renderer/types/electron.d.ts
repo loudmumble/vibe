@@ -475,6 +475,7 @@ export interface ElectronAPI {
   onClaudeCodeEvent:         (cb: (event: Record<string, unknown>) => void) => (() => void);
   onClaudeCodeStatus:        (cb: (status: Record<string, unknown>) => void) => (() => void);
   onClaudeCodeRaw:           (cb: (text: string) => void)             => (() => void);
+  onClaudeCodeStderr:        (cb: (text: string) => void)             => (() => void);
   onClaudeCodeError:         (cb: (err: { message: string }) => void) => (() => void);
   onClaudeCodeSessionCleared:(cb: () => void)                         => (() => void);
 
@@ -532,6 +533,7 @@ export interface ElectronAPI {
   onQwencodeError: (cb: (data: unknown) => void) => (() => void);
   onQwencodeRaw: (cb: (data: string) => void) => (() => void);
   onQwencodeStderr: (cb: (data: string) => void) => (() => void);
+  onQwencodeSessionCleared: (cb: () => void) => (() => void);
 
   // ─── HermesAgent-Direct ──────────────────────────────────────────────────
   hermesagentSend: (message: string) => Promise<{ success: boolean; error?: string; sessionId?: string }>;
@@ -555,6 +557,7 @@ export interface ElectronAPI {
   onHermesagentError: (cb: (data: unknown) => void) => (() => void);
   onHermesagentRaw: (cb: (data: string) => void) => (() => void);
   onHermesagentStderr: (cb: (data: string) => void) => (() => void);
+  onHermesagentSessionCleared: (cb: () => void) => (() => void);
 
   // ─── Session Persistence ────────────────────────────────────────────────
   sessionList:    (limit?: number, offset?: number)  => Promise<{ success: boolean; sessions?: Array<{ id: string; title: string; agentId: string; createdAt: number; updatedAt: number }>; error?: string }>;
@@ -603,7 +606,6 @@ export interface ElectronAPI {
   providerPs:           (provider: string, url?: string)              => Promise<IpcResult>;
   ollamaShow:           (modelName: string, url?: string)            => Promise<IpcResult>;
   chatCloudStream:      (provider: string, messages: Array<{ role: string; content: string }>, model: string, temperature?: number, maxTokens?: number, images?: Array<{ media_type: string; data: string }>) => Promise<IpcResult>;
-  getProviderKey:       (provider: string)                            => Promise<IpcResult>;
   classicChatStream:    (params: { model: string; system: string; messages: Array<{ role: string; content: unknown }>; tools: Array<Record<string, unknown>>; temperature?: number; maxTokens?: number; requestId: string }) => Promise<IpcResult>;
   exportTrainingData:  (messages: Array<{ role: string; content: string }>) => Promise<{ success: boolean; path?: string; pairs?: number; error?: string }>;
 
@@ -628,6 +630,7 @@ export interface ElectronAPI {
   // ─── PTY Event Listeners ─────────────────────────────────────────────────
   onPtyData:      (cb: (id: string, data: string) => void)            => (() => void);
   onPtyExit:      (cb: (id: string, code: number) => void)             => (() => void);
+  onTerminalOutput: (cb: (data: string) => void)                       => (() => void);
   onOllamaStreamChunk: (cb: (accumulated: string) => void)             => (() => void);
   onOllamaAgentStream: (cb: (requestId: string, data: { type: string; accumulated?: string; toolCalls?: Array<{ name: string; arguments: Record<string, string> }>; doneReason?: string }) => void) => (() => void);
   onCloudStreamChunk: (cb: (accumulated: string) => void)              => (() => void);
@@ -853,7 +856,7 @@ export interface ElectronAPI {
   calendarCreateEvent:    (accountId: string, event: Record<string, unknown>)    => Promise<IpcResult>;
 
   // ─── Graphify Knowledge Graph ────────────────────────────────────────────
-  graphifyBuild:    ()                                                      => Promise<IpcResult>;
+  graphifyBuild:    (backend?: 'ollama' | 'openai' | 'anthropic' | 'none') => Promise<IpcResult>;
   graphifyStatus:   ()                                                      => Promise<IpcResult>;
   graphifyStop:     ()                                                      => Promise<IpcResult>;
   graphifyRebuild:  (backend?: 'ollama' | 'openai' | 'anthropic' | 'none')                                                      => Promise<IpcResult>;

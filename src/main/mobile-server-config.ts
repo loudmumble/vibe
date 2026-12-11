@@ -16,6 +16,8 @@ export interface MobileServerConfig {
   enabled: boolean;
   /** Bind 0.0.0.0 (reachable from the phone over LAN) vs 127.0.0.1 (localhost only). */
   exposeLan: boolean;
+  /** Optional explicit bind host override (e.g. a specific LAN IP from VIBE_API_HOST). */
+  bindHost?: string;
   apiPort: number;
   wsPort: number;
   /** Bearer token required when exposed on LAN. */
@@ -38,7 +40,11 @@ export function loadMobileServerConfig(): MobileServerConfig {
   try { if (existsSync(CONFIG_PATH)) fromFile = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); } catch { /* defaults */ }
   const c: MobileServerConfig = { ...MOBILE_DEFAULTS, ...fromFile };
   // Optional env overrides (advanced/headless) — precedence if present.
-  if (process.env.VIBE_API_HOST) c.exposeLan = process.env.VIBE_API_HOST === '0.0.0.0';
+  const envHost = process.env.VIBE_API_HOST?.trim();
+  if (envHost) {
+    c.bindHost = envHost;
+    c.exposeLan = envHost !== '127.0.0.1' && envHost !== '::1' && envHost !== 'localhost';
+  }
   if (process.env.VIBE_API_PORT) c.apiPort = parseInt(process.env.VIBE_API_PORT, 10) || c.apiPort;
   if (process.env.VIBE_WS_PORT) c.wsPort = parseInt(process.env.VIBE_WS_PORT, 10) || c.wsPort;
   if (process.env.VIBE_API_TOKEN) c.token = process.env.VIBE_API_TOKEN;
@@ -53,12 +59,21 @@ export function saveMobileServerConfig(c: MobileServerConfig): void {
   if (c.enabled && !c.token) {
     c.token = generateToken();
   }
-  if (!existsSync(DIR)) mkdirSync(DIR, { recursive: true });
-  writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  if (!existsSync(DIR)) mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  const toSave: MobileServerConfig = {
+    enabled: c.enabled,
+    exposeLan: c.exposeLan,
+    ...(c.bindHost ? { bindHost: c.bindHost } : {}),
+    apiPort: c.apiPort,
+    wsPort: c.wsPort,
+    token: c.token,
+  };
+  writeFileSync(CONFIG_PATH, JSON.stringify(toSave, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
 }
 
-/** The host to bind: LAN-reachable or localhost-only. */
+/** The host to bind: explicit bindHost override, else LAN-reachable or localhost-only. */
 export function resolveBindHost(c: MobileServerConfig): string {
+  if (c.bindHost && c.bindHost.trim()) return c.bindHost.trim();
   return c.exposeLan ? '0.0.0.0' : '127.0.0.1';
 }
 

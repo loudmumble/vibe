@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
 
@@ -6,7 +6,11 @@ const STORAGE_KEY = 'vibe_setup_complete_v1';
 
 type SetupStep = 'connect' | 'models' | 'done';
 
-export const FirstRunSetup: React.FC = () => {
+interface FirstRunSetupProps {
+  onComplete?: () => void;
+}
+
+export const FirstRunSetup: React.FC<FirstRunSetupProps> = ({ onComplete }) => {
   const [step, setStep] = useState<SetupStep>('connect');
   const [ollamaUrl, setOllamaUrl] = useState('http://localhost:11434');
   const [connecting, setConnecting] = useState(false);
@@ -17,7 +21,6 @@ export const FirstRunSetup: React.FC = () => {
 
   const {
     defaultModel,
-    providerModels,
     setDefaultProvider,
     initialize,
   } = useOrchestratorStore();
@@ -29,11 +32,23 @@ export const FirstRunSetup: React.FC = () => {
   const handleConnect = async () => {
     setConnecting(true);
     setConnectError('');
+    const normalizedUrl = ollamaUrl.trim().replace(/\/+$/, '') || 'http://localhost:11434';
     try {
-      const res = await fetch(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json() as { models: Array<{ name: string }> };
-      const modelNames = data.models.map(m => m.name).filter(n => !n.includes('embed'));
+      let rawModels: string[] = [];
+      if (typeof window.electronAPI?.checkOllama === 'function') {
+        const check = await window.electronAPI.checkOllama(normalizedUrl);
+        if (!check.running) {
+          throw new Error(check.error || 'Ollama server is not reachable');
+        }
+        rawModels = check.models ?? [];
+      } else {
+        const res = await fetch(`${normalizedUrl}/api/tags`, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json() as { models?: Array<{ name: string }> };
+        rawModels = (data.models ?? []).map(m => m.name);
+      }
+
+      const modelNames = rawModels.filter(n => !n.includes('embed'));
       setDiscoveredModels(modelNames);
       if (modelNames.length > 0) {
         // Pre-select a good default: prefer qwen3.5, qwen3-coder, or first model
@@ -43,26 +58,42 @@ export const FirstRunSetup: React.FC = () => {
                           modelNames[0];
         setSelectedModel(preferred);
       }
-      // Save the Ollama URL to provider settings
+
+      // Merge Ollama URL into existing provider settings so llamacpp config and saved API keys are preserved
+      let existing: Record<string, unknown> = {};
+      try {
+        const existingRes = await window.electronAPI.orchestratorProviderSettings('get');
+        if (existingRes?.success && existingRes.settings && typeof existingRes.settings === 'object') {
+          existing = existingRes.settings as unknown as Record<string, unknown>;
+        }
+      } catch {
+        // Fallback to empty object if existing settings cannot be read
+      }
+      const existingProviders =
+        existing.providers && typeof existing.providers === 'object'
+          ? (existing.providers as Record<string, Record<string, unknown>>)
+          : {};
+
       await window.electronAPI.orchestratorProviderSettings('save', {
+        ...existing,
         providers: {
-          ollama: { id: 'ollama', enabled: true, baseUrl: ollamaUrl },
-          anthropic: { id: 'anthropic', enabled: false },
-          openai: { id: 'openai', enabled: false },
-          google: { id: 'google', enabled: false },
-          openrouter: { id: 'openrouter', enabled: false },
+          ...existingProviders,
+          ollama: {
+            ...(existingProviders.ollama ?? {}),
+            id: 'ollama',
+            enabled: true,
+            baseUrl: normalizedUrl,
+          },
         },
         defaultProvider: 'ollama',
-        defaultModel: '',
-        agentModelOverrides: {},
-        agentThinkingOverrides: {},
-        localModelMode: true,
-        maxContextBudget: 32000,
+        defaultModel: typeof existing.defaultModel === 'string' ? existing.defaultModel : '',
+        localModelMode: existing.localModelMode ?? true,
+        maxContextBudget: existing.maxContextBudget ?? 32000,
       });
       setStep('models');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setConnectError(`Could not connect to ${ollamaUrl}: ${msg}`);
+      setConnectError(`Could not connect to ${normalizedUrl}: ${msg}`);
     } finally {
       setConnecting(false);
     }
@@ -76,6 +107,13 @@ export const FirstRunSetup: React.FC = () => {
     // Re-initialize to pick up the new settings
     await initialize();
     setDismissed(true);
+    onComplete?.();
+  };
+
+  const handleSkip = () => {
+    localStorage.setItem(STORAGE_KEY, 'true');
+    setDismissed(true);
+    onComplete?.();
   };
 
   return createPortal(
@@ -91,7 +129,7 @@ export const FirstRunSetup: React.FC = () => {
             </p>
           </div>
           <button
-            onClick={() => { localStorage.setItem(STORAGE_KEY, 'true'); setDismissed(true); }}
+            onClick={handleSkip}
             className="text-overlay0 hover:text-text text-sm px-2"
             title="Skip setup"
           >

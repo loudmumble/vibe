@@ -158,4 +158,30 @@ describe('StreamingToolExecutor', () => {
     expect(executed).toEqual(['r-0']);
     expect(results.map((r) => r.result.output)).toEqual(['out:r-0']);
   });
+
+  it('aborts queued calls automatically when AbortSignal fires', async () => {
+    const executed: string[] = [];
+    const controller = new AbortController();
+
+    const executor = new StreamingToolExecutor({
+      maxConcurrency: 1,
+      signal: controller.signal,
+      execute: async (tc) => {
+        executed.push(tc.id);
+        await sleep(30);
+        return makeResult(tc.function.name, `out:${tc.id}`, controller.signal.aborted);
+      },
+    });
+
+    executor.enqueue({ id: 'r-0', function: { name: 'read_file', arguments: { path: '0.ts' } } });
+    executor.enqueue({ id: 'r-1', function: { name: 'read_file', arguments: { path: '1.ts' } } });
+    executor.enqueue({ id: 'w-2', function: { name: 'write_file', arguments: { path: '2.ts', content: 'x' } } });
+
+    await sleep(5);
+    controller.abort();
+
+    const results = await executor.finish();
+    expect(executed).toEqual(['r-0']);
+    expect(results.map((r) => r.result.output)).toEqual(['out:r-0']);
+  });
 });

@@ -40,7 +40,8 @@ function sanitizeSegment(raw: string | undefined, fallback: string): string {
 export function getSpillBaseDir(override?: string): string {
   if (override) return override;
   const tmp = process.platform !== 'win32' ? '/tmp' : os.tmpdir();
-  return path.join(tmp, 'vibe-outputs');
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  return path.join(tmp, `vibe-outputs-${uid}`);
 }
 
 export function maybeSpillToolOutput(output: string, options: SpillOptions = {}): SpillResult {
@@ -52,12 +53,25 @@ export function maybeSpillToolOutput(output: string, options: SpillOptions = {})
 
   const sessionSeg = sanitizeSegment(options.sessionId, 'default');
   const callSeg = sanitizeSegment(options.callId, `call_${Date.now()}`);
-  const sessionDir = path.join(getSpillBaseDir(options.baseDir), sessionSeg);
+  const baseDir = getSpillBaseDir(options.baseDir);
+  const sessionDir = path.join(baseDir, sessionSeg);
   const spillPath = path.join(sessionDir, `${callSeg}.txt`);
 
   try {
-    fs.mkdirSync(sessionDir, { recursive: true, mode: 0o755 });
-    fs.writeFileSync(spillPath, output, { encoding: 'utf-8', mode: 0o644 });
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    const baseStat = fs.lstatSync(baseDir);
+    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+      return { spilled: false, output, originalChars };
+    }
+    fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const sessionStat = fs.lstatSync(sessionDir);
+    if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) {
+      return { spilled: false, output, originalChars };
+    }
+    if (fs.existsSync(spillPath) && fs.lstatSync(spillPath).isSymbolicLink()) {
+      return { spilled: false, output, originalChars };
+    }
+    fs.writeFileSync(spillPath, output, { encoding: 'utf-8', mode: 0o600 });
   } catch {
     // If temp disk write fails, fall back gracefully without crashing the tool call.
     return { spilled: false, output, originalChars };

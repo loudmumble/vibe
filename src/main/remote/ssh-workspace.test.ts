@@ -125,7 +125,7 @@ describe('ssh-workspace', () => {
       expect(args).toContain('ConnectTimeout=10');
       expect(args).toContain('ControlMaster=auto');
       expect(args).toContain('ControlPersist=10m');
-      expect(args).toContain(`ControlPath=${join(controlDir, '%r@%h:%p')}`);
+      expect(args).toContain(`ControlPath=${join(controlDir, '%C')}`);
 
       const portIdx = args.indexOf('-p');
       expect(portIdx).toBeGreaterThan(-1);
@@ -140,6 +140,20 @@ describe('ssh-workspace', () => {
         const dirMode = statSync(controlDir).mode & 0o777;
         expect(dirMode).toBe(0o700);
       }
+    });
+
+    it('accepts IPv6 hosts in validateSshProfile and buildSshArgs', () => {
+      const ipv6Profile: SshWorkspaceProfile = {
+        id: 'ipv6-box',
+        name: 'IPv6 Box',
+        host: '[2001:db8::1]',
+        user: 'alice',
+        remotePath: '/srv/app',
+      };
+      expect(() => validateSshProfile(ipv6Profile)).not.toThrow();
+      const args = buildSshArgs(ipv6Profile, 'ls', controlDir);
+      const sepIdx = args.indexOf('--');
+      expect(args[sepIdx + 1]).toBe('alice@2001:db8::1');
     });
 
     it('omits -p and user@ when optional fields are absent', () => {

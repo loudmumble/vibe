@@ -1,13 +1,15 @@
-import { app, BrowserWindow, dialog, Menu, Tray, globalShortcut, shell, screen, nativeImage } from 'electron';
+import { app, BrowserWindow, dialog, Menu, Tray, shell, screen, nativeImage } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import { pathToFileURL } from 'url';
 import log from 'electron-log';
 import { setupIPCHandlers, teardownIPCHandlers } from './ipc';
+import { setActiveWindow } from './ipc/shared';
+import { lspManager } from './lsp-manager';
 import { initializeOrchestrator } from './orchestrator/ipc';
-import { setupClaudeCodeIPC, teardownClaudeCodeIPC } from './claudecode-ipc';
-import { setupQwenCodeIPC, teardownQwenCodeIPC } from './qwencode-ipc';
-import { setupHermesAgentIPC, teardownHermesAgentIPC } from './hermesagent-ipc';
+import { setupClaudeCodeIPC, teardownClaudeCodeIPC, setClaudeCodeWindow } from './claudecode-ipc';
+import { setupQwenCodeIPC, teardownQwenCodeIPC, setQwenCodeWindow } from './qwencode-ipc';
+import { setupHermesAgentIPC, teardownHermesAgentIPC, setHermesAgentWindow } from './hermesagent-ipc';
 import { setupLibraryIPC } from './library-ipc';
 import { teardownTMuxManager } from './tmux-manager';
 import { startApiServer, stopApiServer } from './api-server';
@@ -159,25 +161,42 @@ function createWindow(): void {
   log.info('Window created');
 }
 
+function sendToMainWindow(channel: string, ...args: unknown[]): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args);
+  }
+}
+
+function rebindWindowReferences(win: BrowserWindow): void {
+  installEmitTap(win);
+  setActiveWindow(win);
+  lspManager.setWindow(win);
+  setClaudeCodeWindow(win);
+  setQwenCodeWindow(win);
+  setHermesAgentWindow(win);
+}
+
 function createAppMenu(): void {
   const template: Electron.MenuItemConstructorOptions[] = [
     {
       label: 'File',
       submenu: [
-        { label: 'New File',    accelerator: 'CmdOrCtrl+N',       click: () => mainWindow?.webContents.send('menu:new-file') },
+        { label: 'New File',    accelerator: 'CmdOrCtrl+N',       click: () => sendToMainWindow('menu:new-file') },
         { label: 'Open File',   accelerator: 'CmdOrCtrl+O',       click: async () => {
-          const r = await dialog.showOpenDialog(mainWindow!, { properties: ['openFile'], filters: [{ name: 'All Files', extensions: ['*'] }] });
-          if (!r.canceled && r.filePaths.length > 0) mainWindow?.webContents.send('file:open', r.filePaths[0]);
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          const r = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'], filters: [{ name: 'All Files', extensions: ['*'] }] });
+          if (!r.canceled && r.filePaths.length > 0) sendToMainWindow('file:open', r.filePaths[0]);
         }},
         { label: 'Open Project', accelerator: 'CmdOrCtrl+Alt+O', click: async () => {
-          const r = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory'] });
-          if (!r.canceled && r.filePaths.length > 0) mainWindow?.webContents.send('folder:open', r.filePaths[0]);
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          const r = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
+          if (!r.canceled && r.filePaths.length > 0) sendToMainWindow('folder:open', r.filePaths[0]);
         }},
         { type: 'separator' },
-        { label: 'Save',        accelerator: 'CmdOrCtrl+S',       click: () => mainWindow?.webContents.send('menu:save') },
-        { label: 'Save As',     accelerator: 'CmdOrCtrl+Shift+S', click: () => mainWindow?.webContents.send('menu:save-as') },
+        { label: 'Save',        accelerator: 'CmdOrCtrl+S',       click: () => sendToMainWindow('menu:save') },
+        { label: 'Save As',     accelerator: 'CmdOrCtrl+Shift+S', click: () => sendToMainWindow('menu:save-as') },
         { type: 'separator' },
-        { label: 'Close Tab',   accelerator: 'CmdOrCtrl+W',       click: () => mainWindow?.webContents.send('menu:close-tab') },
+        { label: 'Close Tab',   accelerator: 'CmdOrCtrl+W',       click: () => sendToMainWindow('menu:close-tab') },
         { type: 'separator' },
         { label: 'Exit',        accelerator: 'Alt+F4',             click: () => app.quit() },
       ],
@@ -191,31 +210,33 @@ function createAppMenu(): void {
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
       { type: 'separator' }, { role: 'togglefullscreen' },
       { type: 'separator' },
-      { label: 'Toggle Sidebar',  accelerator: 'CmdOrCtrl+B',       click: () => mainWindow?.webContents.send('view:toggle-sidebar') },
-      { label: 'Toggle Terminal', accelerator: 'CmdOrCtrl+`',       click: () => mainWindow?.webContents.send('view:toggle-terminal') },
-      { label: 'Find in Files',   accelerator: 'CmdOrCtrl+Shift+F', click: () => mainWindow?.webContents.send('view:search-panel') },
-      { label: 'Go to Line',      accelerator: 'CmdOrCtrl+G',       click: () => mainWindow?.webContents.send('view:goto-line') },
+      { label: 'Toggle Sidebar',  accelerator: 'CmdOrCtrl+B',       click: () => sendToMainWindow('view:toggle-sidebar') },
+      { label: 'Toggle Terminal', accelerator: 'CmdOrCtrl+`',       click: () => sendToMainWindow('view:toggle-terminal') },
+      { label: 'Find in Files',   accelerator: 'CmdOrCtrl+Shift+F', click: () => sendToMainWindow('view:search-panel') },
+      { label: 'Go to Line',      accelerator: 'CmdOrCtrl+G',       click: () => sendToMainWindow('view:goto-line') },
     ]},
     { label: 'AI', submenu: [
-      { label: 'Toggle AI Panel',      accelerator: 'CmdOrCtrl+Shift+G', click: () => mainWindow?.webContents.send('ai:toggle-panel') },
-      { label: 'Toggle Autocomplete',  accelerator: 'CmdOrCtrl+Shift+Space', click: () => mainWindow?.webContents.send('editor:toggle-autocomplete') },
+      { label: 'Toggle AI Panel',      accelerator: 'CmdOrCtrl+Shift+G', click: () => sendToMainWindow('ai:toggle-panel') },
+      { label: 'Toggle Autocomplete',  accelerator: 'CmdOrCtrl+Shift+Space', click: () => sendToMainWindow('editor:toggle-autocomplete') },
     ]},
     { label: 'Binary', submenu: [
       { label: 'Open Binary',          accelerator: 'CmdOrCtrl+Shift+D', click: async () => {
-        const r = await dialog.showOpenDialog(mainWindow!, { properties: ['openFile'], filters: [{ name: 'Executables', extensions: ['elf', 'exe', 'bin', 'so', 'dll'] }] });
-        if (!r.canceled && r.filePaths.length > 0) mainWindow?.webContents.send('decompiler:open', r.filePaths[0]);
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const r = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'], filters: [{ name: 'Executables', extensions: ['elf', 'exe', 'bin', 'so', 'dll'] }] });
+        if (!r.canceled && r.filePaths.length > 0) sendToMainWindow('decompiler:open', r.filePaths[0]);
       }},
     ]},
     { label: 'Terminal', submenu: [
-      { label: 'New Terminal',  click: () => mainWindow?.webContents.send('terminal:new') },
+      { label: 'New Terminal',  click: () => sendToMainWindow('terminal:new') },
     ]},
     { label: 'Help', submenu: [
       { label: 'About Vibe', click: () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
         const iconFile = isDev
           ? path.join(__dirname, '../../resources/icons/png/512x512.png')
           : path.join(process.resourcesPath, 'resources/icons/png/512x512.png');
         const icon = fs.existsSync(iconFile) ? nativeImage.createFromPath(iconFile) : undefined;
-        dialog.showMessageBox(mainWindow!, {
+        dialog.showMessageBox(mainWindow, {
           type: 'info',
           title: 'About Vibe',
           icon,
@@ -250,11 +271,6 @@ function createTray(): void {
     { label: 'Quit', click: () => app.quit() },
   ]));
   tray.on('click', () => { mainWindow?.show(); mainWindow?.focus(); });
-}
-
-function registerGlobalShortcuts(): void {
-  globalShortcut.register('CommandOrControl+Shift+G', () => mainWindow?.webContents.send('ai:toggle-panel'));
-  globalShortcut.register('CommandOrControl+Shift+Space', () => mainWindow?.webContents.send('editor:toggle-autocomplete'));
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -293,7 +309,6 @@ app.whenReady().then(async () => {
   // orchestrator wraps webContents.send so our tap sits inside that chain.
   if (mainWindow) installEmitTap(mainWindow);
   createTray();
-  registerGlobalShortcuts();
   if (mainWindow) setupIPCHandlers(mainWindow);
   if (mainWindow) setupClaudeCodeIPC(mainWindow);
   if (mainWindow) setupQwenCodeIPC(mainWindow);
@@ -333,7 +348,14 @@ app.whenReady().then(async () => {
     log.info('[index] Mobile API server disabled in Settings → Mobile');
   }
 
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+      if (mainWindow) {
+        rebindWindowReferences(mainWindow);
+      }
+    }
+  });
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
@@ -367,7 +389,6 @@ app.on('before-quit', (event) => {
   })();
 });
 app.on('will-quit', () => {
-  globalShortcut.unregisterAll();
   try { teardownIPCHandlers(); } catch { /* ignore */ }
   teardownClaudeCodeIPC();
   teardownQwenCodeIPC();
@@ -377,7 +398,7 @@ app.on('will-quit', () => {
   try { void getEmailService().dispose().catch(() => { /* ignore */ }); } catch { /* ignore */ }
   try { void getCalendarService().dispose().catch(() => { /* ignore */ }); } catch { /* ignore */ }
   fleetManager?.shutdown();
-  stopApiServer();
+  void stopApiServer();
   // Catch-all: kill any child process still registered after the graceful
   // per-feature teardowns above, so nothing orphans (FIX_PLAN §X1).
   processRegistry.killAll();
