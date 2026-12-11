@@ -187,6 +187,7 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
         orchestratorUndoTurns: mockUndoTurns,
         orchestratorPrompt: mockPrompt,
         orchestratorLoadSession: mockLoadSession,
+        orchestratorNewSession: vi.fn().mockResolvedValue({ success: true, sessionId: 'sess-new', cwd: '/workspace/c', tasks: [] }),
         orchestratorSessions: mockSessions,
         orchestratorAgents: mockAgents,
         orchestratorCustomPersonas: mockCustomPersonas,
@@ -310,6 +311,32 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       data: { subType: 'approval_cancelled', approvalId: 'appr-2' },
     } as any);
     expect(useOrchestratorStore.getState().pendingApprovals).toHaveLength(0);
+  });
+
+  it('preserves active pendingApprovals cards across loadSession and newSession so folder approvals stay answerable', async () => {
+    const store = useOrchestratorStore.getState();
+    store.handleStreamEvent({
+      type: 'custom',
+      requestId: 'req-folder',
+      data: {
+        subType: 'approval_request',
+        approvalId: 'appr-folder-1',
+        toolName: 'read_file',
+        args: { path: '/etc/hosts' },
+        kind: 'path',
+        path: '/etc/hosts',
+        access: 'read',
+      },
+    } as any);
+    expect(useOrchestratorStore.getState().pendingApprovals.map(a => a.approvalId)).toEqual(['appr-folder-1']);
+
+    await useOrchestratorStore.getState().loadSession('sess-other');
+    expect(useOrchestratorStore.getState().activeSessionId).toBe('sess-other');
+    expect(useOrchestratorStore.getState().pendingApprovals.map(a => a.approvalId)).toEqual(['appr-folder-1']);
+
+    await useOrchestratorStore.getState().newSession();
+    expect(useOrchestratorStore.getState().activeSessionId).toBe('sess-new');
+    expect(useOrchestratorStore.getState().pendingApprovals.map(a => a.approvalId)).toEqual(['appr-folder-1']);
   });
 
   it('filters foreign requestId stream events and preserves <ask_user> question on reply', async () => {

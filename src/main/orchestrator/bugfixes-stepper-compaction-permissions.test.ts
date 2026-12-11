@@ -347,6 +347,52 @@ describe('Bug 3: False permission prompts & approval blocking', () => {
     expect(barrierCleared).toBe(true);
     expect(hasPendingApprovals()).toBe(false);
   });
+
+  it('retires pending approval waits as no_window when the BrowserWindow closes so other runs are unblocked', async () => {
+    const winListeners = new Map<string, Set<() => void>>();
+    const mockWin = {
+      isDestroyed: () => false,
+      once: vi.fn((event: string, cb: () => void) => {
+        if (!winListeners.has(event)) winListeners.set(event, new Set());
+        winListeners.get(event)!.add(cb);
+      }),
+      removeListener: vi.fn((event: string, cb: () => void) => {
+        winListeners.get(event)?.delete(cb);
+      }),
+      webContents: {
+        isDestroyed: () => false,
+        send: vi.fn(),
+        once: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    } as never;
+
+    const pendingDecision = waitForApprovalDecision(
+      mockWin,
+      'req-window-closed',
+      { toolName: 'read_file', args: { path: '/etc/hosts' }, kind: 'path', path: '/etc/hosts', access: 'read' },
+      { followsToggle: false },
+    );
+
+    expect(hasPendingApprovals()).toBe(true);
+
+    let unblocked = false;
+    const otherRun = waitForNoPendingApprovals().then(() => {
+      unblocked = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(unblocked).toBe(false);
+
+    // Simulate BrowserWindow closing before the user answers the card
+    for (const cb of [...(winListeners.get('closed') ?? [])]) cb();
+
+    const decision = await pendingDecision;
+    expect(decision.outcome).toBe('no_window');
+    await otherRun;
+    expect(unblocked).toBe(true);
+    expect(hasPendingApprovals()).toBe(false);
+  });
 });
 
 describe('Step default 200 & cross-endpoint compaction', () => {

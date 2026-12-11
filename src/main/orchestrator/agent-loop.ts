@@ -2303,83 +2303,79 @@ export class AgentLoop {
   ): Promise<Array<{ toolCallId: string; result: ToolResult }>> {
     const results: Array<{ toolCallId: string; result: ToolResult }> = [];
 
-    // Partition into contiguous parallel-safe segments vs strict serial barriers.
-    // Mutating tools (including `delegate`, `bash`, `write_file`) and ANY tool that
-    // might open an interactive approval dialog MUST run serially so other tools or
-    // nested sub-agent LLM loops never continue executing behind an approval prompt.
-    type Segment = { parallel: boolean; calls: ToolCallRef[] };
-    const segments: Segment[] = [];
-    for (const tc of toolCalls) {
+    // Helper evaluated dynamically right before executing upcoming calls so any
+    // permission grant/revocation or live auto-approve toggle change during a
+    // serial operation immediately updates whether subsequent calls require a
+    // serial approval barrier.
+    const isCallParallelSafe = (tc: ToolCallRef): boolean => {
       const normalized = this.toolRegistry.normalizeToolName(tc.function.name);
-      let parallelSafe = isParallelSafeTool(normalized);
-      if (parallelSafe) {
-        const parsed = parseToolArguments(tc.function.arguments, tc.function.name);
-        if (!parsed.ok) {
-          parallelSafe = false;
-        } else if (
-          mightRequireInteractiveApproval({
-            toolName: normalized,
-            args: parsed.args,
-            runMode: this.currentApprovalMode,
-            followsToggle: this.currentApprovalFollowsToggle,
-            agent,
-            cwd: this.cwd,
-            pathJailOverride: ctx.pathJailOverride,
-            sensitivePathReason: (p) => this.toolRegistry.sensitivePathReason(p, this.cwd),
-          })
-        ) {
-          parallelSafe = false;
-        }
-      }
-      if (parallelSafe) {
-        const prev = segments[segments.length - 1];
-        if (prev && prev.parallel) {
-          prev.calls.push(tc);
-        } else {
-          segments.push({ parallel: true, calls: [tc] });
-        }
-      } else {
-        segments.push({ parallel: false, calls: [tc] });
-      }
-    }
+      if (!isParallelSafeTool(normalized)) return false;
+      const parsed = parseToolArguments(tc.function.arguments, tc.function.name);
+      if (!parsed.ok) return false;
+      return !mightRequireInteractiveApproval({
+        toolName: normalized,
+        args: parsed.args,
+        runMode: this.currentApprovalMode,
+        followsToggle: this.currentApprovalFollowsToggle,
+        agent,
+        cwd: this.cwd,
+        pathJailOverride: ctx.pathJailOverride,
+        sensitivePathReason: (p) => this.toolRegistry.sensitivePathReason(p, this.cwd),
+      });
+    };
 
-    for (const segment of segments) {
+    const runContained = async (tc: ToolCallRef): Promise<{ toolCallId: string; result: ToolResult }> => {
+      try {
+        return await this.executeSingleTool(tc, ctx, requestId, signal, assistantText, agent);
+      } catch (err: unknown) {
+        // Preserve the real toolCallId even on rejection — 'unknown' causes
+        // orphaned tool results that make providers reject the conversation.
+        const errorOutput = String(err);
+        log.error('[AgentLoop] Tool execution rejected:', errorOutput);
+        return {
+          toolCallId: tc.id,
+          result: { success: false, output: 'Tool execution failed: ' + errorOutput },
+        };
+      }
+    };
+
+    let idx = 0;
+    while (idx < toolCalls.length) {
       if (signal.aborted) {
-        for (const tc of segment.calls) {
-          results.push({ toolCallId: tc.id, result: { success: false, output: 'Aborted' } });
+        for (let j = idx; j < toolCalls.length; j++) {
+          results.push({ toolCallId: toolCalls[j].id, result: { success: false, output: 'Aborted' } });
         }
+        break;
+      }
+
+      if (!isCallParallelSafe(toolCalls[idx])) {
+        // Serial barrier: mutating tools (`delegate`, `bash`, `write_file`, etc.)
+        // and any tool that might open an interactive approval dialog run alone,
+        // then subsequent calls are re-evaluated against updated approval state.
+        results.push(await runContained(toolCalls[idx]));
+        idx++;
         continue;
       }
 
-      if (!segment.parallel || segment.calls.length === 1) {
-        const outcome = await this.executeSingleTool(segment.calls[0], ctx, requestId, signal, assistantText, agent);
-        results.push(outcome);
-        continue;
+      // Collect up to `maxParallel` consecutive calls that are currently parallel-safe.
+      const batch: ToolCallRef[] = [toolCalls[idx]];
+      let nextIdx = idx + 1;
+      while (batch.length < maxParallel && nextIdx < toolCalls.length && isCallParallelSafe(toolCalls[nextIdx])) {
+        batch.push(toolCalls[nextIdx]);
+        nextIdx++;
       }
 
-      for (let i = 0; i < segment.calls.length; i += maxParallel) {
-        if (signal.aborted) {
-          for (let j = i; j < segment.calls.length; j++) {
-            results.push({
-              toolCallId: segment.calls[j].id,
-              result: { success: false, output: 'Aborted' },
-            });
-          }
-          break;
-        }
-
-        const batch = segment.calls.slice(i, i + maxParallel);
+      if (batch.length === 1) {
+        results.push(await runContained(batch[0]));
+      } else {
         const batchResults = await Promise.allSettled(
           batch.map((tc) => this.executeSingleTool(tc, ctx, requestId, signal, assistantText, agent)),
         );
-
         for (let bIdx = 0; bIdx < batchResults.length; bIdx++) {
           const settled = batchResults[bIdx];
           if (settled.status === 'fulfilled') {
             results.push(settled.value);
           } else {
-            // Preserve the real toolCallId even on rejection — 'unknown' causes
-            // orphaned tool results that make providers reject the conversation.
             const errorOutput = String(settled.reason);
             log.error('[AgentLoop] Concurrent tool execution rejected:', errorOutput);
             results.push({
@@ -2389,6 +2385,8 @@ export class AgentLoop {
           }
         }
       }
+
+      idx = nextIdx;
     }
 
     return results;

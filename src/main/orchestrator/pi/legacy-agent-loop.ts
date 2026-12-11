@@ -938,7 +938,6 @@ export class LegacyAgentLoop {
       requestObj.messages = SessionManager.stripThinkingFromMessages(requestObj.messages);
     }
 
-    await waitForNoPendingApprovals(signal);
     if (signal?.aborted) {
       return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
     }
@@ -959,6 +958,11 @@ export class LegacyAgentLoop {
       : null;
 
     try {
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) {
+        return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+      }
+
       for await (const chunk of provider.stream(requestObj)) {
         if (signal?.aborted) break;
 

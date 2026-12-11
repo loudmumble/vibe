@@ -1360,8 +1360,6 @@ export class PiAgentLoop {
 
     log.info(`[PiAgent] Request: enableThinking=${requestObj.enableThinking}, thinkingBudget=${requestObj.thinkingBudget}, model=${requestObj.model}`);
 
-    // Never start a model generation while an interactive approval modal is awaiting user input.
-    await waitForNoPendingApprovals(signal);
     if (signal?.aborted) {
       return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
     }
@@ -1379,6 +1377,14 @@ export class PiAgentLoop {
     });
 
     try {
+      // Never start a model generation while an interactive approval modal is awaiting user input.
+      // Checked after permit acquisition (at stream admission) so approvals opened while queued
+      // still pause stream start, and inside try/finally so abort always releases the permit.
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) {
+        return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+      }
+
       for await (const chunk of provider.stream(requestObj)) {
         if (signal?.aborted) {
           streamingExecutor?.abort();

@@ -252,6 +252,7 @@ export type MultimodalAttachment =
 /** Tool / path approval request queued in the persistent store (survives panel unmount) */
 export interface PendingApprovalRequest {
   approvalId: string;
+  requestId?: string;
   toolName: string;
   args: Record<string, unknown>;
   kind: 'tool' | 'path';
@@ -1277,14 +1278,17 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     const safetyTimeout = setTimeout(() => {
       log.warn('[Orchestrator] Abort safety timeout expired — forcing state clear');
       clearStreamBuffer();
-      set({
+      const timedOutReqId = get().currentRequestId;
+      set((s) => ({
         isRunning: false,
         currentRequestId: null,
         streamingText: '',
         streamingThoughts: '',
         toolCalls: [],
-        pendingApprovals: [],
-      });
+        pendingApprovals: timedOutReqId
+          ? s.pendingApprovals.filter((a) => a.requestId !== timedOutReqId)
+          : s.pendingApprovals,
+      }));
     }, 10_000);
 
     // Subscribe to isRunning changes so we can cancel the timeout when done fires
@@ -1332,6 +1336,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         const recentProjects = nextCwd
           ? [nextCwd, ...get().recentProjects.filter((p) => p !== nextCwd)].slice(0, 12)
           : get().recentProjects;
+        // Preserve pendingApprovals across session switches so any active wait in
+        // approval-gate.ts remains answerable until resolved or cancelled by main.
         set({
           activeSessionId: sessionId,
           cwd: nextCwd,
@@ -1346,7 +1352,6 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
-          pendingApprovals: [],
         });
         get().loadSessionContext();
       }
@@ -1366,6 +1371,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         const recentProjects = nextCwd
           ? [nextCwd, ...get().recentProjects.filter((p) => p !== nextCwd)].slice(0, 12)
           : get().recentProjects;
+        // Preserve pendingApprovals across newSession so open approval waits stay answerable.
         set({
           activeSessionId: result.sessionId ?? null,
           cwd: nextCwd,
@@ -1381,7 +1387,6 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
-          pendingApprovals: [],
         });
         get().loadSessions();
       }
@@ -1395,6 +1400,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       const result = await window.electronAPI.orchestratorClearSessions();
       if (result.success) {
         clearStreamBuffer();
+        // Preserve pendingApprovals so active approval waits remain answerable.
         set({
           sessions: [],
           messages: [],
@@ -1408,7 +1414,6 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
-          pendingApprovals: [],
         });
         // Reload to pick up the fresh session created by the backend
         await get().loadSessions();
@@ -2170,6 +2175,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             : [];
           const req: PendingApprovalRequest = {
             approvalId: data.approvalId,
+            requestId: typeof event.requestId === 'string' ? event.requestId : undefined,
             toolName: typeof data.toolName === 'string' ? data.toolName : 'tool',
             args: (data.args && typeof data.args === 'object' ? (data.args as Record<string, unknown>) : {}),
             kind: data.kind === 'path' ? 'path' : 'tool',

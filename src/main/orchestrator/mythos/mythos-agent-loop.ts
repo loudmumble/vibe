@@ -772,7 +772,6 @@ export class MythosAgentLoop {
     }
 
     let responseText = '';
-    await waitForNoPendingApprovals(signal);
     if (signal?.aborted) return '';
     const reasoningProviderId = String(provider.id ?? '');
     const reasoningPermit = isLocalInferenceProvider(reasoningProviderId)
@@ -790,6 +789,9 @@ export class MythosAgentLoop {
       : null;
 
     try {
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) return '';
+
       for await (const chunk of provider.stream(request)) {
         if (signal?.aborted) break;
         if (chunk.type === 'text') {
@@ -941,7 +943,6 @@ export class MythosAgentLoop {
     let usage: TokenUsage | undefined;
     let doneReason: string | undefined;
 
-    await waitForNoPendingApprovals(signal);
     if (signal?.aborted) {
       return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
     }
@@ -962,6 +963,11 @@ export class MythosAgentLoop {
       : null;
 
     try {
+      await waitForNoPendingApprovals(signal);
+      if (signal?.aborted) {
+        return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
+      }
+
       for await (const chunk of provider.stream(request)) {
         if (signal?.aborted) break;
         if (chunk.type === 'text') {

@@ -218,6 +218,9 @@ export function waitForApprovalDecision(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
+    const win = window;
+    const wc = window?.webContents;
+
     const finish = (outcome: WaitOutcome, scope: ApprovalScope = 'once', optionId?: string): void => {
       if (settled) return;
       settled = true;
@@ -226,6 +229,13 @@ export function waitForApprovalDecision(
       resolveActiveWait();
       ipcMain.removeListener('orchestrator:approval_response', onResponse);
       signal?.removeEventListener('abort', onAbort);
+      if (win && typeof win.removeListener === 'function') {
+        win.removeListener('closed', onWindowGone);
+      }
+      if (wc && typeof wc.removeListener === 'function') {
+        wc.removeListener('destroyed', onWindowGone);
+        wc.removeListener('render-process-gone', onWindowGone);
+      }
       if (timer) clearTimeout(timer);
       if (outcome === 'aborted' || outcome === 'timeout' || outcome === 'auto_approved') {
         emitToRenderer(window, { type: 'custom', requestId, data: { subType: 'approval_cancelled', approvalId, reason: outcome } });
@@ -247,10 +257,18 @@ export function waitForApprovalDecision(
       else finish('approved');
     };
     const onAbort = (): void => finish('aborted');
+    const onWindowGone = (): void => finish('no_window');
 
     ipcMain.on('orchestrator:approval_response', onResponse);
     if (followsToggle) pendingWaits.set(approvalId, () => finish('auto_approved'));
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (win && typeof win.once === 'function') {
+      win.once('closed', onWindowGone);
+    }
+    if (wc && typeof wc.once === 'function') {
+      wc.once('destroyed', onWindowGone);
+      wc.once('render-process-gone', onWindowGone);
+    }
     if (timeoutMs && timeoutMs > 0) timer = setTimeout(() => finish('timeout'), timeoutMs);
   });
 }
