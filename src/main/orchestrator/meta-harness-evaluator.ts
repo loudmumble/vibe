@@ -52,10 +52,10 @@ export class VariantEvaluator {
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;
-  private readonly skillRegistry: SkillRegistry;
-  private readonly templateRegistry: PromptTemplateRegistry;
+  private skillRegistry: SkillRegistry;
+  private templateRegistry: PromptTemplateRegistry;
   private readonly traceCollector: TraceCollector;
-  private readonly cwd: string;
+  private cwd: string;
 
   constructor(opts: {
     window: BrowserWindow;
@@ -75,6 +75,12 @@ export class VariantEvaluator {
     this.templateRegistry = opts.templateRegistry;
     this.traceCollector = opts.traceCollector;
     this.cwd = opts.cwd;
+  }
+
+  updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    this.cwd = cwd;
+    this.skillRegistry = skillRegistry;
+    this.templateRegistry = templateRegistry;
   }
 
   /**
@@ -194,18 +200,6 @@ export class VariantEvaluator {
       emitCallback,
     });
 
-    // Temporarily apply variant parameters & tool allowlist onto the target agent definition
-    // for this sequential evaluation task, restoring the original values in finally.
-    const agent = getAgent(variant.agentId);
-    const savedAgentConfig = {
-      temperature: agent.temperature,
-      topP: agent.topP,
-      maxIterations: agent.maxIterations,
-      thinkingBudget: agent.thinkingBudget,
-      maxTokens: agent.maxTokens,
-      tools: [...agent.tools],
-    };
-
     const taskAbort = new AbortController();
     const timeout = setTimeout(() => taskAbort.abort(), config.evaluationTimeoutMs);
     const onParentAbort = () => taskAbort.abort();
@@ -215,13 +209,6 @@ export class VariantEvaluator {
     }
 
     try {
-      agent.temperature = variant.temperature;
-      agent.topP = variant.topP;
-      agent.maxIterations = variant.maxIterations;
-      agent.thinkingBudget = variant.thinkingBudget;
-      agent.maxTokens = variant.maxTokens;
-      agent.tools = [...variant.tools] as AgentDefinition['tools'];
-
       const requestId = crypto.randomUUID().slice(0, 12);
 
       // Record the task prompt in the trace
@@ -243,7 +230,16 @@ export class VariantEvaluator {
           timeoutMs: config.evaluationTimeoutMs,
           maxIterOverride: variant.maxIterations,
           systemPromptOverride: variant.systemPrompt,
-          autoApprove: true,
+          approvalMode: config.approvalMode ?? 'destructiveReqConfirm',
+          approvalFollowsToggle: config.approvalFollowsToggle ?? false,
+          agentOverride: {
+            temperature: variant.temperature,
+            topP: variant.topP,
+            maxIterations: variant.maxIterations,
+            thinkingBudget: variant.thinkingBudget,
+            maxTokens: variant.maxTokens,
+            tools: [...variant.tools] as AgentDefinition['tools'],
+          },
         });
       } finally {
         leaveNestedEngineSession(nestedSessionId);
@@ -273,12 +269,6 @@ export class VariantEvaluator {
       if (signal) {
         signal.removeEventListener('abort', onParentAbort);
       }
-      agent.temperature = savedAgentConfig.temperature;
-      agent.topP = savedAgentConfig.topP;
-      agent.maxIterations = savedAgentConfig.maxIterations;
-      agent.thinkingBudget = savedAgentConfig.thinkingBudget;
-      agent.maxTokens = savedAgentConfig.maxTokens;
-      agent.tools = savedAgentConfig.tools;
     }
 
     const totalLatencyMs = Date.now() - taskStart;

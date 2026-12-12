@@ -640,6 +640,10 @@ export async function initializeOrchestrator(
 
   // 5a. Register IDE engine orchestrator tools (AutoResearch, Library, Meta-Harness, Benchmarks)
   try {
+    const getCallerApprovalPolicy = () => ({
+      approvalMode: (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm') as import('./providers/types').ApprovalMode,
+      approvalFollowsToggle: true,
+    });
     const ideEngineTools = [
       ...createAutoResearchTools({
         getEngine: () => getAutoResearchEngine(),
@@ -655,9 +659,13 @@ export async function initializeOrchestrator(
               }
             : null,
         getWindow: () => orchestratorWindow,
+        getCallerApprovalPolicy,
       }),
       ...createLibraryTools(() => getLibraryInstance()),
-      ...createMetaHarnessTools(() => metaHarnessRunner),
+      ...createMetaHarnessTools({
+        getRunner: () => metaHarnessRunner,
+        getCallerApprovalPolicy,
+      }),
       ...createBenchmarkTools({
         getRunner: () => benchmarkRunner,
         getDefaultModel: () => {
@@ -665,6 +673,7 @@ export async function initializeOrchestrator(
           if (!settings?.defaultProvider || !settings?.defaultModel) return null;
           return { provider: settings.defaultProvider, model: settings.defaultModel };
         },
+        getProviderRegistry: () => providerRegistry,
       }),
     ];
     for (const tool of ideEngineTools) {
@@ -1891,6 +1900,8 @@ function registerOrchestratorHandlers(): void {
     pt.loadDefaults(resolvedCwd);
     pt.loadSpecKitTemplates();
     templateRegistry = pt;
+
+    metaHarnessRunner?.updateWorkspace(resolvedCwd, sr, pt);
 
     undoManager = new UndoManager();
     memoryStore = new MemoryStore(resolvedCwd);
@@ -4141,7 +4152,12 @@ function registerOrchestratorHandlers(): void {
     if (metaHarnessRunner.isRunning()) return { success: false, error: 'A meta-harness run is already in progress' };
     try {
       const typedConfig = config as import('./meta-harness-types').MetaHarnessConfig;
-      void metaHarnessRunner.start(typedConfig).catch((err: unknown) => {
+      const effectiveConfig: import('./meta-harness-types').MetaHarnessConfig = {
+        ...typedConfig,
+        approvalMode: typedConfig.approvalMode ?? (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm'),
+        approvalFollowsToggle: typedConfig.approvalFollowsToggle ?? true,
+      };
+      void metaHarnessRunner.start(effectiveConfig).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         log.error('[MetaHarness IPC] Run failed:', msg);
       });
@@ -4842,8 +4858,13 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: 'Orchestrator not initialized' };
       }
       const deps = { window: orchestratorWindow, toolRegistry, modelManager, providerRegistry, skillRegistry, templateRegistry };
+      const effectiveConfig: ARConfig = {
+        ...config,
+        approvalMode: config.approvalMode ?? (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm'),
+        approvalFollowsToggle: config.approvalFollowsToggle ?? true,
+      };
       // Fire-and-forget; progress is streamed via 'autoresearch:progress' events
-      engine.start(config, deps, (progress: unknown) => {
+      engine.start(effectiveConfig, deps, (progress: unknown) => {
         orchestratorWindow?.webContents.send('autoresearch:progress', progress);
       }).catch((err: unknown) => {
         log.error('[AutoResearch] start() threw:', err);

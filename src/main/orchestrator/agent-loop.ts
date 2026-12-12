@@ -387,7 +387,8 @@ export class AgentLoop {
 
     let agent: AgentDefinition;
     try {
-      agent = getAgent(agentId);
+      const baseAgent = getAgent(agentId);
+      agent = options.agentOverride ? { ...baseAgent, ...options.agentOverride } : baseAgent;
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.emit({ type: 'error', requestId, error: errMsg });

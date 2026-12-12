@@ -358,14 +358,29 @@ export class ToolRegistry {
         normalizedId === 'glob' ||
         normalizedId === 'get_diagnostics' ||
         normalizedId === 'find_references' ||
-        normalizedId === 'go_to_definition'
+        normalizedId === 'go_to_definition' ||
+        normalizedId === 'library_add_file' ||
+        normalizedId === 'benchmark_generate_tasks'
       ) {
-        const filePath = String(args.path ?? args.file_path ?? args.file ?? args.directory ?? '');
+        const filePath = String(args.path ?? args.file_path ?? args.file ?? args.directory ?? args.sourceDir ?? '');
         if (filePath) {
           const blocked = this._isSensitivePath(filePath, ctx.cwd);
           if (blocked) {
             return { success: false, output: `Blocked read of sensitive path: ${blocked}` };
           }
+        }
+      }
+
+      // ── Safety: sensitive path blocklist for AutoResearch program.md (including symlinks) ──
+      if (normalizedId === 'autoresearch_program_read' || normalizedId === 'autoresearch_program_write') {
+        const rawDir = typeof args.workspacePath === 'string' && args.workspacePath.trim()
+          ? expandHomePath(args.workspacePath.trim())
+          : ctx.cwd;
+        const absDir = path.isAbsolute(rawDir) ? rawDir : path.resolve(ctx.cwd, rawDir);
+        const programPath = path.join(absDir, 'program.md');
+        const blocked = this._isSensitivePath(programPath, ctx.cwd);
+        if (blocked) {
+          return { success: false, output: `Blocked access to sensitive path: ${blocked}` };
         }
       }
 

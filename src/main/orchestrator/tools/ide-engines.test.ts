@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -13,17 +14,27 @@ import {
   leaveNestedEngineSession,
   isNestedEngineSession,
 } from './ide-engines';
-import { isToolAllowedForAgent } from '../tool-registry';
+import { isToolAllowedForAgent, ToolRegistry } from '../tool-registry';
 import { getAgent } from '../agents';
 import { DESTRUCTIVE_TOOLS } from '../providers/types';
 import { isParallelSafeTool, PLAN_MODE_ALLOWED_TOOLS } from '../tool-pipeline';
-import { PermissionStore } from '../permission-store';
+import { PermissionStore, permissionStore } from '../permission-store';
+import { authorizeToolCall } from '../permissions';
+import * as approvalGate from '../approval-gate';
+import { toolRunnerClient } from '../tool-runner-client';
+import { Library } from '../../library/library-manager';
+import { MetaHarnessRunner } from '../meta-harness';
+import { VariantEvaluator } from '../meta-harness-evaluator';
+import { AgentLoop } from '../agent-loop';
+import { SkillRegistry } from '../skills';
+import { PromptTemplateRegistry } from '../prompt-templates';
 import type { ToolContext } from '../types';
 import type { MojoDojoClient } from '../mojodojo-client';
 import type { AutoResearchEngine, AutoResearchDeps } from '../autoresearch-engine';
-import type { Library } from '../../library/library-manager';
-import type { MetaHarnessRunner } from '../meta-harness';
+import type { AutoResearchConfig } from '../autoresearch-types';
 import type { BenchmarkRunner } from '../benchmark';
+import type { ProviderRegistry } from '../providers/registry';
+import type { HarnessVariant } from '../meta-harness-types';
 
 function makeCtx(cwd: string, sessionId = 'outer-session'): ToolContext {
   return {
@@ -85,11 +96,12 @@ describe('IDE engine orchestrator tools', () => {
       expect(PLAN_MODE_ALLOWED_TOOLS.has(id)).toBe(true);
     }
 
-    // Mutating / executing / network-ingesting tools are serial and risky
+    // Mutating / executing / stop / network-ingesting tools are serial and risky
     for (const id of [
-      'autoresearch_start', 'autoresearch_program_write',
+      'autoresearch_start', 'autoresearch_stop', 'autoresearch_program_write',
       'library_add_page', 'library_add_wikipedia', 'library_add_file',
-      'metaharness_start', 'benchmark_run', 'benchmark_generate_tasks',
+      'metaharness_start', 'metaharness_stop',
+      'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
       'mojodojo_evaluate',
     ]) {
       expect(isParallelSafeTool(id)).toBe(false);
@@ -97,7 +109,7 @@ describe('IDE engine orchestrator tools', () => {
     }
   });
 
-  it('MojoDojo extended tools call kbSearch, kbStats, listModels, specializeCheck, and evaluate safely', async () => {
+  it('MojoDojo extended tools call methods safely and format Error and plain-object errors consistently', async () => {
     const mockClient = {
       probe: vi.fn().mockResolvedValue(true),
       getStatus: vi.fn().mockReturnValue({ baseUrl: 'http://localhost:9302', isConnected: true }),
@@ -138,15 +150,39 @@ describe('IDE engine orchestrator tools', () => {
     const badEval = await tools.get('mojodojo_evaluate')!.execute({ model: 'qwen3:32b', prompts: '{bad' }, ctx);
     expect(badEval.success).toBe(false);
     expect(badEval.output).toContain('Invalid prompts');
+
+    // Plain-object rejection with string message is formatted cleanly (not "[object Object]")
+    (mockClient.kbSearch as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ message: 'KB backend timed out' });
+    const plainErrRes = await tools.get('mojodojo_kb_search')!.execute({ query: 'rop' }, ctx);
+    expect(plainErrRes.success).toBe(false);
+    expect(plainErrRes.output).toContain('KB backend timed out');
+    expect(plainErrRes.output).not.toContain('[object Object]');
   });
 
-  it('AutoResearch tools enforce clean git repo, path jail, recursion guard, and program.md read/write', async () => {
-    const startMock = vi.fn().mockResolvedValue(undefined);
-    const stopMock = vi.fn();
+  it('AutoResearch tools enforce clean git root, canonical targetFiles, jailed program.md, non-blocking start, startup failure, and run-scoped stop', async () => {
+    let resolveRun!: () => void;
+    let running = false;
+    let capturedConfig: AutoResearchConfig | null = null;
+    const startMock = vi.fn((config: AutoResearchConfig, _deps: unknown, _onProgress: unknown, onStarted?: (runId: string) => void) => {
+      capturedConfig = config;
+      running = true;
+      onStarted?.('ar_test_001');
+      return new Promise<void>((resolve) => {
+        resolveRun = () => {
+          running = false;
+          resolve();
+        };
+      });
+    });
+    const stopMock = vi.fn(() => {
+      running = false;
+    });
     const mockEngine = {
-      getState: vi.fn().mockReturnValue({
-        status: 'idle',
-        config: null,
+      getState: vi.fn(() => ({
+        runId: running ? 'ar_test_001' : null,
+        resultBranch: null,
+        status: running ? 'running' : 'idle',
+        config: capturedConfig,
         baselineMetric: null,
         bestMetric: null,
         iteration: 0,
@@ -154,7 +190,7 @@ describe('IDE engine orchestrator tools', () => {
         startedAt: null,
         stoppedAt: null,
         lastError: null,
-      }),
+      })),
       readHistory: vi.fn().mockReturnValue([]),
       start: startMock,
       stop: stopMock,
@@ -165,6 +201,7 @@ describe('IDE engine orchestrator tools', () => {
         getEngine: () => mockEngine,
         getDeps: () => ({} as AutoResearchDeps),
         getWindow: () => null,
+        getCallerApprovalPolicy: () => ({ approvalMode: 'destructiveReqConfirm', approvalFollowsToggle: true }),
       }).map((t) => [t.id, t]),
     );
     const ctx = makeCtx(tmpDir);
@@ -185,13 +222,24 @@ describe('IDE engine orchestrator tools', () => {
     expect(notGit.output).toContain('not a git repository');
     expect(startMock).not.toHaveBeenCalled();
 
-    // Initialize clean git repo
+    // Initialize clean git repo (with --no-gpg-sign so developer commit signing configs cannot break tests)
     execFileSync('git', ['init'], { cwd: tmpDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir, stdio: 'ignore' });
     fs.writeFileSync(path.join(tmpDir, 'train.py'), 'print(1.0)\n');
+    fs.mkdirSync(path.join(tmpDir, 'subpkg'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'subpkg', 'mod.py'), 'x = 1\n');
     execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
+
+    // Subdirectory of git repo is rejected (must be repo root)
+    const subDirRes = await tools.get('autoresearch_start')!.execute(
+      { workspacePath: path.join(tmpDir, 'subpkg'), evalCommand: 'echo 1.0', targetFiles: ['mod.py'], metricName: 'loss' },
+      ctx,
+    );
+    expect(subDirRes.success).toBe(false);
+    expect(subDirRes.output).toContain('subdirectory');
+    expect(startMock).not.toHaveBeenCalled();
 
     // Path traversal in targetFiles is rejected
     const escapeTarget = await tools.get('autoresearch_start')!.execute(
@@ -201,7 +249,50 @@ describe('IDE engine orchestrator tools', () => {
     expect(escapeTarget.success).toBe(false);
     expect(escapeTarget.output).toContain('outside');
 
-    // Nested session recursion guard refuses start & stop
+    // Symlink in targetFiles escaping workspace is rejected
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-ar-outside-'));
+    try {
+      const outsideSecret = path.join(outsideDir, 'secret.py');
+      fs.writeFileSync(outsideSecret, 'SECRET=1\n');
+      fs.symlinkSync(outsideSecret, path.join(tmpDir, 'escape_link.py'));
+      execFileSync('git', ['add', 'escape_link.py'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'add link'], { cwd: tmpDir, stdio: 'ignore' });
+
+      const symEscape = await tools.get('autoresearch_start')!.execute(
+        { evalCommand: 'echo 1.0', targetFiles: ['escape_link.py'], metricName: 'loss' },
+        ctx,
+      );
+      expect(symEscape.success).toBe(false);
+      expect(symEscape.output).toContain('outside');
+
+      // Symlink program.md pointing outside workspace is refused on read, write, AND start (never silently falls back)
+      fs.rmSync(path.join(tmpDir, 'program.md'), { force: true });
+      fs.symlinkSync(outsideSecret, path.join(tmpDir, 'program.md'));
+      const symProgRead = await tools.get('autoresearch_program_read')!.execute({}, ctx);
+      expect(symProgRead.success).toBe(false);
+      const symProgWrite = await tools.get('autoresearch_program_write')!.execute({ content: 'overwrite' }, ctx);
+      expect(symProgWrite.success).toBe(false);
+      expect(fs.readFileSync(outsideSecret, 'utf8')).toBe('SECRET=1\n');
+
+      execFileSync('git', ['add', 'program.md'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'sym program'], { cwd: tmpDir, stdio: 'ignore' });
+      const symProgStart = await tools.get('autoresearch_start')!.execute(
+        { evalCommand: 'echo 1.0', targetFiles: ['train.py'], metricName: 'loss' },
+        ctx,
+      );
+      expect(symProgStart.success).toBe(false);
+      expect(startMock).not.toHaveBeenCalled();
+
+      // Restore normal program.md and clean working tree
+      fs.rmSync(path.join(tmpDir, 'program.md'), { force: true });
+      fs.writeFileSync(path.join(tmpDir, 'program.md'), '# Clean Program\n');
+      execFileSync('git', ['add', 'program.md'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'restore program'], { cwd: tmpDir, stdio: 'ignore' });
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // Nested session recursion guard refuses start
     enterNestedEngineSession('nested-sess-1');
     expect(isNestedEngineSession('nested-sess-1')).toBe(true);
     const nestedStart = await tools.get('autoresearch_start')!.execute(
@@ -212,22 +303,83 @@ describe('IDE engine orchestrator tools', () => {
     expect(nestedStart.output).toContain('recursively');
     leaveNestedEngineSession('nested-sess-1');
 
-    // Valid start launches engine asynchronously and returns immediately
+    // Startup rejection (e.g., logDir creation failure) is surfaced as success: false
+    startMock.mockRejectedValueOnce(new Error('EACCES: cannot create log directory'));
+    const failStart = await tools.get('autoresearch_start')!.execute(
+      { evalCommand: 'echo "loss: 0.5"', targetFiles: ['train.py'], metricName: 'loss' },
+      ctx,
+    );
+    expect(failStart.success).toBe(false);
+    expect(failStart.output).toContain('EACCES');
+
+    // Valid start returns immediately BEFORE the experiment promise settles, and inherits caller approval policy
     const okStart = await tools.get('autoresearch_start')!.execute(
       { evalCommand: 'echo "loss: 0.5"', targetFiles: ['train.py'], metricName: 'loss', maxIterations: 3 },
       ctx,
     );
     expect(okStart.success).toBe(true);
-    expect(startMock).toHaveBeenCalledTimes(1);
+    expect(okStart.metadata?.runId).toBe('ar_test_001');
+    expect(running).toBe(true); // background experiment is still pending!
+    const passedArConfig = startMock.mock.calls.at(-1)?.[0] as AutoResearchConfig | undefined;
+    expect(passedArConfig?.approvalMode).toBe('destructiveReqConfirm');
+    expect(passedArConfig?.approvalFollowsToggle).toBe(true);
 
-    const stopRes = await tools.get('autoresearch_stop')!.execute({}, ctx);
+    // Stop refuses wrong runId and other sessions unless global=true
+    const badRunIdStop = await tools.get('autoresearch_stop')!.execute({ runId: 'ar_wrong' }, ctx);
+    expect(badRunIdStop.success).toBe(false);
+    expect(badRunIdStop.output).toContain('runId mismatch');
+
+    const otherSessStop = await tools.get('autoresearch_stop')!.execute({ runId: 'ar_test_001' }, makeCtx(tmpDir, 'other-session'));
+    expect(otherSessStop.success).toBe(false);
+    expect(otherSessStop.output).toContain('not started by this session');
+
+    const stopRes = await tools.get('autoresearch_stop')!.execute({ runId: 'ar_test_001' }, ctx);
     expect(stopRes.success).toBe(true);
     expect(stopMock).toHaveBeenCalledTimes(1);
+    resolveRun();
   });
 
-  it('Library tools support list/search/read and guarded raw source ingestion without exposing approve/review', async () => {
+  it('AutoResearch start refuses launch when Tool Runner is required and unreachable', async () => {
+    execFileSync('git', ['init'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmpDir, 'train.py'), 'print(1.0)\n');
+    execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
+
+    vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('required');
+    vi.spyOn(toolRunnerClient, 'route').mockResolvedValue(
+      'Not run: Vibe runs file, shell and git tools as the vibe-agent service account, but could not reach it (Tool Runner Required mode).',
+    );
+
+    const startMock = vi.fn();
+    const mockEngine = {
+      getState: vi.fn().mockReturnValue({ status: 'idle', runId: null }),
+      readHistory: vi.fn().mockReturnValue([]),
+      start: startMock,
+      stop: vi.fn(),
+    } as unknown as AutoResearchEngine;
+
+    const tools = new Map(
+      createAutoResearchTools({
+        getEngine: () => mockEngine,
+        getDeps: () => ({} as AutoResearchDeps),
+        getWindow: () => null,
+      }).map((t) => [t.id, t]),
+    );
+
+    const res = await tools.get('autoresearch_start')!.execute(
+      { evalCommand: 'echo 1.0', targetFiles: ['train.py'], metricName: 'loss' },
+      makeCtx(tmpDir),
+    );
+    expect(res.success).toBe(false);
+    expect(res.output).toContain('Tool Runner');
+    expect(startMock).not.toHaveBeenCalled();
+  });
+
+  it('Library tools support list/search/read, reject FIFOs/escapes, and prevent path-swap TOCTOU in worker ingestion', async () => {
     const addPageMock = vi.fn().mockResolvedValue({ id: 'src-1', kind: 'web', title: 'Docs', from: 'https://example.com', words: 50, cut: false, intact: true, quotedBy: 0, fetchedAt: '2026-01-01' });
-    const addFileMock = vi.fn().mockResolvedValue({ id: 'src-2', kind: 'file', title: 'notes.md', from: path.join(tmpDir, 'notes.md'), words: 10, cut: false, intact: true, quotedBy: 0, fetchedAt: '2026-01-01' });
+    const addFileBufferMock = vi.fn().mockResolvedValue({ id: 'src-2', kind: 'yours', title: 'notes.md', from: path.join(tmpDir, 'notes.md'), words: 10, cut: false, intact: true, quotedBy: 0, fetchedAt: '2026-01-01' });
     const mockLib = {
       overview: vi.fn().mockReturnValue({
         entries: [{ entry: { id: 'e1', title: 'ELF Notes' }, approved: true, sealed: true }],
@@ -241,7 +393,7 @@ describe('IDE engine orchestrator tools', () => {
       sourceText: vi.fn().mockReturnValue({ source: { id: 's1', kind: 'web', title: 'Spec', from: 'https://example.com' }, text: 'Raw spec body' }),
       addPage: addPageMock,
       addWikipedia: vi.fn().mockResolvedValue({ id: 'src-w', title: 'ELF (Wikipedia)' }),
-      addFile: addFileMock,
+      addFileBuffer: addFileBufferMock,
     } as unknown as Library;
 
     const libTools = createLibraryTools(() => mockLib);
@@ -290,39 +442,99 @@ describe('IDE engine orchestrator tools', () => {
     fs.writeFileSync(notePath, '# Notes\nhello\n');
     const okFile = await tools.get('library_add_file')!.execute({ path: 'notes.md' }, ctx);
     expect(okFile.success).toBe(true);
-    expect(addFileMock).toHaveBeenCalledTimes(1);
+    expect(addFileBufferMock).toHaveBeenCalledTimes(1);
+
+    // Real Library TOCTOU test: swap the pathname to point to an outside file between validation/read and worker persistence
+    const libDir = path.join(tmpDir, '.lib-store');
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-lib-outside-'));
+    const realLib = new Library({ dir: libDir, key: crypto.randomBytes(32) });
+    try {
+      const outsideSecret = path.join(outsideDir, 'outside-secret.txt');
+      fs.writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE_DATA\n');
+      const swapTarget = path.join(tmpDir, 'swap.txt');
+      fs.writeFileSync(swapTarget, 'SAFE_WORKSPACE_CONTENT\n');
+
+      const origAddFileBuffer = realLib.addFileBuffer.bind(realLib);
+      vi.spyOn(realLib, 'addFileBuffer').mockImplementation(async (filePath: string, raw: Buffer) => {
+        // Simulate attacker swapping pathname to outside symlink before the Library worker persists it
+        fs.rmSync(swapTarget, { force: true });
+        fs.symlinkSync(outsideSecret, swapTarget);
+        return origAddFileBuffer(filePath, raw);
+      });
+
+      const realLibTools = new Map(createLibraryTools(() => realLib).map((t) => [t.id, t]));
+      const ingestRes = await realLibTools.get('library_add_file')!.execute({ path: 'swap.txt' }, ctx);
+      expect(ingestRes.success).toBe(true);
+      const parsed = JSON.parse(ingestRes.output) as { id: string };
+      const stored = realLib.sourceText(parsed.id);
+      expect(stored?.text).toContain('SAFE_WORKSPACE_CONTENT');
+      expect(stored?.text).not.toContain('TOP_SECRET_OUTSIDE_DATA');
+    } finally {
+      realLib.stop();
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 
-  it('Meta-Harness and Benchmark tools enforce recursion and single-run guards', async () => {
-    const mhStart = vi.fn().mockResolvedValue({});
+  it('Meta-Harness and Benchmark tools enforce recursion, strict model/customTasks validation, and run-scoped stop', async () => {
+    let mhRunning = false;
+    const mhStart = vi.fn().mockImplementation(async () => {
+      mhRunning = true;
+      return { id: 'mh_test_1' };
+    });
+    const mhAbort = vi.fn(() => { mhRunning = false; });
     const mhRunner = {
-      isRunning: vi.fn().mockReturnValue(false),
-      getActiveRun: vi.fn().mockReturnValue(null),
+      isRunning: vi.fn(() => mhRunning),
+      getActiveRun: vi.fn(() => (mhRunning ? { id: 'mh_test_1', status: 'running' } : null)),
       getHistory: vi.fn().mockReturnValue([]),
       getVariantsForRun: vi.fn().mockReturnValue([]),
       start: mhStart,
-      abort: vi.fn(),
+      abort: mhAbort,
     } as unknown as MetaHarnessRunner;
 
-    const bmRun = vi.fn().mockResolvedValue({});
+    let bmRunning = false;
+    let resolveBmRun!: () => void;
+    const bmRun = vi.fn().mockImplementation(() => {
+      bmRunning = true;
+      return new Promise((resolve) => {
+        resolveBmRun = () => {
+          bmRunning = false;
+          resolve({ id: 'bm_test_1' });
+        };
+      });
+    });
+    const bmAbort = vi.fn(() => { bmRunning = false; });
     const bmGen = vi.fn().mockResolvedValue([{ id: 't1', prompt: 'Explain foo' }]);
     const bmRunner = {
-      isRunning: vi.fn().mockReturnValue(false),
+      isRunning: vi.fn(() => bmRunning),
       getLatestRun: vi.fn().mockReturnValue(null),
       getHistory: vi.fn().mockReturnValue([]),
       runBenchmark: bmRun,
-      abort: vi.fn(),
+      abort: bmAbort,
       generateSelfPlayTasks: bmGen,
     } as unknown as BenchmarkRunner;
 
-    const mhTools = new Map(createMetaHarnessTools(() => mhRunner).map((t) => [t.id, t]));
+    const mockRegistry = {
+      isProviderConfigured: vi.fn((id: string) => id === 'llamacpp'),
+    } as unknown as ProviderRegistry;
+
+    const mhTools = new Map(
+      createMetaHarnessTools({
+        getRunner: () => mhRunner,
+        getCallerApprovalPolicy: () => ({ approvalMode: 'destructiveReqConfirm', approvalFollowsToggle: true }),
+      }).map((t) => [t.id, t]),
+    );
     const bmTools = new Map(
       createBenchmarkTools({
         getRunner: () => bmRunner,
         getDefaultModel: () => ({ provider: 'llamacpp', model: 'qwen4-35b' }),
+        getProviderRegistry: () => mockRegistry,
       }).map((t) => [t.id, t]),
     );
     const ctx = makeCtx(tmpDir);
+
+    // Description accurately documents omitting models uses configured default model
+    const modelsParam = bmTools.get('benchmark_run')!.parameters.find((p) => p.name === 'models');
+    expect(modelsParam?.description).toContain('configured default model');
 
     // Recursion guard blocks both start tools inside nested sessions
     enterNestedEngineSession('nested-sess-1');
@@ -334,14 +546,47 @@ describe('IDE engine orchestrator tools', () => {
     expect(bmNested.output).toContain('inner');
     leaveNestedEngineSession('nested-sess-1');
 
-    // Outer session can start both
+    // Benchmark rejects empty model names, unconfigured providers, and malformed customTasks
+    const emptyModel = await bmTools.get('benchmark_run')!.execute({ models: ['llamacpp:'] }, ctx);
+    expect(emptyModel.success).toBe(false);
+    expect(emptyModel.output).toContain('cannot be empty');
+
+    const unconfiguredProvider = await bmTools.get('benchmark_run')!.execute({ models: ['openai:gpt-5'] }, ctx);
+    expect(unconfiguredProvider.success).toBe(false);
+    expect(unconfiguredProvider.output).toContain('openai');
+    expect(unconfiguredProvider.output).toContain('not configured');
+
+    const nonArrayTasks = await bmTools.get('benchmark_run')!.execute({ customTasks: '{"prompt":"hi"}' }, ctx);
+    expect(nonArrayTasks.success).toBe(false);
+    expect(nonArrayTasks.output).toContain('non-empty array');
+
+    const partialInvalidTasks = await bmTools.get('benchmark_run')!.execute(
+      { customTasks: JSON.stringify([{ prompt: 'valid prompt' }, { prompt: '' }]) },
+      ctx,
+    );
+    expect(partialInvalidTasks.success).toBe(false);
+    expect(partialInvalidTasks.output).toContain('customTasks[1]');
+    expect(bmRun).not.toHaveBeenCalled();
+
+    // Outer session can start both; MetaHarness inherits caller approval policy
     const mhOk = await mhTools.get('metaharness_start')!.execute({ targetAgentId: 'build', maxIterations: 2 }, ctx);
     expect(mhOk.success).toBe(true);
     expect(mhStart).toHaveBeenCalledTimes(1);
+    const passedMhConfig = mhStart.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    expect(passedMhConfig?.approvalMode).toBe('destructiveReqConfirm');
+    expect(passedMhConfig?.approvalFollowsToggle).toBe(true);
 
     const bmOk = await bmTools.get('benchmark_run')!.execute({}, ctx);
     expect(bmOk.success).toBe(true);
     expect(bmRun).toHaveBeenCalledWith([{ provider: 'llamacpp', model: 'qwen4-35b' }], { warmup: false, useVibePreamble: false });
+
+    // Run-scoped stop requires matching runId + owner session unless global=true
+    const wrongBmStop = await bmTools.get('benchmark_stop')!.execute({ runId: 'wrong' }, ctx);
+    expect(wrongBmStop.success).toBe(false);
+    const okBmStop = await bmTools.get('benchmark_stop')!.execute({ runId: bmOk.metadata?.runId }, ctx);
+    expect(okBmStop.success).toBe(true);
+    expect(bmAbort).toHaveBeenCalledTimes(1);
+    resolveBmRun();
 
     // benchmark_generate_tasks enforces path jail
     const badDir = await bmTools.get('benchmark_generate_tasks')!.execute({ sourceDir: '/etc' }, ctx);
@@ -351,6 +596,180 @@ describe('IDE engine orchestrator tools', () => {
     const okGen = await bmTools.get('benchmark_generate_tasks')!.execute({ taskCount: 3, categories: ['bugfix'] }, ctx);
     expect(okGen.success).toBe(true);
     expect(bmGen).toHaveBeenCalledTimes(1);
+  });
+
+  it('permissions enforce separate destructive confirmation after folder grant and protect symlinked program.md even with pathJailOverride', async () => {
+    const workspaceA = path.join(tmpDir, 'ws-a');
+    // Must be outside both workspaceA AND os.tmpdir() (tmpdir is always allowed by path jail)
+    const workspaceB = path.join('/var/tmp', `vibe-outside-ar-${crypto.randomUUID().slice(0, 8)}`);
+    fs.mkdirSync(workspaceA, { recursive: true });
+
+    vi.spyOn(permissionStore, 'getAskMode').mockReturnValue('risky');
+    vi.spyOn(permissionStore, 'getRiskyTools').mockReturnValue(new Set(DESTRUCTIVE_TOOLS));
+    vi.spyOn(permissionStore, 'findMatchingRule').mockReturnValue(null);
+
+    const mockWin = {
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, send: vi.fn() },
+    } as never;
+
+    const prompts: Array<{ toolName: string; kind: string }> = [];
+    vi.spyOn(approvalGate, 'waitForApprovalDecision').mockImplementation(async (_win, _reqId, payload) => {
+      prompts.push({ toolName: payload.toolName, kind: payload.kind ?? 'tool' });
+      // Approve the folder write grant, then deny the destructive tool launch
+      return payload.kind === 'path'
+        ? { outcome: 'approved', scope: 'once' }
+        : { outcome: 'denied', scope: 'once' };
+    });
+
+    const registry = new ToolRegistry();
+    const res = await authorizeToolCall({
+      window: mockWin,
+      requestId: 'req-ar-folder-and-tool',
+      toolName: 'autoresearch_start',
+      args: { workspacePath: workspaceB, evalCommand: 'echo 1', targetFiles: ['a.py'], metricName: 'loss' },
+      cwd: workspaceA,
+      runMode: 'destructiveReqConfirm',
+      followsToggle: false,
+      sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
+    });
+    res.release();
+    expect(prompts.map((p) => p.kind)).toEqual(['path', 'tool']);
+    expect(res.allowed).toBe(false);
+
+    // Protected symlink target for program.md is blocked even when pathJailOverride is true
+    const sshKey = path.join(os.homedir(), '.ssh', 'id_rsa');
+    fs.symlinkSync(sshKey, path.join(workspaceA, 'program.md'));
+    const readPerm = await authorizeToolCall({
+      window: mockWin,
+      requestId: 'req-prog-ssh',
+      toolName: 'autoresearch_program_read',
+      args: {},
+      cwd: workspaceA,
+      runMode: 'autoApproveAll',
+      followsToggle: false,
+      pathJailOverride: true,
+      sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
+    });
+    readPerm.release();
+    expect(readPerm.allowed).toBe(false);
+    expect(readPerm.outcome).toBe('blocked');
+    expect(readPerm.message).toContain('blocked for every tool');
+  });
+
+  it('MetaHarnessRunner.updateWorkspace refreshes workspace without replacing runner, and VariantEvaluator does not mutate shared AgentDefinition', async () => {
+    const ws1 = path.join(tmpDir, 'proj1');
+    const ws2 = path.join(tmpDir, 'proj2');
+    const mhBase = path.join(tmpDir, '.mh-base');
+    fs.mkdirSync(ws1, { recursive: true });
+    fs.mkdirSync(ws2, { recursive: true });
+
+    const sr1 = new SkillRegistry();
+    const sr2 = new SkillRegistry();
+    const pt1 = new PromptTemplateRegistry();
+    const pt2 = new PromptTemplateRegistry();
+
+    const runner = new MetaHarnessRunner(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      sr1,
+      pt1,
+      ws1,
+      mhBase,
+    );
+    runner.updateWorkspace(ws2, sr2, pt2);
+    expect((runner as unknown as { cwd: string }).cwd).toBe(ws2);
+    expect((runner as unknown as { skillRegistry: SkillRegistry }).skillRegistry).toBe(sr2);
+    expect((runner as unknown as { templateRegistry: PromptTemplateRegistry }).templateRegistry).toBe(pt2);
+
+    // VariantEvaluator passes agentOverride to AgentLoop.run instead of mutating getAgent('build')
+    const buildBefore = getAgent('build');
+    const origTools = [...buildBefore.tools];
+    const origTemp = buildBefore.temperature;
+    const origMaxTokens = buildBefore.maxTokens;
+
+    let observedOverride: Record<string, unknown> | undefined;
+    let buildDuringRunTools: string[] = [];
+    vi.spyOn(AgentLoop.prototype, 'run').mockImplementation(async (options) => {
+      observedOverride = options.agentOverride as Record<string, unknown> | undefined;
+      buildDuringRunTools = [...getAgent('build').tools];
+    });
+
+    const mockTraceCollector = {
+      startTrace: vi.fn().mockReturnValue(path.join(mhBase, 't1.jsonl')),
+      appendEntry: vi.fn(),
+      finalizeTrace: vi.fn(),
+    };
+    const evaluator = new VariantEvaluator({
+      window: {} as never,
+      toolRegistry: {} as never,
+      modelManager: {} as never,
+      providerRegistry: { getSettings: () => ({ defaultProvider: 'llamacpp', defaultModel: 'qwen4-35b' }) } as never,
+      skillRegistry: sr2,
+      templateRegistry: pt2,
+      traceCollector: mockTraceCollector as never,
+      cwd: ws2,
+    });
+
+    const variant: HarnessVariant = {
+      id: 'var-1',
+      generation: 1,
+      parentId: null,
+      agentId: 'build',
+      systemPrompt: 'Custom override prompt',
+      tools: ['read_file'],
+      temperature: 0.99,
+      topP: 0.9,
+      thinkingBudget: 0,
+      maxTokens: 1234,
+      maxIterations: 10,
+      model: 'qwen4-35b',
+      mutations: [],
+      mutationRationale: 'test',
+      createdAt: new Date().toISOString(),
+    };
+
+    await evaluator.evaluate(
+      variant,
+      {
+        id: 'suite-1',
+        name: 'Test suite',
+        description: 'test',
+        tasks: [
+          {
+            id: 'task-1',
+            name: 'Test task',
+            description: 'Simple test task',
+            category: 'bug_fixing',
+            prompt: 'Do a test',
+            timeoutMs: 5000,
+            scorer: { type: 'contains_keywords', keywords: ['done'], minMatches: 1 },
+          },
+        ],
+        categoryWeights: { bug_fixing: 1 },
+      },
+      {
+        targetAgentId: 'build',
+        maxIterations: 1,
+        candidatesPerIteration: 1,
+        convergenceEpsilon: 0.02,
+        convergencePatience: 3,
+        proposerModel: 'qwen4-35b',
+        taskSuiteId: 'suite-1',
+        evaluationTimeoutMs: 5000,
+        approvalMode: 'destructiveReqConfirm',
+        approvalFollowsToggle: false,
+      },
+      new AbortController().signal,
+    );
+
+    expect(observedOverride).toMatchObject({ tools: ['read_file'], temperature: 0.99, maxTokens: 1234 });
+    expect(buildDuringRunTools).toEqual(origTools);
+    expect(getAgent('build').tools).toEqual(origTools);
+    expect(getAgent('build').temperature).toBe(origTemp);
+    expect(getAgent('build').maxTokens).toBe(origMaxTokens);
   });
 
   it('PermissionStore retains newly introduced risky IDE engine tools on legacy custom lists until explicitly waived', () => {
@@ -364,8 +783,11 @@ describe('IDE engine orchestrator tools', () => {
     const store = new PermissionStore(permsFile);
     const upgraded = store.getRiskyTools();
     expect(upgraded.has('autoresearch_start')).toBe(true);
+    expect(upgraded.has('autoresearch_stop')).toBe(true);
     expect(upgraded.has('metaharness_start')).toBe(true);
+    expect(upgraded.has('metaharness_stop')).toBe(true);
     expect(upgraded.has('benchmark_run')).toBe(true);
+    expect(upgraded.has('benchmark_stop')).toBe(true);
     expect(upgraded.has('library_add_page')).toBe(true);
     expect(upgraded.has('mojodojo_evaluate')).toBe(true);
 

@@ -173,6 +173,11 @@ export class Library {
     return this.keep(await this.send<Fetched>({ op: 'file', path: file }));
   }
 
+  /** Persist raw bytes already read from an authorized file descriptor via the worker (avoids path TOCTOU). */
+  async addFileBuffer(file: string, raw: Buffer): Promise<SourceSummary> {
+    return this.keep(await this.send<Fetched>({ op: 'file', path: file, contentBase64: raw.toString('base64') }));
+  }
+
   async addWikipedia(query: string, base?: string): Promise<SourceSummary> {
     return this.keep(await this.send<Fetched>({ op: 'wikipedia', query, base }));
   }

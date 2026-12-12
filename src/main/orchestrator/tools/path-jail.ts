@@ -43,10 +43,22 @@ function realpathOrSelf(p: string): string {
 }
 
 /** Real path of `p`, or — when it does not exist yet — of its nearest existing ancestor plus the rest. */
-export function realpathOfTarget(p: string): string {
+export function realpathOfTarget(p: string, depth = 16): string {
   let existing = p;
   const rest: string[] = [];
   while (!fs.existsSync(existing)) {
+    if (depth > 0) {
+      try {
+        if (fs.lstatSync(existing).isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(existing);
+          const resolvedLink = path.resolve(path.dirname(existing), linkTarget);
+          const nextPath = rest.length > 0 ? path.join(resolvedLink, ...rest) : resolvedLink;
+          return realpathOfTarget(nextPath, depth - 1);
+        }
+      } catch {
+        // Not a symlink (ENOENT / EACCES) — continue walking up to nearest existing parent
+      }
+    }
     const parent = path.dirname(existing);
     if (parent === existing) return p;
     rest.unshift(path.basename(existing));

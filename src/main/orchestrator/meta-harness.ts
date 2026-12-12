@@ -46,9 +46,9 @@ export class MetaHarnessRunner {
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;
-  private readonly skillRegistry: SkillRegistry;
-  private readonly templateRegistry: PromptTemplateRegistry;
-  private readonly cwd: string;
+  private skillRegistry: SkillRegistry;
+  private templateRegistry: PromptTemplateRegistry;
+  private cwd: string;
 
   private readonly baseDir: string;
   private readonly runsDir: string;
@@ -139,6 +139,14 @@ export class MetaHarnessRunner {
       this.traceCollector,
       cwd,
     );
+  }
+
+  updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    this.cwd = cwd;
+    this.skillRegistry = skillRegistry;
+    this.templateRegistry = templateRegistry;
+    this.evaluator.updateWorkspace(cwd, skillRegistry, templateRegistry);
+    this.proposer.updateWorkspace(cwd, skillRegistry, templateRegistry);
   }
 
   // ── Public API ──────────────────────────────────────────────────────────────
@@ -233,13 +241,17 @@ export class MetaHarnessRunner {
         const traces = this.traceCollector.loadTracesForVariant(bestVariant.id);
         const iterBaseVariantId = bestVariant.id;
 
-        const proposerOutput = await this.proposer.propose({
-          currentVariant: bestVariant,
-          evaluation: bestEval,
-          traces,
-          iterationHistory: run.iterations,
-          candidatesPerIteration: config.candidatesPerIteration,
-        }, signal);
+        const proposerOutput = await this.proposer.propose(
+          {
+            currentVariant: bestVariant,
+            evaluation: bestEval,
+            traces,
+            iterationHistory: run.iterations,
+            candidatesPerIteration: config.candidatesPerIteration,
+          },
+          signal,
+          { approvalMode: config.approvalMode, approvalFollowsToggle: config.approvalFollowsToggle },
+        );
 
         if (signal.aborted) break;
 

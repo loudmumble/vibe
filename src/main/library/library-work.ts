@@ -27,7 +27,7 @@ export interface Fetched {
 
 export type WorkRequest =
   | { op: 'fetch'; url: string }
-  | { op: 'file'; path: string }
+  | { op: 'file'; path: string; contentBase64?: string }
   | { op: 'wikipedia'; query: string; base?: string }
   | { op: 'search'; dir: string; query: string }
   | { op: 'review-start'; dir: string; root: string }
@@ -251,17 +251,23 @@ export async function fetchPage(url: string): Promise<Fetched> {
   return { kind: kindOf(res.url), title: title || res.url, from: res.url, text: text.slice(0, MAX_SOURCE_CHARS) };
 }
 
+/** Parses already-read raw file bytes into a Library source without reopening the pathname. */
+export function parseFileBuffer(file: string, raw: Buffer): Fetched {
+  if (raw.length > MAX_BYTES) throw new Error('That file is too large to keep as a source (the limit is about 3 MB of text).');
+  if (raw.subarray(0, 4000).includes(0)) throw new Error('That file is not text.');
+  const body = raw.toString('utf8');
+  const html = /\.html?$/i.test(file);
+  const { title, text } = html ? htmlToText(body) : { title: '', text: body };
+  return { kind: 'yours', title: title || path.basename(file), from: file, text: text.slice(0, MAX_SOURCE_CHARS) };
+}
+
 /** Reads a file on this computer as a source of the person's own. */
 export async function readFile(file: string): Promise<Fetched> {
   const stat = fs.statSync(file);
   if (!stat.isFile()) throw new Error('That is not a file.');
   if (stat.size > MAX_BYTES) throw new Error('That file is too large to keep as a source (the limit is about 3 MB of text).');
   const raw = fs.readFileSync(file);
-  if (raw.subarray(0, 4000).includes(0)) throw new Error('That file is not text.');
-  const body = raw.toString('utf8');
-  const html = /\.html?$/i.test(file);
-  const { title, text } = html ? htmlToText(body) : { title: '', text: body };
-  return { kind: 'yours', title: title || path.basename(file), from: file, text: text.slice(0, MAX_SOURCE_CHARS) };
+  return parseFileBuffer(file, raw);
 }
 
 /**
@@ -338,7 +344,10 @@ export function search(dir: string, query: string): SearchHit[] {
 export async function work(req: WorkRequest): Promise<unknown> {
   switch (req.op) {
     case 'fetch': return fetchPage(req.url);
-    case 'file': return readFile(req.path);
+    case 'file':
+      return req.contentBase64 !== undefined
+        ? parseFileBuffer(req.path, Buffer.from(req.contentBase64, 'base64'))
+        : readFile(req.path);
     case 'wikipedia': return wikipedia(req.query, req.base);
     case 'search': return search(req.dir, req.query);
     case 'review-start': return review.start(req.dir, req.root);

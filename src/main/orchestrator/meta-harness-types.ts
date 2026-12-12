@@ -186,6 +186,10 @@ export interface MetaHarnessConfig {
   evaluationModel?: string;
   evaluationTimeoutMs: number;
   taskSuiteId: string;
+  /** Approval mode inherited by inner proposer/evaluator loops (defaults to destructiveReqConfirm when omitted). */
+  approvalMode?: import('./providers/types').ApprovalMode;
+  /** Whether inner proposer/evaluator loops follow the live Auto-approve tools toggle. */
+  approvalFollowsToggle?: boolean;
 }
 
 export const DEFAULT_META_HARNESS_CONFIG: Omit<MetaHarnessConfig, 'targetAgentId' | 'taskSuiteId'> = {

@@ -15,6 +15,9 @@ import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry } from './prompt-templates';
 import { SessionManager } from './session-manager';
 import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
+import { permissionStore } from './permission-store';
+import { toolRunnerClient } from './tool-runner-client';
+import { bashTool } from './tools/bash';
 import type { AgentId } from './types';
 import {
   DEFAULT_PROGRAM_MD,
@@ -91,30 +94,38 @@ function gitRun(args: string[], cwd: string): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8' });
 }
 
-function revertWorkingTree(cwd: string): void {
+function revertWorkingTree(worktreeDir: string): void {
   try {
-    gitRun(['checkout', '--', '.'], cwd);
-    gitRun(['clean', '-fd'], cwd);
+    gitRun(['checkout', '--', '.'], worktreeDir);
+    gitRun(['clean', '-fd'], worktreeDir);
   } catch (err: unknown) {
     log.warn('[AutoResearch] git revert failed:', err);
   }
 }
 
 /**
- * Precondition: the workspace must be a git repository with a clean tree.
- * AutoResearch relies on commit (keep) / checkout (revert) to manage each
- * experiment, so it must start from a known-clean state — otherwise pre-existing
- * uncommitted edits would be silently reverted or committed.
+ * Precondition: the workspace must be the top-level directory of a git repository
+ * with a clean tree. Experiments then execute inside an isolated detached git worktree
+ * so rollback/commits never touch or discard concurrent user edits.
  */
 function assertCleanGitRepo(cwd: string): void {
+  let topLevelRaw: string;
   try {
-    execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd, stdio: 'ignore' });
+    topLevelRaw = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf-8' }).trim();
   } catch {
     throw new Error(`Workspace is not a git repository: ${cwd}. AutoResearch requires git to keep/revert experiments.`);
   }
-  const status = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf-8' });
+  const realCwd = fs.realpathSync(cwd);
+  const realTop = fs.realpathSync(topLevelRaw);
+  if (realCwd !== realTop) {
+    throw new Error(
+      `Workspace (${realCwd}) is a subdirectory of git repository ${realTop}. ` +
+      'Point AutoResearch at the repository root so git operations cannot affect sibling paths.',
+    );
+  }
+  const status = execFileSync('git', ['status', '--porcelain'], { cwd: realCwd, encoding: 'utf-8' });
   if (status.trim()) {
-    throw new Error('Workspace has uncommitted changes. Commit or stash them before starting AutoResearch — it needs a clean tree to revert failed experiments.');
+    throw new Error('Workspace has uncommitted changes. Commit or stash them before starting AutoResearch — it needs a clean tree to isolate experiments.');
   }
 }
 
@@ -124,6 +135,32 @@ export async function runEval(
   timeLimitMs: number,
   signal?: AbortSignal,
 ): Promise<{ output: string; timedOut: boolean; aborted: boolean }> {
+  // Honor Tool Runner policy (required / installed-auto) so agent-driven evals
+  // execute under the vibe-agent service account rather than bypassing to desktop shell.
+  const runnerMode = permissionStore.getRunnerMode();
+  const route = await toolRunnerClient.route('bash', runnerMode);
+  if (typeof route === 'string') {
+    throw new Error(route);
+  }
+  if (route === true) {
+    const res = await toolRunnerClient.execute(
+      bashTool,
+      { command, cwd, timeout: timeLimitMs },
+      {
+        sessionId: 'autoresearch-eval',
+        messageId: 'eval',
+        agentId: 'build',
+        abort: signal ?? new AbortController().signal,
+        cwd,
+      },
+    );
+    return {
+      output: res.output ?? '',
+      timedOut: Boolean(res.output?.includes('timed out')),
+      aborted: Boolean(signal?.aborted),
+    };
+  }
+
   return new Promise(resolve => {
     const parts: string[] = [];
     let timedOut = false;
@@ -189,6 +226,8 @@ export class AutoResearchEngine {
   private logDir: string | null = null;
 
   private state: AutoResearchState = {
+    runId: null,
+    resultBranch: null,
     status: 'idle',
     config: null,
     baselineMetric: null,
@@ -242,19 +281,45 @@ export class AutoResearchEngine {
     );
   }
 
-  async start(config: AutoResearchConfig, deps: AutoResearchDeps, onProgress: ProgressCallback): Promise<void> {
+  async start(
+    config: AutoResearchConfig,
+    deps: AutoResearchDeps,
+    onProgress: ProgressCallback,
+    onStarted?: (runId: string) => void,
+  ): Promise<void> {
     if (this.state.status === 'running') {
       throw new Error('AutoResearch is already running');
     }
 
+    // Fail fast BEFORE marking running or spawning background work:
+    // verify repo root, clean state, log directory, and isolated git worktree.
+    assertCleanGitRepo(config.workspacePath);
+
+    const runId = 'ar_' + crypto.randomUUID().slice(0, 12);
+    const tag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '-' + runId.slice(-4);
+    const logDir = path.join(os.homedir(), '.vibe', 'autoresearch', tag);
+    fs.mkdirSync(logDir, { recursive: true });
+    // Keep results.tsv outside the git working tree so keep/revert never commits or deletes it.
+    fs.writeFileSync(
+      path.join(logDir, 'results.tsv'),
+      'iteration\tmetric_before\tmetric_after\tkept\tproposal\n',
+    );
+
+    const worktreeDir = path.join(os.tmpdir(), `vibe-autoresearch-wt-${tag}`);
+    const resultBranch = `autoresearch/${tag}`;
+    try {
+      gitRun(['worktree', 'add', '--detach', worktreeDir, 'HEAD'], config.workspacePath);
+    } catch (err: unknown) {
+      throw new Error(`Failed to create isolated AutoResearch worktree: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    this.logDir = logDir;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
 
-    const tag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    this.logDir = path.join(os.homedir(), '.vibe', 'autoresearch', tag);
-    fs.mkdirSync(this.logDir, { recursive: true });
-
     this.state = {
+      runId,
+      resultBranch: null,
       status: 'running',
       config,
       baselineMetric: null,
@@ -265,6 +330,8 @@ export class AutoResearchEngine {
       stoppedAt: null,
       lastError: null,
     };
+
+    onStarted?.(runId);
 
     const emit = (phase: AutoResearchPhase, message: string, exp: Experiment | null = null): void => {
       onProgress({
@@ -279,22 +346,13 @@ export class AutoResearchEngine {
     };
 
     try {
-      emit('starting', 'Starting autoresearch run…');
-
-      // Fail fast if the workspace can't safely keep/revert experiments.
-      assertCleanGitRepo(config.workspacePath);
-
-      // Keep results.tsv outside the git working tree so keep/revert never commits or deletes it.
-      fs.writeFileSync(
-        path.join(this.logDir, 'results.tsv'),
-        'iteration\tmetric_before\tmetric_after\tkept\tproposal\n',
-      );
+      emit('starting', `Starting autoresearch run (${runId}) in isolated worktree…`);
 
       // ── Baseline ───────────────────────────────────────────────────────────
       emit('baseline', `Running baseline eval: ${config.evalCommand}`);
       const { output: baselineOut, timedOut: btOut } = await runEval(
         config.evalCommand,
-        config.workspacePath,
+        worktreeDir,
         config.timeLimitPerEvalMs,
         signal,
       );
@@ -308,6 +366,7 @@ export class AutoResearchEngine {
 
       // ── Main loop ──────────────────────────────────────────────────────────
       let iteration = 0;
+      let anyKept = false;
       while (!signal.aborted) {
         if (config.maxIterations > 0 && iteration >= config.maxIterations) break;
         iteration++;
@@ -321,7 +380,7 @@ export class AutoResearchEngine {
         ).join('\n') || '  (no experiments yet)';
 
         const fileBlocks = config.targetFiles.map(f => {
-          const full = path.isAbsolute(f) ? f : path.join(config.workspacePath, f);
+          const full = path.isAbsolute(f) ? f : path.join(worktreeDir, f);
           const content = fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : '(file not found)';
           return `<file path="${f}">\n${content}\n</file>`;
         }).join('\n\n');
@@ -356,7 +415,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
           providerRegistry: deps.providerRegistry,
           skillRegistry: deps.skillRegistry,
           templateRegistry: deps.templateRegistry,
-          cwd: config.workspacePath,
+          cwd: worktreeDir,
           emitCallback: () => {},
         });
 
@@ -368,7 +427,8 @@ Then output a single sentence describing what you changed and why, then stop.`;
             agentId: config.agentId as AgentId,
             userMessage: agentMessage,
             signal,
-            autoApprove: true,
+            approvalMode: config.approvalMode ?? 'destructiveReqConfirm',
+            approvalFollowsToggle: config.approvalFollowsToggle ?? false,
             maxIterOverride: 15,
           });
           const ctx = proposalSession.buildSessionContext();
@@ -381,16 +441,16 @@ Then output a single sentence describing what you changed and why, then stop.`;
         }
 
         if (signal.aborted) {
-          revertWorkingTree(config.workspacePath);
+          revertWorkingTree(worktreeDir);
           this.finalize('stopped', onProgress);
           return;
         }
 
         let diff = '';
         let porcelain = '';
-        try { diff = gitRun(['diff', 'HEAD'], config.workspacePath); }
+        try { diff = gitRun(['diff', 'HEAD'], worktreeDir); }
         catch { /* nothing changed */ }
-        try { porcelain = gitRun(['status', '--porcelain'], config.workspacePath).trim(); }
+        try { porcelain = gitRun(['status', '--porcelain'], worktreeDir).trim(); }
         catch { /* ignore */ }
         const hasChanges = diff.length > 0 || porcelain.length > 0;
         if (!diff && porcelain) {
@@ -402,14 +462,14 @@ Then output a single sentence describing what you changed and why, then stop.`;
         const evalStart = Date.now();
         const { output: evalOut } = await runEval(
           config.evalCommand,
-          config.workspacePath,
+          worktreeDir,
           config.timeLimitPerEvalMs,
           signal,
         );
         const durationMs = Date.now() - evalStart;
 
         if (signal.aborted) {
-          revertWorkingTree(config.workspacePath);
+          revertWorkingTree(worktreeDir);
           this.finalize('stopped', onProgress);
           return;
         }
@@ -438,23 +498,23 @@ Then output a single sentence describing what you changed and why, then stop.`;
         };
 
         if (kept) {
-          emit('committing', `[${iteration}] Improved: ${metricBefore} → ${metricAfter}. Committing.`);
+          emit('committing', `[${iteration}] Improved: ${metricBefore} → ${metricAfter}. Committing to isolated worktree.`);
           try {
-            // Commit ALL workspace changes (matches the `git status --porcelain` scope used
-            // for the keep/revert decision) so an improving edit outside targetFiles or a
-            // newly created file is not silently dropped.
-            gitRun(['add', '-A'], config.workspacePath);
+            gitRun(['add', '-A'], worktreeDir);
             gitRun(
-              ['commit', '-m', `experiment #${iteration}: ${agentProposal.slice(0, 72)}`],
-              config.workspacePath,
+              ['commit', '--no-gpg-sign', '-m', `experiment #${iteration}: ${agentProposal.slice(0, 72)}`],
+              worktreeDir,
             );
+            gitRun(['branch', '-f', resultBranch, 'HEAD'], worktreeDir);
+            anyKept = true;
+            this.state.resultBranch = resultBranch;
           } catch (err: unknown) {
             log.warn('[AutoResearch] git commit failed:', err);
           }
           this.state.bestMetric = metricAfter;
         } else {
-          emit('reverting', `[${iteration}] No improvement (${metricBefore} → ${metricAfter}). Reverting.`);
-          revertWorkingTree(config.workspacePath);
+          emit('reverting', `[${iteration}] No improvement (${metricBefore} → ${metricAfter}). Reverting isolated worktree.`);
+          revertWorkingTree(worktreeDir);
         }
 
         this.state.experiments.push(experiment);
@@ -462,12 +522,16 @@ Then output a single sentence describing what you changed and why, then stop.`;
         emit(kept ? 'committing' : 'reverting', `[${iteration}] Done.`, experiment);
       }
 
+      if (anyKept) {
+        log.info(`[AutoResearch] Winning experiments saved to branch ${resultBranch}`);
+      }
       this.finalize('stopped', onProgress);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[AutoResearch] Fatal error:', msg);
       this.state.lastError = msg;
       this.state.status = 'error';
+      this.state.stoppedAt = Date.now();
       onProgress({
         phase: 'error',
         iteration: this.state.iteration,
@@ -477,6 +541,12 @@ Then output a single sentence describing what you changed and why, then stop.`;
         currentExperiment: null,
         message: `Error: ${msg}`,
       });
+    } finally {
+      try {
+        gitRun(['worktree', 'remove', '--force', worktreeDir], config.workspacePath);
+      } catch {
+        try { fs.rmSync(worktreeDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
   }
 

@@ -1,26 +1,31 @@
 /**
  * ide-engines.ts — Orchestrator tools exposing Vibe's built-in IDE engines:
  *   1. MojoDojo (remaining HTTP client endpoints: KB search/stats, evaluate, models, specialize)
- *   2. AutoResearch (propose -> eval -> commit/revert autonomous experiment loop)
- *   3. Library (read/search + approval-gated raw source ingestion; never exposes human-only approve/review)
+ *   2. AutoResearch (propose -> eval -> commit/revert autonomous experiment loop in isolated worktree)
+ *   3. Library (read/search + approval-gated fd-bound raw source ingestion; never exposes human-only approve/review)
  *   4. Meta-Harness (self-improvement outer loop status, history, variants, start/stop)
  *   5. Benchmarks (model benchmark status, history, run/stop, self-play task generation)
  *
  * All engine-launching tools enforce:
  *   - Nested-session recursion guards (inner AgentLoops spawned by AutoResearch/MetaHarness cannot recurse)
- *   - Single-active-run guards
- *   - Path-jail + canonical regular-file validation where filesystem paths are accepted
- *   - Non-blocking background execution for long-running loops so the outer turn never deadlocks the GPU slot
+ *   - Single-active-run & run-scoped stop ownership guards
+ *   - Tool Runner policy enforcement for AutoResearch eval execution
+ *   - Caller approval policy inheritance for child loops
+ *   - Anchored fd-bound file reads/writes (no check-to-use path races)
  */
 
 import { execFile } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { BrowserWindow } from 'electron';
 import log from 'electron-log';
 import type { AgentId, ToolContext, ToolDefinition, ToolResult } from '../types';
-import type { ProviderId } from '../providers/types';
-import { isPathAllowed, pathDeniedMessage } from './path-jail';
+import { ALL_PROVIDER_IDS, type ApprovalMode, type ProviderId } from '../providers/types';
+import type { ProviderRegistry } from '../providers/registry';
+import { isPathAllowed, pathDeniedMessage, realpathOfTarget } from './path-jail';
+import { permissionStore } from '../permission-store';
+import { toolRunnerClient } from '../tool-runner-client';
 import type { MojoDojoClient } from '../mojodojo-client';
 import {
   DEFAULT_PROGRAM_MD,
@@ -32,6 +37,9 @@ import type { Library } from '../../library/library-manager';
 import type { MetaHarnessRunner } from '../meta-harness';
 import { DEFAULT_META_HARNESS_CONFIG, type MetaHarnessConfig } from '../meta-harness-types';
 import type { BenchmarkRunner, SelfPlayCategory } from '../benchmark';
+
+const MAX_LIBRARY_FILE_BYTES = 3_000_000;
+const VALID_PROVIDER_SET: ReadonlySet<string> = new Set(ALL_PROVIDER_IDS);
 
 // ─── Recursion Guard for Nested Engine Runs ──────────────────────────────────
 
@@ -50,6 +58,19 @@ export function leaveNestedEngineSession(sessionId: string): void {
 /** True when the current ToolContext belongs to an inner AgentLoop spawned by an IDE engine. */
 export function isNestedEngineSession(sessionId: string | undefined): boolean {
   return Boolean(sessionId && activeNestedEngineSessions.has(sessionId));
+}
+
+export interface CallerApprovalPolicy {
+  approvalMode: ApprovalMode;
+  approvalFollowsToggle: boolean;
+}
+
+function formatErr(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object' && 'message' in err && typeof (err as { message: unknown }).message === 'string') {
+    return (err as { message: string }).message;
+  }
+  return String(err);
 }
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -72,36 +93,216 @@ function execFileAsync(cmd: string, args: string[], cwd: string): Promise<{ stdo
   });
 }
 
-async function checkCleanGitRepoAsync(cwd: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+async function checkCleanGitRepoAsync(realWorkspace: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  let topLevelRaw: string;
   try {
-    await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], cwd);
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], realWorkspace);
+    topLevelRaw = stdout.trim();
   } catch {
     return {
       ok: false,
-      reason: `Workspace is not a git repository: ${cwd}. AutoResearch requires git to commit/revert experiments.`,
+      reason: `Workspace is not a git repository: ${realWorkspace}. AutoResearch requires git to isolate/keep/revert experiments.`,
+    };
+  }
+  let realTop: string;
+  try {
+    realTop = await fs.promises.realpath(topLevelRaw);
+  } catch {
+    realTop = path.resolve(topLevelRaw);
+  }
+  if (realTop !== realWorkspace) {
+    return {
+      ok: false,
+      reason:
+        `Workspace (${realWorkspace}) is a subdirectory of git repository ${realTop}. ` +
+        'AutoResearch must be pointed at the repository root so git operations cannot affect sibling paths.',
     };
   }
   try {
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain'], cwd);
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain'], realWorkspace);
     if (stdout.trim()) {
       return {
         ok: false,
-        reason: 'Workspace has uncommitted changes. Commit or stash them before starting AutoResearch — it needs a clean git tree to revert failed experiments.',
+        reason: 'Workspace has uncommitted changes. Commit or stash them before starting AutoResearch — it needs a clean tree to isolate experiments.',
       };
     }
     return { ok: true };
   } catch (err: unknown) {
     return {
       ok: false,
-      reason: `Could not check git status in ${cwd}: ${err instanceof Error ? err.message : String(err)}`,
+      reason: `Could not check git status in ${realWorkspace}: ${formatErr(err)}`,
     };
   }
 }
 
-async function resolveAllowedRegularFile(
+/**
+ * Anchored, fd-bound read of `<workspaceDir>/program.md`.
+ * Resolves the workspace directory, checks authorization, opens `program.md` with
+ * `O_NOFOLLOW | O_NONBLOCK`, re-verifies parent directory identity + opened handle
+ * identity (`dev`/`ino`, `isFile()`), and reads directly from that same handle.
+ */
+async function readJailedProgramMd(
+  rawDir: string | undefined,
+  ctx: ToolContext,
+): Promise<{ ok: true; content: string; programPath: string } | { ok: false; missing?: boolean; programPath?: string; result: ToolResult }> {
+  const dirArg = typeof rawDir === 'string' && rawDir.trim() ? rawDir.trim() : ctx.cwd;
+  const absDir = path.isAbsolute(dirArg) ? dirArg : path.resolve(ctx.cwd, dirArg);
+  if (!isPathAllowed(absDir, ctx, 'read')) {
+    return { ok: false, result: { success: false, output: pathDeniedMessage(absDir, ctx, 'directory') } };
+  }
+
+  let realDir: string;
+  let dirStat: fs.Stats;
+  try {
+    realDir = await fs.promises.realpath(absDir);
+    dirStat = await fs.promises.stat(realDir);
+  } catch (err: unknown) {
+    return { ok: false, result: { success: false, output: `Workspace directory unavailable (${absDir}): ${formatErr(err)}` } };
+  }
+  if (!dirStat.isDirectory()) {
+    return { ok: false, result: { success: false, output: `Not a directory: ${realDir}` } };
+  }
+  if (!isPathAllowed(realDir, ctx, 'read')) {
+    return { ok: false, result: { success: false, output: pathDeniedMessage(realDir, ctx, 'directory') } };
+  }
+
+  const programPath = path.join(realDir, 'program.md');
+  if (!isPathAllowed(programPath, ctx, 'read')) {
+    return { ok: false, programPath, result: { success: false, output: pathDeniedMessage(programPath, ctx, 'path') } };
+  }
+
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0) |
+    (typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0);
+
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(programPath, openFlags);
+    const fdStat = await fh.stat();
+    if (!fdStat.isFile()) {
+      return { ok: false, programPath, result: { success: false, output: `Refusing to read non-regular file: ${programPath}` } };
+    }
+    // Re-verify parent directory identity and final entry identity to defeat parent-rename / swap races.
+    const postDirReal = await fs.promises.realpath(realDir);
+    const postDirStat = await fs.promises.stat(postDirReal);
+    const postEntryLstat = await fs.promises.lstat(programPath);
+    if (
+      postDirReal !== realDir ||
+      postDirStat.dev !== dirStat.dev ||
+      postDirStat.ino !== dirStat.ino ||
+      postEntryLstat.dev !== fdStat.dev ||
+      postEntryLstat.ino !== fdStat.ino ||
+      !isPathAllowed(programPath, ctx, 'read')
+    ) {
+      return { ok: false, programPath, result: { success: false, output: `Refused: ${programPath} changed during validation.` } };
+    }
+    const content = await fh.readFile({ encoding: 'utf-8' });
+    return { ok: true, content, programPath };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return { ok: false, missing: true, programPath, result: { success: false, output: `program.md not found at ${programPath}` } };
+    }
+    if (code === 'ELOOP') {
+      return { ok: false, programPath, result: { success: false, output: `Refusing to follow symlink at ${programPath}.` } };
+    }
+    return { ok: false, programPath, result: { success: false, output: `Failed to read program.md: ${formatErr(err)}` } };
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
+ * Anchored, fd-bound write of `<workspaceDir>/program.md`.
+ * Opens without O_TRUNC using `O_NOFOLLOW | O_NONBLOCK`, verifies regular file + parent dir
+ * identity + handle identity on the open descriptor, and only then truncates and writes.
+ */
+async function writeJailedProgramMd(
+  rawDir: string | undefined,
+  content: string,
+  ctx: ToolContext,
+): Promise<{ ok: true; programPath: string } | { ok: false; result: ToolResult }> {
+  const dirArg = typeof rawDir === 'string' && rawDir.trim() ? rawDir.trim() : ctx.cwd;
+  const absDir = path.isAbsolute(dirArg) ? dirArg : path.resolve(ctx.cwd, dirArg);
+  if (!isPathAllowed(absDir, ctx, 'write')) {
+    return { ok: false, result: { success: false, output: pathDeniedMessage(absDir, ctx, 'directory') } };
+  }
+
+  let realDir: string;
+  let dirStat: fs.Stats;
+  try {
+    realDir = await fs.promises.realpath(absDir);
+    dirStat = await fs.promises.stat(realDir);
+  } catch (err: unknown) {
+    return { ok: false, result: { success: false, output: `Workspace directory unavailable (${absDir}): ${formatErr(err)}` } };
+  }
+  if (!dirStat.isDirectory()) {
+    return { ok: false, result: { success: false, output: `Not a directory: ${realDir}` } };
+  }
+  if (!isPathAllowed(realDir, ctx, 'write')) {
+    return { ok: false, result: { success: false, output: pathDeniedMessage(realDir, ctx, 'directory') } };
+  }
+
+  const programPath = path.join(realDir, 'program.md');
+  if (!isPathAllowed(programPath, ctx, 'write')) {
+    return { ok: false, result: { success: false, output: pathDeniedMessage(programPath, ctx, 'path') } };
+  }
+
+  // Open WITHOUT O_TRUNC so we never truncate an unauthorized target before verifying the handle.
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0) |
+    (typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0);
+
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(programPath, openFlags, 0o644);
+    const fdStat = await fh.stat();
+    if (!fdStat.isFile()) {
+      return { ok: false, result: { success: false, output: `Refusing to write non-regular file: ${programPath}` } };
+    }
+    const postDirReal = await fs.promises.realpath(realDir);
+    const postDirStat = await fs.promises.stat(postDirReal);
+    const postEntryLstat = await fs.promises.lstat(programPath);
+    if (
+      postDirReal !== realDir ||
+      postDirStat.dev !== dirStat.dev ||
+      postDirStat.ino !== dirStat.ino ||
+      postEntryLstat.dev !== fdStat.dev ||
+      postEntryLstat.ino !== fdStat.ino ||
+      !isPathAllowed(programPath, ctx, 'write')
+    ) {
+      return { ok: false, result: { success: false, output: `Refused: ${programPath} changed before write.` } };
+    }
+    await fh.truncate(0);
+    await fh.writeFile(content, { encoding: 'utf-8' });
+    return { ok: true, programPath };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      return { ok: false, result: { success: false, output: `Refusing to write through symlink at ${programPath}.` } };
+    }
+    return { ok: false, result: { success: false, output: `Failed to write program.md: ${formatErr(err)}` } };
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
+ * Resolve, validate, open with `O_NOFOLLOW | O_NONBLOCK`, verify identity on the open handle,
+ * and read exact bounded bytes from that same descriptor so the caller never reopens by pathname.
+ */
+async function readJailedRegularFileBuffer(
   rawPath: string | undefined,
   ctx: ToolContext,
-): Promise<{ ok: true; realPath: string } | { ok: false; result: ToolResult }> {
+  maxBytes: number = MAX_LIBRARY_FILE_BYTES,
+): Promise<{ ok: true; realPath: string; buffer: Buffer } | { ok: false; result: ToolResult }> {
   if (!rawPath || !rawPath.trim()) {
     return { ok: false, result: { success: false, output: 'Missing required parameter: path' } };
   }
@@ -109,22 +310,81 @@ async function resolveAllowedRegularFile(
   if (!isPathAllowed(absPath, ctx, 'read')) {
     return { ok: false, result: { success: false, output: pathDeniedMessage(String(rawPath), ctx, 'path') } };
   }
+
   let realPath: string;
   try {
     realPath = await fs.promises.realpath(absPath);
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return { ok: false, result: { success: false, output: `File not found: ${absPath}` } };
-    return { ok: false, result: { success: false, output: `Cannot access file ${absPath}: ${err instanceof Error ? err.message : String(err)}` } };
+    return { ok: false, result: { success: false, output: `Cannot access file ${absPath}: ${formatErr(err)}` } };
   }
   if (!isPathAllowed(realPath, ctx, 'read')) {
     return { ok: false, result: { success: false, output: pathDeniedMessage(realPath, ctx, 'path') } };
   }
-  const stat = await fs.promises.stat(realPath);
-  if (!stat.isFile()) {
-    return { ok: false, result: { success: false, output: `Refusing to ingest non-regular file: ${realPath}` } };
+
+  const parentDir = path.dirname(realPath);
+  let parentStat: fs.Stats;
+  try {
+    parentStat = await fs.promises.stat(parentDir);
+  } catch (err: unknown) {
+    return { ok: false, result: { success: false, output: `Cannot stat parent directory of ${realPath}: ${formatErr(err)}` } };
   }
-  return { ok: true, realPath };
+
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0) |
+    (typeof fs.constants.O_NONBLOCK === 'number' ? fs.constants.O_NONBLOCK : 0);
+
+  let fh: fs.promises.FileHandle | undefined;
+  try {
+    fh = await fs.promises.open(realPath, openFlags);
+    const fdStat = await fh.stat();
+    if (!fdStat.isFile()) {
+      return { ok: false, result: { success: false, output: `Refusing to ingest non-regular file: ${realPath}` } };
+    }
+    if (fdStat.size > maxBytes) {
+      return { ok: false, result: { success: false, output: `That file is too large to keep as a source (limit: ${maxBytes} bytes).` } };
+    }
+    const postParentReal = await fs.promises.realpath(parentDir);
+    const postParentStat = await fs.promises.stat(postParentReal);
+    const postEntryLstat = await fs.promises.lstat(realPath);
+    if (
+      postParentReal !== parentDir ||
+      postParentStat.dev !== parentStat.dev ||
+      postParentStat.ino !== parentStat.ino ||
+      postEntryLstat.dev !== fdStat.dev ||
+      postEntryLstat.ino !== fdStat.ino ||
+      !isPathAllowed(realPath, ctx, 'read')
+    ) {
+      return { ok: false, result: { success: false, output: `Refused: ${realPath} changed during validation.` } };
+    }
+    // Read at most maxBytes + 1 from this exact descriptor to enforce bound even if file grew concurrently.
+    const cap = Math.min(fdStat.size, maxBytes) + 1;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.alloc(Math.min(65536, cap));
+    while (total <= maxBytes) {
+      const { bytesRead } = await fh.read(chunkBuf, 0, Math.min(chunkBuf.length, maxBytes + 1 - total), total);
+      if (bytesRead <= 0) break;
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+    if (total > maxBytes) {
+      return { ok: false, result: { success: false, output: `That file is too large to keep as a source (limit: ${maxBytes} bytes).` } };
+    }
+    return { ok: true, realPath, buffer: Buffer.concat(chunks, total) };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      return { ok: false, result: { success: false, output: `Refused: ${realPath} was swapped to a symlink.` } };
+    }
+    return { ok: false, result: { success: false, output: `Cannot read ${realPath}: ${formatErr(err)}` } };
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch { /* already closed */ }
+    }
+  }
 }
 
 // ─── 1. MojoDojo Extended Tools ──────────────────────────────────────────────
@@ -165,7 +425,7 @@ export function createMojoDojoExtraTools(getClient: () => MojoDojoClient | null)
           const res = await conn.client.kbSearch({ query, collection, limit });
           return { success: true, output: JSON.stringify(res, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `MojoDojo KB search failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `MojoDojo KB search failed: ${formatErr(err)}` };
         }
       },
     },
@@ -180,7 +440,7 @@ export function createMojoDojoExtraTools(getClient: () => MojoDojoClient | null)
           const res = await conn.client.kbStats();
           return { success: true, output: JSON.stringify(res, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `MojoDojo KB stats failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `MojoDojo KB stats failed: ${formatErr(err)}` };
         }
       },
     },
@@ -195,7 +455,7 @@ export function createMojoDojoExtraTools(getClient: () => MojoDojoClient | null)
           const models = await conn.client.listModels();
           return { success: true, output: JSON.stringify(models, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `MojoDojo listModels failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `MojoDojo listModels failed: ${formatErr(err)}` };
         }
       },
     },
@@ -214,7 +474,7 @@ export function createMojoDojoExtraTools(getClient: () => MojoDojoClient | null)
           const res = await conn.client.specializeCheck(model);
           return { success: true, output: JSON.stringify(res, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `MojoDojo specializeCheck failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `MojoDojo specializeCheck failed: ${formatErr(err)}` };
         }
       },
     },
@@ -263,7 +523,7 @@ export function createMojoDojoExtraTools(getClient: () => MojoDojoClient | null)
           const res = await conn.client.evaluate({ model, prompts });
           return { success: true, output: JSON.stringify(res, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `MojoDojo evaluate failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `MojoDojo evaluate failed: ${formatErr(err)}` };
         }
       },
     },
@@ -276,17 +536,22 @@ export interface AutoResearchToolBridge {
   getEngine: () => AutoResearchEngine;
   getDeps: () => AutoResearchDeps | null;
   getWindow: () => BrowserWindow | null;
+  getCallerApprovalPolicy?: () => CallerApprovalPolicy;
 }
 
 export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDefinition[] {
+  let ownedRun: { runId: string; ownerSessionId: string } | null = null;
+
   return [
     {
       id: 'autoresearch_status',
-      description: 'Inspect the current AutoResearch experiment loop state (status, iteration, baseline/best metric, recent experiments).',
+      description: 'Inspect the current AutoResearch experiment loop state (runId, status, iteration, baseline/best metric, resultBranch, recent experiments).',
       parameters: [],
       execute: async (): Promise<ToolResult> => {
         const st = bridge.getEngine().getState();
         const summary = {
+          runId: st.runId ?? ownedRun?.runId ?? null,
+          resultBranch: st.resultBranch ?? null,
           status: st.status,
           iteration: st.iteration,
           maxIterations: st.config?.maxIterations ?? 0,
@@ -344,21 +609,14 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
         { name: 'workspacePath', type: 'string', description: 'Workspace directory (defaults to current cwd)', required: false },
       ],
       execute: async (args, ctx): Promise<ToolResult> => {
-        const rawDir = typeof args.workspacePath === 'string' && args.workspacePath.trim() ? args.workspacePath.trim() : ctx.cwd;
-        const absDir = path.isAbsolute(rawDir) ? rawDir : path.resolve(ctx.cwd, rawDir);
-        const programPath = path.join(absDir, 'program.md');
-        if (!isPathAllowed(programPath, ctx, 'read')) {
-          return { success: false, output: pathDeniedMessage(programPath, ctx, 'path') };
+        const res = await readJailedProgramMd(args.workspacePath as string | undefined, ctx);
+        if (res.ok) {
+          return { success: true, output: res.content || '(program.md is empty)' };
         }
-        try {
-          const content = await fs.promises.readFile(programPath, 'utf-8');
-          return { success: true, output: content || '(program.md is empty)' };
-        } catch (err: unknown) {
-          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-            return { success: true, output: `No program.md found at ${programPath}. Default template:\n\n${DEFAULT_PROGRAM_MD}` };
-          }
-          return { success: false, output: `Failed to read program.md: ${err instanceof Error ? err.message : String(err)}` };
+        if (res.missing && res.programPath) {
+          return { success: true, output: `No program.md found at ${res.programPath}. Default template:\n\n${DEFAULT_PROGRAM_MD}` };
         }
+        return res.result;
       },
     },
     {
@@ -374,31 +632,22 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
         }
         const content = typeof args.content === 'string' ? args.content : '';
         if (!content.trim()) return { success: false, output: 'Missing required parameter: content' };
-        const rawDir = typeof args.workspacePath === 'string' && args.workspacePath.trim() ? args.workspacePath.trim() : ctx.cwd;
-        const absDir = path.isAbsolute(rawDir) ? rawDir : path.resolve(ctx.cwd, rawDir);
-        const programPath = path.join(absDir, 'program.md');
-        if (!isPathAllowed(programPath, ctx, 'write')) {
-          return { success: false, output: pathDeniedMessage(programPath, ctx, 'path') };
-        }
-        try {
-          await fs.promises.writeFile(programPath, content, 'utf-8');
-          return { success: true, output: `Wrote ${content.length} chars to ${programPath}.` };
-        } catch (err: unknown) {
-          return { success: false, output: `Failed to write program.md: ${err instanceof Error ? err.message : String(err)}` };
-        }
+        const res = await writeJailedProgramMd(args.workspacePath as string | undefined, content, ctx);
+        if (!res.ok) return res.result;
+        return { success: true, output: `Wrote ${content.length} chars to ${res.programPath}.` };
       },
     },
     {
       id: 'autoresearch_start',
       description:
-        'Start an autonomous AutoResearch optimization loop (propose change -> run evalCommand -> git commit on improvement / git checkout+clean on regression). ' +
-        'Requires a clean git repository. Runs asynchronously in the background; monitor with autoresearch_status or stop with autoresearch_stop.',
+        'Start an autonomous AutoResearch optimization loop inside an isolated git worktree (propose change -> run evalCommand -> commit improvement to a branch / revert regression). ' +
+        'Requires a clean git repository root. Runs asynchronously in the background; monitor with autoresearch_status or stop with autoresearch_stop.',
       parameters: [
         { name: 'evalCommand', type: 'string', description: 'Shell command that prints the numeric metric to optimize', required: true },
         { name: 'targetFiles', type: 'string[]', description: 'Relative paths of files the loop is allowed to modify', required: true },
         { name: 'metricName', type: 'string', description: 'Metric label to extract from evalCommand output (e.g. "val_loss", "accuracy")', required: true },
         { name: 'metricDirection', type: 'string', description: '"lower" or "higher" (default: "lower")', required: false, default: 'lower' },
-        { name: 'workspacePath', type: 'string', description: 'Git workspace path (defaults to current cwd)', required: false },
+        { name: 'workspacePath', type: 'string', description: 'Git repository root path (defaults to current cwd)', required: false },
         { name: 'maxIterations', type: 'number', description: 'Maximum experiment iterations (default: 5, max: 50)', required: false, default: 5 },
         { name: 'timeLimitPerEvalMs', type: 'number', description: 'Timeout per eval in ms (default: 120000, max: 600000)', required: false, default: 120000 },
         { name: 'programMd', type: 'string', description: 'Optional research instructions (defaults to workspace program.md or default template)', required: false },
@@ -417,6 +666,13 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
           return { success: false, output: 'AutoResearch cannot start: orchestrator dependencies are not initialized.' };
         }
 
+        // Honor Tool Runner policy upfront so Required/installed-Auto mode fails closed
+        // before launching an evaluation shell.
+        const runnerRoute = await toolRunnerClient.route('bash', permissionStore.getRunnerMode());
+        if (typeof runnerRoute === 'string') {
+          return { success: false, output: runnerRoute };
+        }
+
         const evalCommand = typeof args.evalCommand === 'string' ? args.evalCommand.trim() : '';
         if (!evalCommand) return { success: false, output: 'Missing required parameter: evalCommand' };
 
@@ -424,12 +680,12 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
         if (!metricName) return { success: false, output: 'Missing required parameter: metricName' };
 
         const rawTargets = args.targetFiles;
-        const targetFiles = Array.isArray(rawTargets)
+        const targetFilesInput = Array.isArray(rawTargets)
           ? rawTargets.map((f) => String(f).trim()).filter(Boolean)
           : typeof rawTargets === 'string' && rawTargets.trim()
             ? rawTargets.split(',').map((f) => f.trim()).filter(Boolean)
             : [];
-        if (targetFiles.length === 0) {
+        if (targetFilesInput.length === 0) {
           return { success: false, output: 'Missing required parameter: targetFiles (provide at least one relative file path).' };
         }
 
@@ -448,12 +704,28 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
           return { success: false, output: pathDeniedMessage(realWorkspace, ctx, 'directory') };
         }
 
-        // Verify every target file stays inside realWorkspace and passes path jail.
-        for (const tf of targetFiles) {
+        // Canonicalize every targetFile (including symlink targets), verify containment
+        // within realWorkspace + write path jail, and pass validated canonical relative paths.
+        const canonicalTargetFiles: string[] = [];
+        for (const tf of targetFilesInput) {
           const absTarget = path.isAbsolute(tf) ? path.resolve(tf) : path.resolve(realWorkspace, tf);
-          if (!isWithinDir(absTarget, realWorkspace) || !isPathAllowed(absTarget, ctx, 'write')) {
-            return { success: false, output: `Refused: targetFile "${tf}" resolves outside allowed workspace (${realWorkspace}).` };
+          let canonicalTarget: string;
+          try {
+            canonicalTarget = await fs.promises.realpath(absTarget);
+          } catch {
+            canonicalTarget = realpathOfTarget(absTarget);
           }
+          if (!isWithinDir(canonicalTarget, realWorkspace) || !isPathAllowed(canonicalTarget, ctx, 'write')) {
+            return {
+              success: false,
+              output: `Refused: targetFile "${tf}" (resolves to ${canonicalTarget}) is outside allowed workspace (${realWorkspace}).`,
+            };
+          }
+          const relTarget = path.relative(realWorkspace, canonicalTarget);
+          if (!relTarget || relTarget.startsWith('..') || path.isAbsolute(relTarget)) {
+            return { success: false, output: `Refused: invalid targetFile "${tf}".` };
+          }
+          canonicalTargetFiles.push(relTarget);
         }
 
         const gitCheck = await checkCleanGitRepoAsync(realWorkspace);
@@ -463,10 +735,13 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
 
         let programMd = typeof args.programMd === 'string' && args.programMd.trim() ? args.programMd : '';
         if (!programMd) {
-          try {
-            programMd = await fs.promises.readFile(path.join(realWorkspace, 'program.md'), 'utf-8');
-          } catch {
+          const readProg = await readJailedProgramMd(realWorkspace, ctx);
+          if (readProg.ok) {
+            programMd = readProg.content;
+          } else if (readProg.missing) {
             programMd = DEFAULT_PROGRAM_MD;
+          } else {
+            return readProg.result;
           }
         }
 
@@ -474,10 +749,14 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
         const maxIterations = clampInt(args.maxIterations, 5, 1, 50);
         const timeLimitPerEvalMs = clampInt(args.timeLimitPerEvalMs, 120_000, 5_000, 600_000);
         const agentId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : 'build';
+        const callerPolicy = bridge.getCallerApprovalPolicy?.() ?? {
+          approvalMode: 'destructiveReqConfirm' as ApprovalMode,
+          approvalFollowsToggle: false,
+        };
 
         const config: AutoResearchConfig = {
           workspacePath: realWorkspace,
-          targetFiles,
+          targetFiles: canonicalTargetFiles,
           evalCommand,
           metricName,
           metricDirection,
@@ -485,43 +764,131 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
           maxIterations,
           timeLimitPerEvalMs,
           agentId,
+          approvalMode: callerPolicy.approvalMode,
+          approvalFollowsToggle: callerPolicy.approvalFollowsToggle,
         };
 
-        void engine.start(config, deps, (progress: AutoResearchProgress) => {
-          const win = bridge.getWindow();
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('autoresearch:progress', progress);
-          }
-        }).catch((err: unknown) => {
-          log.error('[AutoResearch tool] start() threw:', err);
+        // Wait only for synchronous/initial startup acceptance or rejection;
+        // once accepted, the experiment loop continues asynchronously in the background.
+        let startedRunId: string | null = null;
+        let resolveStartup!: (outcome: { ok: true; runId: string } | { ok: false; error: string }) => void;
+        const startupPromise = new Promise<{ ok: true; runId: string } | { ok: false; error: string }>((resolve) => {
+          resolveStartup = resolve;
         });
+
+        let startupSettled = false;
+        const settleStartup = (outcome: { ok: true; runId: string } | { ok: false; error: string }): void => {
+          if (startupSettled) return;
+          startupSettled = true;
+          resolveStartup(outcome);
+        };
+
+        let runPromise: Promise<void>;
+        try {
+          runPromise = engine.start(
+            config,
+            deps,
+            (progress: AutoResearchProgress) => {
+              const win = bridge.getWindow();
+              if (win && !win.isDestroyed()) {
+                win.webContents.send('autoresearch:progress', progress);
+              }
+            },
+            (runId: string) => {
+              startedRunId = runId;
+              ownedRun = { runId, ownerSessionId: ctx.sessionId };
+              settleStartup({ ok: true, runId });
+            },
+          );
+        } catch (err: unknown) {
+          return { success: false, output: `AutoResearch failed to start: ${formatErr(err)}` };
+        }
+
+        void runPromise.then(
+          () => {
+            if (ownedRun && startedRunId && ownedRun.runId === startedRunId) ownedRun = null;
+            if (!startupSettled) {
+              const id = engine.getState().runId || ('ar_' + crypto.randomUUID().slice(0, 12));
+              settleStartup({ ok: true, runId: id });
+            }
+          },
+          (err: unknown) => {
+            if (ownedRun && startedRunId && ownedRun.runId === startedRunId) ownedRun = null;
+            if (!startupSettled) {
+              settleStartup({ ok: false, error: formatErr(err) });
+            } else {
+              log.error('[AutoResearch tool] Background run failed:', err);
+            }
+          },
+        );
+
+        const startup = await startupPromise;
+        if (!startup.ok) {
+          return { success: false, output: `AutoResearch failed to start: ${startup.error}` };
+        }
 
         return {
           success: true,
           output:
-            `AutoResearch started in ${realWorkspace} (${maxIterations} max iterations, optimizing ${metricName} [${metricDirection} is better], ` +
-            `targetFiles: ${targetFiles.join(', ')}). Use autoresearch_status / autoresearch_history to monitor or autoresearch_stop to halt.`,
-          metadata: { workspacePath: realWorkspace, maxIterations, metricName, metricDirection },
+            `AutoResearch started (runId: ${startup.runId}) in isolated worktree for ${realWorkspace} ` +
+            `(${maxIterations} max iterations, optimizing ${metricName} [${metricDirection} is better], ` +
+            `targetFiles: ${canonicalTargetFiles.join(', ')}). Use autoresearch_status / autoresearch_history to monitor or autoresearch_stop(runId="${startup.runId}") to halt.`,
+          metadata: { runId: startup.runId, workspacePath: realWorkspace, maxIterations, metricName, metricDirection },
         };
       },
     },
     {
       id: 'autoresearch_stop',
-      description: 'Stop a currently running AutoResearch experiment loop.',
-      parameters: [],
-      execute: async (_args, ctx): Promise<ToolResult> => {
+      description:
+        'Stop a running AutoResearch experiment loop. Pass runId to cancel a run started by this session, or global=true to stop a run started by another session/user.',
+      parameters: [
+        { name: 'runId', type: 'string', description: 'Run ID returned by autoresearch_start (required unless global=true)', required: false },
+        { name: 'global', type: 'boolean', description: 'Explicitly authorize stopping a run started outside this session (default: false)', required: false, default: false },
+      ],
+      execute: async (args, ctx): Promise<ToolResult> => {
         if (isNestedEngineSession(ctx.sessionId)) {
           return { success: false, output: 'Refused: inner AutoResearch/MetaHarness sessions cannot stop the parent loop.' };
         }
-        bridge.getEngine().stop();
-        return { success: true, output: 'AutoResearch stop requested.' };
+        const engine = bridge.getEngine();
+        const st = engine.getState();
+        const activeRunId = st.runId ?? ownedRun?.runId ?? null;
+        if (st.status !== 'running' && !ownedRun) {
+          return { success: false, output: 'No active AutoResearch run to stop.' };
+        }
+        const requestedRunId = typeof args.runId === 'string' && args.runId.trim() ? args.runId.trim() : null;
+        const allowGlobal = args.global === true;
+
+        if (!allowGlobal) {
+          if (!ownedRun || ownedRun.ownerSessionId !== ctx.sessionId) {
+            return {
+              success: false,
+              output:
+                'Refused: the active AutoResearch run was not started by this session. ' +
+                'Pass global=true (requires explicit approval) to stop an external or user-started run.',
+            };
+          }
+          if (!requestedRunId || requestedRunId !== ownedRun.runId) {
+            return {
+              success: false,
+              output: `Refused: runId mismatch (expected "${ownedRun.runId}", got "${requestedRunId ?? '(none)'}").`,
+            };
+          }
+        }
+
+        engine.stop();
+        ownedRun = null;
+        return {
+          success: true,
+          output: `AutoResearch stop signal sent${activeRunId ? ` for run ${activeRunId}` : ''}. Poll autoresearch_status to confirm termination.`,
+          metadata: { runId: activeRunId, global: allowGlobal },
+        };
       },
     },
   ];
 }
 
 // ─── 3. Library Tools ────────────────────────────────────────────────────────
-// Strictly read/search + raw source ingestion only. Never exposes human-only
+// Strictly read/search + fd-bound raw source ingestion only. Never exposes human-only
 // `approve`, `removeEntry`, `removeSource`, or `review-*` operations.
 
 export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] {
@@ -553,7 +920,7 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
           };
           return { success: true, output: JSON.stringify(summary, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `library_list failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `library_list failed: ${formatErr(err)}` };
         }
       },
     },
@@ -575,7 +942,7 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
             output: JSON.stringify({ query, total: hits.length, hits: hits.slice(0, limit) }, null, 2),
           };
         } catch (err: unknown) {
-          return { success: false, output: `library_search failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `library_search failed: ${formatErr(err)}` };
         }
       },
     },
@@ -624,7 +991,7 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
             truncated,
           };
         } catch (err: unknown) {
-          return { success: false, output: `library_read failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `library_read failed: ${formatErr(err)}` };
         }
       },
     },
@@ -651,7 +1018,7 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
           const source = await getLibrary().addPage(parsed.toString());
           return { success: true, output: JSON.stringify(source, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `library_add_page failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `library_add_page failed: ${formatErr(err)}` };
         }
       },
     },
@@ -668,7 +1035,7 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
           const source = await getLibrary().addWikipedia(query);
           return { success: true, output: JSON.stringify(source, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `library_add_wikipedia failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `library_add_wikipedia failed: ${formatErr(err)}` };
         }
       },
     },
@@ -679,13 +1046,14 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
         { name: 'path', type: 'string', description: 'Path to the local file to ingest', required: true },
       ],
       execute: async (args, ctx): Promise<ToolResult> => {
-        const resolved = await resolveAllowedRegularFile(args.path as string | undefined, ctx);
-        if (!resolved.ok) return resolved.result;
+        const readRes = await readJailedRegularFileBuffer(args.path as string | undefined, ctx, MAX_LIBRARY_FILE_BYTES);
+        if (!readRes.ok) return readRes.result;
         try {
-          const source = await getLibrary().addFile(resolved.realPath);
+          // Persist the exact bytes read from the validated file descriptor (no pathname reopen race).
+          const source = await getLibrary().addFileBuffer(readRes.realPath, readRes.buffer);
           return { success: true, output: JSON.stringify(source, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `library_add_file failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `library_add_file failed: ${formatErr(err)}` };
         }
       },
     },
@@ -694,14 +1062,25 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
 
 // ─── 4. Meta-Harness Tools ───────────────────────────────────────────────────
 
-export function createMetaHarnessTools(getRunner: () => MetaHarnessRunner | null): ToolDefinition[] {
+export interface MetaHarnessToolBridge {
+  getRunner: () => MetaHarnessRunner | null;
+  getCallerApprovalPolicy?: () => CallerApprovalPolicy;
+}
+
+export function createMetaHarnessTools(
+  bridgeOrGetRunner: MetaHarnessToolBridge | (() => MetaHarnessRunner | null),
+): ToolDefinition[] {
+  const bridge: MetaHarnessToolBridge =
+    typeof bridgeOrGetRunner === 'function' ? { getRunner: bridgeOrGetRunner } : bridgeOrGetRunner;
+  let ownedRun: { runId: string; ownerSessionId: string } | null = null;
+
   return [
     {
       id: 'metaharness_status',
       description: 'Check the status and active run progress of the Meta-Harness self-improvement optimizer.',
       parameters: [],
       execute: async (): Promise<ToolResult> => {
-        const runner = getRunner();
+        const runner = bridge.getRunner();
         if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
         const active = runner.getActiveRun();
         return {
@@ -735,7 +1114,7 @@ export function createMetaHarnessTools(getRunner: () => MetaHarnessRunner | null
         { name: 'limit', type: 'number', description: 'Maximum runs to return (default: 10, max: 50)', required: false, default: 10 },
       ],
       execute: async (args): Promise<ToolResult> => {
-        const runner = getRunner();
+        const runner = bridge.getRunner();
         if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
         const limit = clampInt(args.limit, 10, 1, 50);
         const runs = (runner.getHistory() ?? []).slice(0, limit).map((r) => ({
@@ -759,7 +1138,7 @@ export function createMetaHarnessTools(getRunner: () => MetaHarnessRunner | null
         { name: 'runId', type: 'string', description: 'Meta-Harness run ID', required: true },
       ],
       execute: async (args): Promise<ToolResult> => {
-        const runner = getRunner();
+        const runner = bridge.getRunner();
         if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
         const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
         if (!runId) return { success: false, output: 'Missing required parameter: runId' };
@@ -791,11 +1170,16 @@ export function createMetaHarnessTools(getRunner: () => MetaHarnessRunner | null
         if (isNestedEngineSession(ctx.sessionId)) {
           return { success: false, output: 'Refused: cannot start Meta-Harness recursively from inside an inner AutoResearch/MetaHarness session.' };
         }
-        const runner = getRunner();
+        const runner = bridge.getRunner();
         if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
         if (runner.isRunning()) {
           return { success: false, output: 'A Meta-Harness run is already in progress. Use metaharness_status or metaharness_stop.' };
         }
+
+        const callerPolicy = bridge.getCallerApprovalPolicy?.() ?? {
+          approvalMode: 'destructiveReqConfirm' as ApprovalMode,
+          approvalFollowsToggle: false,
+        };
 
         const config: MetaHarnessConfig = {
           ...DEFAULT_META_HARNESS_CONFIG,
@@ -804,35 +1188,79 @@ export function createMetaHarnessTools(getRunner: () => MetaHarnessRunner | null
           maxIterations: clampInt(args.maxIterations, 5, 1, 20),
           candidatesPerIteration: clampInt(args.candidatesPerIteration, 2, 1, 5),
           evaluationTimeoutMs: clampInt(args.evaluationTimeoutMs, 60_000, 10_000, 300_000),
+          approvalMode: callerPolicy.approvalMode,
+          approvalFollowsToggle: callerPolicy.approvalFollowsToggle,
           ...(typeof args.proposerModel === 'string' && args.proposerModel.trim() ? { proposerModel: args.proposerModel.trim() } : {}),
           ...(typeof args.evaluationModel === 'string' && args.evaluationModel.trim() ? { evaluationModel: args.evaluationModel.trim() } : {}),
         };
 
-        void runner.start(config).catch((err: unknown) => {
-          log.error('[MetaHarness tool] Run failed:', err);
-        });
+        const runPromise = runner.start(config);
+        const runId = runner.getActiveRun()?.id ?? ('mhr_' + crypto.randomUUID().slice(0, 12));
+        ownedRun = { runId, ownerSessionId: ctx.sessionId };
+        void runPromise.then(
+          () => {
+            if (ownedRun?.runId === runId) ownedRun = null;
+          },
+          (err: unknown) => {
+            if (ownedRun?.runId === runId) ownedRun = null;
+            log.error('[MetaHarness tool] Run failed:', err);
+          },
+        );
 
         return {
           success: true,
           output:
-            `Meta-Harness started for agent "${config.targetAgentId}" (${config.maxIterations} iterations, ` +
-            `${config.candidatesPerIteration} candidates/iter). Monitor with metaharness_status or stop with metaharness_stop.`,
-          metadata: { targetAgentId: config.targetAgentId, maxIterations: config.maxIterations },
+            `Meta-Harness started (runId: ${runId}) for agent "${config.targetAgentId}" (${config.maxIterations} iterations, ` +
+            `${config.candidatesPerIteration} candidates/iter). Monitor with metaharness_status or stop with metaharness_stop(runId="${runId}").`,
+          metadata: { runId, targetAgentId: config.targetAgentId, maxIterations: config.maxIterations },
         };
       },
     },
     {
       id: 'metaharness_stop',
-      description: 'Abort the currently running Meta-Harness optimization run.',
-      parameters: [],
-      execute: async (_args, ctx): Promise<ToolResult> => {
+      description:
+        'Abort the currently running Meta-Harness optimization run. Pass runId for a run started by this session, or global=true to stop an external/user run.',
+      parameters: [
+        { name: 'runId', type: 'string', description: 'Run ID returned by metaharness_start (required unless global=true)', required: false },
+        { name: 'global', type: 'boolean', description: 'Explicitly authorize stopping a run started outside this session (default: false)', required: false, default: false },
+      ],
+      execute: async (args, ctx): Promise<ToolResult> => {
         if (isNestedEngineSession(ctx.sessionId)) {
           return { success: false, output: 'Refused: inner AutoResearch/MetaHarness sessions cannot abort the parent run.' };
         }
-        const runner = getRunner();
+        const runner = bridge.getRunner();
         if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
+        if (!runner.isRunning() && !ownedRun) {
+          return { success: false, output: 'No active Meta-Harness run to stop.' };
+        }
+        const activeRunId = runner.getActiveRun()?.id ?? ownedRun?.runId ?? null;
+        const requestedRunId = typeof args.runId === 'string' && args.runId.trim() ? args.runId.trim() : null;
+        const allowGlobal = args.global === true;
+
+        if (!allowGlobal) {
+          if (!ownedRun || ownedRun.ownerSessionId !== ctx.sessionId) {
+            return {
+              success: false,
+              output:
+                'Refused: the active Meta-Harness run was not started by this session. ' +
+                'Pass global=true (requires explicit approval) to stop an external or user-started run.',
+            };
+          }
+          if (!requestedRunId || requestedRunId !== ownedRun.runId) {
+            return {
+              success: false,
+              output: `Refused: runId mismatch (expected "${ownedRun.runId}", got "${requestedRunId ?? '(none)'}").`,
+            };
+          }
+        }
+
         runner.abort();
-        return { success: true, output: 'Meta-Harness abort requested.' };
+        ownedRun = null;
+        return {
+          success: true,
+          output: `Meta-Harness abort signal sent${activeRunId ? ` for run ${activeRunId}` : ''}. Poll metaharness_status to confirm termination.`,
+          metadata: { runId: activeRunId, global: allowGlobal },
+        };
       },
     },
   ];
@@ -843,11 +1271,14 @@ export function createMetaHarnessTools(getRunner: () => MetaHarnessRunner | null
 export interface BenchmarkToolBridge {
   getRunner: () => BenchmarkRunner | null;
   getDefaultModel: () => { provider: ProviderId; model: string } | null;
+  getProviderRegistry?: () => ProviderRegistry | null;
 }
 
 const VALID_SELF_PLAY_CATEGORIES: ReadonlySet<string> = new Set(['completion', 'explanation', 'refactor', 'bugfix']);
 
 export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinition[] {
+  let ownedRun: { runId: string; ownerSessionId: string } | null = null;
+
   return [
     {
       id: 'benchmark_status',
@@ -862,6 +1293,7 @@ export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinitio
           output: JSON.stringify(
             {
               running: runner.isRunning(),
+              activeRunId: runner.isRunning() ? (ownedRun?.runId ?? null) : null,
               latestRun: latest
                 ? {
                     id: latest.id,
@@ -902,12 +1334,12 @@ export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinitio
       id: 'benchmark_run',
       description:
         'Start a Vibe model benchmark run asynchronously in the background. ' +
-        'Optionally pass models as ["provider:model", ...] (defaults to the active orchestrator model) and customTasks.',
+        'Optionally pass models as ["provider:model", ...] (omitting models uses the configured defaultProvider/defaultModel) and customTasks.',
       parameters: [
         {
           name: 'models',
           type: 'string[]',
-          description: 'Optional list of "provider:model" identifiers (e.g. ["llamacpp:qwen3"]). Defaults to active default model.',
+          description: 'Optional list of "provider:model" identifiers (e.g. ["llamacpp:qwen3"]). Omitting models uses the configured default model.',
           required: false,
         },
         { name: 'warmup', type: 'boolean', description: 'Whether to run a warmup prompt first (default: false)', required: false, default: false },
@@ -933,24 +1365,37 @@ export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinitio
         const modelList: Array<{ provider: ProviderId; model: string }> = [];
         const rawModels = args.models;
         const entries = Array.isArray(rawModels)
-          ? rawModels.map((m) => String(m).trim()).filter(Boolean)
+          ? rawModels.map((m) => String(m).trim())
           : typeof rawModels === 'string' && rawModels.trim()
-            ? rawModels.split(',').map((m) => m.trim()).filter(Boolean)
+            ? rawModels.split(',').map((m) => m.trim())
             : [];
 
         if (entries.length === 0) {
-          if (!defaultModel) {
+          if (!defaultModel || !defaultModel.model.trim()) {
             return { success: false, output: 'No models specified and no default model is configured.' };
           }
-          modelList.push(defaultModel);
+          modelList.push({ provider: defaultModel.provider, model: defaultModel.model.trim() });
         } else {
           for (const entry of entries) {
+            if (!entry) {
+              return { success: false, output: 'Invalid models entry: model name cannot be empty.' };
+            }
             const sep = entry.indexOf(':');
             if (sep > 0) {
-              modelList.push({
-                provider: entry.slice(0, sep) as ProviderId,
-                model: entry.slice(sep + 1),
-              });
+              const providerRaw = entry.slice(0, sep).trim();
+              const modelName = entry.slice(sep + 1).trim();
+              if (!modelName) {
+                return { success: false, output: `Invalid model entry "${entry}": model name after "${providerRaw}:" cannot be empty.` };
+              }
+              if (!VALID_PROVIDER_SET.has(providerRaw)) {
+                return {
+                  success: false,
+                  output: `Unknown provider "${providerRaw}" in "${entry}". Valid providers: ${ALL_PROVIDER_IDS.join(', ')}.`,
+                };
+              }
+              modelList.push({ provider: providerRaw as ProviderId, model: modelName });
+            } else if (sep === 0) {
+              return { success: false, output: `Invalid model entry "${entry}": missing provider before ":".` };
             } else if (defaultModel) {
               modelList.push({ provider: defaultModel.provider, model: entry });
             } else {
@@ -959,55 +1404,142 @@ export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinitio
           }
         }
 
-        let customTasks: Array<{ prompt: string; category?: string; name?: string; expectedKeywords?: string[] }> | undefined;
-        if (args.customTasks !== undefined) {
-          let rawTasks: unknown = args.customTasks;
-          if (typeof rawTasks === 'string' && rawTasks.trim()) {
-            try {
-              rawTasks = JSON.parse(rawTasks);
-            } catch {
-              return { success: false, output: 'Invalid customTasks: expected a JSON array of { prompt, category?, name?, expectedKeywords? }.' };
+        // Validate every requested provider against the provider registry before launching.
+        const registry = bridge.getProviderRegistry?.() ?? null;
+        if (registry) {
+          const unavailable = new Set<string>();
+          for (const entry of modelList) {
+            if (!VALID_PROVIDER_SET.has(entry.provider) || !registry.isProviderConfigured(entry.provider)) {
+              unavailable.add(entry.provider);
             }
           }
-          if (Array.isArray(rawTasks) && rawTasks.length > 0) {
-            customTasks = rawTasks
-              .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object' && typeof (t as Record<string, unknown>).prompt === 'string'))
-              .map((t) => ({
-                prompt: String(t.prompt),
-                ...(typeof t.category === 'string' ? { category: t.category } : {}),
-                ...(typeof t.name === 'string' ? { name: t.name } : {}),
-                ...(Array.isArray(t.expectedKeywords) ? { expectedKeywords: t.expectedKeywords.map(String) } : {}),
-              }));
+          if (unavailable.size > 0) {
+            return {
+              success: false,
+              output: `Benchmark refused: provider(s) not configured or unavailable: ${[...unavailable].join(', ')}.`,
+            };
           }
         }
 
-        void runner.runBenchmark(modelList, {
-          warmup: args.warmup === true,
-          useVibePreamble: args.useVibePreamble === true,
-          ...(customTasks ? { customTasks } : {}),
-        }).catch((err: unknown) => {
-          log.error('[Benchmark tool] runBenchmark failed:', err);
-        });
+        // Strict validation for customTasks: never silently drop malformed tasks or fall through to built-in suite.
+        let customTasks: Array<{ prompt: string; category?: string; name?: string; expectedKeywords?: string[] }> | undefined;
+        if (args.customTasks !== undefined) {
+          let rawTasks: unknown = args.customTasks;
+          if (typeof rawTasks === 'string') {
+            if (!rawTasks.trim()) {
+              return { success: false, output: 'Invalid customTasks: provide a non-empty JSON array of task objects or omit customTasks.' };
+            }
+            try {
+              rawTasks = JSON.parse(rawTasks);
+            } catch {
+              return { success: false, output: 'Invalid customTasks: expected a valid JSON array of { prompt, category?, name?, expectedKeywords? }.' };
+            }
+          }
+          if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
+            return { success: false, output: 'Invalid customTasks: expected a non-empty array of { prompt, category?, name?, expectedKeywords? } objects.' };
+          }
+          const validated: Array<{ prompt: string; category?: string; name?: string; expectedKeywords?: string[] }> = [];
+          for (let i = 0; i < rawTasks.length; i++) {
+            const t = rawTasks[i];
+            if (!t || typeof t !== 'object' || Array.isArray(t)) {
+              return { success: false, output: `Invalid customTasks[${i}]: expected an object with a non-empty string "prompt".` };
+            }
+            const rec = t as Record<string, unknown>;
+            if (typeof rec.prompt !== 'string' || !rec.prompt.trim()) {
+              return { success: false, output: `Invalid customTasks[${i}]: "prompt" must be a non-empty string.` };
+            }
+            if (rec.category !== undefined && typeof rec.category !== 'string') {
+              return { success: false, output: `Invalid customTasks[${i}]: "category" must be a string when provided.` };
+            }
+            if (rec.name !== undefined && typeof rec.name !== 'string') {
+              return { success: false, output: `Invalid customTasks[${i}]: "name" must be a string when provided.` };
+            }
+            if (
+              rec.expectedKeywords !== undefined &&
+              (!Array.isArray(rec.expectedKeywords) || !rec.expectedKeywords.every((k) => typeof k === 'string'))
+            ) {
+              return { success: false, output: `Invalid customTasks[${i}]: "expectedKeywords" must be an array of strings when provided.` };
+            }
+            validated.push({
+              prompt: rec.prompt.trim(),
+              ...(typeof rec.category === 'string' && rec.category.trim() ? { category: rec.category.trim() } : {}),
+              ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
+              ...(Array.isArray(rec.expectedKeywords) ? { expectedKeywords: rec.expectedKeywords as string[] } : {}),
+            });
+          }
+          customTasks = validated;
+        }
+
+        const runId = 'bm_' + crypto.randomUUID().slice(0, 12);
+        ownedRun = { runId, ownerSessionId: ctx.sessionId };
+        void runner
+          .runBenchmark(modelList, {
+            warmup: args.warmup === true,
+            useVibePreamble: args.useVibePreamble === true,
+            ...(customTasks ? { customTasks } : {}),
+          })
+          .then(
+            () => {
+              if (ownedRun?.runId === runId) ownedRun = null;
+            },
+            (err: unknown) => {
+              if (ownedRun?.runId === runId) ownedRun = null;
+              log.error('[Benchmark tool] runBenchmark failed:', err);
+            },
+          );
 
         return {
           success: true,
-          output: `Benchmark started for ${modelList.map((m) => `${m.provider}:${m.model}`).join(', ')}. Monitor with benchmark_status or abort with benchmark_stop.`,
-          metadata: { models: modelList },
+          output: `Benchmark started (runId: ${runId}) for ${modelList.map((m) => `${m.provider}:${m.model}`).join(', ')}. Monitor with benchmark_status or abort with benchmark_stop(runId="${runId}").`,
+          metadata: { runId, models: modelList },
         };
       },
     },
     {
       id: 'benchmark_stop',
-      description: 'Abort the currently running Vibe model benchmark.',
-      parameters: [],
-      execute: async (_args, ctx): Promise<ToolResult> => {
+      description:
+        'Abort the currently running Vibe model benchmark. Pass runId for a run started by this session, or global=true to stop an external/user run.',
+      parameters: [
+        { name: 'runId', type: 'string', description: 'Run ID returned by benchmark_run (required unless global=true)', required: false },
+        { name: 'global', type: 'boolean', description: 'Explicitly authorize stopping a run started outside this session (default: false)', required: false, default: false },
+      ],
+      execute: async (args, ctx): Promise<ToolResult> => {
         if (isNestedEngineSession(ctx.sessionId)) {
           return { success: false, output: 'Refused: inner AutoResearch/MetaHarness sessions cannot abort benchmarks.' };
         }
         const runner = bridge.getRunner();
         if (!runner) return { success: false, output: 'Benchmark runner is not initialized.' };
+        if (!runner.isRunning() && !ownedRun) {
+          return { success: false, output: 'No active benchmark run to stop.' };
+        }
+        const activeRunId = ownedRun?.runId ?? null;
+        const requestedRunId = typeof args.runId === 'string' && args.runId.trim() ? args.runId.trim() : null;
+        const allowGlobal = args.global === true;
+
+        if (!allowGlobal) {
+          if (!ownedRun || ownedRun.ownerSessionId !== ctx.sessionId) {
+            return {
+              success: false,
+              output:
+                'Refused: the active benchmark run was not started by this session. ' +
+                'Pass global=true (requires explicit approval) to stop an external or user-started run.',
+            };
+          }
+          if (!requestedRunId || requestedRunId !== ownedRun.runId) {
+            return {
+              success: false,
+              output: `Refused: runId mismatch (expected "${ownedRun.runId}", got "${requestedRunId ?? '(none)'}").`,
+            };
+          }
+        }
+
         runner.abort();
-        return { success: true, output: 'Benchmark abort requested.' };
+        ownedRun = null;
+        return {
+          success: true,
+          output: `Benchmark abort signal sent${activeRunId ? ` for run ${activeRunId}` : ''}. Poll benchmark_status to confirm termination.`,
+          metadata: { runId: activeRunId, global: allowGlobal },
+        };
       },
     },
     {
@@ -1056,7 +1588,7 @@ export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinitio
           const tasks = await runner.generateSelfPlayTasks({ sourceDir: realDir, taskCount, categories: finalCats });
           return { success: true, output: JSON.stringify({ count: tasks.length, tasks }, null, 2) };
         } catch (err: unknown) {
-          return { success: false, output: `benchmark_generate_tasks failed: ${err instanceof Error ? err.message : String(err)}` };
+          return { success: false, output: `benchmark_generate_tasks failed: ${formatErr(err)}` };
         }
       },
     },

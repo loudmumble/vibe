@@ -550,6 +550,8 @@ export interface EngineRunOptions {
   approvalFollowsToggle?: boolean;
   /** @deprecated Use approvalMode instead. Accepted for backwards compat. */
   autoApprove?: boolean;
+  /** Optional per-run agent parameter/tool overrides (avoids mutating shared AGENT_DEFINITIONS). */
+  agentOverride?: Partial<AgentDefinition>;
 
   // ── Prompt control (Legacy/Pi/Mythos/CLI bridges) ──────────────────
   /** Override auto-detection: force full (verbose) system prompt regardless of context size */

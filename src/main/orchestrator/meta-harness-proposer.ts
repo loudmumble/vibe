@@ -50,10 +50,10 @@ export class ProposerEngine {
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;
-  private readonly skillRegistry: SkillRegistry;
-  private readonly templateRegistry: PromptTemplateRegistry;
+  private skillRegistry: SkillRegistry;
+  private templateRegistry: PromptTemplateRegistry;
   private readonly traceCollector: TraceCollector;
-  private readonly cwd: string;
+  private cwd: string;
 
   constructor(
     window: BrowserWindow,
@@ -75,9 +75,19 @@ export class ProposerEngine {
     this.cwd = cwd;
   }
 
+  updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    this.cwd = cwd;
+    this.skillRegistry = skillRegistry;
+    this.templateRegistry = templateRegistry;
+  }
+
   // ─── Public API ─────────────────────────────────────────────────────────
 
-  async propose(context: ProposerContext, signal?: AbortSignal): Promise<ProposerOutput> {
+  async propose(
+    context: ProposerContext,
+    signal?: AbortSignal,
+    approvalPolicy?: { approvalMode?: import('./providers/types').ApprovalMode; approvalFollowsToggle?: boolean },
+  ): Promise<ProposerOutput> {
     if (signal?.aborted) {
       return { diagnosis: 'Aborted before proposing.', hypotheses: [], candidates: [] };
     }
@@ -107,7 +117,8 @@ export class ProposerEngine {
           agentId: 'daedalus',
           userMessage: promptText,
           signal,
-          autoApprove: true,
+          approvalMode: approvalPolicy?.approvalMode ?? 'destructiveReqConfirm',
+          approvalFollowsToggle: approvalPolicy?.approvalFollowsToggle ?? false,
           maxIterOverride: 5,
         });
       } finally {
