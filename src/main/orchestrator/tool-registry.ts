@@ -62,6 +62,7 @@ const AGENT_EXECUTE_TOOLS = new Set([
   'attack_path_generate', 'exploit_guidance_get', 'athena_ingest',
   'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate',
   'gdb_run', 'heap_analyze',
+  'process_start', 'process_output', 'process_input', 'process_stop', 'process_list',
 ]);
 const AGENT_GIT_TOOLS = new Set([
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',

@@ -35,6 +35,9 @@ export interface ProviderConfig {
   /** API key for key-based auth (Anthropic, OpenAI, OpenRouter) */
   apiKey?: string;
 
+  /** Optional additional API keys for automatic short-cooldown rotation on 429/auth errors */
+  apiKeys?: string[];
+
   /** Base URL override (Ollama URL, OpenRouter base, etc.) */
   baseUrl?: string;
 
@@ -299,6 +302,12 @@ export interface ProviderSettings {
    * security/RE workflows where raw token/key inspection is intentional.
    */
   secretRedactionEnabled?: boolean;
+
+  /** Ordered fallback provider/model chain tried automatically on 429/auth/transient errors. */
+  fallbackProviders?: Array<{ provider: ProviderId; model: string }>;
+
+  /** Opt-in idle cold-cache compaction delay in seconds (0 = disabled, default: 0). */
+  idleCompactAfterSeconds?: number;
 
   /** @deprecated Use approvalMode instead. Retained for backwards-compatibility on settings load. */
   autoApprove?: boolean;

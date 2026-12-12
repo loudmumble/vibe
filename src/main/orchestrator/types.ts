@@ -1,4 +1,5 @@
 // ─── Provider Types (re-exported from providers/) ───────────────────────────
+import type { ProviderId } from './providers/types';
 export type {
   ProviderId,
   ProviderConfig,
@@ -665,6 +666,8 @@ export interface OrchestratorState {
   pathJailOverride?: boolean;
   /** Pervasive secret redaction (default true; can be toggled off for local security/RE sessions). */
   secretRedactionEnabled?: boolean;
+  fallbackProviders?: Array<{ provider: ProviderId; model: string }>;
+  idleCompactAfterSeconds?: number;
   /** Tool approval mode — supersedes autoApprove */
   approvalMode?: import('./providers/types').ApprovalMode;
   maxIterOverride?: number;
@@ -835,6 +838,29 @@ export interface StreamEventAuditReport {
   report: AuditSummaryReport;
 }
 
+export interface StreamEventCacheClock {
+  type: 'cache_clock';
+  requestId: string;
+  sessionId: string;
+  status: 'warm' | 'cold' | 'local_kv' | 'unknown';
+  providerId: ProviderId | null;
+  model: string | null;
+  expiresAt: number | null;
+  remainingMs: number;
+  cacheReadTokens: number;
+}
+
+export interface StreamEventProviderFallback {
+  type: 'provider_fallback';
+  requestId: string;
+  fromProvider: ProviderId;
+  fromModel: string;
+  toProvider: ProviderId;
+  toModel: string;
+  reason: string;
+  keyRotated: boolean;
+}
+
 export type OrchestratorStreamEvent =
   | StreamEventRunStart
   | StreamEventText
@@ -853,7 +879,9 @@ export type OrchestratorStreamEvent =
   | StreamEventToolResult
   | StreamEventThoughts
   | StreamEventCitations
-  | StreamEventAuditReport;
+  | StreamEventAuditReport
+  | StreamEventCacheClock
+  | StreamEventProviderFallback;
 
 // ─── Benchmark Types ────────────────────────────────────────────────────────
 

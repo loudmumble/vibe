@@ -35,6 +35,10 @@ DESTRUCTIVE_TOOLS.add('computer_use');
 // Dynamic debugging and live /proc/<pid>/mem inspection execute/attach to processes and require approval in risky mode.
 DESTRUCTIVE_TOOLS.add('gdb_run');
 DESTRUCTIVE_TOOLS.add('heap_analyze');
+// Managed background processes spawn/signal host processes and require approval in risky mode.
+DESTRUCTIVE_TOOLS.add('process_start');
+DESTRUCTIVE_TOOLS.add('process_input');
+DESTRUCTIVE_TOOLS.add('process_stop');
 
 export type AskMode = 'risky' | 'all';
 /** Where file, shell and git tools run: see tool-runner-client.ts. */

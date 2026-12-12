@@ -133,6 +133,9 @@ function openProviderSecrets(settings: ProviderSettingsFile): ProviderSettingsFi
       if (typeof conf.apiKey === 'string' && conf.apiKey) {
         conf.apiKey = openSecret(conf.apiKey);
       }
+      if (Array.isArray(conf.apiKeys)) {
+        conf.apiKeys = conf.apiKeys.map((k) => (typeof k === 'string' && k ? openSecret(k) : k));
+      }
       if (conf.google) {
         if (typeof conf.google.geminiApiKey === 'string' && conf.google.geminiApiKey) {
           conf.google.geminiApiKey = openSecret(conf.google.geminiApiKey);
@@ -159,6 +162,9 @@ function sealProviderSecrets(settings: ProviderSettingsFile): ProviderSettingsFi
       if (!conf) continue;
       if (typeof conf.apiKey === 'string' && conf.apiKey) {
         conf.apiKey = sealSecret(conf.apiKey);
+      }
+      if (Array.isArray(conf.apiKeys)) {
+        conf.apiKeys = conf.apiKeys.map((k) => (typeof k === 'string' && k ? sealSecret(k) : k));
       }
       if (conf.google) {
         if (typeof conf.google.geminiApiKey === 'string' && conf.google.geminiApiKey) {

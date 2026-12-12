@@ -37,6 +37,14 @@ import {
   gdbRunTool,
   reverseEngineeringTools,
 } from './reverse-engineering';
+import {
+  processStartTool,
+  processOutputTool,
+  processInputTool,
+  processStopTool,
+  processListTool,
+  processManageTools,
+} from './process-manage';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -58,6 +66,12 @@ export {
   heapAnalyzeTool,
   gdbRunTool,
   reverseEngineeringTools,
+  processStartTool,
+  processOutputTool,
+  processInputTool,
+  processStopTool,
+  processListTool,
+  processManageTools,
   semanticSearchTool,
   browserNavigate,
   browserScreenshot,
@@ -81,6 +95,7 @@ export const builtinTools: ToolDefinition[] = [
   writeFileTool,
   editFileTool,
   bashTool,
+  ...processManageTools,
   searchCodeTool,
   globTool,
   listDirTool,

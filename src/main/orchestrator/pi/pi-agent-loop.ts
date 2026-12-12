@@ -65,6 +65,8 @@ import { registerCompactionSession, unregisterCompactionSession } from '../tools
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
+import { providerFailover } from '../provider-failover';
+import { bumpContextGeneration, recordCacheEvent, scheduleIdleCompaction } from '../prompt-cache-clock';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -1614,8 +1616,8 @@ export class PiAgentLoop {
 
     let streamStartMs = 0;
     let firstOutputMs: number | null = null;
-    const textRedactor = new StreamDeltaRedactor();
-    const thoughtRedactor = new StreamDeltaRedactor();
+    let textRedactor = new StreamDeltaRedactor();
+    let thoughtRedactor = new StreamDeltaRedactor();
     const flushStreamRedactors = (): void => {
       const flushedThought = thoughtRedactor.flush();
       if (flushedThought) {
@@ -1626,6 +1628,10 @@ export class PiAgentLoop {
         this.emit({ type: 'text', requestId, delta: flushedText });
       }
     };
+    let effectiveProviderId: ProviderId = provider.id;
+    let effectiveModel = model;
+    const sessionId = this.sessionManager.getSessionId();
+    bumpContextGeneration(sessionId);
     try {
       // Never start a model generation while an interactive approval modal is awaiting user input.
       // Checked after permit acquisition (at stream admission) so approvals opened while queued
@@ -1635,62 +1641,87 @@ export class PiAgentLoop {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
-      streamStartMs = Date.now();
-      for await (const chunk of provider.stream(requestObj)) {
-        if (signal?.aborted) {
-          streamingExecutor?.abort();
-          break;
-        }
+      await providerFailover.executeWithFailover({
+        primary: { provider: provider.id, model },
+        primaryProvider: provider,
+        registry: this.providerRegistry,
+        onFallback: (notice) => {
+          this.emit({
+            type: 'provider_fallback',
+            requestId,
+            ...notice,
+          });
+        },
+        run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
+          textRedactor = new StreamDeltaRedactor();
+          thoughtRedactor = new StreamDeltaRedactor();
+          responseText = '';
+          accumulatedThoughts = '';
+          toolCalls.length = 0;
+          usage = undefined;
+          doneReason = undefined;
+          firstOutputMs = null;
+          effectiveProviderId = activePid;
+          effectiveModel = activeMod;
+          streamStartMs = Date.now();
+          const attemptReq = activeMod === requestObj.model ? requestObj : { ...requestObj, model: activeMod };
+          for await (const chunk of activeProv.stream(attemptReq)) {
+            if (signal?.aborted) {
+              streamingExecutor?.abort();
+              break;
+            }
 
-        if (chunk.type === 'text') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          responseText += chunk.text;
-          const safeDelta = textRedactor.push(chunk.text);
-          if (safeDelta) {
-            this.emit({ type: 'text', requestId, delta: safeDelta });
-          }
-        } else if (chunk.type === 'thinking') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          accumulatedThoughts += chunk.text;
-          const safeThought = thoughtRedactor.push(chunk.text);
-          if (safeThought) {
-            this.emit({ type: 'thought_delta', requestId, delta: safeThought });
-          }
-        } else if (chunk.type === 'citations') {
-          this.emit({ type: 'citations', requestId, citations: chunk.citations });
-        } else if (chunk.type === 'tool_calls') {
-          flushStreamRedactors();
-          if (firstOutputMs === null) firstOutputMs = Date.now();
-          const newCalls = chunk.toolCalls.map(tc => ({
-            id: tc.id,
-            function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
-          }));
-          toolCalls.push(...newCalls);
-          if (streamingExecutor) {
-            for (const tc of newCalls) {
-              streamingExecutor.enqueue(tc);
+            if (chunk.type === 'text') {
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              responseText += chunk.text;
+              const safeDelta = textRedactor.push(chunk.text);
+              if (safeDelta) {
+                this.emit({ type: 'text', requestId, delta: safeDelta });
+              }
+            } else if (chunk.type === 'thinking') {
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              accumulatedThoughts += chunk.text;
+              const safeThought = thoughtRedactor.push(chunk.text);
+              if (safeThought) {
+                this.emit({ type: 'thought_delta', requestId, delta: safeThought });
+              }
+            } else if (chunk.type === 'citations') {
+              this.emit({ type: 'citations', requestId, citations: chunk.citations });
+            } else if (chunk.type === 'tool_calls') {
+              flushStreamRedactors();
+              if (firstOutputMs === null) firstOutputMs = Date.now();
+              const newCalls = chunk.toolCalls.map(tc => ({
+                id: tc.id,
+                function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
+              }));
+              toolCalls.push(...newCalls);
+              if (streamingExecutor) {
+                for (const tc of newCalls) {
+                  streamingExecutor.enqueue(tc);
+                }
+              }
+            } else if (chunk.type === 'done') {
+              flushStreamRedactors();
+              if (chunk.usage) {
+                usage = { ...chunk.usage };
+              }
+              // Capture doneReason for truncation detection.
+              // CRITICAL: do NOT return early here. LlamaCppProvider sets doneReason
+              // ('stop') on EVERY response, and an early return skips the text-based
+              // tool-call extraction below — which silently disabled ALL tool calling
+              // on the llamacpp provider (the model's XML tool calls were treated as
+              // plain text, so the loop nudged/stalled instead of executing tools).
+              if (chunk.doneReason) {
+                doneReason = chunk.doneReason;
+              }
+            } else if (chunk.type === 'error') {
+              flushStreamRedactors();
+              streamingExecutor?.abort();
+              throw new Error(chunk.error || 'Provider stream error');
             }
           }
-        } else if (chunk.type === 'done') {
-          flushStreamRedactors();
-          if (chunk.usage) {
-            usage = { ...chunk.usage };
-          }
-          // Capture doneReason for truncation detection.
-          // CRITICAL: do NOT return early here. LlamaCppProvider sets doneReason
-          // ('stop') on EVERY response, and an early return skips the text-based
-          // tool-call extraction below — which silently disabled ALL tool calling
-          // on the llamacpp provider (the model's XML tool calls were treated as
-          // plain text, so the loop nudged/stalled instead of executing tools).
-          if (chunk.doneReason) {
-            doneReason = chunk.doneReason;
-          }
-        } else if (chunk.type === 'error') {
-          flushStreamRedactors();
-          streamingExecutor?.abort();
-          throw new Error(chunk.error || 'Provider stream error');
-        }
-      }
+        },
+      });
     } catch (err) {
       streamingExecutor?.abort();
       throw err;
@@ -1703,13 +1734,40 @@ export class PiAgentLoop {
     }
 
     if (!signal?.aborted && streamStartMs > 0) {
+      const clock = recordCacheEvent(sessionId, {
+        providerId: effectiveProviderId,
+        model: effectiveModel,
+        cacheReadTokens: usage?.cacheReadTokens,
+        inputTokens: usage?.promptTokens,
+      });
+      this.emit({
+        type: 'cache_clock',
+        requestId,
+        sessionId: clock.sessionId,
+        status: clock.status,
+        providerId: clock.providerId,
+        model: clock.model,
+        expiresAt: clock.expiresAt,
+        remainingMs: clock.remainingMs,
+        cacheReadTokens: clock.cacheReadTokens,
+      });
+      const idleSec = this.providerRegistry.getSettings()?.idleCompactAfterSeconds ?? 0;
+      if (idleSec > 0) {
+        scheduleIdleCompaction(sessionId, idleSec, () => {
+          this.emit({
+            type: 'custom',
+            requestId,
+            data: { subType: 'idle_cache_cold_compact_ready', sessionId },
+          });
+        });
+      }
       const throughput = computeThroughputSample({
         usage,
         streamStartMs,
         firstOutputMs,
         streamEndMs: Date.now(),
         outputChars: responseText.length + accumulatedThoughts.length,
-        model,
+        model: effectiveModel,
       });
       if (throughput) {
         this.emit({

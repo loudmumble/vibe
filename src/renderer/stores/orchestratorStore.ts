@@ -477,6 +477,16 @@ export interface OrchestratorState {
   pendingApprovals: PendingApprovalRequest[];
   /** Latest model read (prefill) & write (decode) throughput telemetry */
   throughput: ModelThroughput | null;
+  /** Latest prompt-cache liveness window telemetry */
+  cacheClock: {
+    status: 'warm' | 'cold' | 'local_kv' | 'unknown';
+    providerId: string | null;
+    model: string | null;
+    expiresAt: number | null;
+    remainingMs: number;
+    cacheReadTokens: number;
+    updatedAt: number;
+  } | null;
   respondApproval: (
     approvalId: string,
     approved: boolean,
@@ -738,6 +748,7 @@ const initialState = {
   pendingApprovals: [] as PendingApprovalRequest[],
   // Latest model read/write throughput telemetry
   throughput: null as ModelThroughput | null,
+  cacheClock: null,
 };
 
 export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
@@ -2334,6 +2345,59 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
               },
             });
           }
+        }
+        break;
+      }
+
+      case 'cache_clock': {
+        if (!isForeignRequest()) {
+          const ev = event as {
+            status?: 'warm' | 'cold' | 'local_kv' | 'unknown';
+            providerId?: string | null;
+            model?: string | null;
+            expiresAt?: number | null;
+            remainingMs?: number;
+            cacheReadTokens?: number;
+          };
+          set({
+            cacheClock: {
+              status: ev.status ?? 'unknown',
+              providerId: ev.providerId ?? null,
+              model: ev.model ?? null,
+              expiresAt: typeof ev.expiresAt === 'number' ? ev.expiresAt : null,
+              remainingMs: typeof ev.remainingMs === 'number' ? ev.remainingMs : 0,
+              cacheReadTokens: typeof ev.cacheReadTokens === 'number' ? ev.cacheReadTokens : 0,
+              updatedAt: Date.now(),
+            },
+          });
+        }
+        break;
+      }
+
+      case 'provider_fallback': {
+        if (!isForeignRequest()) {
+          const ev = event as {
+            fromProvider?: string;
+            fromModel?: string;
+            toProvider?: string;
+            toModel?: string;
+            reason?: string;
+            keyRotated?: boolean;
+          };
+          const note = ev.keyRotated
+            ? `Rotated API key on ${ev.toProvider ?? 'provider'} (${ev.toModel ?? ''}) after: ${ev.reason ?? 'error'}`
+            : `Switched provider: ${ev.fromProvider ?? ''}/${ev.fromModel ?? ''} → ${ev.toProvider ?? ''}/${ev.toModel ?? ''} (${ev.reason ?? 'failover'})`;
+          set((s) => ({
+            messages: [
+              ...s.messages,
+              {
+                id: `fallback-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                role: 'system',
+                content: `⚡ ${note}`,
+                timestamp: Date.now(),
+              },
+            ],
+          }));
         }
         break;
       }

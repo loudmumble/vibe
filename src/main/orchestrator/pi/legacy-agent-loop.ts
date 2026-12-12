@@ -55,6 +55,8 @@ import {
 import { checkpointManager } from '../checkpoint-manager';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { redactStreamEvent } from '../secret-redactor';
+import { providerFailover } from '../provider-failover';
+import { bumpContextGeneration, recordCacheEvent } from '../prompt-cache-clock';
 import { resolveEffectiveContextLimit } from '../context-limit';
 import { toolParameterSchema } from '../providers/types';
 import { offersTaskListTool, TASK_LIST_TOOL_PROMPT, taskListTextFromToolCalls, UPDATE_TASK_LIST_TOOL_ID } from '../tools/task-list';
@@ -979,55 +981,95 @@ export class LegacyAgentLoop {
 
     let streamStartMs = 0;
     let firstOutputMs: number | null = null;
+    let effectiveProviderId: ProviderId = provider.id;
+    let effectiveModel = model;
+    const sessionId = this.sessionManager.getSessionId();
+    bumpContextGeneration(sessionId);
     try {
       await waitForNoPendingApprovals(signal);
       if (signal?.aborted) {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
-      streamStartMs = Date.now();
-      for await (const chunk of provider.stream(requestObj)) {
-        if (signal?.aborted) break;
+      await providerFailover.executeWithFailover({
+        primary: { provider: provider.id, model },
+        primaryProvider: provider,
+        registry: this.providerRegistry,
+        onFallback: (notice) => {
+          this.emit({ type: 'provider_fallback', requestId, ...notice });
+        },
+        run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
+          responseText = '';
+          accumulatedThoughts = '';
+          toolCalls = [];
+          usage = undefined;
+          doneReason = undefined;
+          firstOutputMs = null;
+          effectiveProviderId = activePid;
+          effectiveModel = activeMod;
+          streamStartMs = Date.now();
+          const attemptReq = activeMod === requestObj.model ? requestObj : { ...requestObj, model: activeMod };
+          for await (const chunk of activeProv.stream(attemptReq)) {
+            if (signal?.aborted) break;
 
-        if (chunk.type === 'text') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          responseText += chunk.text;
-          updateCallback?.({ type: 'text', accumulated: responseText });
-        } else if (chunk.type === 'thinking') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          accumulatedThoughts += chunk.text;
-          this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
-        } else if (chunk.type === 'citations' && chunk.citations?.length) {
-          this.emit({ type: 'citations', requestId, citations: chunk.citations });
-        } else if (chunk.type === 'tool_calls') {
-          if (firstOutputMs === null) firstOutputMs = Date.now();
-          const newCalls = chunk.toolCalls.map(tc => ({
-            id: tc.id,
-            function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
-          }));
-          toolCalls.push(...newCalls);
-          updateCallback?.({ type: 'tool_calls', toolCalls });
-        } else if (chunk.type === 'done') {
-          if (chunk.usage) {
-            usage = { ...chunk.usage };
+            if (chunk.type === 'text') {
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              responseText += chunk.text;
+              updateCallback?.({ type: 'text', accumulated: responseText });
+            } else if (chunk.type === 'thinking') {
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              accumulatedThoughts += chunk.text;
+              this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
+            } else if (chunk.type === 'citations' && chunk.citations?.length) {
+              this.emit({ type: 'citations', requestId, citations: chunk.citations });
+            } else if (chunk.type === 'tool_calls') {
+              if (firstOutputMs === null) firstOutputMs = Date.now();
+              const newCalls = chunk.toolCalls.map(tc => ({
+                id: tc.id,
+                function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
+              }));
+              toolCalls.push(...newCalls);
+              updateCallback?.({ type: 'tool_calls', toolCalls });
+            } else if (chunk.type === 'done') {
+              if (chunk.usage) {
+                usage = { ...chunk.usage };
+              }
+              if (chunk.doneReason) doneReason = chunk.doneReason;
+            } else if (chunk.type === 'error') {
+              throw new Error(chunk.error || 'Provider stream error');
+            }
           }
-          if (chunk.doneReason) doneReason = chunk.doneReason;
-        } else if (chunk.type === 'error') {
-          throw new Error(chunk.error || 'Provider stream error');
-        }
-      }
+        },
+      });
     } finally {
       gpuPermit?.release();
     }
 
     if (!signal?.aborted && streamStartMs > 0) {
+      const clock = recordCacheEvent(sessionId, {
+        providerId: effectiveProviderId,
+        model: effectiveModel,
+        cacheReadTokens: usage?.cacheReadTokens,
+        inputTokens: usage?.promptTokens,
+      });
+      this.emit({
+        type: 'cache_clock',
+        requestId,
+        sessionId: clock.sessionId,
+        status: clock.status,
+        providerId: clock.providerId,
+        model: clock.model,
+        expiresAt: clock.expiresAt,
+        remainingMs: clock.remainingMs,
+        cacheReadTokens: clock.cacheReadTokens,
+      });
       const throughput = computeThroughputSample({
         usage,
         streamStartMs,
         firstOutputMs,
         streamEndMs: Date.now(),
         outputChars: responseText.length + accumulatedThoughts.length,
-        model,
+        model: effectiveModel,
       });
       if (throughput) {
         this.emit({

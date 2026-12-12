@@ -59,6 +59,8 @@ import {
   createMojoDojoExtraTools,
 } from './tools/ide-engines';
 import { getAutoResearchEngine } from './autoresearch-engine';
+import { providerFailover } from './provider-failover';
+import { getCacheWindow } from './prompt-cache-clock';
 import { getLibraryInstance } from '../library-ipc';
 import {
   listCustomPersonas,
@@ -1369,6 +1371,8 @@ function registerOrchestratorHandlers(): void {
       autoApprove: autoApproveEnabled,
       pathJailOverride: settings.pathJailOverride ?? false,
       secretRedactionEnabled: settings.secretRedactionEnabled !== false,
+      fallbackProviders: settings.fallbackProviders ?? [],
+      idleCompactAfterSeconds: settings.idleCompactAfterSeconds ?? 0,
       maxIterOverride: settings.maxIterOverride,
       agentTimeoutOverrides: settings.agentTimeoutOverrides ?? {},
       temperatureOverride: settings.temperatureOverride,
@@ -1636,6 +1640,58 @@ function registerOrchestratorHandlers(): void {
     setSecretRedactionEnabled(next);
     log.info('[orchestrator:set-secret-redaction] ' + (next ? 'enabled' : 'disabled'));
     return { success: true, secretRedactionEnabled: next };
+  });
+
+  // ── orchestrator:set-fallback-providers ────────────────────────────────────
+  ipcMain.handle(
+    'orchestrator:set-fallback-providers',
+    async (_event, fallbacks: Array<{ provider: ProviderId; model: string }>) => {
+      try {
+        if (!providerRegistry) return { success: false, error: 'Not initialized' };
+        const clean = Array.isArray(fallbacks)
+          ? fallbacks
+              .filter((f) => f && typeof f.provider === 'string' && typeof f.model === 'string' && f.model.trim())
+              .map((f) => ({ provider: f.provider, model: f.model.trim() }))
+          : [];
+        const settings = providerRegistry.getSettings();
+        settings.fallbackProviders = clean;
+        saveProviderSettings(settings);
+        providerFailover.clearProviderHealth();
+        return { success: true, fallbackProviders: clean };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  // ── orchestrator:check-fallbacks ───────────────────────────────────────────
+  ipcMain.handle('orchestrator:check-fallbacks', async () => {
+    try {
+      if (!providerRegistry) return { success: false, error: 'Not initialized' };
+      return { success: true, fallbacks: providerFailover.checkFallbackProviders(providerRegistry) };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // ── orchestrator:set-idle-compact ──────────────────────────────────────────
+  ipcMain.handle('orchestrator:set-idle-compact', async (_event, seconds: number) => {
+    try {
+      if (!providerRegistry) return { success: false, error: 'Not initialized' };
+      const clean = Number.isFinite(seconds) && seconds > 0 ? Math.max(30, Math.round(seconds)) : 0;
+      const settings = providerRegistry.getSettings();
+      settings.idleCompactAfterSeconds = clean;
+      saveProviderSettings(settings);
+      return { success: true, idleCompactAfterSeconds: clean };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // ── orchestrator:get-cache-clock ───────────────────────────────────────────
+  ipcMain.handle('orchestrator:get-cache-clock', async () => {
+    const sid = sessionManager?.getSessionId() ?? 'default';
+    return { success: true, clock: getCacheWindow(sid) };
   });
 
   // ── orchestrator:set-ultrawork ──────────────────────────────────────────
