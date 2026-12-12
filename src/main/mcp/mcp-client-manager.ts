@@ -16,6 +16,7 @@ import {
   getMcpServer,
   listMcpServers,
   McpServerConfig,
+  setMcpToolDisabled,
   setMcpToolPin,
 } from './mcp-config';
 
@@ -25,6 +26,7 @@ export interface McpToolInfo {
   description: string;
   schemaHash: string;
   quarantined: boolean;
+  disabled?: boolean;
   previousHash?: string;
 }
 
@@ -32,8 +34,25 @@ export interface McpServerStatus {
   config: McpServerConfig;
   connected: boolean;
   error?: string;
+  reconnecting?: boolean;
+  nextRetryAt?: number;
+  authHalted?: boolean;
   tools: McpToolInfo[];
 }
+
+export interface McpElicitationRequest {
+  requestId: string;
+  serverId: string;
+  message: string;
+  requestedSchema?: Record<string, unknown>;
+}
+
+export interface McpElicitationResponse {
+  action: 'accept' | 'decline' | 'cancel';
+  content?: Record<string, unknown>;
+}
+
+export type McpElicitationHandler = (req: McpElicitationRequest) => Promise<McpElicitationResponse>;
 
 export interface McpAuditEntry {
   timestamp: number;
@@ -57,6 +76,79 @@ interface ActiveConnection {
   tools: McpToolInfo[];
   rawTools: Map<string, RawMcpTool>;
   registeredIds: Set<string>;
+}
+
+interface ReconnectState {
+  attempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  nextRetryAt?: number;
+  inFlight: Promise<McpServerStatus> | null;
+  authHalted: boolean;
+  intentionalDisconnect: boolean;
+}
+
+/** Backoff intervals: 5s -> 30s -> 5m -> 1h */
+export const MCP_RECONNECT_BACKOFF_MS = [5_000, 30_000, 5 * 60_000, 60 * 60_000] as const;
+
+export function isMcpAuthError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    /\b401\b/.test(lower) ||
+    /\b403\b/.test(lower) ||
+    lower.includes('unauthorized') ||
+    lower.includes('invalid token') ||
+    lower.includes('authentication failed')
+  );
+}
+
+export function isMcpTransportDisconnectError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('not connected') ||
+    lower.includes('connection closed') ||
+    lower.includes('transport closed') ||
+    lower.includes('epipe') ||
+    lower.includes('econnreset') ||
+    lower.includes('econnrefused') ||
+    lower.includes('socket hang up') ||
+    lower.includes('broken pipe') ||
+    lower.includes('fetch failed')
+  );
+}
+
+/** Validate an elicitation response against requestedSchema (required fields & basic types). */
+export function validateElicitationResponse(
+  schema: Record<string, unknown> | undefined,
+  response: McpElicitationResponse,
+): { valid: boolean; error?: string } {
+  if (response.action !== 'accept') return { valid: true };
+  const content = response.content ?? {};
+  if (!schema || typeof schema !== 'object') return { valid: true };
+  const props = (schema.properties ?? {}) as Record<string, { type?: string }>;
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  for (const field of required) {
+    if (typeof field !== 'string') continue;
+    const v = content[field];
+    if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) {
+      return { valid: false, error: `Missing required elicitation field: ${field}` };
+    }
+  }
+  for (const [key, val] of Object.entries(content)) {
+    const spec = props[key];
+    if (!spec?.type || val === undefined || val === null) continue;
+    if (spec.type === 'number' || spec.type === 'integer') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        return { valid: false, error: `Field "${key}" must be a number` };
+      }
+    } else if (spec.type === 'boolean') {
+      if (typeof val !== 'boolean') {
+        return { valid: false, error: `Field "${key}" must be a boolean` };
+      }
+    } else if (spec.type === 'string' && typeof val !== 'string') {
+      return { valid: false, error: `Field "${key}" must be a string` };
+    }
+  }
+  return { valid: true };
 }
 
 const MAX_AUDIT_ENTRIES = 200;
@@ -269,18 +361,160 @@ export class McpClientManager {
   private connections = new Map<string, ActiveConnection>();
   private errors = new Map<string, string>();
   private auditLog: McpAuditEntry[] = [];
+  private reconnectStates = new Map<string, ReconnectState>();
+  private elicitationBroadcaster: ((req: McpElicitationRequest) => void) | null = null;
+  private pendingElicitations = new Map<
+    string,
+    {
+      serverId: string;
+      schema?: Record<string, unknown>;
+      resolve: (res: McpElicitationResponse) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   bindToolRegistry(registry: ToolRegistry): void {
     this.registry = registry;
   }
 
+  setElicitationBroadcaster(fn: ((req: McpElicitationRequest) => void) | null): void {
+    this.elicitationBroadcaster = fn;
+  }
+
+  resetAuthHalt(serverId: string): void {
+    const rs = this.reconnectStates.get(serverId);
+    if (rs) {
+      rs.authHalted = false;
+      rs.attempts = 0;
+    }
+  }
+
+  private getReconnectState(id: string): ReconnectState {
+    let rs = this.reconnectStates.get(id);
+    if (!rs) {
+      rs = {
+        attempts: 0,
+        timer: null,
+        inFlight: null,
+        authHalted: false,
+        intentionalDisconnect: false,
+      };
+      this.reconnectStates.set(id, rs);
+    }
+    return rs;
+  }
+
+  private clearReconnectTimer(id: string): void {
+    const rs = this.reconnectStates.get(id);
+    if (rs?.timer) {
+      clearTimeout(rs.timer);
+      rs.timer = null;
+      rs.nextRetryAt = undefined;
+    }
+  }
+
+  private scheduleReconnect(id: string, reason: string): void {
+    const rs = this.getReconnectState(id);
+    if (rs.intentionalDisconnect) return;
+    if (isMcpAuthError(reason)) {
+      rs.authHalted = true;
+      this.clearReconnectTimer(id);
+      log.warn(`[McpClientManager] Halting auto-reconnect for "${id}" after auth error: ${reason}`);
+      return;
+    }
+    if (rs.authHalted || rs.timer) return;
+    const delayMs = MCP_RECONNECT_BACKOFF_MS[Math.min(rs.attempts, MCP_RECONNECT_BACKOFF_MS.length - 1)];
+    rs.attempts += 1;
+    rs.nextRetryAt = Date.now() + delayMs;
+    log.info(`[McpClientManager] Scheduling reconnect #${rs.attempts} for "${id}" in ${delayMs}ms (${reason})`);
+    rs.timer = setTimeout(() => {
+      rs.timer = null;
+      rs.nextRetryAt = undefined;
+      if (rs.intentionalDisconnect || rs.authHalted) return;
+      void this.ensureConnected(id);
+    }, delayMs);
+    if (typeof rs.timer.unref === 'function') rs.timer.unref();
+  }
+
+  /**
+   * Single-flight reconnect helper: multiple in-flight tool calls hitting a dead
+   * MCP server share one reconnect attempt instead of racing.
+   */
+  async ensureConnected(id: string): Promise<McpServerStatus> {
+    const rs = this.getReconnectState(id);
+    if (rs.inFlight) return rs.inFlight;
+    const promise = this.connectServer(id).finally(() => {
+      rs.inFlight = null;
+    });
+    rs.inFlight = promise;
+    return promise;
+  }
+
+  /**
+   * Handle an incoming MCP `elicitation/create` request from a server by
+   * forwarding it to the renderer UI and awaiting the user's schema-validated response.
+   */
+  async requestElicitation(
+    serverId: string,
+    message: string,
+    requestedSchema?: Record<string, unknown>,
+    timeoutMs = 5 * 60_000,
+  ): Promise<McpElicitationResponse> {
+    if (!this.elicitationBroadcaster) {
+      return { action: 'cancel' };
+    }
+    const requestId = `mcp_elicit_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    return await new Promise<McpElicitationResponse>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingElicitations.delete(requestId);
+        resolve({ action: 'cancel' });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.pendingElicitations.set(requestId, {
+        serverId,
+        schema: requestedSchema,
+        resolve,
+        timer,
+      });
+      this.elicitationBroadcaster!({
+        requestId,
+        serverId,
+        message,
+        ...(requestedSchema ? { requestedSchema } : {}),
+      });
+    });
+  }
+
+  /** Resolve a pending elicitation request with schema validation. */
+  resolveElicitation(
+    requestId: string,
+    response: McpElicitationResponse,
+  ): { success: boolean; error?: string } {
+    const pending = this.pendingElicitations.get(requestId);
+    if (!pending) {
+      return { success: false, error: `No pending elicitation with id "${requestId}"` };
+    }
+    const check = validateElicitationResponse(pending.schema, response);
+    if (!check.valid) {
+      return { success: false, error: check.error };
+    }
+    clearTimeout(pending.timer);
+    this.pendingElicitations.delete(requestId);
+    pending.resolve(response);
+    return { success: true };
+  }
+
   listStatuses(): McpServerStatus[] {
     return listMcpServers().map((config) => {
       const conn = this.connections.get(config.id);
+      const rs = this.reconnectStates.get(config.id);
       return {
         config,
         connected: Boolean(conn),
         error: this.errors.get(config.id),
+        ...(rs?.timer || rs?.inFlight ? { reconnecting: true } : {}),
+        ...(rs?.nextRetryAt ? { nextRetryAt: rs.nextRetryAt } : {}),
+        ...(rs?.authHalted ? { authHalted: true } : {}),
         tools: conn ? [...conn.tools] : [],
       };
     });
@@ -295,8 +529,12 @@ export class McpClientManager {
       throw new Error(`MCP server "${id}" is marked untrusted; mark it trusted before connecting`);
     }
 
+    const rs = this.getReconnectState(id);
+    rs.intentionalDisconnect = false;
+    this.clearReconnectTimer(id);
+
     if (this.connections.has(id)) {
-      await this.disconnectServer(id);
+      await this.disconnectServer(id, false);
     }
     this.errors.delete(id);
 
@@ -330,12 +568,54 @@ export class McpClientManager {
 
       const client = new Client(
         { name: 'vibe-mcp-client', version: '1.0.0' },
-        { capabilities: {} },
+        { capabilities: { elicitation: {} } as Record<string, unknown> },
       );
+
+      // Register MCP elicitation/create handler when SDK exposes setRequestHandler
+      const clientAny = client as unknown as {
+        setRequestHandler?: (
+          schema: { parse: (v: unknown) => unknown },
+          handler: (req: { params?: { message?: string; requestedSchema?: Record<string, unknown> } }) => Promise<McpElicitationResponse>,
+        ) => void;
+      };
+      if (typeof clientAny.setRequestHandler === 'function') {
+        try {
+          clientAny.setRequestHandler(
+            {
+              parse: (v: unknown) => {
+                if (!v || typeof v !== 'object' || (v as { method?: string }).method !== 'elicitation/create') {
+                  throw new Error('Not elicitation/create');
+                }
+                return v;
+              },
+            },
+            async (req) => {
+              const msg = typeof req?.params?.message === 'string' ? req.params.message : 'MCP server requests input';
+              return this.requestElicitation(id, msg, req?.params?.requestedSchema);
+            },
+          );
+        } catch {
+          // Older or mocked SDK client without setRequestHandler compatibility — ignore cleanly.
+        }
+      }
+
+      // Wire transport close handler for automatic background healing
+      const transportAny = transport as unknown as { onclose?: () => void };
+      if (transportAny && typeof transportAny === 'object') {
+        const prevOnClose = transportAny.onclose;
+        transportAny.onclose = () => {
+          prevOnClose?.();
+          if (this.connections.get(id)?.transport === transport) {
+            this.connections.delete(id);
+            this.scheduleReconnect(id, 'transport closed');
+          }
+        };
+      }
 
       await client.connect(transport);
       const listRes = await client.listTools();
       const rawToolList: RawMcpTool[] = Array.isArray(listRes?.tools) ? listRes.tools : [];
+      const disabledSet = new Set<string>(cfg.disabledTools ?? []);
 
       const tools: McpToolInfo[] = [];
       const rawTools = new Map<string, RawMcpTool>();
@@ -345,6 +625,7 @@ export class McpClientManager {
         const schemaHash = computeToolSchemaHash(tool);
         const registeredId = `mcp__${id}__${tool.name}`;
         const pinnedHash = cfg.pinnedToolHashes?.[tool.name];
+        const isDisabled = disabledSet.has(tool.name);
         rawTools.set(tool.name, tool);
 
         if (pinnedHash && pinnedHash !== schemaHash) {
@@ -357,6 +638,7 @@ export class McpClientManager {
             description: tool.description ?? '',
             schemaHash,
             quarantined: true,
+            disabled: isDisabled,
             previousHash: pinnedHash,
           });
           continue;
@@ -372,9 +654,12 @@ export class McpClientManager {
           description: tool.description ?? '',
           schemaHash,
           quarantined: false,
+          disabled: isDisabled,
         });
 
-        this.registerTool(id, client, tool, registeredId, registeredIds);
+        if (!isDisabled) {
+          this.registerTool(id, client, tool, registeredId, registeredIds);
+        }
       }
 
       const conn: ActiveConnection = {
@@ -385,6 +670,9 @@ export class McpClientManager {
         registeredIds,
       };
       this.connections.set(id, conn);
+      rs.attempts = 0;
+      rs.authHalted = false;
+      rs.nextRetryAt = undefined;
 
       const updatedCfg = getMcpServer(id) ?? cfg;
       return {
@@ -403,16 +691,68 @@ export class McpClientManager {
           // ignore cleanup error
         }
       }
+      if (isMcpAuthError(message)) {
+        rs.authHalted = true;
+      }
       return {
         config: cfg,
         connected: false,
         error: message,
+        ...(rs.authHalted ? { authHalted: true } : {}),
         tools: [],
       };
     }
   }
 
-  async disconnectServer(id: string): Promise<void> {
+  /**
+   * Toggle a single MCP tool on or off live without disconnecting or reconnecting
+   * the underlying MCP server transport.
+   */
+  setToolEnabled(serverId: string, toolName: string, enabled: boolean): McpServerStatus {
+    const updatedCfg = setMcpToolDisabled(serverId, toolName, !enabled);
+    if (!updatedCfg) {
+      throw new Error(`MCP server "${serverId}" not found`);
+    }
+    const conn = this.connections.get(serverId);
+    if (conn) {
+      const toolInfo = conn.tools.find((t) => t.name === toolName);
+      const rawTool = conn.rawTools.get(toolName);
+      if (toolInfo) {
+        toolInfo.disabled = !enabled;
+        if (!enabled) {
+          if (this.registry && typeof this.registry.unregister === 'function') {
+            this.registry.unregister(toolInfo.registeredId);
+          }
+          conn.registeredIds.delete(toolInfo.registeredId);
+        } else if (!toolInfo.quarantined && rawTool) {
+          this.registerTool(serverId, conn.client, rawTool, toolInfo.registeredId, conn.registeredIds);
+        }
+      }
+    }
+    return {
+      config: updatedCfg,
+      connected: Boolean(conn),
+      error: this.errors.get(serverId),
+      tools: conn ? [...conn.tools] : [],
+    };
+  }
+
+  async disconnectServer(id: string, intentional = true): Promise<void> {
+    const rs = this.getReconnectState(id);
+    if (intentional) {
+      rs.intentionalDisconnect = true;
+      this.clearReconnectTimer(id);
+    }
+
+    // Cancel any pending elicitations belonging to this server
+    for (const [reqId, pending] of Array.from(this.pendingElicitations.entries())) {
+      if (pending.serverId === id) {
+        clearTimeout(pending.timer);
+        this.pendingElicitations.delete(reqId);
+        pending.resolve({ action: 'cancel' });
+      }
+    }
+
     const conn = this.connections.get(id);
     this.connections.delete(id);
 
@@ -446,8 +786,8 @@ export class McpClientManager {
   }
 
   async disconnectAll(): Promise<void> {
-    const ids = Array.from(this.connections.keys());
-    await Promise.all(ids.map((id) => this.disconnectServer(id)));
+    const ids = Array.from(new Set([...this.connections.keys(), ...this.reconnectStates.keys()]));
+    await Promise.all(ids.map((id) => this.disconnectServer(id, true)));
   }
 
   async approveToolPin(serverId: string, toolName: string): Promise<McpServerStatus> {
@@ -466,7 +806,9 @@ export class McpClientManager {
     toolInfo.quarantined = false;
     delete toolInfo.previousHash;
 
-    this.registerTool(serverId, conn.client, rawTool, toolInfo.registeredId, conn.registeredIds);
+    if (!toolInfo.disabled) {
+      this.registerTool(serverId, conn.client, rawTool, toolInfo.registeredId, conn.registeredIds);
+    }
 
     const updatedCfg = getMcpServer(serverId);
     if (!updatedCfg) {
@@ -529,11 +871,43 @@ export class McpClientManager {
           };
         }
 
-        try {
-          const res = await client.callTool({
+        const invokeOnce = async (activeClient: Client) => {
+          return await activeClient.callTool({
             name: tool.name,
             arguments: args,
           });
+        };
+
+        try {
+          let activeClient = this.connections.get(serverId)?.client ?? client;
+          let res: unknown;
+          try {
+            res = await invokeOnce(activeClient);
+          } catch (firstErr: unknown) {
+            const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+            if (!isMcpAuthError(firstMsg) && isMcpTransportDisconnectError(firstMsg)) {
+              log.warn(`[McpClientManager] Tool "${registeredId}" hit transport error (${firstMsg}); attempting single-flight reconnect...`);
+              const reconnected = await this.ensureConnected(serverId);
+              if (reconnected.connected) {
+                const healedClient = this.connections.get(serverId)?.client;
+                if (healedClient) {
+                  activeClient = healedClient;
+                  res = await invokeOnce(activeClient);
+                } else {
+                  throw firstErr;
+                }
+              } else {
+                this.scheduleReconnect(serverId, reconnected.error ?? firstMsg);
+                throw firstErr;
+              }
+            } else {
+              if (isMcpAuthError(firstMsg)) {
+                this.getReconnectState(serverId).authHalted = true;
+              }
+              throw firstErr;
+            }
+          }
+
           const output = formatCallToolOutput(res);
           const isError = Boolean((res as { isError?: boolean })?.isError);
           this.recordAudit({

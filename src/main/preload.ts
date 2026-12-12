@@ -342,6 +342,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorCheckFallbacks: ()                               => ipcRenderer.invoke('orchestrator:check-fallbacks'),
   orchestratorSetIdleCompact: (seconds: number)                => ipcRenderer.invoke('orchestrator:set-idle-compact', seconds),
   orchestratorGetCacheClock: ()                                => ipcRenderer.invoke('orchestrator:get-cache-clock'),
+  orchestratorListSubagents: (parentSessionId?: string)        => ipcRenderer.invoke('orchestrator:list-subagents', parentSessionId),
   orchestratorSetUltrawork:   (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-ultrawork', enabled),
   orchestratorSetGstack:      (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-gstack', enabled),
   orchestratorSetUseFullPrompt: (enabled: boolean)             => ipcRenderer.invoke('orchestrator:set-use-full-prompt', enabled),
@@ -900,6 +901,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   mcpConnect:        (id: string) => ipcRenderer.invoke('mcp:connect', id),
   mcpDisconnect:     (id: string) => ipcRenderer.invoke('mcp:disconnect', id),
   mcpApprovePin:     (serverId: string, toolName: string) => ipcRenderer.invoke('mcp:approve-pin', serverId, toolName),
+  mcpSetToolEnabled: (serverId: string, toolName: string, enabled: boolean) =>
+    ipcRenderer.invoke('mcp:set-tool-enabled', serverId, toolName, enabled),
+  mcpElicitationResponse: (requestId: string, response: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }) =>
+    ipcRenderer.invoke('mcp:elicitation-response', requestId, response),
+  onMcpElicitationRequest: (cb: (req: { requestId: string; serverId: string; message: string; requestedSchema?: Record<string, unknown> }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, req: { requestId: string; serverId: string; message: string; requestedSchema?: Record<string, unknown> }) => cb(req);
+    ipcRenderer.on('mcp:elicitation-request', handler);
+    return () => ipcRenderer.removeListener('mcp:elicitation-request', handler);
+  },
   mcpAuditLog:       () => ipcRenderer.invoke('mcp:audit-log'),
 
   // ─── Checkpoints, Arena & Remote SSH Workspaces ────────────────────────────

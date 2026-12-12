@@ -345,7 +345,7 @@ const SECURITY_TOOLS = [
 ] as const;
 
 const DELEGATE_TOOLS = [
-  'delegate',
+  'delegate', 'resume_subagent',
 ] as const;
 
 const SYSTEM_TOOLS = [

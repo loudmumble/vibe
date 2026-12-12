@@ -755,6 +755,21 @@ export interface ElectronAPI {
       cacheReadTokens: number;
     };
   }>;
+  orchestratorListSubagents: (parentSessionId?: string)                  => Promise<{
+    success: boolean;
+    subagents?: Array<{
+      id: string;
+      parentSessionId: string;
+      agentId: string;
+      task: string;
+      status: 'running' | 'completed' | 'interrupted' | 'failed';
+      createdAt: number;
+      updatedAt: number;
+      summary?: string;
+      error?: string;
+    }>;
+    error?: string;
+  }>;
   orchestratorSetUltrawork:        (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetGstack:           (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetUseFullPrompt:    (enabled: boolean)                    => Promise<IpcResult>;
@@ -1004,6 +1019,9 @@ export interface ElectronAPI {
   mcpConnect:        (id: string) => Promise<unknown>;
   mcpDisconnect:     (id: string) => Promise<{ success: boolean; statuses?: unknown[]; error?: string }>;
   mcpApprovePin:     (serverId: string, toolName: string) => Promise<unknown>;
+  mcpSetToolEnabled: (serverId: string, toolName: string, enabled: boolean) => Promise<unknown>;
+  mcpElicitationResponse: (requestId: string, response: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }) => Promise<{ success: boolean; error?: string }>;
+  onMcpElicitationRequest: (cb: (req: { requestId: string; serverId: string; message: string; requestedSchema?: Record<string, unknown> }) => void) => () => void;
   mcpAuditLog:       () => Promise<unknown[]>;
 
   // ─── Checkpoints, Arena & Remote SSH Workspaces ────────────────────────────

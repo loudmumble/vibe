@@ -189,6 +189,7 @@ export interface ToolContext {
   pathJailOverride?: boolean;
   /** Callback for the delegate tool — spawns a sub-agent and returns its response. */
   onDelegate?: (agentId: string, task: string) => Promise<string>;
+  onResumeSubAgent?: (subagentId: string, followUp?: string) => Promise<string>;
   /** Remaining context budget in characters, for budget-aware tools (read_file).
    * Undefined/0 = unknown; the tool falls back to its own fixed cap. */
   contextBudgetChars?: number;
