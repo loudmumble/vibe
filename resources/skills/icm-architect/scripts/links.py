@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""List every relative link and input path that does not resolve. Exit 1 if there are any.
+
+Copy to _tools/ in a workspace and run from anywhere:
+    python -I _tools/links.py [ROOT] [--skip FOLDER ...] [--graph FILE]
+ROOT defaults to the folder that holds _tools/. Standard library only.
+
+Checks every .md file outside dot-folders, node_modules/, _archive/, _templates/, raw/ and any
+folder named with --skip:
+  - markdown links [text](path), .md paths in consumes: / produces: frontmatter, and import
+    lines such as @AGENTS.md (the one-line pointers CLAUDE.md and GEMINI.md hold).
+    Web links, #anchors, {placeholders} and [[wikilinks]] are not checked.
+  - backticked paths in list items under an Inputs heading, relative to the file or to ROOT.
+    A reference (every-run) input must exist; any other input passes if its folder exists,
+    since this run's output may not be made yet.
+Fenced code blocks are skipped.
+
+--graph FILE also writes the graph it walked, one JSON object per line: first the root (relative
+to FILE), then each file (path, type, title, description, tags) and each link between .md files.
+viz.py draws it.
+"""
+import json
+import os
+import re
+import sys
+import urllib.parse
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+SKIP = {"node_modules", "_archive", "_templates", "raw"}
+LINK = re.compile(r'\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*\)')
+TICK = re.compile(r"`([^`\s]+)`")
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+LINK_KEYS = re.compile(r"^(?:consumes|produces):[ \t]*(.+)$", re.M)
+IMPORT = re.compile(r"^@(\S+\.md)\s*$")
+
+
+def front_matter(text):
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[3:end], text[end + 4:]
+    return "", text
+
+
+def field(front, name):
+    m = re.search(rf"^{name}:[ \t]*(.+)$", front, re.M)
+    if not m:
+        return ""
+    v = m.group(1).strip()
+    if v[:1] not in "\"'":
+        v = re.split(r"\s+#", v, maxsplit=1)[0]  # drop a YAML comment
+    if len(v) > 1 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)  # YAML double quotes allow \u escapes
+        except ValueError:
+            return v[1:-1]
+    return v[1:-1] if len(v) > 1 and v[0] == v[-1] == "'" else v
+
+
+def lines_outside_fences(body):
+    fence = None
+    for line in body.splitlines():
+        s = line.lstrip()
+        if s.startswith("```") or s.startswith("~~~"):
+            mark = s[:3]
+            fence = None if fence == mark else (fence or mark)
+            continue
+        if fence is None:
+            yield line
+
+
+def looks_like_path(s):
+    if any(c in s for c in "{}<>*?|") or re.match(r"^[a-z]+:", s):
+        return False
+    return "/" in s or bool(re.search(r"\.\w{1,5}$", s))
+
+
+def validate_graph_output(raw_out: Path, root: Path) -> Path:
+    """Ensure --graph destination is not a symlink and resolves strictly inside root."""
+    candidate = raw_out if raw_out.is_absolute() else (Path.cwd() / raw_out)
+    if candidate.is_symlink():
+        sys.exit(f"error: refusing to write --graph to symlink: {raw_out}")
+    resolved_parent = candidate.parent.resolve()
+    try:
+        resolved_parent.relative_to(root)
+    except ValueError:
+        sys.exit(f"error: refusing to write --graph outside workspace root: {raw_out}")
+    # Reject any symlinked directory component between root and candidate.parent
+    cur = root
+    for part in resolved_parent.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            sys.exit(f"error: refusing to write --graph through symlinked directory: {cur}")
+    target = resolved_parent / candidate.name
+    if target.is_symlink():
+        sys.exit(f"error: refusing to write --graph to symlink: {target}")
+    try:
+        target.resolve().relative_to(root)
+    except ValueError:
+        sys.exit(f"error: refusing to write --graph outside workspace root: {raw_out}")
+    return target
+
+
+def main():
+    args, skip, graph_out_raw = sys.argv[1:], set(SKIP), None
+    positional = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--skip":
+            i += 1
+            while i < len(args) and not args[i].startswith("--"):
+                skip.add(args[i])
+                i += 1
+        elif a == "--graph":
+            if i + 1 >= len(args):
+                sys.exit("error: --graph requires a file path")
+            graph_out_raw = Path(args[i + 1])
+            i += 2
+        else:
+            positional.append(a)
+            i += 1
+    root = Path(positional[0]).resolve() if positional else Path(__file__).resolve().parent.parent
+    graph_out = validate_graph_output(graph_out_raw, root) if graph_out_raw is not None else None
+
+    files = sorted(f for f in root.rglob("*.md")
+                   if not any(p.startswith(".") or p in skip for p in f.relative_to(root).parts[:-1]))
+    broken, nodes, edges, checked = [], [], [], 0
+
+    def link(f, rel, target):
+        nonlocal checked
+        if re.match(r"^[a-z]+:", target) or target.startswith("#") or "{" in target:
+            return  # web link, anchor, or a template's {placeholder}
+        checked += 1
+        path = (f.parent / urllib.parse.unquote(target.split("#")[0])).resolve()
+        if not path.exists():
+            broken.append(f"{rel}: {target}")
+        elif path.suffix == ".md" and path != f.resolve():
+            try:
+                edges.append((rel, Path(os.path.relpath(path, root)).as_posix()))
+            except ValueError:  # another drive
+                pass
+
+    for f in files:
+        rel = f.relative_to(root).as_posix()
+        front, body = front_matter(f.read_text(encoding="utf-8-sig", errors="replace"))
+        for m in LINK_KEYS.finditer(front):
+            for target in re.findall(r"[^\s\[\],\"']+\.md\b", m.group(1)):
+                link(f, rel, target)
+        title = field(front, "title")
+        in_inputs = False
+        for line in lines_outside_fences(body):
+            h = HEADING.match(line)
+            if h:
+                in_inputs = h.group(2).strip().lower() == "inputs"
+                title = title or (h.group(2) if h.group(1) == "#" else "")
+                continue
+            imp = IMPORT.match(line.strip())
+            if imp and not re.match(r"^(~|/|[A-Za-z]:)", imp.group(1)):  # home or absolute paths aren't the tree's
+                link(f, rel, imp.group(1))
+            for m in LINK.finditer(line):
+                link(f, rel, m.group(1)[1:-1] if m.group(1).startswith("<") else m.group(1))
+            if in_inputs and re.match(r"\s*[-*]\s", line):
+                strict = "reference" in line.lower()  # every-run inputs must already exist
+                for m in TICK.finditer(line):
+                    p = m.group(1)
+                    if not looks_like_path(p):
+                        continue
+                    checked += 1
+                    hits = [(f.parent / p).resolve(), (root / p).resolve()]
+                    if not any(h.exists() or (not strict and h.parent.is_dir()) for h in hits):
+                        broken.append(f"{rel}: input `{p}`")
+        nodes.append({"node": rel, "type": field(front, "type"), "title": title or f.stem,
+                      "description": field(front, "description"), "tags": field(front, "tags")})
+
+    if graph_out:
+        try:
+            where = Path(os.path.relpath(root, graph_out.parent)).as_posix()
+        except ValueError:  # another drive
+            where = root.as_posix()
+        unique_edges = list(dict.fromkeys(edges))
+        with graph_out.open("w", encoding="utf-8", newline="\n") as out:
+            out.write(json.dumps({"root": where}) + "\n")
+            for n in nodes:
+                out.write(json.dumps(n, ensure_ascii=False) + "\n")
+            for a, b in unique_edges:
+                out.write(json.dumps({"edge": [a, b]}, ensure_ascii=False) + "\n")
+            out.write(json.dumps({"complete": True, "nodes": len(nodes), "edges": len(unique_edges)}) + "\n")
+
+    for b in broken:
+        print(b)
+    print(f"{len(files)} files, {checked} links and inputs checked, {len(broken)} broken")
+    sys.exit(1 if broken else 0)
+
+
+if __name__ == "__main__":
+    main()

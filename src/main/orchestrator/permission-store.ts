@@ -35,6 +35,8 @@ DESTRUCTIVE_TOOLS.add('computer_use');
 // Dynamic debugging and live /proc/<pid>/mem inspection execute/attach to processes and require approval in risky mode.
 DESTRUCTIVE_TOOLS.add('gdb_run');
 DESTRUCTIVE_TOOLS.add('heap_analyze');
+// Pushing a side branch and opening a GitHub PR requires explicit approval in risky mode.
+DESTRUCTIVE_TOOLS.add('land_side_branch_pr');
 
 export type AskMode = 'risky' | 'all';
 /** Where file, shell and git tools run: see tool-runner-client.ts. */
@@ -282,7 +284,7 @@ export class PermissionStore {
     // Newly introduced dynamic authority tools (e.g. gdb_run, heap_analyze) are not
     // treated as waived by a saved custom riskyTools list created before they existed.
     const acknowledged = new Set(this.data.acknowledgedRiskyDefaults ?? []);
-    for (const tool of ['gdb_run', 'heap_analyze']) {
+    for (const tool of ['gdb_run', 'heap_analyze', 'land_side_branch_pr']) {
       if (DESTRUCTIVE_TOOLS.has(tool) && !acknowledged.has(tool)) {
         result.add(tool);
       }

@@ -1,0 +1,48 @@
+---
+name: upstream-pr
+description: Prepares a pull request that upstreams a fix to a third-party project, optimized for the upstream maintainers' convenience. It includes a minimal user-level repro, before/after videos where useful, and a fix written in upstream's own style, and leaves the PR's intro for a human to write. The PR is opened on the user's own fork first for review. Use when upstreaming a fix or patch to a dependency or open-source project, or when the user asks to open a PR or report a bug upstream.
+category: git
+---
+
+# Upstream PR
+
+Optimize everything in the PR for the upstream maintainers' convenience.
+
+- **Follow upstream's rules first.** Read their contributing guidelines, PR template, and AI-contribution policy, and look at what recently merged PRs do. Where they conflict with this skill, they win.
+- **Repro.** Make it minimal, and keep it as close as possible to how a normal user would use the product. Confirm it still fails on their latest version. Put it inline in the PR if it fits reasonably. Otherwise, use a mini public repo.
+- **Videos.** If it makes sense for this repro, attach concise terminal logs, screenshots, or a minimal test script demonstrating before/after behavior.
+- **Fix.** Follow upstream's code guidelines, and adopt the surrounding code's style, comment verbosity, and naming patterns. Add tests only where their codebase would, following their patterns.
+
+## PR description
+
+In this order:
+
+1. **Human intro.** Use this default intro verbatim in the draft PR. Don't change or add to it; a human edits it before the PR goes upstream.
+
+   ```markdown
+   Hi, human <YOUR_NAME> here,
+
+   Please consider this pull request a bug report that contains:
+
+   description of the problem i have as a user
+   a small repro case
+   a video of said repro case
+   code changes that when I apply them in my product, solves the problem for me
+   a video of the repro case working with the patch applied.
+   I'm not claiming the fix is done in the best possible way, I'm merely adding it as a data point that in this shape it solves the problem for me. You probably have better ideas on how to solve it.
+   Everything above here is me talking, everything below here is AI generated description. the patch is ai generated, the videos are screen recordings my agent made. I hope you find this a useful shape of a bug fix / contribution. Thanks, <YOUR_NAME>.
+   ```
+
+2. A short description of the bug from the user's point of view.
+3. The videos, if any. Reference each one in the body file as `![](./before.mp4)` and pass `--attach ./before.mp4` to `gh pr create` or `gh pr edit`. gh uploads the file and replaces the reference with the video's URL, which GitHub shows as a player.
+4. As much detail as is useful for the maintainer and their coding agent.
+
+If it's true, say that we're running with this patch and it's working for us.
+
+## Where the PR goes
+
+Open the PR on the user's own GitHub fork first (within the fork, against its default branch), so a human can review it and edit the intro. Never open anything against the upstream repository without an explicit request.
+
+## Vibe GitHub Containment
+
+Respect Vibe's GitHub containment policy: commit locally on a feature/side branch and obtain explicit user approval before pushing or opening any PR on GitHub. Never push directly to `main` or `master`.

@@ -13,7 +13,7 @@ import { randomUUID } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import * as fs from 'fs';
 import { execFileSync, spawn } from 'child_process';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { homedir } from 'os';
 import log from 'electron-log';
 import type {
@@ -40,6 +40,7 @@ import { ModelManager } from './model-manager';
 import { resolveEffectiveContextLimit } from './context-limit';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry, parseCommandArgs } from './prompt-templates';
+import { expandSlashCommand } from './slash-expander';
 import { getPromptFeedbackEngine, type FrameworkType, type PromptCategory } from './prompt-feedback-engine';
 import { getTicketSystem, resetTicketSystem, type SessionRecord } from './ticket-system';
 import { workspaceManager } from '../workspace-manager';
@@ -50,7 +51,16 @@ import { userMessageQueue } from './user-message-queue';
 import type { OrchestratorEngine } from './types';
 import { TaskPersistence, type TaskItem } from './task-persistence';
 import { getAgent, listAgents } from './agents';
-import { createSecurityTools } from './tools';
+import {
+  createSecurityTools,
+  setSkillResourceRegistryProvider,
+  bindSkillRegistryForRun,
+  unbindSkillRegistryForRun,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
+} from './tools';
+import { inspectIcmWorkspace, buildAndLoadIcmGraph, readIcmGraphFile } from './tools/icm-tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
   createAutoResearchTools,
@@ -514,10 +524,14 @@ export async function initializeOrchestrator(
   const sr = new SkillRegistry();
   sr.loadDefaults(cwd);
   skillRegistry = sr;
+  setSkillResourceRegistryProvider(() => skillRegistry);
+  setFreshReviewProviderRegistry(() => providerRegistry);
 
   const pt = new PromptTemplateRegistry();
   pt.loadDefaults(cwd);
   pt.loadSpecKitTemplates();
+  pt.loadIcmTemplates();
+  pt.loadWorkflowTemplates();
   templateRegistry = pt;
 
   // 2b. Initialize UndoManager, MemoryStore, and PassiveOptimizer before OrchestratorManager
@@ -1066,6 +1080,7 @@ function registerOrchestratorHandlers(): void {
       // after the run, which would make the next orchestrator:state report maxIterations=25.
       let mainRunAgent: AgentId = activeAgent;
       let runCountedForPermissions = false;
+      let landAuthorizedSignal: AbortSignal | null = null;
 
       try {
         isRunning = true;
@@ -1112,8 +1127,22 @@ function registerOrchestratorHandlers(): void {
         const approvalMode: import('./providers/types').ApprovalMode =
           autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
+        const runSkillRegistry = skillRegistry;
+        const slashResult = expandSlashCommand(message, templateRegistry, runSkillRegistry);
+        const effectiveUserMessage = slashResult.matched ? slashResult.expanded : message;
+        if (slashResult.matched) {
+          log.info(`[orchestrator:prompt] Expanded /${slashResult.name} (${slashResult.kind})`);
+          if (slashResult.name === 'land') {
+            beginLandAuthorization(activeRequestAbort.signal, requestId);
+            landAuthorizedSignal = activeRequestAbort.signal;
+          }
+        }
+        if (runSkillRegistry && requestId) {
+          bindSkillRegistryForRun(requestId, runSkillRegistry, orchestratorCwd);
+        }
+
         const runOptions: EngineRunOptions = {
-          userMessage: message,
+          userMessage: effectiveUserMessage,
           userImages: images && images.length ? images : undefined,
           attachments: extraOptions?.attachments && extraOptions.attachments.length ? extraOptions.attachments : undefined,
           enableWebSearch: extraOptions?.enableWebSearch || undefined,
@@ -1163,6 +1192,13 @@ function registerOrchestratorHandlers(): void {
         // instead of the parent's (50), making the scope drawer show the wrong value.
         activeAgent = mainRunAgent;
         const wasAborted = activeRequestAbort?.signal.aborted ?? false;
+        if (landAuthorizedSignal) {
+          endLandAuthorization(landAuthorizedSignal, requestId);
+          landAuthorizedSignal = null;
+        }
+        if (requestId) {
+          unbindSkillRegistryForRun(requestId);
+        }
         if (runCountedForPermissions) permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
@@ -1214,6 +1250,8 @@ function registerOrchestratorHandlers(): void {
       }
       try { getAgent(agentId); } catch { return { success: false, error: `Unknown agent: ${agentId}` }; }
 
+      const chatSkillRegistry = skillRegistry;
+      const chatCwd = orchestratorCwd;
       const session = SessionManager.inMemory();
       const loop = new AgentLoop({
         window: orchestratorWindow,
@@ -1221,11 +1259,11 @@ function registerOrchestratorHandlers(): void {
         sessionManager: session,
         modelManager,
         providerRegistry,
-        skillRegistry,
+        skillRegistry: chatSkillRegistry,
         templateRegistry,
         undoManager: undoManager ?? undefined,
         memoryStore: memoryStore ?? undefined,
-        cwd: orchestratorCwd,
+        cwd: chatCwd,
         emitCallback: (evt) => {
           // Forward the FULL structured event, scoped to this chat — never the global
           // stream. The panel's transcript renders text / tool_call_* / task_update so
@@ -1236,10 +1274,12 @@ function registerOrchestratorHandlers(): void {
       });
 
       const abort = new AbortController();
+      const chatRequestId = randomUUID();
       chatOnceAborts.set(chatId, abort);
+      bindSkillRegistryForRun(chatRequestId, chatSkillRegistry, chatCwd);
       try {
         await loop.run({
-          requestId: randomUUID(),
+          requestId: chatRequestId,
           agentId: agentId as AgentId,
           userMessage: message,
           signal: abort.signal,
@@ -1255,6 +1295,7 @@ function registerOrchestratorHandlers(): void {
       } catch (err: unknown) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
       } finally {
+        unbindSkillRegistryForRun(chatRequestId);
         chatOnceAborts.delete(chatId);
       }
     },
@@ -2016,6 +2057,8 @@ function registerOrchestratorHandlers(): void {
       const pt = new PromptTemplateRegistry();
       pt.loadDefaults(resolvedCwd);
       pt.loadSpecKitTemplates();
+      pt.loadIcmTemplates();
+      pt.loadWorkflowTemplates();
       templateRegistry = pt;
 
       if (metaHarnessRunner) {
@@ -2644,6 +2687,12 @@ function registerOrchestratorHandlers(): void {
         name: s.name,
         description: s.description,
         source: s.source,
+        category: s.category,
+        composerButton: s.composerButton,
+        hotkey: s.hotkey,
+        aliases: s.aliases,
+        disableModelInvocation: s.disableModelInvocation,
+        resources: s.resources,
       })),
     };
   });
@@ -2661,6 +2710,10 @@ function registerOrchestratorHandlers(): void {
         name: t.name,
         description: t.description,
         source: t.source,
+        category: t.category,
+        composerButton: t.composerButton,
+        hotkey: t.hotkey,
+        aliases: t.aliases,
       })),
     };
   });
@@ -2684,6 +2737,53 @@ function registerOrchestratorHandlers(): void {
       return { success: true, content: expanded };
     },
   );
+
+  // ── orchestrator:icm-status / orchestrator:icm-graph / orchestrator:icm-read-file ──
+  const generatedIcmGraphRoots = new Set<string>();
+
+  ipcMain.handle('orchestrator:icm-status', async () => {
+    const cwd = orchestratorCwd || workspaceManager.getCwd();
+    return {
+      success: true,
+      status: inspectIcmWorkspace(cwd),
+    };
+  });
+
+  ipcMain.handle('orchestrator:icm-graph', async () => {
+    const cwd = orchestratorCwd || workspaceManager.getCwd();
+    const res = await buildAndLoadIcmGraph(cwd);
+    if (!res.ok) {
+      return { success: false, error: res.error };
+    }
+    if (res.graph.cwd) {
+      generatedIcmGraphRoots.add(res.graph.cwd);
+    }
+    return { success: true, graph: res.graph };
+  });
+
+  ipcMain.handle('orchestrator:icm-read-file', async (_event, graphCwd: string, relPath: string) => {
+    if (typeof graphCwd !== 'string' || typeof relPath !== 'string') {
+      return { success: false, error: 'Invalid arguments for orchestrator:icm-read-file.' };
+    }
+    let realGraphCwd: string;
+    try {
+      realGraphCwd = fs.realpathSync(resolve(graphCwd));
+    } catch {
+      return { success: false, error: 'Graph workspace root does not exist.' };
+    }
+    // Only allow reads anchored to a graph root actually produced in this session (or current active workspace)
+    let activeCanonical = '';
+    try {
+      const activeCwd = orchestratorCwd || workspaceManager.getCwd();
+      if (activeCwd) activeCanonical = fs.realpathSync(resolve(activeCwd));
+    } catch {
+      // ignore
+    }
+    if (!generatedIcmGraphRoots.has(realGraphCwd) && realGraphCwd !== activeCanonical) {
+      return { success: false, error: 'Refusing to read graph node from unauthorized workspace root.' };
+    }
+    return readIcmGraphFile(realGraphCwd, relPath);
+  });
 
   // ── orchestrator:models ────────────────────────────────────────────────
   ipcMain.handle('orchestrator:models', async () => {
