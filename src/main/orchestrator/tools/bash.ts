@@ -1,8 +1,5 @@
 import log from 'electron-log';
 import { spawn, execFileSync } from 'child_process';
-import * as crypto from 'crypto';
-import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { processRegistry } from '../../process-registry';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
@@ -165,6 +162,7 @@ export const bashTool: ToolDefinition = {
           // and also unset any GitHub cred vars in the session shell before running.
           const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...(ctx?.env ?? {}) };
           const credNames = githubCredVarNames(mergedEnv);
+          if ('VIBE_SUDO_PASSWORD' in mergedEnv) credNames.push('VIBE_SUDO_PASSWORD');
           for (const k of credNames) delete mergedEnv[k];
           const tmuxEnv: Record<string, string> = {};
           for (const [k, v] of Object.entries(mergedEnv)) {
@@ -219,38 +217,11 @@ export const bashTool: ToolDefinition = {
     // work running after Stop.
     const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*[mGKHFJABCDST]/g, '');
 
-    // Scrub GitHub credentials from the child env — by known name OR token-shaped
-    // value, so a custom-named var (e.g. VIBE_TOKEN holding ghp_…) is removed too.
-    // The agent therefore can't even READ a usable token from its env. GitLab creds
-    // are untouched. (The tmux-isolated path applies the same scrub via an `unset`
-    // prefix above; the command-level GitHub block covers both paths regardless.)
+    // Scrub GitHub credentials and VIBE_SUDO_PASSWORD from the child env — never
+    // expose raw sudo passwords or child-readable askpass scripts to arbitrary shell children.
     const safeEnv: NodeJS.ProcessEnv = { ...process.env, ...(ctx?.env ?? {}) };
     for (const k of githubCredVarNames(safeEnv)) delete safeEnv[k];
-
-    // Ephemeral SUDO_ASKPASS helper: when VIBE_SUDO_PASSWORD is provided in env
-    // (or ctx.env) and the command invokes sudo, materialize a 0o700 one-shot
-    // askpass script in os.tmpdir() and strip VIBE_SUDO_PASSWORD from the child's
-    // environment so the command itself cannot inspect it.
-    let askpassScriptPath: string | null = null;
-    const rawSudoPassword = safeEnv.VIBE_SUDO_PASSWORD;
     delete safeEnv.VIBE_SUDO_PASSWORD;
-    if (
-      !useSandbox &&
-      process.platform !== 'win32' &&
-      rawSudoPassword &&
-      /\bsudo\b/.test(command) &&
-      !safeEnv.SUDO_ASKPASS
-    ) {
-      try {
-        const tmpFile = path.join(os.tmpdir(), `vibe-askpass-${process.pid}-${crypto.randomBytes(6).toString('hex')}.sh`);
-        const escaped = rawSudoPassword.replace(/'/g, `'\\''`);
-        fs.writeFileSync(tmpFile, `#!/bin/sh\nprintf '%s\\n' '${escaped}'\n`, { mode: 0o700 });
-        askpassScriptPath = tmpFile;
-        safeEnv.SUDO_ASKPASS = tmpFile;
-      } catch (err) {
-        log.warn(`[BashTool] Failed to create SUDO_ASKPASS helper: ${err}`);
-      }
-    }
 
     const built = useSandbox
       ? buildSandboxCommand('/bin/bash', ['-c', command], {
@@ -313,10 +284,6 @@ export const bashTool: ToolDefinition = {
         clearTimeout(timer);
         processRegistry.unregister(child);
         ctx.abort?.removeEventListener('abort', onAbort);
-        if (askpassScriptPath) {
-          try { fs.unlinkSync(askpassScriptPath); } catch { /* best-effort cleanup */ }
-          askpassScriptPath = null;
-        }
         resolve(result);
       };
 

@@ -282,6 +282,7 @@ export async function runEval(
     agentId: 'build' as AgentId,
     abort: signal ?? new AbortController().signal,
     cwd,
+    unattended: true,
   };
   const res = route === true
     ? await toolRunnerClient.execute(bashTool, { command, cwd, timeout: timeLimitMs }, evalCtx)

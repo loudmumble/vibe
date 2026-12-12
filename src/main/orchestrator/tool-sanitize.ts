@@ -9,12 +9,13 @@ import type { ToolDefinition } from './tool-registry';
  * Invisible / zero-width / bidirectional-override / Unicode-tag characters that
  * can hide prompt injections or Trojan Source payloads inside tool output.
  *
- * Intentionally preserves standard whitespace (\t, \n, \r, space) and normal
- * printable text across all scripts (including emoji ZWJ only when not abused —
- * here we strip control/format spoofing ranges while keeping normal text intact).
+ * Intentionally preserves standard whitespace (\t, \n, \r, space), U+200C
+ * (ZWNJ, required by Persian/Indic scripts like `می‌روم`), and U+200D (ZWJ,
+ * required by joined emoji sequences like `👨‍👩‍👧‍👦`), while stripping ZWSP,
+ * bidi marks/overrides/isolates, BOM, soft hyphen, and Unicode tag ranges.
  */
 const INVISIBLE_UNICODE_RE =
-  /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD\u034F\u061C\u180E]|\uDB40[\uDC00-\uDC7F]/g;
+  /[\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD\u034F\u061C\u180E]|\uDB40[\uDC00-\uDC7F]/g;
 
 /**
  * Strip invisible, zero-width, bidi-override, and Unicode tag characters from

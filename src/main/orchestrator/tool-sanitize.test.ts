@@ -24,6 +24,14 @@ describe('tool-sanitize', () => {
     expect(stripInvisibleUnicode(poisoned)).toBe('helloworldevilok\n\t日本語');
   });
 
+  it('preserves U+200C (ZWNJ) in Persian text and U+200D (ZWJ) in joined emoji sequences', () => {
+    const persian = 'می\u200Cروم';
+    const familyEmoji = '👨\u200D👩\u200D👧\u200D👦';
+    expect(stripInvisibleUnicode(persian)).toBe(persian);
+    expect(stripInvisibleUnicode(familyEmoji)).toBe(familyEmoji);
+    expect(stripInvisibleUnicode(`${persian}\u202E ${familyEmoji}\uDB40\uDC20`)).toBe(`${persian} ${familyEmoji}`);
+  });
+
   it('rejects missing required parameters and unknown parameter names with valid-param list', () => {
     const missing = validateToolArgs(SAMPLE_TOOL, {});
     expect(missing.valid).toBe(false);

@@ -15,6 +15,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { lspManager, type LspDiagnosticItem } from '../../lsp-manager';
+import { permissionStore } from '../permission-store';
 import { runQuickFileDiagnostics } from './code-intelligence';
 
 export interface PostEditDiagnosticsOptions {
@@ -51,13 +52,25 @@ const EXT_TO_LANG: Readonly<Record<string, string>> = {
 
 const binCache = new Map<string, boolean>();
 const lastDiagnosticKeys = new Map<string, Set<string>>();
+const SENSITIVE_ENV_KEY_RE =
+  /(key|secret|token|password|passwd|auth|credential|cookie|private|aws_|anthropic_|openai_|google_|github_|gh_|slack_|stripe_|azure_|gcp_)/i;
+
+function buildSafeDiagEnv(): NodeJS.ProcessEnv {
+  const safe: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (SENSITIVE_ENV_KEY_RE.test(k)) continue;
+    safe[k] = v;
+  }
+  return safe;
+}
 
 function hasBinary(cmd: string): Promise<boolean> {
   const cached = binCache.get(cmd);
   if (cached !== undefined) return Promise.resolve(cached);
   return new Promise((resolve) => {
     const which = process.platform === 'win32' ? 'where' : 'which';
-    execFile(which, [cmd], { timeout: 1000 }, (err) => {
+    execFile(which, [cmd], { timeout: 1000, env: buildSafeDiagEnv() }, (err) => {
       const ok = !err;
       binCache.set(cmd, ok);
       resolve(ok);
@@ -67,14 +80,19 @@ function hasBinary(cmd: string): Promise<boolean> {
 
 function runFastCli(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
-      if (err && (err as NodeJS.ErrnoException & { killed?: boolean }).killed) {
-        resolve(null);
-        return;
-      }
-      const combined = `${stdout ?? ''}\n${stderr ?? ''}`.trim();
-      resolve(combined || null);
-    });
+    execFile(
+      cmd,
+      args,
+      { cwd, timeout: timeoutMs, maxBuffer: 256 * 1024, env: buildSafeDiagEnv() },
+      (err, stdout, stderr) => {
+        if (err && (err as NodeJS.ErrnoException & { killed?: boolean }).killed) {
+          resolve(null);
+          return;
+        }
+        const combined = `${stdout ?? ''}\n${stderr ?? ''}`.trim();
+        resolve(combined || null);
+      },
+    );
   });
 }
 
@@ -95,7 +113,10 @@ export function formatLspDiagnostics(
   const newErrors = previousKeys
     ? errors.filter((d) => !previousKeys.has(`${d.range?.start?.line ?? 0}:${d.range?.start?.character ?? 0}:${d.code ?? ''}:${d.message}`))
     : errors;
-  const display = newErrors.length > 0 ? newErrors : errors;
+  if (previousKeys && newErrors.length === 0) {
+    return { formatted: null, keys };
+  }
+  const display = newErrors;
   const shown = display.slice(0, maxErrors);
   const rel = path.relative(cwd, filePath) || filePath;
   const newLabel = previousKeys && newErrors.length > 0 && newErrors.length < errors.length
@@ -147,8 +168,13 @@ export async function runPostEditDiagnostics(
     // Fall through to CLI / TS fallback
   }
 
-  // 2. Python fast CLI fallback: ty -> ruff -> pyright
-  if (lang === 'python') {
+  // Respect Tool Runner Required mode: do not spawn external CLI checkers under
+  // the desktop Electron account when workspace execution is restricted to the
+  // isolated runner service account (in-process TS diagnostics remain safe).
+  const allowHostCli = permissionStore.getRunnerMode() !== 'required';
+
+  // 2. Python fast CLI fallback: ty -> ruff
+  if (lang === 'python' && allowHostCli) {
     const rel = path.relative(cwd, abs) || abs;
     if (await hasBinary('ty')) {
       const out = await runFastCli('ty', ['check', '--output-format', 'concise', abs], cwd, timeoutMs);
@@ -171,9 +197,9 @@ export async function runPostEditDiagnostics(
     return null;
   }
 
-  // 3. TypeScript fast fallback: tsrs (if installed) -> existing TS language service
+  // 3. TypeScript fast fallback: tsrs (when host CLI allowed) -> existing in-process TS language service
   if (lang === 'typescript') {
-    if (await hasBinary('tsrs')) {
+    if (allowHostCli && await hasBinary('tsrs')) {
       const rel = path.relative(cwd, abs) || abs;
       const out = await runFastCli('tsrs', ['--noEmit', abs], cwd, timeoutMs);
       if (out && /error\s+TS\d+/i.test(out)) {

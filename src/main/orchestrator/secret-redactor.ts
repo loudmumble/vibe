@@ -93,13 +93,17 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
     regex: /((?:authorization|proxy-authorization)\s*[:=]\s*(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]{16,})/gi,
     replace: (_m, prefix) => `${prefix}***[REDACTED]`,
   },
-  // Explicit env / JSON secret assignments (AWS_SECRET_ACCESS_KEY=..., api_key: "...")
+  // Explicit env / JSON secret assignments (AWS_SECRET_ACCESS_KEY=..., "api_key": "...")
   {
     name: 'env_secret_assignment',
-    regex: /(\b(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD|PGPASSWORD|STRIPE_SECRET_KEY|PRIVATE_KEY)\s*[:=]\s*["']?)([^\s"'`]{12,})(["']?)/gi,
+    regex: /(\b(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD|PGPASSWORD|STRIPE_SECRET_KEY|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|AUTH_TOKEN|SECRET_KEY|PASSWORD|SECRET)["']?\s*[:=]\s*["']?)([^\s"'`,}]{8,})(["']?)/gi,
     replace: (_m, prefix, _val, suffix) => `${prefix}***[REDACTED]${suffix}`,
   },
 ];
+
+/** Sensitive object property names whose string values should be masked in previews. */
+const SENSITIVE_OBJECT_KEY_RE =
+  /(?:^|[_-])(?:token|secret|password|passwd|pwd|api[_-]?key|apikey|authorization|proxy[_-]?authorization|credential|private[_-]?key|access[_-]?key|client[_-]?secret|refresh[_-]?token|access[_-]?token|auth[_-]?token|cookie)$/i;
 
 let globalRedactionEnabled = true;
 const registeredRuntimeSecrets = new Set<string>();
@@ -119,8 +123,16 @@ export function isSecretRedactionEnabled(): boolean {
  * exact occurrences are masked even if they don't match a well-known prefix.
  * Ignores short strings (< 12 chars) to prevent false positives.
  */
-export function setRuntimeSecretValues(secrets: Iterable<string>): void {
+export function setRuntimeSecretValues(secrets: Iterable<string | null | undefined>): void {
   registeredRuntimeSecrets.clear();
+  addRuntimeSecretValues(secrets);
+}
+
+/**
+ * Add one or more live runtime secret strings (e.g. refreshed OAuth access tokens)
+ * without clearing previously registered secrets.
+ */
+export function addRuntimeSecretValues(secrets: Iterable<string | null | undefined>): void {
   for (const s of secrets) {
     if (typeof s === 'string') {
       const trimmed = s.trim();
@@ -133,6 +145,14 @@ export function setRuntimeSecretValues(secrets: Iterable<string>): void {
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function maskOpaqueSecret(val: string): string {
+  const trimmed = val.trim();
+  if (!trimmed) return val;
+  if (trimmed.includes('[REDACTED]')) return val;
+  const hint = trimmed.length >= 8 ? trimmed.slice(0, 4) : '';
+  return `${hint}***[REDACTED]`;
 }
 
 /**
@@ -172,7 +192,12 @@ export function redactSecrets(text: string, options: RedactOptions = {}): string
   return out;
 }
 
-/** Recursively redact strings inside a plain object/array (for approval previews & exports). */
+/**
+ * Recursively redact strings inside a plain object/array (for approval previews,
+ * tool_call_start/tool_calls copies, and exports). Returns a new copy without
+ * mutating the input object. String values under sensitive keys (token, secret,
+ * password, api_key, authorization, etc.) are masked even when opaque.
+ */
 export function redactSecretsInValue<T>(value: T, options: RedactOptions = {}): T {
   if (!options.force && !globalRedactionEnabled) return value;
   if (typeof value === 'string') {
@@ -184,7 +209,19 @@ export function redactSecretsInValue<T>(value: T, options: RedactOptions = {}): 
   if (value && typeof value === 'object') {
     const copy: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      copy[k] = redactSecretsInValue(v, options);
+      if (SENSITIVE_OBJECT_KEY_RE.test(k)) {
+        if (typeof v === 'string') {
+          copy[k] = maskOpaqueSecret(v);
+        } else if (Array.isArray(v)) {
+          copy[k] = v.map((item) =>
+            typeof item === 'string' ? maskOpaqueSecret(item) : redactSecretsInValue(item, options),
+          );
+        } else {
+          copy[k] = redactSecretsInValue(v, options);
+        }
+      } else {
+        copy[k] = redactSecretsInValue(v, options);
+      }
     }
     return copy as T;
   }
@@ -193,19 +230,51 @@ export function redactSecretsInValue<T>(value: T, options: RedactOptions = {}): 
 
 /**
  * Redact secrets from streamed orchestrator events before they reach the UI
- * or event listeners. Cheap pass-through for non-text events or when disabled.
+ * or event listeners. Always returns a new copy for mutated fields so IDs and
+ * original execution arguments are never modified.
  */
 export function redactStreamEvent<T extends { type: string; delta?: string; accumulated?: string }>(
   event: T,
 ): T {
   if (!globalRedactionEnabled) return event;
   const ev = event as Record<string, unknown>;
-  if (event.type === 'thinking' || event.type === 'text') {
+
+  if (event.type === 'thinking' || event.type === 'thought_delta' || event.type === 'text') {
     const nextDelta = typeof event.delta === 'string' ? redactSecrets(event.delta) : event.delta;
     const nextAcc = typeof event.accumulated === 'string' ? redactSecrets(event.accumulated) : event.accumulated;
     if (nextDelta === event.delta && nextAcc === event.accumulated) return event;
     return { ...event, delta: nextDelta, accumulated: nextAcc };
   }
+
+  if (event.type === 'tool_call_start' && ev.toolCall && typeof ev.toolCall === 'object') {
+    const tc = ev.toolCall as Record<string, unknown>;
+    if (tc.input !== undefined) {
+      return { ...event, toolCall: { ...tc, input: redactSecretsInValue(tc.input) } };
+    }
+  }
+
+  if (event.type === 'tool_calls' && Array.isArray(ev.toolCalls)) {
+    const nextCalls = ev.toolCalls.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const call = item as Record<string, unknown>;
+      if (call.function && typeof call.function === 'object') {
+        const fn = call.function as Record<string, unknown>;
+        return {
+          ...call,
+          function: {
+            ...fn,
+            arguments: redactSecretsInValue(fn.arguments),
+          },
+        };
+      }
+      if (call.input !== undefined) {
+        return { ...call, input: redactSecretsInValue(call.input) };
+      }
+      return call;
+    });
+    return { ...event, toolCalls: nextCalls };
+  }
+
   if (event.type === 'tool_call_end' && ev.result && typeof ev.result === 'object') {
     const res = ev.result as Record<string, unknown>;
     const nextOut = typeof res.output === 'string' ? redactSecrets(res.output) : res.output;
@@ -213,15 +282,125 @@ export function redactStreamEvent<T extends { type: string; delta?: string; accu
     if (nextOut === res.output && nextErr === res.error) return event;
     return { ...event, result: { ...res, output: nextOut, error: nextErr } };
   }
-  if (event.type === 'tool_call_start' && ev.toolCall && typeof ev.toolCall === 'object') {
-    const tc = ev.toolCall as Record<string, unknown>;
-    if (tc.input !== undefined) {
-      return { ...event, toolCall: { ...tc, input: redactSecretsInValue(tc.input) } };
-    }
+
+  if (event.type === 'tool_result') {
+    const nextOut = typeof ev.output === 'string' ? redactSecrets(ev.output) : ev.output;
+    const nextErr = typeof ev.error === 'string' ? redactSecrets(ev.error) : ev.error;
+    if (nextOut === ev.output && nextErr === ev.error) return event;
+    return { ...event, output: nextOut, error: nextErr };
   }
+
+  if (event.type === 'task_update' && Array.isArray(ev.tasks)) {
+    const nextTasks = ev.tasks.map((t) => {
+      if (!t || typeof t !== 'object') return t;
+      const task = t as Record<string, unknown>;
+      return {
+        ...task,
+        ...(typeof task.content === 'string' ? { content: redactSecrets(task.content) } : {}),
+        ...(typeof task.title === 'string' ? { title: redactSecrets(task.title) } : {}),
+      };
+    });
+    return { ...event, tasks: nextTasks };
+  }
+
+  if (event.type === 'done' && typeof ev.question === 'string') {
+    const nextQ = redactSecrets(ev.question);
+    if (nextQ !== ev.question) return { ...event, question: nextQ };
+  }
+
   if (event.type === 'error' && typeof ev.error === 'string') {
     const nextErr = redactSecrets(ev.error);
     if (nextErr !== ev.error) return { ...event, error: nextErr };
   }
+
   return event;
+}
+
+/**
+ * Stateful per-stream delta redactor for incremental `text` / `thought_delta`
+ * chunks so secrets split across consecutive chunk boundaries cannot leak
+ * before masking. Call `flush()` on stream completion, tool-call transition,
+ * error, or abort to emit any buffered tail cleanly redacted.
+ */
+export class StreamDeltaRedactor {
+  private buffer = '';
+
+  private computeHoldChars(): number {
+    let maxSecret = 128;
+    for (const s of registeredRuntimeSecrets) {
+      if (s.length + 16 > maxSecret) maxSecret = Math.min(1024, s.length + 16);
+    }
+    return maxSecret;
+  }
+
+  push(delta: string): string {
+    if (!delta) return '';
+    if (!globalRedactionEnabled) {
+      const out = this.buffer + delta;
+      this.buffer = '';
+      return out;
+    }
+
+    this.buffer += delta;
+
+    // Hold open PEM blocks until the matching END footer arrives (bounded at 8 KiB)
+    const pemStart = this.buffer.lastIndexOf('-----BEGIN ');
+    if (pemStart !== -1 && !this.buffer.slice(pemStart).includes('-----END ') && this.buffer.length - pemStart < 8192) {
+      if (pemStart > 0) {
+        const beforePem = this.buffer.slice(0, pemStart);
+        this.buffer = this.buffer.slice(pemStart);
+        return redactSecrets(beforePem);
+      }
+      return '';
+    }
+
+    const hold = this.computeHoldChars();
+    if (this.buffer.length <= hold) {
+      return '';
+    }
+
+    // Prefer cutting at a newline before the holdback tail so single-line
+    // patterns (e.g. `Authorization: Bearer ...`, `"api_key": "..."`) never
+    // split between key/prefix and value.
+    const maxCut = this.buffer.length - hold;
+    let splitIdx = 0;
+    const lastNl = this.buffer.lastIndexOf('\n', maxCut - 1);
+    if (lastNl >= 0) {
+      splitIdx = lastNl + 1;
+    } else {
+      let candidate = maxCut;
+      while (candidate > 0) {
+        while (candidate > 0 && !/\s/.test(this.buffer[candidate - 1])) {
+          candidate--;
+        }
+        if (candidate === 0) break;
+        const prefix = this.buffer.slice(Math.max(0, candidate - 32), candidate);
+        if (!/(?:[:=]|Bearer|Basic)\s*$/i.test(prefix)) {
+          splitIdx = candidate;
+          break;
+        }
+        candidate--;
+      }
+    }
+    // If no safe boundary exists (e.g. giant unbroken token > 512 chars),
+    // wait until it exceeds 512 + hold before forcing a flush.
+    if (splitIdx === 0) {
+      if (this.buffer.length > hold + 512) {
+        splitIdx = maxCut;
+      } else {
+        return '';
+      }
+    }
+
+    const head = this.buffer.slice(0, splitIdx);
+    this.buffer = this.buffer.slice(splitIdx);
+    return redactSecrets(head);
+  }
+
+  flush(): string {
+    if (!this.buffer) return '';
+    const tail = this.buffer;
+    this.buffer = '';
+    return globalRedactionEnabled ? redactSecrets(tail) : tail;
+  }
 }

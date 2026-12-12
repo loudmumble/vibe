@@ -1368,6 +1368,7 @@ export class AgentLoop {
               autoApprove: liveMode === 'autoApproveAll',
               approvalMode: liveMode,
               approvalFollowsToggle: this.currentApprovalFollowsToggle,
+              unattended: options.unattended,
             });
           },
         };

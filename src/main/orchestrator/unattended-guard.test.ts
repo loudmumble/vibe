@@ -58,6 +58,45 @@ describe('unattended-guard', () => {
 
     // Safe local git & test commands remain allowed unattended
     expect(checkUnattendedShippingGuard('bash', { command: 'git status && git diff' }, true).blocked).toBe(false);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git -C . status' }, true).blocked).toBe(false);
     expect(checkUnattendedShippingGuard('bash', { command: 'npm test' }, true).blocked).toBe(false);
+  });
+
+  it('catches interpreter-fed heredocs, unquoted expanding heredocs, and quoted << strings', () => {
+    // Interpreter-fed heredoc must still be inspected/blocked
+    const interpHeredoc = [
+      "bash <<'EOF'",
+      'rm -rf /',
+      'EOF',
+    ].join('\n');
+    expect(checkHardenedShellFloor(interpHeredoc).blocked).toBe(true);
+
+    // Unquoted heredoc expands $(...) — must still be inspected
+    const expandingHeredoc = [
+      'cat <<EOF > out.txt',
+      '$(git push origin main)',
+      'EOF',
+    ].join('\n');
+    expect(checkUnattendedShippingGuard('bash', { command: expandingHeredoc }, true).blocked).toBe(true);
+
+    // Quoted "a <<EOF" must NOT enter heredoc skip mode and hide later commands
+    const quotedFalseHeredoc = [
+      'echo "a <<EOF"',
+      'git push origin main',
+    ].join('\n');
+    expect(checkUnattendedShippingGuard('bash', { command: quotedFalseHeredoc }, true).blocked).toBe(true);
+  });
+
+  it('catches quote-split commands, git global flags, and unattended merges into unknown/protected branches', () => {
+    expect(checkUnattendedShippingGuard('bash', { command: 'g"i"t push origin main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'g\'\'i""t tag v1.0.0' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git -C /tmp/repo push upstream feat' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git -c user.name=bot push' }, true).blocked).toBe(true);
+
+    // Merge destination checks: unknown current branch or main/master must block
+    expect(checkUnattendedShippingGuard('bash', { command: 'git merge feat/x' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout main && git merge feat/x' }, true).blocked).toBe(true);
+    // Explicitly switching to a feature branch before merging is permitted
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git merge main' }, true).blocked).toBe(false);
   });
 });

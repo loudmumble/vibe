@@ -111,6 +111,12 @@ export class ProviderRegistry {
         if (!conf) continue;
         if (typeof conf.apiKey === 'string' && conf.apiKey.trim()) secrets.push(conf.apiKey.trim());
         if (conf.google?.geminiApiKey) secrets.push(conf.google.geminiApiKey);
+        if (Array.isArray(conf.google?.accounts)) {
+          for (const acct of conf.google.accounts) {
+            if (acct?.refreshToken) secrets.push(acct.refreshToken);
+            if (acct?.accessToken) secrets.push(acct.accessToken);
+          }
+        }
       }
     }
     setRuntimeSecretValues(secrets);

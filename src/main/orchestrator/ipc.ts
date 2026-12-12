@@ -70,7 +70,7 @@ import {
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
-import { redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
+import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
 import { BenchmarkRunner } from './benchmark';
 import { MetaHarnessRunner } from './meta-harness';
 import { PassiveOptimizer } from './passive-optimizer';
@@ -1615,12 +1615,24 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:set-secret-redaction ──────────────────────────────────────
   ipcMain.handle('orchestrator:set-secret-redaction', async (_event, enabled: boolean) => {
     const next = !!enabled;
-    setSecretRedactionEnabled(next);
+    const prevRuntime = isSecretRedactionEnabled();
     if (providerRegistry) {
       const settings = providerRegistry.getSettings();
+      const prevSetting = settings.secretRedactionEnabled;
       settings.secretRedactionEnabled = next;
-      saveProviderSettings(settings);
+      const saved = saveProviderSettings(settings);
+      if (!saved) {
+        settings.secretRedactionEnabled = prevSetting;
+        setSecretRedactionEnabled(prevRuntime);
+        log.error('[orchestrator:set-secret-redaction] Failed to persist setting; rolled back');
+        return {
+          success: false,
+          error: 'Failed to save secret redaction setting to disk',
+          secretRedactionEnabled: prevRuntime,
+        };
+      }
     }
+    setSecretRedactionEnabled(next);
     log.info('[orchestrator:set-secret-redaction] ' + (next ? 'enabled' : 'disabled'));
     return { success: true, secretRedactionEnabled: next };
   });
