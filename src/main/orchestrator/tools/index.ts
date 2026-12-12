@@ -37,6 +37,7 @@ import {
   gdbRunTool,
   reverseEngineeringTools,
 } from './reverse-engineering';
+import { readSkillResourceTool, setSkillResourceRegistryProvider } from './skill-resources';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -74,6 +75,8 @@ export {
   findReferencesTool,
   goToDefinitionTool,
   codeIntelligenceTools,
+  readSkillResourceTool,
+  setSkillResourceRegistryProvider,
 };
 
 export const builtinTools: ToolDefinition[] = [
@@ -102,6 +105,7 @@ export const builtinTools: ToolDefinition[] = [
   updateTaskListTool,
   toolSearchTool,
   ...codeIntelligenceTools,
+  readSkillResourceTool,
   graphifyQueryTool,
   graphifyPathTool,
   graphifyExplainTool,

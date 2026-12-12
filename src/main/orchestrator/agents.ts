@@ -313,7 +313,7 @@ Rules:
 // ─── All tool IDs by permission group ────────────────────────────────────────
 
 const READ_TOOLS = [
-  'read_file', 'list_dir', 'search_code', 'glob', 'task_complete',
+  'read_file', 'list_dir', 'search_code', 'glob', 'task_complete', 'read_skill_resource',
   'library_list', 'library_search', 'library_read',
 ] as const;
 

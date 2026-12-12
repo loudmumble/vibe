@@ -1,6 +1,6 @@
 import { logger } from '../../utils/logger';
 const log = logger;
-import React, { useState, useRef, useEffect, useCallback } from 'react';import { createPortal } from 'react-dom';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';import { createPortal } from 'react-dom';
 import NumberInput from '../common/NumberInput';
 import { useOrchestratorStore, type AgentId, type OrchestratorEngine, type MultimodalAttachment } from '../../stores/orchestratorStore';
 import { useAIStore } from '../../stores/aiStore';
@@ -23,6 +23,12 @@ import ModelPerformance from './ModelPerformance';
 import { extractPastedImages, toImagePayload, type PastedImage } from './sharedAgentUtils';
 import { ArenaCheckpointBar } from './ArenaCheckpointBar';
 import { ParallelSessionsBar } from './ParallelSessionsBar';
+import SlashCommandPalette, {
+  buildSlashCommandItems,
+  extractSlashQuery,
+  filterSlashCommands,
+  type SlashCommandItem,
+} from './SlashCommandPalette';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
@@ -776,6 +782,7 @@ useEffect(() => {
     modelAssignments,
     loadedExtensions,
     loadedSkills,
+    availableTemplates,
     showSessionBrowser,
     cwd,
     initialize,
@@ -862,6 +869,36 @@ useEffect(() => {
 
   // loadProviderModels is available for future UI use (provider model list loading)
   void loadProviderModels;
+
+  // ── Unified Slash Command & Workflow Palette ─────────────────────────────
+  const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+
+  const allSlashCommands = useMemo(
+    () => buildSlashCommandItems(availableTemplates, loadedSkills),
+    [availableTemplates, loadedSkills],
+  );
+
+  const slashQuery = useMemo(() => extractSlashQuery(orchInput), [orchInput]);
+
+  const matchingSlashCommands = useMemo(
+    () => (slashQuery !== null ? filterSlashCommands(allSlashCommands, slashQuery) : []),
+    [allSlashCommands, slashQuery],
+  );
+
+  const slashPaletteOpen = !slashDismissed && slashQuery !== null && matchingSlashCommands.length > 0;
+
+  const composerQuickButtons = useMemo(
+    () => allSlashCommands.filter((item) => item.composerButton),
+    [allSlashCommands],
+  );
+
+  const handleSelectSlashCommand = useCallback((item: SlashCommandItem) => {
+    setOrchInput(`/${item.name} `);
+    setSlashDismissed(true);
+    setSlashSelectedIdx(0);
+    orchInputRef.current?.focus();
+  }, []);
 
   // ── Orchestrator init on mount ───────────────────────────────────────────
   // initialize() is idempotent — it checks the `initialized` flag internally
@@ -2803,19 +2840,82 @@ useEffect(() => {
               </div>
             )}
 
+            {/* Composer Quick-Action Workflow Chips (items with composerButton: true) */}
+            {!orchIsRunning && composerQuickButtons.length > 0 && (
+              <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
+                {composerQuickButtons.map((item) => (
+                  <button
+                    key={`${item.kind}:${item.name}`}
+                    type="button"
+                    onClick={() => {
+                      setOrchInput(`/${item.name}`);
+                      orchInputRef.current?.focus();
+                    }}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-surface0 border border-surface2 text-subtext0 hover:text-mauve hover:border-mauve/50 transition-colors"
+                    title={`${item.description}${item.hotkey ? ` (${item.hotkey})` : ''}`}
+                  >
+                    /{item.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Input controls row */}
-            <div className="flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">
+            <div className="relative flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">
+              {slashPaletteOpen && (
+                <SlashCommandPalette
+                  items={matchingSlashCommands}
+                  selectedIndex={Math.min(slashSelectedIdx, Math.max(0, matchingSlashCommands.length - 1))}
+                  onHover={setSlashSelectedIdx}
+                  onSelect={handleSelectSlashCommand}
+                />
+              )}
               <textarea
                 ref={orchInputRef}
                 data-agent-input
                 value={orchInput}
-                onChange={e => setOrchInput(e.target.value)}
+                onChange={e => {
+                  setOrchInput(e.target.value);
+                  setSlashDismissed(false);
+                  setSlashSelectedIdx(0);
+                }}
                 onPaste={e => {
                   void extractPastedImages(e.clipboardData).then(imgs => {
                     if (imgs.length) setOrchImages(prev => [...prev, ...imgs]);
                   });
                 }}
                 onKeyDown={e => {
+                  if (slashPaletteOpen) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setSlashSelectedIdx((i) => (i + 1) % matchingSlashCommands.length);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setSlashSelectedIdx((i) => (i - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
+                      return;
+                    }
+                    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                      const chosen = matchingSlashCommands[Math.min(slashSelectedIdx, matchingSlashCommands.length - 1)];
+                      if (chosen) {
+                        e.preventDefault();
+                        // If exact match on Enter, submit immediately; otherwise autocomplete with trailing space
+                        if (e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
+                          setSlashDismissed(true);
+                          orchSubmit();
+                        } else {
+                          handleSelectSlashCommand(chosen);
+                        }
+                        return;
+                      }
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setSlashDismissed(true);
+                      return;
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); orchSubmit(); return; }
                   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
                     const ta = e.currentTarget;
@@ -2834,7 +2934,7 @@ useEffect(() => {
                 }}
                 placeholder={orchIsRunning
                   ? `Agent running… type to queue a follow-up`
-                  : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task\u2026`
+                  : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
                 }
                 className={`flex-1 bg-surface0 border rounded px-3 py-2 text-sm text-text placeholder-subtext0 resize-none outline-none transition-colors ${
                   orchIsRunning ? 'border-yellow/40 focus:border-yellow' : 'border-surface1 focus:border-mauve'

@@ -66,7 +66,7 @@ const AGENT_EXECUTE_TOOLS = new Set([
 const AGENT_GIT_TOOLS = new Set([
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
 ]);
-const AGENT_READ_TOOLS = new Set(['read_file', 'list_dir', 'search_code', 'glob']);
+const AGENT_READ_TOOLS = new Set(['read_file', 'list_dir', 'search_code', 'glob', 'read_skill_resource']);
 const AGENT_BINARY_TOOLS = new Set([
   'binary_analyze', 'decompile',
   'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',

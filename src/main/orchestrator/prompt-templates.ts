@@ -2,11 +2,45 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import log from 'electron-log';
-import type { PromptTemplate } from './types';
+import type { PromptTemplate, SkillCategory } from './types';
+import { isPathWithinRoot } from './bundled-skills-loader';
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 const CONFIG_DIR_NAME = '.vibe';
+const AGENTS_DIR_NAME = '.agents';
+const VALID_CATEGORIES = new Set<SkillCategory>(['builtin', 'speckit', 'icm', 'design', 'review', 'git', 'custom']);
+
+function parseAliases(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  if (!cleaned) return undefined;
+  const parts = cleaned
+    .split(',')
+    .map((s) => s.trim().replace(/^['"]|['"]$/g, '').toLowerCase())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : undefined;
+}
+
+function findRepoRootForJail(startDir: string): string {
+  let realStart: string;
+  try {
+    realStart = fs.realpathSync(path.resolve(startDir));
+  } catch {
+    return path.resolve(startDir);
+  }
+  let current = realStart;
+  for (;;) {
+    try {
+      if (fs.existsSync(path.join(current, '.git'))) return current;
+    } catch {
+      // ignore
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return realStart;
+    current = parent;
+  }
+}
 
 // ─── Frontmatter parser ─────────────────────────────────────────────────────
 
@@ -159,11 +193,20 @@ export class PromptTemplateRegistry {
    * Scan a directory for .md files (non-recursive) and load them
    * as prompt templates. Returns loaded templates.
    */
-  loadFromDir(dir: string, source: 'user' | 'project'): PromptTemplate[] {
+  loadFromDir(dir: string, source: 'user' | 'project', jailRoot?: string): PromptTemplate[] {
     const loaded: PromptTemplate[] = [];
 
     if (!fs.existsSync(dir)) {
       return loaded;
+    }
+
+    let realJailRoot: string | undefined;
+    if (jailRoot) {
+      try {
+        realJailRoot = fs.realpathSync(path.resolve(jailRoot));
+      } catch {
+        return loaded;
+      }
     }
 
     let entries: fs.Dirent[];
@@ -178,11 +221,15 @@ export class PromptTemplateRegistry {
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
 
-      // Resolve symlinks
+      // Resolve symlinks and enforce jailRoot if set
       let isFile = entry.isFile();
-      if (entry.isSymbolicLink()) {
+      if (entry.isSymbolicLink() || realJailRoot) {
         try {
-          const stats = fs.statSync(fullPath);
+          const realTarget = fs.realpathSync(fullPath);
+          if (realJailRoot && !isPathWithinRoot(realTarget, realJailRoot)) {
+            continue;
+          }
+          const stats = fs.statSync(realTarget);
           isFile = stats.isFile();
         } catch (_e: unknown) {
           continue; // Broken symlink
@@ -193,8 +240,9 @@ export class PromptTemplateRegistry {
         const template = this.loadTemplateFromFile(fullPath, source);
         if (template) {
           loaded.push(template);
-          // Only register if not already present (first wins)
-          if (!this.templates.has(template.name)) {
+          // Project/user overrides earlier builtin; otherwise first-wins within same precedence
+          const existing = this.templates.get(template.name);
+          if (!existing || existing.source === 'builtin' || (existing.source === 'user' && source === 'project')) {
             this.templates.set(template.name, template);
           }
         }
@@ -206,19 +254,28 @@ export class PromptTemplateRegistry {
 
   /**
    * Load templates from default directories:
-   *   ~/.vibe/prompts/   (user)
-   *   {cwd}/.vibe/prompts/ (project)
+   *   ~/.vibe/prompts/     (user)
+   *   ~/.agents/prompts/   (user, cross-agent)
+   *   {cwd}/.vibe/prompts/ (project, repo-root jailed)
+   *   {cwd}/.agents/prompts/ (project, repo-root jailed)
    */
   loadDefaults(cwd: string): PromptTemplate[] {
     const allTemplates: PromptTemplate[] = [];
 
-    // User templates
+    // User templates (.vibe first, then .agents)
     const userDir = path.join(os.homedir(), CONFIG_DIR_NAME, 'prompts');
     allTemplates.push(...this.loadFromDir(userDir, 'user'));
+    const agentsUserDir = path.join(os.homedir(), AGENTS_DIR_NAME, 'prompts');
+    allTemplates.push(...this.loadFromDir(agentsUserDir, 'user'));
 
-    // Project templates
-    const projectDir = path.resolve(cwd, CONFIG_DIR_NAME, 'prompts');
-    allTemplates.push(...this.loadFromDir(projectDir, 'project'));
+    // Project templates (jailed to repo root or cwd)
+    if (cwd) {
+      const jailRoot = findRepoRootForJail(cwd);
+      const projectDir = path.resolve(cwd, CONFIG_DIR_NAME, 'prompts');
+      allTemplates.push(...this.loadFromDir(projectDir, 'project', jailRoot));
+      const agentsProjectDir = path.resolve(cwd, AGENTS_DIR_NAME, 'prompts');
+      allTemplates.push(...this.loadFromDir(agentsProjectDir, 'project', jailRoot));
+    }
 
     log.info(`[PromptTemplateRegistry] Loaded ${allTemplates.length} prompt templates`);
     return allTemplates;
@@ -228,6 +285,20 @@ export class PromptTemplateRegistry {
 
   get(name: string): PromptTemplate | undefined {
     return this.templates.get(name);
+  }
+
+  getByNameOrAlias(nameOrAlias: string): PromptTemplate | undefined {
+    const direct = this.templates.get(nameOrAlias);
+    if (direct) return direct;
+    const lowered = nameOrAlias.toLowerCase();
+    const directLower = this.templates.get(lowered);
+    if (directLower) return directLower;
+    for (const template of this.templates.values()) {
+      if (template.aliases?.includes(lowered)) {
+        return template;
+      }
+    }
+    return undefined;
   }
 
   list(): PromptTemplate[] {
@@ -258,7 +329,8 @@ export class PromptTemplateRegistry {
 4. Generate a requirements checklist (CHK-001 format)
 
 Do NOT implement anything. Spec only.`,
-        source: 'user',
+        source: 'builtin',
+        category: 'speckit',
         filePath: 'built-in:speckit',
       },
       {
@@ -273,7 +345,8 @@ Do NOT implement anything. Spec only.`,
 5. Add a ## Clarifications section with today's session
 
 Do NOT plan or implement. Clarify only.`,
-        source: 'user',
+        source: 'builtin',
+        category: 'speckit',
         filePath: 'built-in:speckit',
       },
       {
@@ -291,7 +364,8 @@ Do NOT plan or implement. Clarify only.`,
 5. Check plan against project constitution (if .specify/memory/constitution.md exists)
 
 Do NOT implement. Plan only.`,
-        source: 'user',
+        source: 'builtin',
+        category: 'speckit',
         filePath: 'built-in:speckit',
       },
       {
@@ -311,7 +385,8 @@ Do NOT implement. Plan only.`,
 4. Each phase has a Goal, Independent Test, and Checkpoint
 
 Do NOT implement. Generate task list only.`,
-        source: 'user',
+        source: 'builtin',
+        category: 'speckit',
         filePath: 'built-in:speckit',
       },
       {
@@ -329,7 +404,8 @@ Do NOT implement. Generate task list only.`,
 5. Write tests BEFORE implementation (TDD per constitution)
 
 Implement now. Mark tasks complete as you go.`,
-        source: 'user',
+        source: 'builtin',
+        category: 'speckit',
         filePath: 'built-in:speckit',
       },
       {
@@ -346,7 +422,8 @@ Include:
 4. Version and ratification date
 
 The constitution gates all future plans — nothing can violate it without amendment.`,
-        source: 'user',
+        source: 'builtin',
+        category: 'speckit',
         filePath: 'built-in:speckit',
       },
     ];
@@ -365,7 +442,7 @@ The constitution gates all future plans — nothing can violate it without amend
    * Returns undefined if the template is not found.
    */
   expand(name: string, args: string[]): string | undefined {
-    const template = this.templates.get(name);
+    const template = this.getByNameOrAlias(name);
     if (!template) return undefined;
 
     return substituteArgs(template.content, args);
@@ -383,7 +460,7 @@ The constitution gates all future plans — nothing can violate it without amend
     const templateName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
     const argsString = spaceIndex === -1 ? '' : text.slice(spaceIndex + 1);
 
-    const template = this.templates.get(templateName);
+    const template = this.getByNameOrAlias(templateName);
     if (!template) return text;
 
     const args = parseCommandArgs(argsString);
@@ -418,12 +495,19 @@ The constitution gates all future plans — nothing can violate it without amend
     const sourceLabel = `(${source})`;
     description = description ? `${description} ${sourceLabel}` : sourceLabel;
 
+    const rawCat = (frontmatter.category ?? '').trim().toLowerCase();
+    const category = VALID_CATEGORIES.has(rawCat as SkillCategory) ? (rawCat as SkillCategory) : 'custom';
+
     return {
       name,
       description,
       content: body,
       source,
       filePath,
+      category,
+      composerButton: frontmatter['composer-button'] === 'true' || undefined,
+      hotkey: frontmatter.hotkey?.trim() || undefined,
+      aliases: parseAliases(frontmatter.aliases),
     };
   }
 }

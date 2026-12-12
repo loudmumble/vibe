@@ -40,6 +40,7 @@ import { ModelManager } from './model-manager';
 import { resolveEffectiveContextLimit } from './context-limit';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry, parseCommandArgs } from './prompt-templates';
+import { expandSlashCommand } from './slash-expander';
 import { getPromptFeedbackEngine, type FrameworkType, type PromptCategory } from './prompt-feedback-engine';
 import { getTicketSystem, resetTicketSystem, type SessionRecord } from './ticket-system';
 import { workspaceManager } from '../workspace-manager';
@@ -50,7 +51,7 @@ import { userMessageQueue } from './user-message-queue';
 import type { OrchestratorEngine } from './types';
 import { TaskPersistence, type TaskItem } from './task-persistence';
 import { getAgent, listAgents } from './agents';
-import { createSecurityTools } from './tools';
+import { createSecurityTools, setSkillResourceRegistryProvider } from './tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
   createAutoResearchTools,
@@ -512,6 +513,7 @@ export async function initializeOrchestrator(
   const sr = new SkillRegistry();
   sr.loadDefaults(cwd);
   skillRegistry = sr;
+  setSkillResourceRegistryProvider(() => skillRegistry);
 
   const pt = new PromptTemplateRegistry();
   pt.loadDefaults(cwd);
@@ -1099,8 +1101,14 @@ function registerOrchestratorHandlers(): void {
         const approvalMode: import('./providers/types').ApprovalMode =
           autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
+        const slashResult = expandSlashCommand(message, templateRegistry, skillRegistry);
+        const effectiveUserMessage = slashResult.matched ? slashResult.expanded : message;
+        if (slashResult.matched) {
+          log.info(`[orchestrator:prompt] Expanded /${slashResult.name} (${slashResult.kind})`);
+        }
+
         const runOptions: EngineRunOptions = {
-          userMessage: message,
+          userMessage: effectiveUserMessage,
           userImages: images && images.length ? images : undefined,
           attachments: extraOptions?.attachments && extraOptions.attachments.length ? extraOptions.attachments : undefined,
           enableWebSearch: extraOptions?.enableWebSearch || undefined,
@@ -2551,6 +2559,12 @@ function registerOrchestratorHandlers(): void {
         name: s.name,
         description: s.description,
         source: s.source,
+        category: s.category,
+        composerButton: s.composerButton,
+        hotkey: s.hotkey,
+        aliases: s.aliases,
+        disableModelInvocation: s.disableModelInvocation,
+        resources: s.resources,
       })),
     };
   });
@@ -2568,6 +2582,10 @@ function registerOrchestratorHandlers(): void {
         name: t.name,
         description: t.description,
         source: t.source,
+        category: t.category,
+        composerButton: t.composerButton,
+        hotkey: t.hotkey,
+        aliases: t.aliases,
       })),
     };
   });
