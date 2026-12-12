@@ -316,25 +316,30 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   // Confirm the exact repository, remote URL, local side branch, and PR base.
   if (toolName === 'land_side_branch_pr') {
     let branchLabel = '(unknown)';
-    let remoteLabel = '(unknown)';
+    let pushDestinations: string[] = [];
     try {
       branchLabel = execFileSync('git', ['branch', '--show-current'], { cwd: req.cwd, encoding: 'utf-8', timeout: 3000 }).trim() || '(detached HEAD)';
     } catch { /* ignore */ }
     try {
-      remoteLabel = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: req.cwd, encoding: 'utf-8', timeout: 3000 }).trim() || '(no origin remote)';
+      const rawUrls = execFileSync('git', ['remote', 'get-url', '--push', '--all', 'origin'], { cwd: req.cwd, encoding: 'utf-8', timeout: 3000 });
+      pushDestinations = Array.from(
+        new Set(rawUrls.split(/\r?\n/).map((u) => u.trim()).filter(Boolean)),
+      );
     } catch { /* ignore */ }
+    const remoteLabel = pushDestinations.length > 0 ? pushDestinations.join(', ') : '(no origin remote)';
     const baseLabel = typeof args.base_branch === 'string' && args.base_branch.trim() ? args.base_branch.trim() : 'main';
     const previewArgs = {
       ...args,
       repository: req.cwd,
       remote: remoteLabel,
+      push_urls: pushDestinations,
       branch: branchLabel,
       base_branch: baseLabel,
     };
     const decision = await waitForApprovalDecision(req.window, req.requestId, toPrompt(toolName, previewArgs, {
       kind: 'tool',
       reason: 'risky',
-      warning: `Confirm publishing side branch "${branchLabel}" from ${req.cwd} to remote "${remoteLabel}"` +
+      warning: `Confirm publishing side branch "${branchLabel}" from ${req.cwd} to push destination(s) "${remoteLabel}"` +
         `${args.create_pr === false ? '' : ` and opening a PR against "${baseLabel}"`}. ` +
         `Auto-approve does not waive remote publishing.`,
     }, []), { signal, followsToggle: false });

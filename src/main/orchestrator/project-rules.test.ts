@@ -184,4 +184,18 @@ describe('loadProjectRules', () => {
     expect(res.combined).toContain('NESTED_AGENTS_RULE');
     expect(res.combined.length).toBeLessThanOrEqual(600);
   });
+
+  it('reads all primary rules before CONTEXT.md so a symlinked root CONTEXT.md alias cannot skip a deeper AGENTS.md', () => {
+    const repo = path.join(tmpRoot, 'alias-repo');
+    const nested = path.join(repo, 'sub');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+
+    fs.writeFileSync(path.join(nested, 'AGENTS.md'), 'DEEP_PRIMARY_RULE');
+    fs.symlinkSync(path.join(nested, 'AGENTS.md'), path.join(repo, 'CONTEXT.md'));
+
+    const res = loadProjectRules(nested, { maxChars: 450 });
+    expect(res.combined).toContain('DEEP_PRIMARY_RULE');
+    expect(res.files).toEqual([path.join(nested, 'AGENTS.md')]);
+  });
 });

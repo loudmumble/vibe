@@ -130,6 +130,13 @@ describe('Fresh-Agent Review Engine', () => {
     );
     expect(() => resolveFreshReviewerModel(disabledAuditor)).toThrow(/Refusing to silently send/);
 
+    // Configured explicit auditorProvider differing from defaultProvider with missing model must fail closed
+    const missingModelAuditor = createMockProviderRegistry(
+      { autoAuditorConfig: { auditorProvider: 'anthropic', auditorModel: '' } },
+      ['ollama', 'anthropic'],
+    );
+    expect(() => resolveFreshReviewerModel(missingModelAuditor)).toThrow(/no reviewer model configured/i);
+
     // run_fresh_review must not be in PARALLEL_SAFE_TOOLS or PLAN_MODE_ALLOWED_TOOLS
     expect(PARALLEL_SAFE_TOOLS.has('run_fresh_review')).toBe(false);
     expect(PLAN_MODE_ALLOWED_TOOLS.has('run_fresh_review')).toBe(false);
@@ -193,12 +200,14 @@ describe('Fresh-Agent Review Engine', () => {
     expect(result.report.blocker[0]?.repro?.hit).toBe(true);
     expect(result.report.fixChecks[0]?.verdict).toBe('resolved');
 
-    // Untracked-only workspace must NOT be treated as empty
+    // Untracked-only workspace (including filenames starting with `..` like `..notes.md`) must NOT be treated as empty
     execFileSync('git', ['checkout', '--', 'app.ts'], { cwd: tmpRepo });
     fs.writeFileSync(path.join(tmpRepo, 'brand-new.ts'), 'export const fresh = 42;\n');
+    fs.writeFileSync(path.join(tmpRepo, '..notes.md'), 'dotdot filename allowed\n');
     const untrackedCollected = await collectFreshReviewDiff(tmpRepo);
     expect(untrackedCollected.diff).toContain('brand-new.ts');
     expect(untrackedCollected.diff).toContain('+export const fresh = 42;');
+    expect(untrackedCollected.diff).toContain('..notes.md');
   });
 
   it('builds prompts, parses raw JSON containing embedded code fences first, and rejects empty {} reports', () => {
@@ -317,7 +326,24 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
         expect(badBase.success).toBe(false);
         expect(badBase.error).toContain('Invalid base_branch');
 
-        // 5. Commit a secret on the side branch -> pre-push secret scan must block before push
+        // Git-invalid `.lock` ref component must be rejected by git check-ref-format
+        const lockBase = await landSideBranchPrTool.execute({ base_branch: 'release/foo.lock' }, baseCtx);
+        expect(lockBase.success).toBe(false);
+        expect(lockBase.error).toContain('Invalid base_branch');
+
+        // Clean side-branch commit pushes exact OID to bare remote
+        fs.writeFileSync(path.join(tmpRepo, 'clean.ts'), 'export const ok = 1;\n');
+        execFileSync('git', ['add', 'clean.ts'], { cwd: tmpRepo });
+        execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'add clean file'], { cwd: tmpRepo });
+        const expectedOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpRepo, encoding: 'utf-8' }).trim();
+        const pushedClean = await landSideBranchPrTool.execute({ create_pr: false }, baseCtx);
+        expect(pushedClean.success).toBe(true);
+        expect(pushedClean.metadata?.commitOid).toBe(expectedOid);
+        const remoteOid = execFileSync('git', ['rev-parse', 'refs/heads/feat/side-test'], { cwd: bareRemote, encoding: 'utf-8' }).trim();
+        expect(remoteOid).toBe(expectedOid);
+
+        // 5. Commit a secret on a fresh side branch -> pre-push secret scan must block before push
+        execFileSync('git', ['checkout', '-b', 'feat/secret-test', 'main'], { cwd: tmpRepo });
         const leaked = 'sk-proj-' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4';
         fs.writeFileSync(path.join(tmpRepo, 'leak.ts'), `export const k = "${leaked}";\n`);
         execFileSync('git', ['add', 'leak.ts'], { cwd: tmpRepo });
@@ -326,8 +352,8 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
         expect(blockedSecret.success).toBe(false);
         expect(blockedSecret.error).toContain('Secret');
 
-        // Confirm nothing was pushed to bare remote for feat/side-test
-        const refs = execFileSync('git', ['for-each-ref', 'refs/heads/feat/side-test'], { cwd: bareRemote, encoding: 'utf-8' });
+        // Confirm nothing was pushed to bare remote for feat/secret-test
+        const refs = execFileSync('git', ['for-each-ref', 'refs/heads/feat/secret-test'], { cwd: bareRemote, encoding: 'utf-8' });
         expect(refs.trim()).toBe('');
       } finally {
         fs.rmSync(bareRemote, { recursive: true, force: true });

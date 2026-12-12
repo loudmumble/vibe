@@ -8,7 +8,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, extname, join, relative, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rawArgs = process.argv.slice(2);
@@ -55,6 +55,10 @@ function esc(s) {
     .replace(/'/g, '&#39;');
 }
 
+function escapesRoot(relPath) {
+  return relPath === '..' || relPath.startsWith(`..${sep}`) || isAbsolute(relPath);
+}
+
 function embedLocalMedia(relPath, kind) {
   const cleaned = String(relPath ?? '').trim();
   if (!cleaned || cleaned.includes('\0') || cleaned.startsWith('/') || cleaned.includes('..')) {
@@ -76,7 +80,7 @@ function embedLocalMedia(relPath, kind) {
     return null;
   }
   const relMediaCheck = relative(realBaseDir, realMediaRoot);
-  if (relMediaCheck.startsWith('..')) return null;
+  if (escapesRoot(relMediaCheck)) return null;
 
   const candidate = resolve(realBaseDir, normalized);
   let realTarget;
@@ -88,7 +92,11 @@ function embedLocalMedia(relPath, kind) {
     return null;
   }
   const relCheck = relative(realMediaRoot, realTarget);
-  if (!relCheck || relCheck.startsWith('..') || !stat.isFile() || stat.size > MAX_EMBED_MEDIA_BYTES) {
+  if (!relCheck || escapesRoot(relCheck) || !stat.isFile()) {
+    return null;
+  }
+  if (stat.size > MAX_EMBED_MEDIA_BYTES) {
+    console.warn(`Skipping ${normalized}: exceeds 10 MiB embed limit (${stat.size} bytes). Compress the asset and re-render.`);
     return null;
   }
   const b64 = readFileSync(realTarget).toString('base64');

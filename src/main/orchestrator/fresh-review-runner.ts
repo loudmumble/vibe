@@ -11,8 +11,8 @@
  */
 
 import { execFile } from 'child_process';
-import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import type { ProviderId } from './types';
@@ -147,8 +147,8 @@ export const FRESH_REVIEW_SCHEMA: Record<string, unknown> = {
   },
 };
 
-/** Safe git range/ref syntax check (no shell metacharacters or flag injection). */
-const SAFE_GIT_RANGE_RE = /^[a-zA-Z0-9._/@~^][a-zA-Z0-9._/@~^:-]*$/;
+/** Safe git range/ref syntax check (allows valid git revision specs like @{u}..HEAD while blocking flags/shell metacharacters). */
+const SAFE_GIT_RANGE_RE = /^[a-zA-Z0-9._/@~^{}][a-zA-Z0-9._/@~^{}:-]*$/;
 
 interface GitExecError extends Error {
   code?: number | string;
@@ -156,12 +156,18 @@ interface GitExecError extends Error {
   stderr?: string;
 }
 
-async function gitExec(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
+async function gitExec(
+  cwd: string,
+  args: string[],
+  signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd,
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: 4 * 1024 * 1024,
     signal,
+    ...(env ? { env } : {}),
   });
   return stdout;
 }
@@ -193,17 +199,73 @@ async function gitOptionalRef(cwd: string, args: string[], signal?: AbortSignal)
   }
 }
 
-async function hashGitIndex(cwd: string, signal?: AbortSignal): Promise<string> {
+/**
+ * Collect staged and unstaged diffs from a single frozen Git index snapshot
+ * by copying the repository index to a temporary `GIT_INDEX_FILE` and running
+ * both `git diff --cached` and `git diff` against that copy.
+ */
+async function collectConsistentWorkingTreeDiffs(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<{ stagedDiff: string; unstagedDiff: string }> {
   const relIndex = (await gitExec(cwd, ['rev-parse', '--git-path', 'index'], signal)).trim();
   const absIndex = path.isAbsolute(relIndex) ? relIndex : path.resolve(cwd, relIndex);
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vibe-review-idx-'));
+  const tempIndex = path.join(tempDir, 'index');
+
   try {
-    const bytes = await fs.promises.readFile(absIndex);
-    return crypto.createHash('sha256').update(bytes).digest('hex');
+    try {
+      await fs.promises.copyFile(absIndex, tempIndex);
+    } catch (err: unknown) {
+      // Unborn/empty repository may not have an index file yet; pointing GIT_INDEX_FILE
+      // at the absent tempIndex still gives both diff commands an identical empty index.
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tempIndex };
+    const stagedDiff = await gitExec(cwd, ['diff', '--cached', ...DIFF_EXCLUDES], signal, env);
+    const unstagedDiff = await gitExec(cwd, ['diff', ...DIFF_EXCLUDES], signal, env);
+    return { stagedDiff, unstagedDiff };
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function readBoundedFile(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ missing: true } | { missing: false; exceedsCap: true } | { missing: false; exceedsCap: false; buf: Buffer }> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(filePath, 'r');
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return 'missing';
+      return { missing: true };
     }
     throw err;
+  }
+
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    let totalRead = 0;
+    while (totalRead < buf.length) {
+      const { bytesRead } = await handle.read(buf, totalRead, buf.length - totalRead, totalRead);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+    }
+    if (totalRead > maxBytes) {
+      return { missing: false, exceedsCap: true };
+    }
+    return { missing: false, exceedsCap: false, buf: buf.subarray(0, totalRead) };
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { missing: true };
+    }
+    throw err;
+  } finally {
+    await handle.close().catch(() => {});
   }
 }
 
@@ -233,22 +295,28 @@ async function collectUntrackedFilesDiff(cwd: string, signal?: AbortSignal): Pro
       continue;
     }
     const relCheck = path.relative(realRoot, realTarget);
-    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+    if (relCheck === '..' || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
+      continue;
+    }
 
     let stat: fs.Stats;
     try {
       stat = await fs.promises.stat(realTarget);
-    } catch {
-      continue;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
     }
     if (!stat.isFile()) continue;
-    if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
-      chunks.push(`diff --git a/${relPath} b/${relPath}\nnew file (omitted: ${stat.size} bytes exceeds untracked preview cap)`);
+
+    const readRes = await readBoundedFile(realTarget, MAX_UNTRACKED_FILE_BYTES);
+    if (readRes.missing) continue;
+    if (readRes.exceedsCap) {
+      chunks.push(`diff --git a/${relPath} b/${relPath}\nnew file (omitted: exceeds untracked preview cap)`);
       included++;
       continue;
     }
 
-    const buf = await fs.promises.readFile(realTarget);
+    const buf = readRes.buf;
     // Skip binary files containing NUL bytes in initial 8KB
     const sampleLen = Math.min(buf.length, 8192);
     let isBinary = false;
@@ -316,26 +384,7 @@ export async function collectFreshReviewDiff(
       scopeDescription = 'HEAD + uncommitted changes';
     }
 
-    // Collect staged + unstaged diffs against a consistent Git index snapshot
-    let stagedDiff = '';
-    let unstagedDiff = '';
-    let consistent = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const indexBefore = await hashGitIndex(cwd, signal);
-      stagedDiff = await gitExec(cwd, ['diff', '--cached', ...DIFF_EXCLUDES], signal);
-      unstagedDiff = await gitExec(cwd, ['diff', ...DIFF_EXCLUDES], signal);
-      const indexAfter = await hashGitIndex(cwd, signal);
-      if (indexBefore === indexAfter) {
-        consistent = true;
-        break;
-      }
-    }
-    if (!consistent) {
-      throw new Error(
-        'Git index changed concurrently while collecting staged and unstaged diffs; retry fresh review once repository modifications settle.',
-      );
-    }
-
+    const { stagedDiff, unstagedDiff } = await collectConsistentWorkingTreeDiffs(cwd, signal);
     if (stagedDiff.trim()) parts.push(`### Staged diff\n${stagedDiff}`);
     if (unstagedDiff.trim()) parts.push(`### Unstaged diff\n${unstagedDiff}`);
 
@@ -551,9 +600,14 @@ export function resolveFreshReviewerModel(providerRegistry: ProviderRegistry): {
         `Configured Auto-Auditor reviewer provider "${explicitProvider}" is disabled or not configured. Refusing to silently send workspace changes to substitute provider "${defaultProvider}". Enable "${explicitProvider}" or clear the Auto-Auditor reviewer override.`,
       );
     }
-  } else if (explicitProvider && explicitProvider !== defaultProvider && !isConfigured(explicitProvider)) {
+  } else if (explicitProvider && explicitProvider !== defaultProvider) {
+    if (!isConfigured(explicitProvider)) {
+      throw new Error(
+        `Configured Auto-Auditor reviewer provider "${explicitProvider}" is disabled or not configured. Refusing to silently send workspace changes to substitute provider "${defaultProvider}". Enable "${explicitProvider}" or clear the Auto-Auditor reviewer override.`,
+      );
+    }
     throw new Error(
-      `Configured Auto-Auditor reviewer provider "${explicitProvider}" is disabled or not configured. Refusing to silently send workspace changes to substitute provider "${defaultProvider}". Enable "${explicitProvider}" or clear the Auto-Auditor reviewer override.`,
+      `Configured Auto-Auditor reviewer provider "${explicitProvider}" has no reviewer model configured. Set an Auto-Auditor reviewer model or clear the reviewer provider override rather than silently substituting "${defaultProvider}".`,
     );
   }
 

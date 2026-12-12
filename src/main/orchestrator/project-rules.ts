@@ -201,11 +201,17 @@ export function loadProjectRules(
     return { file: candidate, section: `### ${displayPath}\n${content}` };
   };
 
+  // Pass 1: collect all primary rule files across the full directory chain first so
+  // a symlinked root CONTEXT.md alias can never claim a deeper AGENTS.md in seenRealPaths.
   for (const dir of dirs) {
     for (const candidate of getPrimaryRuleFilesInDir(dir)) {
       const loaded = readCandidate(candidate);
       if (loaded) primaryEntries.push(loaded);
     }
+  }
+
+  // Pass 2: collect CONTEXT.md files using the same deduplication set.
+  for (const dir of dirs) {
     const ctxLoaded = readCandidate(path.join(dir, 'CONTEXT.md'));
     if (ctxLoaded) contextEntries.push(ctxLoaded);
   }

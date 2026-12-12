@@ -183,12 +183,14 @@ def main():
             where = Path(os.path.relpath(root, graph_out.parent)).as_posix()
         except ValueError:  # another drive
             where = root.as_posix()
+        unique_edges = list(dict.fromkeys(edges))
         with graph_out.open("w", encoding="utf-8", newline="\n") as out:
             out.write(json.dumps({"root": where}) + "\n")
             for n in nodes:
                 out.write(json.dumps(n, ensure_ascii=False) + "\n")
-            for a, b in dict.fromkeys(edges):
+            for a, b in unique_edges:
                 out.write(json.dumps({"edge": [a, b]}, ensure_ascii=False) + "\n")
+            out.write(json.dumps({"complete": True, "nodes": len(nodes), "edges": len(unique_edges)}) + "\n")
 
     for b in broken:
         print(b)

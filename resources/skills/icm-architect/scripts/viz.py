@@ -533,34 +533,66 @@ window.BUNDLE = __DATA__;
     function sanitizeHtml(rawHtml) {
       const parser = new DOMParser();
       const doc = parser.parseFromString(rawHtml, "text/html");
-      const blockedTags = new Set(["script", "iframe", "object", "embed", "style", "link", "meta", "base", "form"]);
-      const urlAttrs = new Set(["href", "src", "xlink:href", "formaction", "action"]);
-      const isSafeUrl = (val) => {
-        const trimmed = val.trim().replace(/[\u0000-\u0020]+/g, "").toLowerCase();
-        if (!trimmed) return true;
-        if (trimmed.startsWith("/") || trimmed.startsWith("#") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
-          return true;
-        }
-        return /^https?:|^mailto:/.test(trimmed);
+      const allowedTags = new Set([
+        "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+        "ul", "ol", "li", "blockquote", "pre", "code",
+        "strong", "b", "em", "i", "del", "s", "sup", "sub",
+        "a", "img", "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+        "dl", "dt", "dd", "span", "div", "input",
+      ]);
+      const allowedAttrsByTag = {
+        a: new Set(["href", "title"]),
+        img: new Set(["src", "alt", "title"]),
+        th: new Set(["colspan", "rowspan", "align"]),
+        td: new Set(["colspan", "rowspan", "align"]),
+        ol: new Set(["start"]),
+        code: new Set(["class"]),
+        pre: new Set(["class"]),
+        input: new Set(["type", "checked", "disabled"]),
       };
-      const walk = (root) => {
-        for (const el of Array.from(root.querySelectorAll("*"))) {
-          const tag = el.tagName.toLowerCase();
-          if (blockedTags.has(tag)) {
-            el.remove();
+      const isSafeUrl = (val) => {
+        const trimmed = val.trim().replace(/[\u0000-\u0020]+/g, "");
+        if (!trimmed) return true;
+        if (trimmed.startsWith("//")) return false;
+        const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed);
+        if (!schemeMatch) return true; // scheme-less relative path (e.g. assets/manual.pdf, /doc.md, #anchor)
+        const scheme = schemeMatch[1].toLowerCase();
+        return scheme === "http" || scheme === "https" || scheme === "mailto";
+      };
+      const sanitizeNode = (node) => {
+        for (const child of Array.from(node.childNodes)) {
+          if (child.nodeType === Node.COMMENT_NODE) {
+            child.remove();
             continue;
           }
-          for (const attr of Array.from(el.attributes)) {
+          if (child.nodeType !== Node.ELEMENT_NODE) continue;
+          const tag = child.tagName.toLowerCase();
+          if (!allowedTags.has(tag)) {
+            child.remove();
+            continue;
+          }
+          if (tag === "input" && (child.getAttribute("type") || "").toLowerCase() !== "checkbox") {
+            child.remove();
+            continue;
+          }
+          const allowedAttrs = allowedAttrsByTag[tag] || new Set();
+          for (const attr of Array.from(child.attributes)) {
             const name = attr.name.toLowerCase();
-            if (name.startsWith("on") || name === "srcdoc") {
-              el.removeAttribute(attr.name);
-            } else if (urlAttrs.has(name) && !isSafeUrl(attr.value)) {
-              el.removeAttribute(attr.name);
+            if (!allowedAttrs.has(name)) {
+              child.removeAttribute(attr.name);
+              continue;
+            }
+            if ((name === "href" || name === "src") && !isSafeUrl(attr.value)) {
+              child.removeAttribute(attr.name);
             }
           }
+          if (tag === "input") {
+            child.setAttribute("disabled", "");
+          }
+          sanitizeNode(child);
         }
       };
-      walk(doc.body);
+      sanitizeNode(doc.body);
       return doc.body.innerHTML;
     }
 

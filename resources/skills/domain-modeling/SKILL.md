@@ -62,7 +62,7 @@ When the user states how something works, check whether the code agrees. If you 
 
 When a term is resolved, capture it right there rather than batching it up. Use the format in [CONTEXT-FORMAT.md](./CONTEXT-FORMAT.md).
 
-Keep domain glossary content free of implementation details, specs, or scratch notes. If the workspace already uses `CONTEXT.md` for ICM Architect pipeline routing or stage `Inputs`/`Outputs`/`Check` contracts, **preserve those existing ICM contracts intact** — place the domain glossary in a dedicated `## Ubiquitous Language / Domain Glossary` section or in a separate `DOMAIN-GLOSSARY.md` linked from `CONTEXT.md`.
+Keep domain glossary content free of implementation details, specs, or scratch notes. Store the glossary in `CONTEXT.md` under a dedicated `## Ubiquitous Language / Domain Glossary` heading so Vibe's project-rules loader automatically injects it into agent context, while **preserving any existing ICM Architect root pipeline or stage `Inputs`/`Outputs`/`Check` contracts intact**. (If a workspace explicitly moves the glossary to a separate `DOMAIN-GLOSSARY.md`, note that Vibe's loader does not auto-inject that file — read `DOMAIN-GLOSSARY.md` directly during glossary checks.)
 
 ### Offer ADRs sparingly
 

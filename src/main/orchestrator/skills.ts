@@ -406,8 +406,22 @@ export class SkillRegistry {
       return skill.content;
     }
 
+    if (!skill.baseDir || !skill.realBaseDir) {
+      return skill.content;
+    }
+
     try {
-      const raw = fs.readFileSync(skill.filePath, 'utf-8');
+      const currentRealBase = fs.realpathSync(skill.baseDir);
+      if (currentRealBase !== skill.realBaseDir) {
+        log.warn(`[SkillRegistry] Refusing live read for skill "${name}": directory changed since discovery`);
+        return undefined;
+      }
+      const realFilePath = fs.realpathSync(skill.filePath);
+      if (!isPathWithinRoot(realFilePath, skill.realBaseDir)) {
+        log.warn(`[SkillRegistry] Refusing live read for skill "${name}": file escaped canonical skill root`);
+        return undefined;
+      }
+      const raw = fs.readFileSync(realFilePath, 'utf-8');
       return parseFrontmatter(raw).body;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

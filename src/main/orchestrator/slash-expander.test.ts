@@ -168,6 +168,13 @@ describe('SkillRegistry multi-file discovery, .agents/skills, jail, and read_ski
     sr.loadFromDir(skillsRoot, 'project', skillsRoot);
     expect(sr.readResource('mutable-skill', 'note.md')).toMatchObject({ ok: true, content: 'ORIGINAL_NOTE' });
 
+    // Live edit inside canonical skill directory continues to work in getContent()
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      `---\nname: mutable-skill\ndescription: Skill loaded before swap\n---\n\nLive updated body.`,
+    );
+    expect(sr.getContent('mutable-skill')?.trim()).toBe('Live updated body.');
+
     // Replace the loaded skill directory with a symlink pointing outside
     fs.rmSync(skillDir, { recursive: true, force: true });
     fs.symlinkSync(externalDir, skillDir);
@@ -177,6 +184,7 @@ describe('SkillRegistry multi-file discovery, .agents/skills, jail, and read_ski
     if (!swapped.ok) {
       expect(swapped.error).toContain('changed or was replaced');
     }
+    expect(sr.getContent('mutable-skill')).toBeUndefined();
   });
 
   it('isolates in-flight runs from workspace switches via run-bound SkillRegistry snapshots', async () => {

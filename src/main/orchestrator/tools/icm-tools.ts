@@ -386,21 +386,38 @@ export function parseIcmGraphJsonl(
 
 /**
  * Validate that a generated JSONL payload is a complete, non-truncated graph
- * produced by `links.py --graph` (first non-empty line is `{"root": ...}` and
- * every non-empty line parses as valid JSON).
+ * produced by `links.py --graph`:
+ *   - First non-empty line is `{"root": ...}`
+ *   - Last non-empty line is `{"complete": true, "nodes": N, "edges": M}`
+ *   - Observed `node` and `edge` record counts match the producer's completion marker
  */
 function isCompleteGraphJsonl(raw: string): boolean {
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return false;
+  if (lines.length < 2) return false;
   try {
     const first = JSON.parse(lines[0]) as Record<string, unknown>;
     if (!first || typeof first !== 'object' || typeof first.root !== 'string') {
       return false;
     }
-    for (let i = 1; i < lines.length; i++) {
-      JSON.parse(lines[i]);
+    let nodeCount = 0;
+    let edgeCount = 0;
+    for (let i = 1; i < lines.length - 1; i++) {
+      const rec = JSON.parse(lines[i]) as Record<string, unknown>;
+      if (!rec || typeof rec !== 'object') return false;
+      if (typeof rec.node === 'string') nodeCount++;
+      else if (Array.isArray(rec.edge) && rec.edge.length >= 2) edgeCount++;
     }
-    return true;
+    const last = JSON.parse(lines[lines.length - 1]) as Record<string, unknown>;
+    if (
+      !last ||
+      typeof last !== 'object' ||
+      last.complete !== true ||
+      typeof last.nodes !== 'number' ||
+      typeof last.edges !== 'number'
+    ) {
+      return false;
+    }
+    return last.nodes === nodeCount && last.edges === edgeCount;
   } catch {
     return false;
   }
