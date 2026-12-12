@@ -79,9 +79,13 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
+function isParentTraversal(rel: string): boolean {
+  return rel === '..' || rel.startsWith('..' + path.sep) || rel.startsWith('../');
+}
+
 function isWithinDir(candidate: string, root: string): boolean {
   const rel = path.relative(root, candidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (!isParentTraversal(rel) && !path.isAbsolute(rel));
 }
 
 function execFileAsync(cmd: string, args: string[], cwd: string): Promise<{ stdout: string; stderr: string }> {
@@ -643,7 +647,14 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
         'Start an autonomous AutoResearch optimization loop inside an isolated git worktree (propose change -> run evalCommand -> commit improvement to a branch / revert regression). ' +
         'Requires a clean git repository root. Runs asynchronously in the background; monitor with autoresearch_status or stop with autoresearch_stop.',
       parameters: [
-        { name: 'evalCommand', type: 'string', description: 'Shell command that prints the numeric metric to optimize', required: true },
+        {
+          name: 'evalCommand',
+          type: 'string',
+          description:
+            'Shell command that prints the numeric metric to optimize. Runs inside a clean detached git worktree ' +
+            '(untracked files like node_modules/.venv are not copied), so the command must install or activate any required dependencies before printing the metric.',
+          required: true,
+        },
         { name: 'targetFiles', type: 'string[]', description: 'Relative paths of files the loop is allowed to modify', required: true },
         { name: 'metricName', type: 'string', description: 'Metric label to extract from evalCommand output (e.g. "val_loss", "accuracy")', required: true },
         { name: 'metricDirection', type: 'string', description: '"lower" or "higher" (default: "lower")', required: false, default: 'lower' },
@@ -722,7 +733,7 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
             };
           }
           const relTarget = path.relative(realWorkspace, canonicalTarget);
-          if (!relTarget || relTarget.startsWith('..') || path.isAbsolute(relTarget)) {
+          if (!relTarget || isParentTraversal(relTarget) || path.isAbsolute(relTarget)) {
             return { success: false, output: `Refused: invalid targetFile "${tf}".` };
           }
           canonicalTargetFiles.push(relTarget);
@@ -749,10 +760,20 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
         const maxIterations = clampInt(args.maxIterations, 5, 1, 50);
         const timeLimitPerEvalMs = clampInt(args.timeLimitPerEvalMs, 120_000, 5_000, 600_000);
         const agentId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : 'build';
-        const callerPolicy = bridge.getCallerApprovalPolicy?.() ?? {
-          approvalMode: 'destructiveReqConfirm' as ApprovalMode,
-          approvalFollowsToggle: false,
-        };
+
+        // Inherit approval policy strictly from the initiating run's ToolContext (never escalate
+        // via global toggle). If a bridge fallback is provided, cap approval to the stricter policy.
+        const strictRank = (m: ApprovalMode): number =>
+          m === 'allReqApproval' ? 2 : m === 'destructiveReqConfirm' ? 1 : 0;
+        const ctxMode: ApprovalMode = ctx.approvalMode ?? 'destructiveReqConfirm';
+        const ctxFollows: boolean = ctx.approvalFollowsToggle === true;
+        const bridgePolicy = bridge.getCallerApprovalPolicy?.();
+        const effectiveApprovalMode: ApprovalMode =
+          bridgePolicy && strictRank(bridgePolicy.approvalMode) > strictRank(ctxMode)
+            ? bridgePolicy.approvalMode
+            : ctxMode;
+        const effectiveFollowsToggle: boolean =
+          ctxFollows && (bridgePolicy ? bridgePolicy.approvalFollowsToggle : true);
 
         const config: AutoResearchConfig = {
           workspacePath: realWorkspace,
@@ -764,8 +785,8 @@ export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDef
           maxIterations,
           timeLimitPerEvalMs,
           agentId,
-          approvalMode: callerPolicy.approvalMode,
-          approvalFollowsToggle: callerPolicy.approvalFollowsToggle,
+          approvalMode: effectiveApprovalMode,
+          approvalFollowsToggle: effectiveFollowsToggle,
         };
 
         // Wait only for synchronous/initial startup acceptance or rejection;
@@ -1264,23 +1285,32 @@ export function createBenchmarkTools(bridge: BenchmarkToolBridge): ToolDefinitio
           customTasks = validated;
         }
 
-        const runId = 'bm_' + crypto.randomUUID().slice(0, 12);
-        ownedRun = { runId, ownerSessionId: ctx.sessionId };
-        void runner
-          .runBenchmark(modelList, {
+        let runnerRunId: string | null = null;
+        let runPromise: Promise<unknown>;
+        try {
+          runPromise = runner.runBenchmark(modelList, {
             warmup: args.warmup === true,
             useVibePreamble: args.useVibePreamble === true,
             ...(customTasks ? { customTasks } : {}),
-          })
-          .then(
-            () => {
-              if (ownedRun?.runId === runId) ownedRun = null;
+            onRunCreated: (id: string) => {
+              runnerRunId = id;
             },
-            (err: unknown) => {
-              if (ownedRun?.runId === runId) ownedRun = null;
-              log.error('[Benchmark tool] runBenchmark failed:', err);
-            },
-          );
+          });
+        } catch (err: unknown) {
+          return { success: false, output: `Benchmark failed to start: ${formatErr(err)}` };
+        }
+
+        const runId = runnerRunId ?? runner.getLatestRun()?.id ?? ('bm_' + crypto.randomUUID().slice(0, 12));
+        ownedRun = { runId, ownerSessionId: ctx.sessionId };
+        void runPromise.then(
+          () => {
+            if (ownedRun?.runId === runId) ownedRun = null;
+          },
+          (err: unknown) => {
+            if (ownedRun?.runId === runId) ownedRun = null;
+            log.error('[Benchmark tool] runBenchmark failed:', err);
+          },
+        );
 
         return {
           success: true,

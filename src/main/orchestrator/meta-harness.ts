@@ -61,6 +61,7 @@ export class MetaHarnessRunner {
   private activeRun: MetaHarnessRun | null = null;
   private abortController: AbortController | null = null;
   private readonly appliedVariants: Map<AgentId, AppliedVariant> = new Map();
+  private pendingWorkspace: { cwd: string; skillRegistry: SkillRegistry; templateRegistry: PromptTemplateRegistry } | null = null;
 
   clearAll(): void {
     this.activeRun = null;
@@ -142,11 +143,29 @@ export class MetaHarnessRunner {
   }
 
   updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    if (this.isRunning()) {
+      throw new Error('Cannot replace Meta-Harness workspace while a run is active.');
+    }
+    this.pendingWorkspace = null;
     this.cwd = cwd;
     this.skillRegistry = skillRegistry;
     this.templateRegistry = templateRegistry;
     this.evaluator.updateWorkspace(cwd, skillRegistry, templateRegistry);
     this.proposer.updateWorkspace(cwd, skillRegistry, templateRegistry);
+  }
+
+  /**
+   * Queue a workspace switch: applies immediately when idle, or pins the current
+   * workspace until the active run completes and applies the queued switch then.
+   */
+  queueWorkspaceUpdate(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): boolean {
+    if (this.isRunning()) {
+      this.pendingWorkspace = { cwd, skillRegistry, templateRegistry };
+      log.info(LOG_TAG + ' Deferred workspace switch until active run finishes: ' + cwd);
+      return false;
+    }
+    this.updateWorkspace(cwd, skillRegistry, templateRegistry);
+    return true;
   }
 
   // ── Public API ──────────────────────────────────────────────────────────────
@@ -418,6 +437,12 @@ export class MetaHarnessRunner {
       log.error(LOG_TAG + ' Run failed: ' + msg);
       run.error = msg;
       return this.finalizeRun(run, 'error');
+    } finally {
+      if (this.pendingWorkspace && !this.isRunning()) {
+        const next = this.pendingWorkspace;
+        this.pendingWorkspace = null;
+        this.updateWorkspace(next.cwd, next.skillRegistry, next.templateRegistry);
+      }
     }
   }
 

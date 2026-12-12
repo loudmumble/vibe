@@ -21,6 +21,7 @@ import { PermissionStore, permissionStore } from '../permission-store';
 import { authorizeToolCall } from '../permissions';
 import * as approvalGate from '../approval-gate';
 import { toolRunnerClient } from '../tool-runner-client';
+import { registerPrivateWorktree, unregisterPrivateWorktree, isPathAllowed } from './path-jail';
 import { Library } from '../../library/library-manager';
 import { MetaHarnessRunner } from '../meta-harness';
 import { VariantEvaluator } from '../meta-harness-evaluator';
@@ -313,17 +314,29 @@ describe('IDE engine orchestrator tools', () => {
     expect(failStart.success).toBe(false);
     expect(failStart.output).toContain('EACCES');
 
-    // Valid start returns immediately BEFORE the experiment promise settles, and inherits caller approval policy
+    // Valid start returns immediately BEFORE the experiment promise settles,
+    // allows tracked filenames starting with ".." (e.g. "..config.py"),
+    // and inherits caller approval policy strictly from ToolContext (never escalating).
+    fs.writeFileSync(path.join(tmpDir, '..config.py'), 'VALUE = 1\n');
+    execFileSync('git', ['add', '..config.py'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'add dotdot file'], { cwd: tmpDir, stdio: 'ignore' });
+
+    const strictCtx: ToolContext = {
+      ...ctx,
+      approvalMode: 'allReqApproval',
+      approvalFollowsToggle: false,
+    };
     const okStart = await tools.get('autoresearch_start')!.execute(
-      { evalCommand: 'echo "loss: 0.5"', targetFiles: ['train.py'], metricName: 'loss', maxIterations: 3 },
-      ctx,
+      { evalCommand: 'echo "loss: 0.5"', targetFiles: ['train.py', '..config.py'], metricName: 'loss', maxIterations: 3 },
+      strictCtx,
     );
     expect(okStart.success).toBe(true);
     expect(okStart.metadata?.runId).toBe('ar_test_001');
     expect(running).toBe(true); // background experiment is still pending!
     const passedArConfig = startMock.mock.calls.at(-1)?.[0] as AutoResearchConfig | undefined;
-    expect(passedArConfig?.approvalMode).toBe('destructiveReqConfirm');
-    expect(passedArConfig?.approvalFollowsToggle).toBe(true);
+    expect(passedArConfig?.targetFiles).toEqual(['train.py', '..config.py']);
+    expect(passedArConfig?.approvalMode).toBe('allReqApproval');
+    expect(passedArConfig?.approvalFollowsToggle).toBe(false);
 
     // Stop refuses wrong runId and other sessions unless global=true
     const badRunIdStop = await tools.get('autoresearch_stop')!.execute({ runId: 'ar_wrong' }, ctx);
@@ -445,7 +458,7 @@ describe('IDE engine orchestrator tools', () => {
     expect(okFile.success).toBe(true);
     expect(addFileBufferMock).toHaveBeenCalledTimes(1);
 
-    // Real Library TOCTOU test: swap the pathname to point to an outside file between validation/read and worker persistence
+    // In-process Library TOCTOU test: swap the pathname to point to an outside file between validation/read and persistence
     const libDir = path.join(tmpDir, '.lib-store');
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-lib-outside-'));
     const realLib = new Library({ dir: libDir, key: crypto.randomBytes(32) });
@@ -457,7 +470,7 @@ describe('IDE engine orchestrator tools', () => {
 
       const origAddFileBuffer = realLib.addFileBuffer.bind(realLib);
       vi.spyOn(realLib, 'addFileBuffer').mockImplementation(async (filePath: string, raw: Buffer) => {
-        // Simulate attacker swapping pathname to outside symlink before the Library worker persists it
+        // Simulate attacker swapping pathname to outside symlink before Library persists it (in-process path)
         fs.rmSync(swapTarget, { force: true });
         fs.symlinkSync(outsideSecret, swapTarget);
         return origAddFileBuffer(filePath, raw);
@@ -470,21 +483,52 @@ describe('IDE engine orchestrator tools', () => {
       const stored = realLib.sourceText(parsed.id);
       expect(stored?.text).toContain('SAFE_WORKSPACE_CONTENT');
       expect(stored?.text).not.toContain('TOP_SECRET_OUTSIDE_DATA');
+
+      // Worker-backed Library test: verify the real child worker process persists pre-read bytes without reopening pathname
+      const builtWorker = [
+        path.join(__dirname, '..', '..', 'library', 'library-worker.js'),
+        path.join(process.cwd(), 'dist', 'main', 'library', 'library-worker.js'),
+      ].find((p) => fs.existsSync(p));
+      if (builtWorker) {
+        const workerLibDir = path.join(tmpDir, '.lib-worker-store');
+        const workerLib = new Library({ dir: workerLibDir, key: crypto.randomBytes(32), workerPath: builtWorker });
+        try {
+          const workerFile = path.join(tmpDir, 'worker-swap.txt');
+          fs.writeFileSync(workerFile, 'WORKER_CAPTURED_BYTES\n');
+          const origWorkerAdd = workerLib.addFileBuffer.bind(workerLib);
+          vi.spyOn(workerLib, 'addFileBuffer').mockImplementation(async (filePath: string, raw: Buffer) => {
+            fs.rmSync(workerFile, { force: true });
+            fs.symlinkSync(outsideSecret, workerFile);
+            return origWorkerAdd(filePath, raw);
+          });
+          const workerTools = new Map(createLibraryTools(() => workerLib).map((t) => [t.id, t]));
+          const workerRes = await workerTools.get('library_add_file')!.execute({ path: 'worker-swap.txt' }, ctx);
+          expect(workerRes.success).toBe(true);
+          const workerParsed = JSON.parse(workerRes.output) as { id: string };
+          const workerStored = workerLib.sourceText(workerParsed.id);
+          expect(workerStored?.text).toContain('WORKER_CAPTURED_BYTES');
+          expect(workerStored?.text).not.toContain('TOP_SECRET_OUTSIDE_DATA');
+          expect(workerLib.started).toBeGreaterThanOrEqual(1);
+        } finally {
+          workerLib.stop();
+        }
+      }
     } finally {
       realLib.stop();
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
-  it('Benchmark tools enforce recursion, strict model/customTasks validation, and run-scoped stop', async () => {
+  it('Benchmark tools enforce recursion, strict model/customTasks validation, runner runId consistency, and run-scoped stop', async () => {
     let bmRunning = false;
     let resolveBmRun!: () => void;
-    const bmRun = vi.fn().mockImplementation(() => {
+    const bmRun = vi.fn().mockImplementation((_models: unknown, opts?: { onRunCreated?: (id: string) => void }) => {
       bmRunning = true;
+      opts?.onRunCreated?.('runner_bm_42');
       return new Promise((resolve) => {
         resolveBmRun = () => {
           bmRunning = false;
-          resolve({ id: 'bm_test_1' });
+          resolve({ id: 'runner_bm_42' });
         };
       });
     });
@@ -492,7 +536,7 @@ describe('IDE engine orchestrator tools', () => {
     const bmGen = vi.fn().mockResolvedValue([{ id: 't1', prompt: 'Explain foo' }]);
     const bmRunner = {
       isRunning: vi.fn(() => bmRunning),
-      getLatestRun: vi.fn().mockReturnValue(null),
+      getLatestRun: vi.fn(() => (bmRunning ? { id: 'runner_bm_42', status: 'running' } : null)),
       getHistory: vi.fn().mockReturnValue([]),
       runBenchmark: bmRun,
       abort: bmAbort,
@@ -545,15 +589,19 @@ describe('IDE engine orchestrator tools', () => {
     expect(partialInvalidTasks.output).toContain('customTasks[1]');
     expect(bmRun).not.toHaveBeenCalled();
 
-    // Outer session can start benchmark
+    // Outer session can start benchmark and receives the exact runner-created ID
     const bmOk = await bmTools.get('benchmark_run')!.execute({}, ctx);
     expect(bmOk.success).toBe(true);
-    expect(bmRun).toHaveBeenCalledWith([{ provider: 'llamacpp', model: 'qwen4-35b' }], { warmup: false, useVibePreamble: false });
+    expect(bmOk.metadata?.runId).toBe('runner_bm_42');
+    expect(bmRun).toHaveBeenCalledWith(
+      [{ provider: 'llamacpp', model: 'qwen4-35b' }],
+      expect.objectContaining({ warmup: false, useVibePreamble: false, onRunCreated: expect.any(Function) }),
+    );
 
-    // Run-scoped stop requires matching runId + owner session unless global=true
+    // Run-scoped stop requires matching runner ID + owner session unless global=true
     const wrongBmStop = await bmTools.get('benchmark_stop')!.execute({ runId: 'wrong' }, ctx);
     expect(wrongBmStop.success).toBe(false);
-    const okBmStop = await bmTools.get('benchmark_stop')!.execute({ runId: bmOk.metadata?.runId }, ctx);
+    const okBmStop = await bmTools.get('benchmark_stop')!.execute({ runId: 'runner_bm_42' }, ctx);
     expect(okBmStop.success).toBe(true);
     expect(bmAbort).toHaveBeenCalledTimes(1);
     resolveBmRun();
@@ -568,76 +616,126 @@ describe('IDE engine orchestrator tools', () => {
     expect(bmGen).toHaveBeenCalledTimes(1);
   });
 
-  it('permissions enforce separate destructive confirmation after folder grant and protect symlinked program.md even with pathJailOverride', async () => {
+  it('permissions enforce separate destructive confirmation, once-scope program.md workspace grants, private worktree isolation, and protected symlinks', async () => {
     const workspaceA = path.join(tmpDir, 'ws-a');
     // Must be outside both workspaceA AND os.tmpdir() (tmpdir is always allowed by path jail)
     const workspaceB = path.join('/var/tmp', `vibe-outside-ar-${crypto.randomUUID().slice(0, 8)}`);
     fs.mkdirSync(workspaceA, { recursive: true });
+    fs.mkdirSync(workspaceB, { recursive: true });
+    try {
+      vi.spyOn(permissionStore, 'getAskMode').mockReturnValue('risky');
+      vi.spyOn(permissionStore, 'getRiskyTools').mockReturnValue(new Set(DESTRUCTIVE_TOOLS));
+      vi.spyOn(permissionStore, 'findMatchingRule').mockReturnValue(null);
 
-    vi.spyOn(permissionStore, 'getAskMode').mockReturnValue('risky');
-    vi.spyOn(permissionStore, 'getRiskyTools').mockReturnValue(new Set(DESTRUCTIVE_TOOLS));
-    vi.spyOn(permissionStore, 'findMatchingRule').mockReturnValue(null);
+      const mockWin = {
+        isDestroyed: () => false,
+        webContents: { isDestroyed: () => false, send: vi.fn() },
+      } as never;
 
-    const mockWin = {
-      isDestroyed: () => false,
-      webContents: { isDestroyed: () => false, send: vi.fn() },
-    } as never;
+      const prompts: Array<{ toolName: string; kind: string }> = [];
+      vi.spyOn(approvalGate, 'waitForApprovalDecision').mockImplementation(async (_win, _reqId, payload) => {
+        prompts.push({ toolName: payload.toolName, kind: payload.kind ?? 'tool' });
+        // Approve the folder write grant, then deny the destructive tool launch
+        return payload.kind === 'path'
+          ? { outcome: 'approved', scope: 'once' }
+          : { outcome: 'denied', scope: 'once' };
+      });
 
-    const prompts: Array<{ toolName: string; kind: string }> = [];
-    vi.spyOn(approvalGate, 'waitForApprovalDecision').mockImplementation(async (_win, _reqId, payload) => {
-      prompts.push({ toolName: payload.toolName, kind: payload.kind ?? 'tool' });
-      // Approve the folder write grant, then deny the destructive tool launch
-      return payload.kind === 'path'
-        ? { outcome: 'approved', scope: 'once' }
-        : { outcome: 'denied', scope: 'once' };
-    });
+      const registry = new ToolRegistry();
+      const res = await authorizeToolCall({
+        window: mockWin,
+        requestId: 'req-ar-folder-and-tool',
+        toolName: 'autoresearch_start',
+        args: { workspacePath: workspaceB, evalCommand: 'echo 1', targetFiles: ['a.py'], metricName: 'loss' },
+        cwd: workspaceA,
+        runMode: 'destructiveReqConfirm',
+        followsToggle: false,
+        sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
+      });
+      res.release();
+      expect(prompts.map((p) => p.kind)).toEqual(['path', 'tool']);
+      expect(res.allowed).toBe(false);
 
-    const registry = new ToolRegistry();
-    const res = await authorizeToolCall({
-      window: mockWin,
-      requestId: 'req-ar-folder-and-tool',
-      toolName: 'autoresearch_start',
-      args: { workspacePath: workspaceB, evalCommand: 'echo 1', targetFiles: ['a.py'], metricName: 'loss' },
-      cwd: workspaceA,
-      runMode: 'destructiveReqConfirm',
-      followsToggle: false,
-      sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
-    });
-    res.release();
-    expect(prompts.map((p) => p.kind)).toEqual(['path', 'tool']);
-    expect(res.allowed).toBe(false);
+      // Once-scope approval for autoresearch_program_read grants workspaceB (so both workspaceB and workspaceB/program.md pass)
+      fs.writeFileSync(path.join(workspaceB, 'program.md'), '# External Goal\n');
+      const onceRead = await authorizeToolCall({
+        window: mockWin,
+        requestId: 'req-prog-once',
+        toolName: 'autoresearch_program_read',
+        args: { workspacePath: workspaceB },
+        cwd: workspaceA,
+        runMode: 'destructiveReqConfirm',
+        followsToggle: false,
+        sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
+      });
+      expect(onceRead.allowed).toBe(true);
+      expect(isPathAllowed(workspaceB, { cwd: workspaceA }, 'read')).toBe(true);
+      expect(isPathAllowed(path.join(workspaceB, 'program.md'), { cwd: workspaceA }, 'read')).toBe(true);
+      onceRead.release();
+      expect(isPathAllowed(workspaceB, { cwd: workspaceA }, 'read')).toBe(false);
 
-    // Protected symlink target for program.md is blocked even when pathJailOverride is true
-    const sshKey = path.join(os.homedir(), '.ssh', 'id_rsa');
-    fs.symlinkSync(sshKey, path.join(workspaceA, 'program.md'));
-    const readPerm = await authorizeToolCall({
-      window: mockWin,
-      requestId: 'req-prog-ssh',
-      toolName: 'autoresearch_program_read',
-      args: {},
-      cwd: workspaceA,
-      runMode: 'autoApproveAll',
-      followsToggle: false,
-      pathJailOverride: true,
-      sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
-    });
-    readPerm.release();
-    expect(readPerm.allowed).toBe(false);
-    expect(readPerm.outcome).toBe('blocked');
-    expect(readPerm.message).toContain('blocked for every tool');
+      // Private isolated worktree cannot be accessed by another session (even one with cwd === parent workspace)
+      const privateWt = path.join(workspaceA, '.git', 'vibe-autoresearch', 'ar_priv_1');
+      fs.mkdirSync(privateWt, { recursive: true });
+      registerPrivateWorktree(privateWt);
+      try {
+        expect(isPathAllowed(path.join(privateWt, 'train.py'), { cwd: workspaceA }, 'read')).toBe(false);
+        expect(isPathAllowed(path.join(privateWt, 'train.py'), { cwd: privateWt }, 'write')).toBe(true);
+        const crossSess = await authorizeToolCall({
+          window: mockWin,
+          requestId: 'req-cross-wt',
+          toolName: 'read_file',
+          args: { path: path.join(privateWt, 'train.py') },
+          cwd: workspaceA,
+          runMode: 'autoApproveAll',
+          followsToggle: false,
+          sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
+        });
+        crossSess.release();
+        expect(crossSess.allowed).toBe(false);
+        expect(crossSess.outcome).toBe('blocked');
+      } finally {
+        unregisterPrivateWorktree(privateWt);
+      }
+
+      // Protected symlink target for program.md is blocked even when pathJailOverride is true
+      const sshKey = path.join(os.homedir(), '.ssh', 'id_rsa');
+      fs.symlinkSync(sshKey, path.join(workspaceA, 'program.md'));
+      const readPerm = await authorizeToolCall({
+        window: mockWin,
+        requestId: 'req-prog-ssh',
+        toolName: 'autoresearch_program_read',
+        args: {},
+        cwd: workspaceA,
+        runMode: 'autoApproveAll',
+        followsToggle: false,
+        pathJailOverride: true,
+        sensitivePathReason: (p) => registry.sensitivePathReason(p, workspaceA),
+      });
+      readPerm.release();
+      expect(readPerm.allowed).toBe(false);
+      expect(readPerm.outcome).toBe('blocked');
+      expect(readPerm.message).toContain('blocked for every tool');
+    } finally {
+      fs.rmSync(workspaceB, { recursive: true, force: true });
+    }
   });
 
-  it('MetaHarnessRunner.updateWorkspace refreshes workspace without replacing runner, and VariantEvaluator does not mutate shared AgentDefinition', async () => {
+  it('MetaHarnessRunner pins workspace during active run, defers switch until idle, and VariantEvaluator does not mutate shared AgentDefinition', async () => {
     const ws1 = path.join(tmpDir, 'proj1');
     const ws2 = path.join(tmpDir, 'proj2');
+    const ws3 = path.join(tmpDir, 'proj3');
     const mhBase = path.join(tmpDir, '.mh-base');
     fs.mkdirSync(ws1, { recursive: true });
     fs.mkdirSync(ws2, { recursive: true });
+    fs.mkdirSync(ws3, { recursive: true });
 
     const sr1 = new SkillRegistry();
     const sr2 = new SkillRegistry();
+    const sr3 = new SkillRegistry();
     const pt1 = new PromptTemplateRegistry();
     const pt2 = new PromptTemplateRegistry();
+    const pt3 = new PromptTemplateRegistry();
 
     const runner = new MetaHarnessRunner(
       {} as never,
@@ -653,6 +751,13 @@ describe('IDE engine orchestrator tools', () => {
     expect((runner as unknown as { cwd: string }).cwd).toBe(ws2);
     expect((runner as unknown as { skillRegistry: SkillRegistry }).skillRegistry).toBe(sr2);
     expect((runner as unknown as { templateRegistry: PromptTemplateRegistry }).templateRegistry).toBe(pt2);
+
+    // Calling updateWorkspace while running throws; queueWorkspaceUpdate defers without mutating active workspace
+    vi.spyOn(runner, 'isRunning').mockReturnValue(true);
+    expect(() => runner.updateWorkspace(ws3, sr3, pt3)).toThrow('while a run is active');
+    expect(runner.queueWorkspaceUpdate(ws3, sr3, pt3)).toBe(false);
+    expect((runner as unknown as { cwd: string }).cwd).toBe(ws2);
+    vi.restoreAllMocks();
 
     // VariantEvaluator passes agentOverride to AgentLoop.run instead of mutating getAgent('build')
     const buildBefore = getAgent('build');

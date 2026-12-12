@@ -80,11 +80,47 @@ export function scratchRoots(): string[] {
   return [...roots];
 }
 
+const activePrivateWorktrees = new Set<string>();
+
+/** Register a private isolated worktree (e.g. AutoResearch) so unrelated sessions cannot access it. */
+export function registerPrivateWorktree(dir: string): void {
+  const resolved = path.resolve(dir);
+  activePrivateWorktrees.add(resolved);
+  activePrivateWorktrees.add(realpathOrSelf(resolved));
+}
+
+/** Unregister a private worktree when its run finishes. */
+export function unregisterPrivateWorktree(dir: string): void {
+  const resolved = path.resolve(dir);
+  activePrivateWorktrees.delete(resolved);
+  activePrivateWorktrees.delete(realpathOrSelf(resolved));
+}
+
+/**
+ * True when `targetPath` falls inside an active private worktree owned by another run
+ * (i.e. `cwd` is not itself inside that private worktree).
+ */
+export function isBlockedPrivateWorktree(targetPath: string, cwd: string): boolean {
+  if (activePrivateWorktrees.size === 0) return false;
+  const resolved = path.resolve(cwd, targetPath);
+  const real = realpathOfTarget(resolved);
+  const cwdResolved = path.resolve(cwd);
+  const realCwd = realpathOfTarget(cwdResolved);
+  for (const wt of activePrivateWorktrees) {
+    const targetInWt = isWithin(resolved, wt) || isWithin(real, wt);
+    if (!targetInWt) continue;
+    const cwdInWt = isWithin(cwdResolved, wt) || isWithin(realCwd, wt);
+    if (!cwdInWt) return true;
+  }
+  return false;
+}
+
 /**
  * True when a tool may use `targetPath` (absolute, or relative to ctx.cwd).
  * @param access  'write' for tools that create or change the file
  */
 export function isPathAllowed(targetPath: string, ctx: PathJailContext, access: PathAccess = 'read'): boolean {
+  if (isBlockedPrivateWorktree(targetPath, ctx.cwd)) return false;
   if (ctx.pathJailOverride) return true;
   const resolved = path.resolve(ctx.cwd, targetPath);
   const cwdResolved = path.resolve(ctx.cwd);

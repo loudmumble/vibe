@@ -152,6 +152,18 @@ describe('ToolRegistry getForAgent', () => {
     const ids = tools.map(t => t.id);
     expect(ids).toEqual(['read_file', 'glob']);
   });
+
+  it('delegates to isToolAllowedForAgent so IDE engine write/execute tools are excluded under read-only permissions', () => {
+    registry.register(makeTool('autoresearch_start'));
+    registry.register(makeTool('autoresearch_program_write'));
+    registry.register(makeTool('library_add_file'));
+    registry.register(makeTool('library_read'));
+    const ids = registry.getForAgent('explore', READ_ONLY_PERMISSIONS).map((t) => t.id);
+    expect(ids).toContain('library_read');
+    expect(ids).not.toContain('autoresearch_start');
+    expect(ids).not.toContain('autoresearch_program_write');
+    expect(ids).not.toContain('library_add_file');
+  });
 });
 
 // ─── Safety: Path Jail ──────────────────────────────────────────────────────

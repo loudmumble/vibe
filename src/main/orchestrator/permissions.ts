@@ -45,7 +45,7 @@ import {
   type PathAccess,
   type PermissionRule,
 } from './permission-store';
-import { isPathAllowed } from './tools/path-jail';
+import { isBlockedPrivateWorktree, isPathAllowed } from './tools/path-jail';
 import { MCPDefense } from './security/mcp-defense';
 import { UPDATE_TASK_LIST_TOOL_ID } from './tools/task-list';
 import { getMcpServer } from '../mcp/mcp-config';
@@ -237,7 +237,12 @@ export function mightRequireInteractiveApproval(req: {
   if (absTargetPath) {
     const access: PathAccess = WRITE_PATH_TOOLS.has(toolName) ? 'write' : 'read';
     const blocked = req.sensitivePathReason?.(absTargetPath) ?? null;
-    if (!blocked && !isFilesystemRoot(absTargetPath) && !isPathAllowed(absTargetPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
+    if (
+      !blocked &&
+      !isBlockedPrivateWorktree(absTargetPath, req.cwd) &&
+      !isFilesystemRoot(absTargetPath) &&
+      !isPathAllowed(absTargetPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)
+    ) {
       return true;
     }
   }
@@ -308,6 +313,10 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
       return result(false, 'blocked',
         `Access to ${blocked} is blocked for every tool and cannot be approved. Do not retry; continue without it.`);
     }
+    if (isBlockedPrivateWorktree(absPath, req.cwd)) {
+      return result(false, 'blocked',
+        `Access to active isolated experiment worktree ("${absPath}") is private to that run and cannot be approved from another session.`);
+    }
     if (!isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
       if (isFilesystemRoot(absPath)) {
         // Models often pass "/" mistakenly thinking it means the project root.
@@ -334,7 +343,13 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
         return result(false, decision.outcome, why);
       }
       if (decision.scope === 'once') {
-        releases.push(permissionStore.grantOnce(absPath, access));
+        // autoresearch_program_read/write validate both the workspace directory and workspace/program.md
+        // while keeping the sensitive-path check on the final program.md target above.
+        const onceTarget =
+          toolName === 'autoresearch_program_read' || toolName === 'autoresearch_program_write'
+            ? path.dirname(absPath)
+            : absPath;
+        releases.push(permissionStore.grantOnce(onceTarget, access));
       } else {
         keepRule(decision, options);
       }

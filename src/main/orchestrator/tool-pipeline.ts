@@ -465,7 +465,12 @@ export async function executeSingleToolCall(
 
     // Always route through toolRegistry.execute so sensitive-path, path-jail,
     // command blocklist, ~ expansion, and canary checks are enforced uniformly.
-    const rawResult = await toolRegistry.execute(normalizedId, effectiveArgs, toolCtx);
+    const effectiveToolCtx: ToolContext = {
+      ...toolCtx,
+      approvalMode: toolCtx.approvalMode ?? approvalMode,
+      approvalFollowsToggle: toolCtx.approvalFollowsToggle ?? followsToggle,
+    };
+    const rawResult = await toolRegistry.execute(normalizedId, effectiveArgs, effectiveToolCtx);
     const durationMs = Date.now() - execStartedAt;
 
     if (resolvedTargetPath && (rawResult.success ?? true) && (normalizedId === 'read_file' || MUTATING_FILE_TOOLS.has(normalizedId))) {

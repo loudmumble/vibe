@@ -193,6 +193,10 @@ export interface ToolContext {
   contextBudgetChars?: number;
   /** Per-request sanitized environment variables (avoids mutating global process.env). */
   env?: Record<string, string>;
+  /** Effective approval mode of the initiating run so engine-launching tools never escalate approval. */
+  approvalMode?: import('./providers/types').ApprovalMode;
+  /** Whether the initiating run follows the live Auto-approve toggle. */
+  approvalFollowsToggle?: boolean;
 }
 
 export interface ToolResult {

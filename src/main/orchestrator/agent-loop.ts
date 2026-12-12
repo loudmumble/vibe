@@ -57,6 +57,7 @@ import { permissionStore, describeRule } from './permission-store';
 import { currentApprovalMode, waitForNoPendingApprovals } from './approval-gate';
 import { computeThroughputSample } from './throughput';
 import { mightRequireInteractiveApproval } from './permissions';
+import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
 import { resolveEffectiveContextLimit } from './context-limit';
@@ -1817,7 +1818,14 @@ export class AgentLoop {
       parallelSlotId: this.parallelSlotId,
     });
 
-    await subLoop.run(options);
+    const subSessionId = subSession.getSessionId();
+    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
+    if (parentNested) enterNestedEngineSession(subSessionId);
+    try {
+      await subLoop.run(options);
+    } finally {
+      if (parentNested) leaveNestedEngineSession(subSessionId);
+    }
 
     // If the parent's abort signal fired, the sub-agent was interrupted.
     // Return a clear indication so the parent doesn't use empty output as real data.

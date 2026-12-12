@@ -640,10 +640,6 @@ export async function initializeOrchestrator(
   // 5a. Register IDE engine orchestrator tools (AutoResearch, Library, Benchmarks)
   // Note: Meta-Harness is intentionally excluded so harness optimization stays strictly user-controlled.
   try {
-    const getCallerApprovalPolicy = () => ({
-      approvalMode: (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm') as import('./providers/types').ApprovalMode,
-      approvalFollowsToggle: true,
-    });
     const ideEngineTools = [
       ...createAutoResearchTools({
         getEngine: () => getAutoResearchEngine(),
@@ -659,7 +655,6 @@ export async function initializeOrchestrator(
               }
             : null,
         getWindow: () => orchestratorWindow,
-        getCallerApprovalPolicy,
       }),
       ...createLibraryTools(() => getLibraryInstance()),
       ...createBenchmarkTools({
@@ -1897,7 +1892,13 @@ function registerOrchestratorHandlers(): void {
     pt.loadSpecKitTemplates();
     templateRegistry = pt;
 
-    metaHarnessRunner?.updateWorkspace(resolvedCwd, sr, pt);
+    if (metaHarnessRunner) {
+      if (metaHarnessRunner.isRunning()) {
+        metaHarnessRunner.queueWorkspaceUpdate(resolvedCwd, sr, pt);
+      } else {
+        metaHarnessRunner.updateWorkspace(resolvedCwd, sr, pt);
+      }
+    }
 
     undoManager = new UndoManager();
     memoryStore = new MemoryStore(resolvedCwd);
@@ -4859,13 +4860,62 @@ function registerOrchestratorHandlers(): void {
         approvalMode: config.approvalMode ?? (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm'),
         approvalFollowsToggle: config.approvalFollowsToggle ?? true,
       };
-      // Fire-and-forget; progress is streamed via 'autoresearch:progress' events
-      engine.start(effectiveConfig, deps, (progress: unknown) => {
-        orchestratorWindow?.webContents.send('autoresearch:progress', progress);
-      }).catch((err: unknown) => {
-        log.error('[AutoResearch] start() threw:', err);
+
+      let settled = false;
+      let resolveStartup!: (outcome: { ok: true; runId: string } | { ok: false; error: string }) => void;
+      const startupPromise = new Promise<{ ok: true; runId: string } | { ok: false; error: string }>((resolve) => {
+        resolveStartup = resolve;
       });
-      return { success: true };
+      const settle = (outcome: { ok: true; runId: string } | { ok: false; error: string }): void => {
+        if (settled) return;
+        settled = true;
+        resolveStartup(outcome);
+      };
+
+      const runPromise = engine.start(
+        effectiveConfig,
+        deps,
+        (progress: unknown) => {
+          if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+            orchestratorWindow.webContents.send('autoresearch:progress', progress);
+          }
+        },
+        (runId: string) => {
+          settle({ ok: true, runId });
+        },
+      );
+
+      void runPromise.then(
+        () => {
+          if (!settled) {
+            settle({ ok: true, runId: engine.getState().runId ?? '' });
+          }
+        },
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          log.error('[AutoResearch] start() threw:', err);
+          if (!settled) {
+            if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+              orchestratorWindow.webContents.send('autoresearch:progress', {
+                phase: 'error',
+                iteration: 0,
+                maxIterations: effectiveConfig.maxIterations,
+                bestMetric: null,
+                baselineMetric: null,
+                currentExperiment: null,
+                message: `Error: ${msg}`,
+              });
+            }
+            settle({ ok: false, error: msg });
+          }
+        },
+      );
+
+      const outcome = await startupPromise;
+      if (!outcome.ok) {
+        return { success: false, error: outcome.error };
+      }
+      return { success: true, runId: outcome.runId };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return { success: false, error: msg };
