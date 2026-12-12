@@ -78,12 +78,14 @@ function getDirectoryChain(repoRoot: string, targetDir: string): string[] {
  * Collect candidate rule file paths within a single directory in deterministic order:
  *   1. AGENTS.md
  *   2. CLAUDE.md
- *   3. .vibe/rules/*.md (sorted lexicographically)
+ *   3. CONTEXT.md (ICM L1/L2 contract & domain-modeling ubiquitous language glossary)
+ *   4. .vibe/rules/*.md (sorted lexicographically)
  */
 function getCandidateFilesInDir(dir: string): string[] {
   const candidates: string[] = [
     path.join(dir, 'AGENTS.md'),
     path.join(dir, 'CLAUDE.md'),
+    path.join(dir, 'CONTEXT.md'),
   ];
 
   const rulesDir = path.join(dir, '.vibe', 'rules');

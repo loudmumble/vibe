@@ -40,6 +40,7 @@ import { ModelManager } from './model-manager';
 import { resolveEffectiveContextLimit } from './context-limit';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry, parseCommandArgs } from './prompt-templates';
+import { expandSlashCommand } from './slash-expander';
 import { getPromptFeedbackEngine, type FrameworkType, type PromptCategory } from './prompt-feedback-engine';
 import { getTicketSystem, resetTicketSystem, type SessionRecord } from './ticket-system';
 import { workspaceManager } from '../workspace-manager';
@@ -50,7 +51,14 @@ import { userMessageQueue } from './user-message-queue';
 import type { OrchestratorEngine } from './types';
 import { TaskPersistence, type TaskItem } from './task-persistence';
 import { getAgent, listAgents } from './agents';
-import { createSecurityTools } from './tools';
+import {
+  createSecurityTools,
+  setSkillResourceRegistryProvider,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
+} from './tools';
+import { inspectIcmWorkspace, buildAndLoadIcmGraph } from './tools/icm-tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
   createAutoResearchTools,
@@ -512,10 +520,14 @@ export async function initializeOrchestrator(
   const sr = new SkillRegistry();
   sr.loadDefaults(cwd);
   skillRegistry = sr;
+  setSkillResourceRegistryProvider(() => skillRegistry);
+  setFreshReviewProviderRegistry(() => providerRegistry);
 
   const pt = new PromptTemplateRegistry();
   pt.loadDefaults(cwd);
   pt.loadSpecKitTemplates();
+  pt.loadIcmTemplates();
+  pt.loadWorkflowTemplates();
   templateRegistry = pt;
 
   // 2b. Initialize UndoManager, MemoryStore, and PassiveOptimizer before OrchestratorManager
@@ -1053,6 +1065,7 @@ function registerOrchestratorHandlers(): void {
       // after the run, which would make the next orchestrator:state report maxIterations=25.
       let mainRunAgent: AgentId = activeAgent;
       let runCountedForPermissions = false;
+      let landAuthorizedSignal: AbortSignal | null = null;
 
       try {
         isRunning = true;
@@ -1099,8 +1112,18 @@ function registerOrchestratorHandlers(): void {
         const approvalMode: import('./providers/types').ApprovalMode =
           autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
+        const slashResult = expandSlashCommand(message, templateRegistry, skillRegistry);
+        const effectiveUserMessage = slashResult.matched ? slashResult.expanded : message;
+        if (slashResult.matched) {
+          log.info(`[orchestrator:prompt] Expanded /${slashResult.name} (${slashResult.kind})`);
+          if (slashResult.name === 'land') {
+            beginLandAuthorization(activeRequestAbort.signal);
+            landAuthorizedSignal = activeRequestAbort.signal;
+          }
+        }
+
         const runOptions: EngineRunOptions = {
-          userMessage: message,
+          userMessage: effectiveUserMessage,
           userImages: images && images.length ? images : undefined,
           attachments: extraOptions?.attachments && extraOptions.attachments.length ? extraOptions.attachments : undefined,
           enableWebSearch: extraOptions?.enableWebSearch || undefined,
@@ -1150,6 +1173,10 @@ function registerOrchestratorHandlers(): void {
         // instead of the parent's (50), making the scope drawer show the wrong value.
         activeAgent = mainRunAgent;
         const wasAborted = activeRequestAbort?.signal.aborted ?? false;
+        if (landAuthorizedSignal) {
+          endLandAuthorization(landAuthorizedSignal);
+          landAuthorizedSignal = null;
+        }
         if (runCountedForPermissions) permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
@@ -1923,6 +1950,8 @@ function registerOrchestratorHandlers(): void {
       const pt = new PromptTemplateRegistry();
       pt.loadDefaults(resolvedCwd);
       pt.loadSpecKitTemplates();
+      pt.loadIcmTemplates();
+      pt.loadWorkflowTemplates();
       templateRegistry = pt;
 
       if (metaHarnessRunner) {
@@ -2551,6 +2580,12 @@ function registerOrchestratorHandlers(): void {
         name: s.name,
         description: s.description,
         source: s.source,
+        category: s.category,
+        composerButton: s.composerButton,
+        hotkey: s.hotkey,
+        aliases: s.aliases,
+        disableModelInvocation: s.disableModelInvocation,
+        resources: s.resources,
       })),
     };
   });
@@ -2568,6 +2603,10 @@ function registerOrchestratorHandlers(): void {
         name: t.name,
         description: t.description,
         source: t.source,
+        category: t.category,
+        composerButton: t.composerButton,
+        hotkey: t.hotkey,
+        aliases: t.aliases,
       })),
     };
   });
@@ -2591,6 +2630,24 @@ function registerOrchestratorHandlers(): void {
       return { success: true, content: expanded };
     },
   );
+
+  // ── orchestrator:icm-status / orchestrator:icm-graph ──────────────────
+  ipcMain.handle('orchestrator:icm-status', async () => {
+    const cwd = orchestratorCwd || workspaceManager.getCwd();
+    return {
+      success: true,
+      status: inspectIcmWorkspace(cwd),
+    };
+  });
+
+  ipcMain.handle('orchestrator:icm-graph', async () => {
+    const cwd = orchestratorCwd || workspaceManager.getCwd();
+    const res = await buildAndLoadIcmGraph(cwd);
+    if (!res.ok) {
+      return { success: false, error: res.error };
+    }
+    return { success: true, graph: res.graph };
+  });
 
   // ── orchestrator:models ────────────────────────────────────────────────
   ipcMain.handle('orchestrator:models', async () => {

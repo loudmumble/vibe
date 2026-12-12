@@ -313,7 +313,8 @@ Rules:
 // ─── All tool IDs by permission group ────────────────────────────────────────
 
 const READ_TOOLS = [
-  'read_file', 'list_dir', 'search_code', 'glob', 'task_complete',
+  'read_file', 'list_dir', 'search_code', 'glob', 'task_complete', 'read_skill_resource',
+  'run_fresh_review', 'write_handoff_doc',
   'library_list', 'library_search', 'library_read',
 ] as const;
 
@@ -326,7 +327,7 @@ const EXEC_TOOLS = [
 ] as const;
 
 const GIT_TOOLS = [
-  'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
+  'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push', 'land_side_branch_pr',
 ] as const;
 
 const BINARY_TOOLS = [
@@ -402,11 +403,17 @@ const WIKI_TOOLS = [
   'wiki_search', 'wiki_read', 'wiki_write', 'wiki_lint',
 ] as const;
 
+// ICM Architect: folder-structure-as-agent-architecture helper tools.
+const ICM_TOOLS = [
+  'icm_install_tools', 'icm_validate',
+] as const;
+
 const ALL_TOOLS = [
   ...new Set([
     ...READ_TOOLS, ...SEARCH_TOOLS, ...WRITE_TOOLS, ...EXEC_TOOLS,
     ...GIT_TOOLS, ...BINARY_TOOLS, ...MONA_TOOLS, ...BROWSER_TOOLS,
     ...SECURITY_TOOLS, ...DELEGATE_TOOLS, ...SYSTEM_TOOLS, ...WIKI_TOOLS,
+    ...ICM_TOOLS,
     ...GRAPHIFY_TOOLS, ...EMAIL_TOOLS, ...CALENDAR_TOOLS,
     ...MOJODOJO_TOOLS, ...AUTORESEARCH_TOOLS,
     ...LIBRARY_READ_TOOLS, ...LIBRARY_WRITE_TOOLS,

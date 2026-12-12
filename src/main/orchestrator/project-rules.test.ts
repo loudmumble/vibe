@@ -150,4 +150,21 @@ describe('loadProjectRules', () => {
     expect(res.combined.length).toBeLessThanOrEqual(600);
     expect(res.combined).toContain('[...project rules truncated to fit budget]');
   });
+
+  it('loads hierarchical CONTEXT.md alongside AGENTS.md and CLAUDE.md while enforcing repo-root jail', () => {
+    const repo = path.join(tmpRoot, 'icm-repo');
+    const stage = path.join(repo, 'stages', '01-intake');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(stage, { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'ROOT_AGENTS_L0');
+    fs.writeFileSync(path.join(repo, 'CONTEXT.md'), 'ROOT_CONTEXT_L1');
+    fs.writeFileSync(path.join(stage, 'CONTEXT.md'), 'STAGE_CONTEXT_L2');
+
+    const res = loadProjectRules(stage);
+    expect(res.combined.startsWith(UNTRUSTED_WORKSPACE_RULES_BANNER)).toBe(true);
+    expect(res.files).toHaveLength(3);
+    expect(res.combined.indexOf('ROOT_AGENTS_L0')).toBeLessThan(res.combined.indexOf('ROOT_CONTEXT_L1'));
+    expect(res.combined.indexOf('ROOT_CONTEXT_L1')).toBeLessThan(res.combined.indexOf('STAGE_CONTEXT_L2'));
+  });
 });

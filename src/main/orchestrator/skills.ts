@@ -2,8 +2,42 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import log from 'electron-log';
-import type { Skill, SkillFrontmatter, SkillDiagnostic, LoadSkillsResult } from './types';
+import type { Skill, SkillCategory, SkillFrontmatter, SkillDiagnostic, LoadSkillsResult } from './types';
 import { BUILTIN_SKILLS } from './builtin-skills';
+import { enumerateSkillResources, isPathWithinRoot, resolveBundledSkillsDir } from './bundled-skills-loader';
+
+const VALID_CATEGORIES = new Set<SkillCategory>(['builtin', 'speckit', 'icm', 'design', 'review', 'git', 'custom']);
+
+function parseAliases(raw: unknown): string[] | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  if (!cleaned) return undefined;
+  const parts = cleaned
+    .split(',')
+    .map((s) => s.trim().replace(/^['"]|['"]$/g, '').toLowerCase())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : undefined;
+}
+
+function findRepoRootForJail(startDir: string): string {
+  let realStart: string;
+  try {
+    realStart = fs.realpathSync(path.resolve(startDir));
+  } catch {
+    return path.resolve(startDir);
+  }
+  let current = realStart;
+  for (;;) {
+    try {
+      if (fs.existsSync(path.join(current, '.git'))) return current;
+    } catch {
+      // ignore
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return realStart;
+    current = parent;
+  }
+}
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -126,12 +160,25 @@ export class SkillRegistry {
    *   dir/my-skill/SKILL.md  → name = "my-skill"
    *   dir/quick-ref.md       → name = "quick-ref" (root file)
    */
-  loadFromDir(dir: string, source: 'user' | 'project' | 'path' | 'builtin'): LoadSkillsResult {
+  loadFromDir(
+    dir: string,
+    source: 'user' | 'project' | 'path' | 'builtin',
+    jailRoot?: string,
+  ): LoadSkillsResult {
     const skills: Skill[] = [];
     const diagnostics: SkillDiagnostic[] = [];
 
     if (!fs.existsSync(dir)) {
       return { skills, diagnostics };
+    }
+
+    let realJailRoot: string | undefined;
+    if (jailRoot) {
+      try {
+        realJailRoot = fs.realpathSync(path.resolve(jailRoot));
+      } catch {
+        return { skills, diagnostics };
+      }
     }
 
     let entries: fs.Dirent[];
@@ -150,12 +197,21 @@ export class SkillRegistry {
 
       const fullPath = path.join(dir, entry.name);
 
-      // Resolve symlinks
+      // Resolve symlinks and enforce jailRoot if set
       let isDir = entry.isDirectory();
       let isFile = entry.isFile();
-      if (entry.isSymbolicLink()) {
+      if (entry.isSymbolicLink() || realJailRoot) {
         try {
-          const stats = fs.statSync(fullPath);
+          const realTarget = fs.realpathSync(fullPath);
+          if (realJailRoot && !isPathWithinRoot(realTarget, realJailRoot)) {
+            diagnostics.push({
+              type: 'warning',
+              message: `Skipped skill entry escaping workspace root: ${fullPath}`,
+              path: fullPath,
+            });
+            continue;
+          }
+          const stats = fs.statSync(realTarget);
           isDir = stats.isDirectory();
           isFile = stats.isFile();
         } catch (_e: unknown) {
@@ -165,12 +221,12 @@ export class SkillRegistry {
 
       if (isDir) {
         // Look for SKILL.md inside the subdirectory (recursive)
-        const subResult = this.loadSkillsFromSubdir(fullPath, source);
+        const subResult = this.loadSkillsFromSubdir(fullPath, source, realJailRoot);
         skills.push(...subResult.skills);
         diagnostics.push(...subResult.diagnostics);
       } else if (isFile && entry.name.endsWith('.md')) {
         // Root-level .md file → treat as skill
-        const result = this.loadSkillFromFile(fullPath, source);
+        const result = this.loadSkillFromFile(fullPath, source, realJailRoot);
         if (result.skill) {
           skills.push(result.skill);
         }
@@ -204,8 +260,7 @@ export class SkillRegistry {
   }
 
   /**
-   * Register the 4 built-in skills (git-master, frontend-ui-ux, dev-browser, agent-browser).
-   * These are embedded in the binary and always available without filesystem discovery.
+   * Register the embedded built-in skills plus bundled multi-file skills in resources/skills/.
    * Loaded first so user/project skills can override them by name.
    */
   loadBuiltins(): LoadSkillsResult {
@@ -217,6 +272,7 @@ export class SkillRegistry {
         ...builtinDef,
         filePath: `<builtin:${builtinDef.name}>`,
         baseDir: '',
+        category: builtinDef.category ?? 'builtin',
       };
 
       if (!this.skills.has(skill.name)) {
@@ -231,15 +287,25 @@ export class SkillRegistry {
       }
     }
 
-    log.info(`[SkillRegistry] Loaded ${skills.length} built-in skills`);
+    // Load bundled multi-file skill packs from resources/skills/ (e.g. icm-architect, AgentsInTheCloud suite)
+    const bundledDir = resolveBundledSkillsDir();
+    if (bundledDir) {
+      const bundledResult = this.loadFromDir(bundledDir, 'builtin', bundledDir);
+      skills.push(...bundledResult.skills);
+      diagnostics.push(...bundledResult.diagnostics);
+    }
+
+    log.info(`[SkillRegistry] Loaded ${skills.length} built-in/bundled skills`);
     return { skills, diagnostics };
   }
 
   /**
-   * Load skills from default directories:
-   *   1. Built-in skills (embedded in app)
-   *   2. ~/.vibe/skills/   (user)
-   *   3. {cwd}/.vibe/skills/ (project)
+   * Load skills from default directories (lowest → highest precedence):
+   *   1. Embedded & bundled built-in skills (`resources/skills/`)
+   *   2. `~/.agents/skills/` (user, cross-agent standard)
+   *   3. `~/.vibe/skills/`   (user)
+   *   4. `{cwd}/.agents/skills/` (project, repo-root jailed)
+   *   5. `{cwd}/.vibe/skills/`   (project, repo-root jailed)
    *
    * User/project skills can override built-in skills by using the same name.
    */
@@ -247,24 +313,41 @@ export class SkillRegistry {
     const allSkills: Skill[] = [];
     const allDiagnostics: SkillDiagnostic[] = [];
 
-    // Built-in skills (always available)
+    // 1. Built-in & bundled skills
     const builtinResult = this.loadBuiltins();
     allSkills.push(...builtinResult.skills);
     allDiagnostics.push(...builtinResult.diagnostics);
 
-    // User skills
+    // 2. Cross-agent user skills (~/.agents/skills)
+    const agentsUserDir = path.join(os.homedir(), '.agents', 'skills');
+    const agentsUserResult = this.loadFromDir(agentsUserDir, 'user');
+    allSkills.push(...agentsUserResult.skills);
+    allDiagnostics.push(...agentsUserResult.diagnostics);
+
+    // 3. Vibe user skills (~/.vibe/skills)
     const userDir = path.join(os.homedir(), CONFIG_DIR_NAME, 'skills');
     const userResult = this.loadFromDir(userDir, 'user');
     allSkills.push(...userResult.skills);
     allDiagnostics.push(...userResult.diagnostics);
 
-    // Project skills
-    const projectDir = path.resolve(cwd, CONFIG_DIR_NAME, 'skills');
-    const projectResult = this.loadFromDir(projectDir, 'project');
-    allSkills.push(...projectResult.skills);
-    allDiagnostics.push(...projectResult.diagnostics);
+    // 4-5. Project skills (jailed to git repo root or cwd)
+    if (cwd) {
+      const jailRoot = findRepoRootForJail(cwd);
 
-    log.info(`[SkillRegistry] Loaded ${allSkills.length} skills from defaults (${builtinResult.skills.length} built-in)`);
+      const agentsProjectDir = path.resolve(cwd, '.agents', 'skills');
+      const agentsProjectResult = this.loadFromDir(agentsProjectDir, 'project', jailRoot);
+      allSkills.push(...agentsProjectResult.skills);
+      allDiagnostics.push(...agentsProjectResult.diagnostics);
+
+      const projectDir = path.resolve(cwd, CONFIG_DIR_NAME, 'skills');
+      const projectResult = this.loadFromDir(projectDir, 'project', jailRoot);
+      allSkills.push(...projectResult.skills);
+      allDiagnostics.push(...projectResult.diagnostics);
+    }
+
+    log.info(
+      `[SkillRegistry] Loaded ${this.skills.size} skills (${builtinResult.skills.length} built-in/bundled)`,
+    );
     return { skills: allSkills, diagnostics: allDiagnostics };
   }
 
@@ -274,30 +357,117 @@ export class SkillRegistry {
     return this.skills.get(name);
   }
 
+  /**
+   * Look up a skill by exact name or any declared alias (case-insensitive).
+   */
+  getByNameOrAlias(nameOrAlias: string): Skill | undefined {
+    const direct = this.skills.get(nameOrAlias);
+    if (direct) return direct;
+    const lowered = nameOrAlias.toLowerCase();
+    const directLower = this.skills.get(lowered);
+    if (directLower) return directLower;
+    for (const skill of this.skills.values()) {
+      if (skill.aliases?.includes(lowered)) {
+        return skill;
+      }
+    }
+    return undefined;
+  }
+
   list(): Skill[] {
     return Array.from(this.skills.values());
   }
 
   /**
    * Read skill content for a registered skill.
-   * Built-in skills return their embedded content directly.
-   * File-based skills read from disk.
+   * Built-in/bundled skills return their loaded body directly.
+   * Disk user/project skills re-read from disk to pick up live edits.
    */
   getContent(name: string): string | undefined {
-    const skill = this.skills.get(name);
+    const skill = this.getByNameOrAlias(name);
     if (!skill) return undefined;
 
-    // Built-in skills have content embedded — no file read needed
     if (skill.source === 'builtin') {
       return skill.content;
     }
 
     try {
-      return fs.readFileSync(skill.filePath, 'utf-8');
+      const raw = fs.readFileSync(skill.filePath, 'utf-8');
+      return parseFrontmatter(raw).body;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.warn(`[SkillRegistry] Failed to read skill "${name}": ${msg}`);
-      return undefined;
+      return skill.content;
+    }
+  }
+
+  /**
+   * Safely read a companion resource file inside a registered skill's `baseDir`.
+   * Rejects absolute paths, traversal segments, and symlinks escaping `baseDir`.
+   */
+  readResource(
+    skillName: string,
+    relativePath: string,
+    maxBytes = 64 * 1024,
+  ): { ok: true; content: string; truncated: boolean } | { ok: false; error: string } {
+    const skill = this.getByNameOrAlias(skillName);
+    if (!skill) {
+      return { ok: false, error: `Unknown skill "${skillName}".` };
+    }
+    if (!skill.baseDir) {
+      return { ok: false, error: `Skill "${skill.name}" has no companion resource directory.` };
+    }
+    if (!relativePath || relativePath.includes('\0') || path.isAbsolute(relativePath)) {
+      return { ok: false, error: `Invalid resource path "${relativePath}".` };
+    }
+    const normalizedSegments = relativePath.replace(/\\/g, '/').split('/');
+    if (normalizedSegments.some((seg) => seg === '..')) {
+      return { ok: false, error: `Path traversal is not allowed in resource path "${relativePath}".` };
+    }
+
+    let realBase: string;
+    try {
+      realBase = fs.realpathSync(skill.baseDir);
+    } catch {
+      return { ok: false, error: `Skill directory for "${skill.name}" is unavailable.` };
+    }
+
+    const candidate = path.resolve(realBase, relativePath);
+    let realTarget: string;
+    let stat: fs.Stats;
+    try {
+      realTarget = fs.realpathSync(candidate);
+      stat = fs.statSync(realTarget);
+    } catch {
+      return { ok: false, error: `Resource "${relativePath}" not found in skill "${skill.name}".` };
+    }
+
+    if (!isPathWithinRoot(realTarget, realBase)) {
+      return { ok: false, error: `Resource "${relativePath}" escapes skill "${skill.name}" directory.` };
+    }
+    if (!stat.isFile()) {
+      return { ok: false, error: `Resource "${relativePath}" is not a regular file.` };
+    }
+
+    try {
+      const fd = fs.openSync(realTarget, 'r');
+      try {
+        const readLen = Math.min(stat.size, maxBytes + 1);
+        const buf = Buffer.alloc(readLen);
+        const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+        const truncated = bytesRead > maxBytes;
+        const slice = truncated ? buf.subarray(0, maxBytes) : buf.subarray(0, bytesRead);
+        return {
+          ok: true,
+          content: slice.toString('utf-8'),
+          truncated,
+        };
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `Failed to read resource "${relativePath}": ${msg}` };
     }
   }
 
@@ -316,7 +486,7 @@ export class SkillRegistry {
 
     const lines = [
       '\n\nThe following skills provide specialized instructions for specific tasks.',
-      'Use the read tool to load a skill\'s file when the task matches its description.',
+      'Use `read_file` to load a disk skill\'s file when the task matches its description, or `read_skill_resource` to load companion references, templates, and scripts bundled with a skill.',
       'When a skill file references a relative path, resolve it against the skill directory.',
       '',
       '<available_skills>',
@@ -327,6 +497,9 @@ export class SkillRegistry {
       lines.push(`    <name>${escapeXml(skill.name)}</name>`);
       lines.push(`    <description>${escapeXml(skill.description)}</description>`);
       lines.push(`    <location>${escapeXml(skill.filePath)}</location>`);
+      if (skill.resources && skill.resources.length > 0) {
+        lines.push(`    <resources>${escapeXml(skill.resources.slice(0, 20).join(', '))}</resources>`);
+      }
       lines.push('  </skill>');
     }
 
@@ -342,6 +515,7 @@ export class SkillRegistry {
   private loadSkillsFromSubdir(
     dir: string,
     source: 'user' | 'project' | 'path' | 'builtin',
+    realJailRoot?: string,
   ): LoadSkillsResult {
     const skills: Skill[] = [];
     const diagnostics: SkillDiagnostic[] = [];
@@ -362,9 +536,18 @@ export class SkillRegistry {
 
       let isDir = entry.isDirectory();
       let isFile = entry.isFile();
-      if (entry.isSymbolicLink()) {
+      if (entry.isSymbolicLink() || realJailRoot) {
         try {
-          const stats = fs.statSync(fullPath);
+          const realTarget = fs.realpathSync(fullPath);
+          if (realJailRoot && !isPathWithinRoot(realTarget, realJailRoot)) {
+            diagnostics.push({
+              type: 'warning',
+              message: `Skipped skill entry escaping workspace root: ${fullPath}`,
+              path: fullPath,
+            });
+            continue;
+          }
+          const stats = fs.statSync(realTarget);
           isDir = stats.isDirectory();
           isFile = stats.isFile();
         } catch (_e: unknown) {
@@ -373,13 +556,13 @@ export class SkillRegistry {
       }
 
       if (isFile && entry.name === 'SKILL.md') {
-        const result = this.loadSkillFromFile(fullPath, source);
+        const result = this.loadSkillFromFile(fullPath, source, realJailRoot);
         if (result.skill) {
           skills.push(result.skill);
         }
         diagnostics.push(...result.diagnostics);
       } else if (isDir) {
-        const subResult = this.loadSkillsFromSubdir(fullPath, source);
+        const subResult = this.loadSkillsFromSubdir(fullPath, source, realJailRoot);
         skills.push(...subResult.skills);
         diagnostics.push(...subResult.diagnostics);
       }
@@ -390,13 +573,30 @@ export class SkillRegistry {
 
   /**
    * Load a single skill from a .md file. Parses frontmatter for name,
-   * description, and disable-model-invocation flag.
+   * description, disable-model-invocation, category, composer-button, hotkey, and aliases.
    */
   private loadSkillFromFile(
     filePath: string,
     source: 'user' | 'project' | 'path' | 'builtin',
+    realJailRoot?: string,
   ): { skill: Skill | null; diagnostics: SkillDiagnostic[] } {
     const diagnostics: SkillDiagnostic[] = [];
+
+    if (realJailRoot) {
+      try {
+        const realFile = fs.realpathSync(filePath);
+        if (!isPathWithinRoot(realFile, realJailRoot)) {
+          diagnostics.push({
+            type: 'warning',
+            message: `Skipped skill file escaping workspace root: ${filePath}`,
+            path: filePath,
+          });
+          return { skill: null, diagnostics };
+        }
+      } catch {
+        return { skill: null, diagnostics };
+      }
+    }
 
     let rawContent: string;
     try {
@@ -408,10 +608,16 @@ export class SkillRegistry {
     }
 
     const parsed = parseFrontmatter(rawContent);
+    const rawCat = typeof parsed.frontmatter.category === 'string' ? parsed.frontmatter.category.trim().toLowerCase() : '';
+    const category = VALID_CATEGORIES.has(rawCat as SkillCategory) ? (rawCat as SkillCategory) : undefined;
     const fm: SkillFrontmatter = {
       name: typeof parsed.frontmatter.name === 'string' ? parsed.frontmatter.name : undefined,
       description: typeof parsed.frontmatter.description === 'string' ? parsed.frontmatter.description : undefined,
       'disable-model-invocation': parsed.frontmatter['disable-model-invocation'] === true,
+      category,
+      'composer-button': parsed.frontmatter['composer-button'] === true,
+      hotkey: typeof parsed.frontmatter.hotkey === 'string' ? parsed.frontmatter.hotkey.trim() : undefined,
+      aliases: parseAliases(parsed.frontmatter.aliases),
     };
     const body = parsed.body;
     const skillDir = path.dirname(filePath);
@@ -437,6 +643,8 @@ export class SkillRegistry {
       return { skill: null, diagnostics };
     }
 
+    const resources = isSkillMd ? enumerateSkillResources(skillDir) : [];
+
     return {
       skill: {
         name,
@@ -446,6 +654,11 @@ export class SkillRegistry {
         source,
         disableModelInvocation: fm['disable-model-invocation'] === true,
         content: body,
+        category: fm.category ?? (source === 'builtin' ? 'builtin' : 'custom'),
+        composerButton: fm['composer-button'] || undefined,
+        hotkey: fm.hotkey || undefined,
+        aliases: fm.aliases,
+        resources: resources.length > 0 ? resources : undefined,
       },
       diagnostics,
     };

@@ -37,6 +37,17 @@ import {
   gdbRunTool,
   reverseEngineeringTools,
 } from './reverse-engineering';
+import { readSkillResourceTool, setSkillResourceRegistryProvider } from './skill-resources';
+import { icmInstallToolsTool, icmValidateTool, icmTools } from './icm-tools';
+import {
+  runFreshReviewTool,
+  writeHandoffDocTool,
+  landSideBranchPrTool,
+  workflowTools,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
+} from './workflow-tools';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -74,6 +85,18 @@ export {
   findReferencesTool,
   goToDefinitionTool,
   codeIntelligenceTools,
+  readSkillResourceTool,
+  setSkillResourceRegistryProvider,
+  icmInstallToolsTool,
+  icmValidateTool,
+  icmTools,
+  runFreshReviewTool,
+  writeHandoffDocTool,
+  landSideBranchPrTool,
+  workflowTools,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
 };
 
 export const builtinTools: ToolDefinition[] = [
@@ -102,6 +125,9 @@ export const builtinTools: ToolDefinition[] = [
   updateTaskListTool,
   toolSearchTool,
   ...codeIntelligenceTools,
+  readSkillResourceTool,
+  ...icmTools,
+  ...workflowTools,
   graphifyQueryTool,
   graphifyPathTool,
   graphifyExplainTool,
