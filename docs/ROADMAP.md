@@ -2,21 +2,35 @@
 
 ## v1.1.2 (Current)
 
-### Security & Trust Boundaries
+### Security, Runtime Safety & Trust Boundaries
 - [x] `ConfigTrustGuard` (`src/main/security/config-trust.ts`): `0600`/`0700` user-owned config permission checks and symlink containment
-- [x] Whole-`~/.vibe` directory hard-blocked in `tool-registry.ts` (even with Path Jail Override)
-- [x] `vibe-agent` service account + **Ephemeral Sandbox** (`bwrap` / Podman / Docker) isolating `bash`, `tutor:run-tests`, lifecycle hooks, and verification gates
+- [x] Whole-`~/.vibe` directory hard-blocked in `tool-registry.ts` (even with Path Jail Override), plus bare root `/` path blocking and strict turn-pausing approval barriers across all engines
+- [x] `vibe-agent` service account + **Ephemeral Sandbox** (`bwrap` / Podman / Docker) isolating `bash`, `gdb_run`, `tutor:run-tests`, lifecycle hooks, and verification gates
 - [x] SHA-256 quarantine for MCP servers (`mcp-defense.ts`) and workspace `.vibe/hooks.json` (`hooks-engine.ts`), enforcing non-invertible precedence (`System > Hard-Blocked > User ~/.vibe/* > Workspace`)
+- [x] **Hermes Parity Phase 1 — Runtime Safety** (PR #13): multi-language post-edit LSP/CLI diagnostics (`post-edit-diagnostics.ts`), Unicode prompt-injection tool-output sanitizer (`tool-sanitize.ts`), streaming-safe live secret redaction (`secret-redactor.ts`), and unattended shipping guardrails (`unattended-guard.ts`, propagated through Tool Runner)
 
-### Frontier Model & Cross-Engine Harness Capabilities
+### Background Agent Visibility & Opt-In Controls
+- [x] **Live Background Activity Monitor** (PR #17): `background-activity.ts` registry + footer `BackgroundActivityMonitor` displaying active `meta-harness`, `passive-optimizer`, `memory-extraction`, `autoresearch`, `benchmark`, and `parallel-session` tasks with elapsed time, Stop / Retry, Stop All, and `stopping` / `stop_failed` lifecycle states
+- [x] **Opt-In Background LLM Gating**: `passiveOptimizationEnabled` (Auto Meta-Harness Optimization) and `llmMemoryExtractionEnabled` (LLM Memory Extraction) default to `false`, managed exclusively by `orchestrator:set-background-preferences` with checked disk persistence and rollback
+- [x] **User-Only Verbatim Memory Provenance**: opt-in LLM memory extraction excludes assistant output, code fences, blockquotes, and standing `instruction` types, persisting only verbatim quotes verified against unquoted user prose with per-entry abort commit boundaries
+
+### Unified Workflows Panel & Bundled Skills
+- [x] **Unified `Workflows` Panel** (PR #16): replaces standalone SpecKit panel with tabbed **SpecKit**, **ICM Architect** (workspace scaffold, validation, and interactive `IcmGraphModal`), and **Engineering Workflows**
+- [x] **Slash-Command Palette & 12 Bundled Skills**: live `/` autocomplete (`SlashCommandPalette.tsx`, `slash-expander.ts`, `bundled-skills-loader.ts`) for SpecKit, ICM (`/icm.*`), and Engineering Workflows (`/vplan`, `/grilling`, `/grill-with-docs`, `/domain-modeling`, `/codebase-design`, `/improve-codebase-architecture`, `/feedback-triage`, `/handoff`, `/show-me`, `/upstream-pr`, `/wait-what`, `/simplify`, `/rebase`, `/releasenotes`)
+- [x] **Fresh-Agent `/review` & Side-Branch `/land`**: isolated reviewer runs (`fresh-review-runner.ts` / `run_fresh_review`) and gated side-branch PR publishing (`land_side_branch_pr` with `main`/`master` protection, full-history + merge-commit secret scan, and per-remote interactive approval)
+
+### Frontier Model, Tools & Cross-Engine Harness Capabilities
 - [x] Multi-provider cloud + local routing: Anthropic, OpenAI (Chat + `/v1/responses` & Codex models), Google Gemini, OpenRouter, Ollama, llama.cpp (including full **Qwen4 / Qwen4-35B-A3B** thinking/sampling/quantization compatibility)
 - [x] Prompt caching (`cache_control`) + live USD cost / cache-savings meter + configurable spend cap + 50%-off Batch API (`pricing-table.ts`, `batch-runner.ts`)
 - [x] Native multimodal attachments (PDF for Claude/Gemini, Audio/Video for Gemini) and Provider-Native Grounded Web Search + Citation Pills with one-click Save to Library
+- [x] **Direct Reverse-Engineering & IDE Engine Tools** (PRs #9–#10): `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, `gdb_run`, plus `autoresearch_*`, `mojodojo_*`, `library_*` (read/search/raw-source ingest), and `benchmark_*` (Meta-Harness intentionally kept user-only)
+- [x] **Unlimited Iteration Steps & 500 Default** (PR #12): `0` means unlimited steps, finite step ceiling lifted, default raised to `500`
+- [x] **Doom-Loop & Bash Write Hardening** (PRs #6, #8): shell redirection/inline-write mutation detection, recent-window doom-loop scoping (prevents false positives on verification re-reads), and nudge filtering during compaction
 - [x] Sandboxed visual `computer_use` (strictly 1280×800 headless Puppeteer viewport, gated by `DESTRUCTIVE_TOOLS`, SSRF checks, and Settings toggle)
-- [x] Unified cross-engine `harness-middleware.ts` across `PiAgentLoop`, `MythosAgentLoop`, and `LegacyAgentLoop`: `<workspace_context>` injection, deterministic lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`), deferred `tool_search`, `StreamingToolExecutor` early read-only parallel execution, cache-aware compaction & atomic tool-pair grouping, per-session `mtime` staleness guard, >30 KB output disk spilling to `/tmp/vibe-outputs`, hierarchical project rules (`AGENTS.md`, `.vibe/rules/*.md`), harness-enforced read-only Plan Mode, and session forking
+- [x] Unified cross-engine `harness-middleware.ts` across `PiAgentLoop`, `MythosAgentLoop`, and `LegacyAgentLoop`: `<workspace_context>` injection, deterministic lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`), deferred `tool_search`, `StreamingToolExecutor` early read-only parallel execution, cache-aware compaction & atomic tool-pair grouping, per-session `mtime` staleness guard, >30 KB output disk spilling to `/tmp/vibe-outputs`, hierarchical project rules (`CLAUDE.md`, `AGENTS.md`, `.vibe/rules/*.md`), harness-enforced read-only Plan Mode, and session forking
 - [x] **3-Way Compaction Mode Toggle** (`Harness` / `Hybrid` / `Model`) with session-scoped `compact_context` self-compaction tool, ≥90% overflow safety guard, and persistent controls in both Context Monitor and Settings → Models
-- [x] **Project-Bound Sessions & Parallel Multi-Session Slots** — two-way File Browser ↔ session `cwd` sync, project-grouped Session Switcher, per-slot project directory picker/badges/filtering, recycled slot numbers (`Slot 1..N`), crash-safe persisted worktree cleanup, and `LocalInferenceScheduler`
-- [x] Read-only TypeScript Compiler Diagnostics & Symbol Intelligence (`get_diagnostics`, `find_references`, `go_to_definition`) + post-edit `[Auto-Diagnostics]`
+- [x] **Project-Bound Sessions & Parallel Multi-Session Slots** — two-way File Browser ↔ session `cwd` sync (with linked-folder button in the File Explorer toolbar, PR #4), project-grouped Session Switcher, per-slot project directory picker/badges/filtering, recycled slot numbers (`Slot 1..N`), crash-safe persisted worktree cleanup, and `LocalInferenceScheduler`
+- [x] Read-only TypeScript Compiler Diagnostics & Symbol Intelligence (`get_diagnostics`, `find_references`, `go_to_definition`) + multi-language post-edit diagnostics
 - [x] Worktree A/B Arena (`arena-manager.ts`), zero-commit git checkpoints (`checkpoint-manager.ts`), Remote SSH workspaces, and Binary Workbench (`targetStore` + sandboxed GDB)
 
 ### Cross-Model Autonomous Code Auditor & Eval Suite
@@ -24,7 +38,9 @@
 - [x] Branch (`main...HEAD`) & GitHub PR (`#N`) review mode with Markdown export
 - [x] End-to-end 15-fixture Eval Suite (`npm run eval:auditor -- --offline` and `--live --author <p/m> --auditor <p/m>`)
 
-### UI, Architecture & Cleanup
+### UI, Terminal, Architecture & Cleanup
+- [x] **In-house Rust VT Engine** (PR #2): replaced `libghostty-vt` in `vibe-mux`, resolved 70 E2E audit deviations, restored Stop button abort, and hardened `install.sh` Node.js LTS / Zig setup
+- [x] **StatusBar Throughput & Cross-Engine Visual Consistency** (PRs #7, #11): live model read/write `tok/s` throughput meter next to the context meter, and consistent gold tool-call blocks with green results across Pi.dev, OpenMythos, and Legacy
 - [x] Unified compact composer toolbar (`Attach PDF / Media`, `Checkpoints`, `Worktree A/B Arena`, `Web Search`, `Plan Mode`, `Fork`, `Auto-Audit`, `Audit Diff` on one horizontal plane), **Save Settings** footer on every Settings tab, and lowercase `vibe v1.1.2` titlebar branding
 - [x] Modularized IPC handlers (`src/main/ipc/` and `src/main/orchestrator/ipc/`) and unified `ToolExecutionPipeline` (`tool-pipeline.ts`)
 - [x] Removed unfinished Jurk language code/config/docs, stale root symlink, eval outputs, and vendored `src/mux` website bloat

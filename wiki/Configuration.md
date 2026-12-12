@@ -254,7 +254,7 @@ Settings → Personas → Add Persona:
 | Model | Default model |
 | Temperature | 0.0-1.0 |
 | Thinking Budget | 0 to disable |
-| Max Iterations | Task limit |
+| Max Iterations | Task limit (default **500**; set **`0`** for unlimited) |
 
 ### Persona ID Rules
 
@@ -281,7 +281,7 @@ Settings → Personas → Add Persona:
 | Format on Save | Run the formatter before saving | false |
 | Auto Save | off / afterDelay / onFocusChange | off |
 
-Sessions are restored on launch (previously-open files are reopened from disk). Tabs can be pinned and drag-reordered.
+Sessions are restored on launch (previously-open files are reopened from disk). Tabs can be pinned and drag-reordered. The File Explorer toolbar includes a **Link Folder** button (`Link Folder | ← | ↑ | New File | Open Directory`) to toggle two-way sync between the File Browser folder and the active orchestrator session's working directory.
 
 ### Snippets
 
@@ -295,7 +295,7 @@ Enable under Settings → Editor → *Enable AI Autocomplete*. Real fill-in-the-
 
 ### Language Servers (LSP)
 
-Enable under Settings → Editor → *Enable Language Servers*. Spawns real language servers for completion, hover, go-to-definition, rename, and diagnostics. Requires the server installed on PATH:
+Enable under Settings → Editor → *Enable Language Servers*. Spawns real language servers for completion, hover, go-to-definition, rename, and diagnostics (also reused by revision-tracked post-edit diagnostics when warm). Requires the server installed on PATH:
 
 | Language | Server |
 |----------|--------|
@@ -328,12 +328,14 @@ Right-click for: AI review/refactor, Git stage/revert hunk. The breadcrumb bar t
 | Setting | Values | Default |
 |---------|--------|---------|
 | Approval mode | *Ask for risky tools* · *Ask for every tool* · *Auto-approve* | Ask for risky tools |
-| Risky tools | any tools; *Restore default* | `bash`, `write_file`, `edit_file`, `git_stage`, `git_commit`, `email_send`, `calendar_create`, `calendar_delete` |
+| Risky tools | any tools; *Restore default* | `bash`, `write_file`, `edit_file`, `git_stage`, `git_commit`, `email_send`, `calendar_create`, `calendar_delete`, `computer_use` |
 | Saved rules | list with *Revoke* / *Revoke all* | none |
 | Tool runner | *Automatic* · *Always* · *Off* | Automatic |
+| Live Secret Redaction | on / off (`secretRedactionEnabled` via `orchestrator:set-secret-redaction`) | On |
 
 *Auto-approve* is the same switch as the chat's **Auto-approve tools** checkbox (it can be flipped
-while an agent is running). Folder-access cards and possible-data-leak cards are shown in every mode.
+while an agent is running). Folder-access cards, possible-data-leak cards, and explicit `/land` push
+remote-URL confirmations are shown in every mode and are never waived by Auto-approve.
 
 Stored in `~/.vibe/permissions.json` (mode 600):
 
@@ -355,19 +357,28 @@ Stored in `~/.vibe/permissions.json` (mode 600):
 `autoApprove` in `provider_settings.json`. See [Tool System › Security Model](Tool-System.md#security-model)
 for how rules match.
 
+### Background LLM Permissions (Opt-In)
+
+Both background LLM automation settings default to **`false`** (off) and live in the Orchestrator footer **Background Activity Monitor** (`BG: idle` / active badge), governed exclusively by the dedicated `orchestrator:set-background-preferences` IPC handler (with checked disk persistence and rollback on write failure, so unrelated `ProviderSettings` saves cannot silently re-enable opt-outs):
+
+| Setting | Default | Behavior |
+|---------|---------|----------|
+| **Auto Meta-Harness Optimization** (`passiveOptimizationEnabled`) | `false` | When off, no passive Meta-Harness evals run automatically after 10+ traces. |
+| **LLM Memory Extraction** (`llmMemoryExtractionEnabled`) | `false` | When off, zero generative LLM calls run for memory extraction (fast local heuristics still run). When on, sends only your unquoted message (excluding assistant output, code fences, and blockquotes) to the tier-routed provider and saves only verbatim quotes verified against your message (never `'instruction'` entries). |
+
 ### Path Jail and Path Jail Override
 
 File tools may use the working directory, the temp folder (`/tmp`) and folders you granted (through a
-folder card or a saved rule). **Path Jail Override** (chat checkbox, or Scope drawer → Security)
-lifts that restriction; it is stored as `pathJailOverride` in `provider_settings.json`.
+folder card or a saved rule). Bare root paths (`/`) are blocked from silent access. **Path Jail Override** (chat checkbox, or Scope drawer → Security)
+lifts the folder restriction for non-blocked paths; it is stored as `pathJailOverride` in `provider_settings.json`.
 
 These locations are blocked for every tool and cannot be unlocked by any setting, the override
-included: `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`,
+included: **whole `~/.vibe`**, `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`,
 `/etc/sudoers`, `/etc/ssh/`.
 
 ### Tool runner (service account)
 
-Shell, file and git tools (plus `binary_analyze` and `decompile`) can run as a separate system
+Shell, file, git, and binary tools (`binary_analyze`, `decompile`, and runner-enforced RE/ICM operations) can run as a separate system
 account, so the **operating system** limits what they touch, not only Vibe's checks.
 
 | Part | Where |
@@ -467,4 +478,4 @@ Full `~/.vibe_config.json` schema:
 
 ---
 
-*Last updated: November 2026*
+*Last updated: December 2026*

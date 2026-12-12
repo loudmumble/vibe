@@ -18,13 +18,14 @@ Vibe's built-in tools are registered at orchestrator init and routed through the
 | Shell | `bash` | `canExecute` |
 | Git | `git_status`, `git_diff`, `git_log`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push` | `canGit` |
 | Knowledge / Memory | `wiki_search`, `wiki_read`, `wiki_write`, `wiki_lint`, `compile_brain` | `canRead` (`canWrite` for `wiki_write`) |
-| Binary | `binary_analyze`, `decompile`, Mona tools | `canAnalyzeBinary` |
+| Binary & Direct RE | `binary_analyze`, `decompile`, `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, `gdb_run`, Mona tools | `canAnalyzeBinary` (plus `canExecute` for `gdb_run`) |
+| IDE Engines | `autoresearch_*` (6), `mojodojo_*` (5), `library_*` (6), `benchmark_*` (5) — Meta-Harness excluded | Scoped per tool (read/write/risky checks) |
+| Workflows & Skills | `run_fresh_review`, `write_handoff_doc`, `land_side_branch_pr`, `icm_install_tools`, `icm_validate`, `read_skill_resource` | Scoped per tool (`/land` requires explicit approval) |
 | Browser & Visual | `browser_navigate`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_inspect`, `youtube_transcript`, `computer_use` | Special (`computer_use` in `DESTRUCTIVE_TOOLS`) |
 | Knowledge graph | `graphify_query`, `graphify_path`, `graphify_explain` | `canRead` |
 | Productivity | `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`, `calendar_delete` | Special |
 | Security | `attack_path_generate`, `exploit_guidance_get`, `athena_ingest`, `atlas_matrix_get`, `probe_payload_select`, `evasion_mutate` | `canExecute` |
-| Benchmark | `mojodojo_benchmark`, `mojodojo_profile`, `mojodojo_compare` | Special (requires MojoDojo connection) |
-| Agent / System | `delegate`, `task_complete`, `update_task_list`, `tool_search` | Orchestrator / Harness |
+| Agent / System | `delegate`, `task_complete`, `update_task_list`, `compact_context`, `tool_search` | Orchestrator / Harness |
 
 Tools marked **(runner)** below run as the `vibe-agent` service account when it is installed — see [Tool runner](#tool-runner-service-account--ephemeral-sandbox).
 
@@ -182,7 +183,7 @@ Compiles OpenBrain (persistent memory + tasks) into a readable Markdown wiki gra
 
 ---
 
-## Binary Analysis (runner)
+## Binary Analysis & Direct Reverse-Engineering Tools (runner)
 
 ### binary_analyze
 
@@ -199,6 +200,45 @@ Decompile with Ghidra (objdump fallback). `GHIDRA_HOME` is passed to the tool ru
 Parameters:
   path: string  — Binary to decompile
 ```
+
+### Direct Reverse-Engineering Tools
+
+Defined in `src/main/orchestrator/tools/reverse-engineering.ts` (PR #9). Enforced under Tool Runner Required mode, path-jail / canonical symlink validation, and sandbox isolation:
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `callgraph_analyze` | Asynchronous `objdump`-based call graph with caller/callee filtering | `path`, `function?` |
+| `hex_inspect` | Bounded hex dump and hex byte-pattern search (rejects FIFOs/special files) | `path`, `offset?`, `length?`, `pattern?` |
+| `rop_gadgets` | Asynchronous ROP gadget discovery with filter and result cap | `path`, `filter?`, `limit?` |
+| `heap_analyze` | Workspace-scoped process heap/memory-map analysis (`/proc/PID/maps`) | `pid` |
+| `gdb_run` | Batch GDB debugging under the configured isolation backend (`bwrap` / Podman / Docker) with protected-path exclusion and credential env filtering (no silent host fallback) | `path`, `commands`, `args?`, `timeout?` |
+
+---
+
+## IDE Engine Tools (AutoResearch, MojoDojo, Library, Benchmark)
+
+Defined in `src/main/orchestrator/tools/ide-engines.ts` (PR #10). **Meta-Harness is intentionally excluded** from agent tool access and remains strictly user-controlled via the UI.
+
+| Suite | Tools | Notes |
+|-------|-------|-------|
+| **AutoResearch** | `autoresearch_status`, `autoresearch_history`, `autoresearch_program_read`, `autoresearch_program_write`, `autoresearch_start`, `autoresearch_stop` | Detached git worktree checkout with disabled repo hooks (`core.hooksPath`), canonical target-file allowlist, clean-checkout validation before branch publication, and unattended shipping guardrails |
+| **MojoDojo** | `mojodojo_kb_search`, `mojodojo_kb_stats`, `mojodojo_list_models`, `mojodojo_specialize_check`, `mojodojo_evaluate` | Reports honest offline status when optional MojoDojo service is unavailable |
+| **The Library** | `library_list`, `library_search`, `library_read`, `library_add_page`, `library_add_wikipedia`, `library_add_file` | Strictly read/search + raw-source ingestion only (subject to path jail/approval); never exposes human-only entry approval, deletion, or Review tab controls |
+| **Benchmark** | `benchmark_status`, `benchmark_history`, `benchmark_run`, `benchmark_stop`, `benchmark_generate_tasks` | Runs model comparisons (omitting `models` uses the configured default model) and exports JSONL with forced secret redaction |
+
+---
+
+## Workflow & Bundled Skill Tools
+
+Defined in `src/main/orchestrator/tools/workflow-tools.ts`, `icm-tools.ts`, and `skill-resources.ts` (PR #16):
+
+| Tool | Purpose | Guardrails |
+|------|---------|------------|
+| `run_fresh_review` | Invokes an isolated fresh-agent reviewer (`/review`, backed by `fresh-review-runner.ts`) against current diff/changes | Enforces explicit reviewer provider/model (fails closed if missing model); force-redacts diffs; allowed in Plan Mode |
+| `write_handoff_doc` | Writes a structured session handoff document (`/handoff`) | Path-jailed to workspace |
+| `land_side_branch_pr` | Publishes the current non-default branch and optionally opens a GitHub PR (`/land`) | Blocks `main`/`master`; scans full outgoing commit history + merge commits for secrets; pushes exact verified commit OID; requires explicit interactive approval showing every configured push remote URL (never waived by Auto-approve); reports push and PR creation status separately |
+| `icm_install_tools` / `icm_validate` | Scaffolds/validates ICM Architect context-map workspaces | Runner-enforced isolation + canonical output path containment |
+| `read_skill_resource` | Reads companion references/templates bundled with an active skill (`resources/skills/`) | Workspace- and skill-bound to the invoking run with canonical directory containment |
 
 ---
 
@@ -311,6 +351,10 @@ Sub-agents follow the parent run's approval setting: with approval on, their ris
 
 Ends the run with a summary (`summary: string`).
 
+### compact_context
+
+Available when Compaction Mode is set to **Model** (including in Plan Mode), allowing the model to compact older context explicitly while the harness keeps a ≥90% overflow safety guard.
+
 ### tool_search
 
 Deferred tool discovery (`tools/tool-search.ts`). Keeps prompt token overhead small by loading full schemas for secondary tools only when the model searches for them.
@@ -338,10 +382,15 @@ Parameters:
 Every engine (`PiAgentLoop`, `MythosAgentLoop`, `LegacyAgentLoop`) runs calls through the unified **`ToolExecutionPipeline`** (`tool-pipeline.ts`) and **`harness-middleware.ts`**, enforcing non-invertible precedence (`System > Hard-Blocked > User ~/.vibe/* > Workspace`):
 
 1. **Plan Mode & Lifecycle Hooks** (`harness-middleware.ts`, `hooks-engine.ts`): blocks write/execute tools in read-only Plan Mode and executes `PreToolUse` / `PostToolUse` hooks (workspace `.vibe/hooks.json` is SHA-256 quarantined until approved).
-2. **Exfiltration screen & MCP Quarantine** (`security/mcp-defense.ts`): arguments that look like a secret (private key, API key, JWT, GitHub/Slack token, large base64 blob) show a warning card. Only *Allow once* is offered, Auto-approve does not release it, and with no window it is blocked. Modified MCP server configs are SHA-256 quarantined.
-3. **Folder access**: a file tool aimed outside the working directory, `/tmp` and granted folders shows a folder card (read or write). Hard-blocked locations get no card.
-4. **Tool approval** by mode (Settings ▸ Permissions): *Ask for risky tools* (default `DESTRUCTIVE_TOOLS`, including `computer_use`), *Ask for every tool*, or *Auto-approve*. Saved and this-run rules skip the card.
-5. **Parallel Execution**: `StreamingToolExecutor` starts read-only tool calls in parallel as soon as they stream in, while serializing mutating calls.
+2. **Exfiltration Screen & MCP Quarantine** (`security/mcp-defense.ts`): arguments that look like a secret (private key, API key, JWT, GitHub/Slack token, large base64 blob) show a warning card. Only *Allow once* is offered, Auto-approve does not release it, and with no window it is blocked. Modified MCP server configs are SHA-256 quarantined.
+3. **Folder Access & Bare-Root Block**: bare root paths (`/`) are blocked; a file tool aimed outside the working directory, `/tmp`, and granted folders shows a folder card (read or write). Hard-blocked locations get no card.
+4. **Tool Approval Barrier** by mode (Settings ▸ Permissions): *Ask for risky tools* (default `DESTRUCTIVE_TOOLS`, including `computer_use`), *Ask for every tool*, or *Auto-approve*. Saved and this-run rules skip standard cards. Pending approvals strictly pause model turns across all engines (including after GPU permit acquisition).
+5. **Runtime Output Safety & Post-Edit Diagnostics**:
+   - **Post-edit LSP / CLI diagnostics** (`tools/post-edit-diagnostics.ts`): runs revision-tracked warm LSP checks or isolated CLI fallbacks after edits, surfacing only newly introduced errors.
+   - **Unicode tool-output sanitization** (`tool-sanitize.ts`): strips hidden bidi overrides, Unicode tags, and invisible prompt-injection characters while preserving legitimate ZWNJ/ZWJ text (e.g. Persian/emoji).
+   - **Streaming-safe live secret redaction** (`secret-redactor.ts`): redacts registered API keys, Google OAuth tokens, `Authorization` headers, and quoted/unquoted secret assignments across streams, tool args/outputs, approval previews, spilled files, and training exports.
+   - **Unattended shipping guard** (`unattended-guard.ts`): blocks unattended/AutoResearch shell commands from pushing, force-pushing, publishing packages, or mutating `main`/`master` (including ANSI-C quoting, command substitutions, and multi-segment shell lists; propagated over Tool Runner).
+6. **Parallel Execution**: `StreamingToolExecutor` starts read-only tool calls in parallel as soon as they stream in, while serializing mutating calls and rechecking approval eligibility after each serial barrier.
 
 ### Path Jail (`tools/path-jail.ts`) & `ConfigTrustGuard`
 
@@ -366,11 +415,11 @@ The run **waits** for the answer (Pi, Pi-Legacy, OpenMythos: no timeout; Stop wi
 | Folder (write) | `write_file`/`edit_file` inside the folder; also grants path-jail access |
 | Tool | every call of that tool |
 
-Saved rules live in `~/.vibe/permissions.json` (mode 600) and are listed/revoked in Settings ▸ Permissions. The chat's **Auto-approve tools** box can be switched on mid-run; it approves waiting tool cards (not folder or data-leak cards). The native AgentLoop (sub-agents, Legacy engine) shows Approve/Deny only, keeps its 60 s auto-deny, and honours saved rules.
+Saved rules live in `~/.vibe/permissions.json` (mode 600) and are listed/revoked in Settings ▸ Permissions. The chat's **Auto-approve tools** box can be switched on mid-run; it approves waiting standard tool cards (not folder, data-leak, or `/land` push cards). The native AgentLoop (sub-agents, Legacy engine) shows Approve/Deny only, keeps its 60 s auto-deny, and honours saved rules.
 
 ### Tool runner (service account) & Ephemeral Sandbox
 
-When the installer has created it, `bash`, the file tools, the git tools, `binary_analyze` and `decompile` run in the **vibe-tool-runner** service as the `vibe-agent` system account. Paired with the **Ephemeral Sandbox** (`sandbox.ts`: `bwrap` / Podman / Docker), it isolates `bash`, `tutor:run-tests`, lifecycle hooks, and Code Auditor verification gates. Vibe still makes every decision above and checks the path jail; the service + sandbox add the operating-system boundary: the agent can only touch folders shared with the `vibe` group (`vibe-agent-grant <folder>`), `/tmp`, and its own home. See [Configuration › Tool runner](Configuration.md#tool-runner-service-account).
+When the installer has created it, `bash`, the file tools, the git tools, `binary_analyze`, `decompile`, and runner-enforced RE/ICM operations run in the **vibe-tool-runner** service as the `vibe-agent` system account. Paired with the **Ephemeral Sandbox** (`sandbox.ts`: `bwrap` / Podman / Docker), it isolates `bash`, `gdb_run`, `tutor:run-tests`, lifecycle hooks, and Code Auditor verification gates. Vibe still makes every decision above and checks the path jail; the service + sandbox add the operating-system boundary: the agent can only touch folders shared with the `vibe` group (`vibe-agent-grant <folder>`), `/tmp`, and its own home. See [Configuration › Tool runner](Configuration.md#tool-runner-service-account).
 
 Modes (Settings ▸ Permissions ▸ Tool runner):
 
@@ -382,7 +431,7 @@ Modes (Settings ▸ Permissions ▸ Tool runner):
 
 ### Output Spilling & Truncation
 
-Tool outputs exceeding **30 KB** automatically spill to disk under `/tmp/vibe-outputs` (`tools/output-spiller.ts`), returning a concise preview plus the file path so the agent can inspect slices without blowing the context window. Remaining outputs are also capped against available context.
+Tool outputs exceeding **30 KB** automatically spill to disk under `/tmp/vibe-outputs` (`tools/output-spiller.ts`, secret-redacted before write), returning a concise preview plus the file path so the agent can inspect slices without blowing the context window. Remaining outputs are also capped against available context.
 
 ---
 

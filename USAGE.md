@@ -24,7 +24,7 @@ Complete reference for every panel, feature, and workflow in Vibe.
 10. [Hex Viewer](#hex-viewer)
 11. [Call Graph Viewer](#call-graph-viewer)
 12. [Heap Visualizer](#heap-visualizer)
-13. [GDB Debugger Panel](#gdb-debugger-panel)
+13. [GDB Debugger Panel](#gdb-debugger-panel-binary-workbench)
 14. [Exploitation Toolkit](#exploitation-toolkit)
     - [ROP Chain Builder](#rop-chain-builder)
     - [Format String Helper](#format-string-helper)
@@ -107,12 +107,14 @@ Monaco automatically detects language from the file extension. Syntax highlighti
 
 ## File System Sidebar
 
-The sidebar shows a file tree for the currently open folder.
+The sidebar shows a file tree for the currently open folder with a single-row toolbar:
 
-- **Open folder**: `Ctrl+Shift+O` or `File > Open Folder`
-- Click any file to open it in the editor
-- Directories expand/collapse on click
-- Files show their size
+`Link Folder | ← (Back) | ↑ (Up) | New File | Open Directory`
+
+- **Link Folder**: toggles two-way sync between the File Explorer folder and the active orchestrator session's working directory (`cwd`)
+- **Open folder**: `Ctrl+Shift+O`, the toolbar **Open Directory** button, or `File > Open Folder`
+- Click any file in the tree to open it directly in the editor
+- Directories expand/collapse on click and show file sizes
 - Binary files (`.elf`, `.exe`, `.bin`, `.so`, `.dll`) can be opened with the decompiler via `Binary > Open Binary` (`Ctrl+Shift+D`) or by using the menu
 
 ---
@@ -126,6 +128,7 @@ Click `⌨️ Terminal` in the bottom bar to open the terminal panel.
 - Full terminal emulation: arrow keys, tab completion, job control, resize
 - Multiple terminals: click `+` to add a new terminal tab, × to close
 - `Ctrl+K` clears the active terminal
+- **VibeMux** (`Mux` tab in the Agent panel) provides a Rust/Ratatui terminal multiplexer backed by an in-house Rust VT engine (replacing `libghostty-vt`) for split terminal/orchestrator panes
 
 The terminal runs your system's default shell (`$SHELL`, or `bash` as fallback).
 
@@ -177,30 +180,49 @@ Any conversation in the AI Chat panel can be exported as JSONL for model fine-tu
 
 Click `🤖 Agent` in the right panel. The Agent is the default panel on startup.
 
-The Agent is an autonomous AI loop with access to real tools. It can:
+The Agent is an autonomous AI loop with access to real tools. Across **Pi.dev**, **OpenMythos**, and **Legacy** engines, active command/tool execution calls render in consistent **gold/amber** blocks and completed tool responses/reads render in **green** blocks.
 
-| Tool | Description |
-|------|-------------|
-| Read/write files | Read and write files via the path-jailed tool pipeline |
-| Run shell commands | Execute commands (routed through `vibe-agent` / Ephemeral Sandbox) and capture output |
-| Search code | Grep across directories with file pattern filter, plus deferred `tool_search` |
-| TypeScript Intelligence | Read-only `get_diagnostics`, `find_references`, `go_to_definition` + automatic post-edit `[Auto-Diagnostics]` |
-| Analyze binary | Run `file`, `readelf`, `objdump`, `nm`, `strings`, and Ghidra decompilation on binaries |
+| Tool Group | Description |
+|------------|-------------|
+| Read/write files | Read and write files via the path-jailed tool pipeline (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`) |
+| Run shell commands | Execute commands (`bash`, routed through `vibe-agent` / Ephemeral Sandbox) with shell write detection and unattended shipping guards |
+| Search code | Grep across directories with file pattern filter (`search_code`, `semantic_search`), plus deferred `tool_search` |
+| Code Intelligence & Post-Edit Diagnostics | Read-only `get_diagnostics`, `find_references`, `go_to_definition`, plus automatic multi-language post-edit LSP/CLI diagnostics (`post-edit-diagnostics.ts`) showing only newly introduced errors |
+| Binary & Direct Reverse Engineering | `binary_analyze`, `decompile`, plus direct RE tools: `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, and sandboxed `gdb_run` |
+| IDE Engine Tools | Direct tools for **AutoResearch** (`autoresearch_*`), **MojoDojo** (`mojodojo_*`), **The Library** (`library_list`/`search`/`read`/`add_*`, read & raw-source ingest only), and **Benchmark** (`benchmark_*`). **Meta-Harness** is intentionally kept user-only via the UI |
+| Workflows & Bundled Skills | `run_fresh_review` (isolated `/review`), `write_handoff_doc` (`/handoff`), `land_side_branch_pr` (gated `/land`), `icm_install_tools`, `icm_validate`, and workspace-bound `read_skill_resource` |
 | Browser & Visual Automation | Headless Puppeteer (`browser_*`) and sandboxed visual `computer_use` (1280×800 viewport) |
-| Attack Path AI | Generate structured JSON attack graphs from automated scan data |
-| Exploit Guidance | Get CVE-specific runbooks, Metasploit modules, and commands |
-| Athena Ingestion | Scrape security wikis (HackTricks, etc.) into semantic memory |
+| Attack Path AI & Security | `attack_path_generate`, `exploit_guidance_get`, `athena_ingest`, `atlas_matrix_get`, `probe_payload_select`, `evasion_mutate` |
 
 ### Agent Harness & Workspace Workflows
 
 All three agent engines (`PiAgentLoop`, `MythosAgentLoop`, `LegacyAgentLoop`) share the unified `harness-middleware.ts` runtime:
+- **Iteration Step Budget (`0` = Unlimited, Default `500`)** — primary coding/orchestrator agents default to **500** steps (`iteration-limits.ts`). Enter `0` in the Orchestrator or TUI step-limit field to run with **unlimited** steps, or enter any positive integer ceiling. Leaving the override cleared follows the selected agent's default.
+- **StatusBar Model Read/Write `tok/s` Throughput** — the bottom StatusBar displays live prompt-processing (read) and token-generation (write) speeds in `tok/s` right next to the context meter.
 - **Plan Mode (Read-Only)** — toggle harness-enforced read-only exploration before allowing edits.
 - **Session Forking & Zero-Commit Checkpoints** — fork a session from any turn or snapshot/restore workspace state without creating git commits.
 - **Worktree A/B Arena** — run competing models/prompts side-by-side in isolated git worktrees and compare diffs.
 - **Remote SSH Workspaces** — connect the editor and agent workflows to remote hosts over SSH.
 - **Hierarchical Project Rules** — automatically loads `CLAUDE.md`, `AGENTS.md`, and `.vibe/rules/*.md` into agent context.
 - **Lifecycle Hooks** — deterministic `PreToolUse`, `PostToolUse`, and `PreCompact` hooks (workspace `.vibe/hooks.json` is SHA-256 quarantined until approved).
-- **Reliability Guards** — `StreamingToolExecutor` early parallel read-only execution, per-session `mtime` staleness guard before edits, cache-aware compaction with atomic tool-pair grouping, and automatic >30 KB output spilling to `/tmp/vibe-outputs`.
+- **Runtime Safety & Reliability Guards** — `StreamingToolExecutor` early parallel read-only execution, per-session `mtime` staleness guard before edits, recent-window doom-loop detection (avoids over-correcting legitimate verification re-reads), Unicode prompt-injection sanitization (`tool-sanitize.ts`), streaming-safe **live secret redaction** (`secret-redactor.ts`), cache-aware compaction with atomic tool-pair grouping, and automatic >30 KB output spilling to `/tmp/vibe-outputs`.
+
+### Unified Workflows Panel & Slash-Command Palette
+
+The tabbed **Workflows** panel (replacing the standalone SpecKit panel) brings three workflow suites together, and every command is also accessible directly from the Orchestrator prompt box via the live **`/` Slash-Command Palette**:
+
+1. **SpecKit** — six-step spec-driven workflow (`/speckit.constitution`, `/speckit.specify`, `/speckit.clarify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.implement`) with ticket task import.
+2. **ICM Architect** — structured knowledge/context-map scaffolding and validation (`/icm.build`, `/icm.restructure`, `/icm.walk-test`, `/icm.check-links`, `/icm.viz`, `/icm.index`, `/icm.check-quotes`, `/icm-architect`), plus an interactive **ICM Graph Viewer** modal (`IcmGraphModal`) that opens workspace-validated source files on click.
+3. **Engineering Workflows** — 11 bundled engineering skills (`/vplan`, `/grilling`, `/grill-with-docs`, `/domain-modeling`, `/codebase-design`, `/improve-codebase-architecture`, `/feedback-triage`, `/handoff`, `/show-me`, `/upstream-pr`, `/wait-what`) plus `/simplify`, `/rebase`, `/releasenotes`, isolated fresh-agent **`/review`** (`run_fresh_review`), and side-branch PR publishing **`/land`** (`land_side_branch_pr`, which keeps `main`/`master` blocked, scans full outgoing commit history + merge commits for secrets, and requires explicit interactive approval displaying every push remote URL).
+
+### Background Activity Monitor & Opt-In Background LLM Permissions
+
+The Orchestrator footer includes a live **Background Activity Monitor** (`BG: idle` when quiet, pulsing amber badge when active, red warning badge if a stop hook failed):
+
+- **Full Backend Visibility & Stop Controls** — shows every active background LLM/agent task (`meta-harness`, `passive-optimizer`, `memory-extraction`, `autoresearch`, `benchmark`, `parallel-session`) with elapsed time, provider/model detail, per-task **■ Stop** (or **↻ Retry** on failure), and **■ Stop All**. Entries stay visible in `stopping…` until the owning backend task confirms termination.
+- **Opt-In Background LLM Toggles (Both Off by Default)**:
+  - **Auto Meta-Harness Optimization** (`passiveOptimizationEnabled`) — off by default; when enabled, allows background Meta-Harness evaluations after 10+ traces.
+  - **LLM Memory Extraction** (`llmMemoryExtractionEnabled`) — off by default (fast local heuristic extraction still runs with zero generative LLM calls). When enabled, sends **only your unquoted message** (excluding assistant output, fenced code blocks, blockquotes, and long quoted passages) to your tier-routed provider (which may differ from the foreground chat model, including cloud providers if configured), disallows standing `instruction` entries, and saves only verbatim quotes verified against your message.
 
 ### Browser & Sandboxed `computer_use` Tools
 
@@ -231,16 +253,17 @@ Vibe includes an in-app **Cross-Model Code Auditor** (`auto-auditor.ts`, `verify
 
 ### Security Autonomous Execution
 
-The Security Agent can autonomously drive offensive-security tooling through its agent tools:
+The Security Agent can autonomously drive offensive-security and reverse-engineering tooling through its agent tools:
 
 - **attack_path_generate**: transforms raw `nmap` or `nessus` output into a structured **attack graph** (JSON), surfacing host relationships and potential exploit paths.
 - **exploit_guidance_get**: when a vulnerability is identified, fetches a detailed runbook containing reproduction steps, relevant Metasploit modules, and manual shell commands.
+- **Direct RE tools**: `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, and sandboxed `gdb_run`.
 
 ### Approvals, Permissions & Trust Boundaries
 
 **Approval cards.** When the agent wants to run a risky tool (by default `bash`, `write_file`,
 `edit_file`, `git_stage`, `git_commit`, `email_send`, `calendar_create`, `calendar_delete`, `computer_use`), the run
-**stops and waits** for your answer:
+**strictly pauses and waits** for your answer across every engine (including queued turns waiting for GPU permits):
 
 | Button | Effect |
 |--------|--------|
@@ -254,15 +277,15 @@ never matches a command with `;`, `&&`, `|`, redirects or `$( )`), writing files
 any call of the tool. **Stop** withdraws the card. Sub-agents run by the native loop show a simpler
 Approve/Deny card that auto-denies after 60 s.
 
-**Auto-approve tools** (checkbox under the input) skips the cards. It takes effect immediately, even for
-a running agent, and approves a card that is already open.
+**Auto-approve tools** (checkbox under the input) skips standard risky-tool cards. It takes effect immediately, even for
+a running agent, and approves a card that is already open — but it **never** waives data-leak cards, folder-access cards, or explicit `/land` remote push approvals.
 
-**Folder access & Hard-Blocks.** File tools work in the project folder and `/tmp`. A path elsewhere shows a
+**Folder access & Hard-Blocks.** File tools work in the project folder and `/tmp`. Bare root paths (`/`) are blocked from silent access. A path elsewhere shows a
 *Folder Access Requested* card (read or write); allowing it for the run or always grants that folder.
 The entire `~/.vibe` directory, plus `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc/shadow`, and similar sensitive paths are **hard-blocked** for every tool (even with Path Jail Override). **ConfigTrustGuard** also verifies `0600`/`0700` user-owned permissions and symlink containment on Vibe config files. **Path Jail Override**
 (checkbox next to Auto-approve) lifts the folder restriction for non-blocked paths.
 
-**MCP Defense & SHA-256 Quarantine.** If a tool call's arguments look like a secret (private key, API key or token, large
+**Live Secret Redaction, MCP Defense & SHA-256 Quarantine.** `secret-redactor.ts` masks registered API keys, OAuth tokens, `Authorization` headers, and secret assignments across streaming text/thinking deltas, tool args/outputs, approval previews, spilled files, and JSONL training exports. If a tool call's arguments look like a secret (private key, API key or token, large
 base64 blob), a *Possible Data Leak* card shows what was found and offers only *Allow once*.
 Auto-approve does not skip it. External MCP servers (`mcp-defense.ts`) and workspace `.vibe/hooks.json` (`hooks-engine.ts`) are **SHA-256 quarantined** on change and follow non-invertible precedence: `System > Hard-Blocked > User ~/.vibe/* > Workspace`.
 
@@ -279,7 +302,7 @@ The model must support the modality: Ollama vision models, cloud models (Claude/
 
 ### Using the Agent
 
-1. Describe your task in plain English
+1. Describe your task in plain English (or type `/` to open the Slash-Command Palette)
 2. Press Enter or click Send
 3. The agent plans, executes tools, observes results, and reports back
 4. Follow-up messages continue the same conversation thread
@@ -289,6 +312,7 @@ The model must support the modality: Ollama vision models, cloud models (Claude/
 You can create custom agent personas in the Settings panel. A few things to know:
 
 - Custom persona IDs are automatically prefixed with `custom-` to avoid conflicts with built-in agent names (e.g., a persona named "Sisyphus" gets the ID `custom-Sisyphus`)
+- New custom personas default to **500** max iterations (set `0` for unlimited)
 - Custom personas receive proper model assignments and appear in the orchestrator state like any built-in agent
 - You can name a custom persona after any built-in agent without overwriting it
 
@@ -303,15 +327,15 @@ Analyze the binary ./challenges/baby_pwn and tell me the offset to rip.
 ```
 
 ```
-Search this project for any use of strcpy or sprintf without bounds checking.
+/review
 ```
 
 ```
-Read solve.py and explain what the pwntools exploit does step by step.
+/vplan Add streaming CSV export to the benchmark panel
 ```
 
-**Where tools run.** With the service account installed (`./install.sh` does this), shell, file and
-git tools run as the `vibe-agent` system user, backed by the **Ephemeral Sandbox** (`bwrap` / Podman / Docker) for `bash`, `tutor:run-tests`, lifecycle hooks, and Code Auditor verification gates. The operating system limits them to folders you
+**Where tools run.** With the service account installed (`./install.sh` does this), shell, file, git, and
+binary tools run as the `vibe-agent` system user, backed by the **Ephemeral Sandbox** (`bwrap` / Podman / Docker) for `bash`, `gdb_run`, `tutor:run-tests`, lifecycle hooks, and Code Auditor verification gates. The operating system limits them to folders you
 share with `vibe-agent-grant /path/to/project`, plus `/tmp` — not the rest of your home folder, and
 not your SSH keys or tokens. Files the agent creates stay editable by you. Without the service (or
 with Settings ▸ Permissions ▸ Tool runner set to *Off*) tools run as your user, limited only by
@@ -320,7 +344,7 @@ run as you — usually fixed by logging out and back in once after installing.
 
 ### Project-Bound Sessions & Parallel Slots
 
-- **File Browser ↔ Session Sync:** Opening a folder in the File Browser automatically binds the active session's working directory (`cwd`) and injects a `<workspace_context>` block (project path, git branch, top-level entries) into the system prompt. Switching sessions in the **Session Switcher** (grouped by project) syncs the File Browser back to that project.
+- **File Browser ↔ Session Sync:** Use the **Link Folder** button in the File Explorer toolbar to bind the active session's working directory (`cwd`) and inject a `<workspace_context>` block (project path, git branch, top-level entries) into the system prompt. Switching sessions in the **Session Switcher** (grouped by project) syncs the File Browser back to that project.
 - **Parallel Multi-Session Slots:** Run up to 4 concurrent sessions in `ParallelSessionsBar`, each with its own project directory badge and optional detached git worktree isolation. Closing a slot recycles its slot number to the lowest available slot (`Slot 1..4`).
 - **Unified Composer Toolbar:** `Attach PDF / Media`, `Checkpoints`, `Worktree A/B Arena`, `Web Search`, `Plan Mode`, `Fork`, `Auto-Audit`, and `Audit Diff` share a single compact horizontal row right above the prompt box.
 
