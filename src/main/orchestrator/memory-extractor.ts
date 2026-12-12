@@ -8,10 +8,14 @@ import { backgroundActivityRegistry } from './background-activity';
 /**
  * Shared utility to perform background memory extraction across all agent loops.
  *
- * - Fast local heuristic extraction always runs (zero LLM calls).
+ * - Fast local heuristic extraction always runs (zero generative LLM calls; saving
+ *   a new memory may call a configured local embedding endpoint unless aborted).
  * - LLM-assisted extraction is strictly opt-in (`settings.llmMemoryExtractionEnabled === true`),
  *   honors the parent run's `AbortSignal`, and registers itself in `backgroundActivityRegistry`
  *   so the user has live visibility and a Stop control while it runs.
+ * - Commit boundary: cancellation stops streaming AND prevents any subsequent
+ *   `MemoryStore.add` writes or embedding requests from starting or committing.
+ *   Entries already committed before cancellation remain stored.
  */
 export async function extractMemoriesLLMAsync(
   userMessage: string,
@@ -24,18 +28,28 @@ export async function extractMemoriesLLMAsync(
   parentSignal?: AbortSignal,
 ): Promise<void> {
   if (!memoryStore || userMessage.length < 10) return;
+  if (parentSignal?.aborted) return;
 
-  // 1. Fast path: Heuristic extraction (local only, zero LLM calls)
+  // 1. Fast path: Heuristic extraction (local rules, zero generative LLM calls)
   const heuristicMemories = memoryStore.extractPotentialMemories(userMessage, assistantResponse);
   for (const mem of heuristicMemories) {
-    await memoryStore.add({
-      type: mem.type,
-      content: mem.content,
-      pinned: false,
-      sourceSessionId: sessionId,
-      relevanceScore: 1.0,
-      importance: 0.5,
-    });
+    if (parentSignal?.aborted) return;
+    try {
+      await memoryStore.add(
+        {
+          type: mem.type,
+          content: mem.content,
+          pinned: false,
+          sourceSessionId: sessionId,
+          relevanceScore: 1.0,
+          importance: 0.5,
+        },
+        parentSignal ? { signal: parentSignal } : undefined,
+      );
+    } catch (err) {
+      if (parentSignal?.aborted) return;
+      log.debug('[MemoryExtractor] Heuristic memory write failed:', err);
+    }
   }
 
   // 2. Smart path: Opt-in LLM extraction (disabled by default to avoid surprise backend prompts)
@@ -64,7 +78,9 @@ Return ONLY a valid JSON array of objects with keys:
 - "content" (concise summary of the fact)
 If nothing should be remembered, return []. Do not use markdown blocks.`;
 
-  const payload = `User: ${userMessage}\nAssistant: ${assistantResponse}`;
+  const boundedAssistant =
+    assistantResponse.length > 3000 ? assistantResponse.slice(0, 3000) : assistantResponse;
+  const payload = `User: ${userMessage}\nAssistant: ${boundedAssistant}`;
 
   const abortController = new AbortController();
   const onParentAbort = (): void => abortController.abort();
@@ -111,20 +127,24 @@ If nothing should be remembered, return []. Do not use markdown blocks.`;
       const parsed = JSON.parse(jsonStr);
       if (Array.isArray(parsed)) {
         for (const mem of parsed) {
+          if (abortController.signal.aborted) break;
           if (!mem.type || !mem.content || typeof mem.content !== 'string') continue;
 
           // Deduplicate against heuristics
           if (heuristicMemories.some((hm) => hm.content.toLowerCase() === mem.content.toLowerCase())) continue;
 
-          await memoryStore.add({
-            type: mem.type as MemoryType,
-            content: mem.content,
-            pinned: false,
-            sourceSessionId: sessionId,
-            relevanceScore: 1.0,
-            importance: 0.7, // LLM extractions have slightly higher importance
-            metadata: { learnedFrom: 'llm_extraction' },
-          });
+          await memoryStore.add(
+            {
+              type: mem.type as MemoryType,
+              content: mem.content,
+              pinned: false,
+              sourceSessionId: sessionId,
+              relevanceScore: 1.0,
+              importance: 0.7, // LLM extractions have slightly higher importance
+              metadata: { learnedFrom: 'llm_extraction' },
+            },
+            { signal: abortController.signal },
+          );
         }
       }
     }

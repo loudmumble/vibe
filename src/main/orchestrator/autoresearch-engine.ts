@@ -401,6 +401,7 @@ export class AutoResearchEngine {
     let tag: string;
     let logDir: string;
     let resultBranch: string;
+    let unregisterBg: (() => void) | null = null;
 
     try {
       // Fail fast BEFORE marking running or spawning background work:
@@ -413,6 +414,18 @@ export class AutoResearchEngine {
       }
 
       runId = 'ar_' + crypto.randomUUID().slice(0, 12);
+      // Register before cancellable startup awaits (worktree, Tool Runner route, probe)
+      // so footer Stop / Stop All covers the entire AutoResearch lifecycle.
+      unregisterBg = backgroundActivityRegistry.register({
+        id: `autoresearch:${runId}`,
+        kind: 'autoresearch',
+        label: 'AutoResearch',
+        detail: config.metricName
+          ? `Starting (${config.metricName})`
+          : 'Starting…',
+        cancel: () => this.stop(),
+      });
+
       tag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '-' + runId.slice(-4);
       logDir = path.join(os.homedir(), '.vibe', 'autoresearch', tag);
       fs.mkdirSync(logDir, { recursive: true });
@@ -465,6 +478,7 @@ export class AutoResearchEngine {
         }
       }
     } catch (err: unknown) {
+      unregisterBg?.();
       cleanupWorktreeAt(worktreeDir, realWorkspace);
       if (this.abortController === ac) this.abortController = null;
       this.starting = false;
@@ -508,14 +522,10 @@ export class AutoResearchEngine {
       });
     };
 
-    const unregisterBg = backgroundActivityRegistry.register({
-      id: `autoresearch:${runId}`,
-      kind: 'autoresearch',
-      label: 'AutoResearch',
+    backgroundActivityRegistry.update(`autoresearch:${runId}`, {
       detail: normalizedConfig.metricName
         ? `Optimizing ${normalizedConfig.metricName}`
         : normalizedConfig.evalCommand.slice(0, 60),
-      cancel: () => this.stop(),
     });
 
     try {
@@ -837,7 +847,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
         message: `Error: ${msg}`,
       });
     } finally {
-      unregisterBg();
+      unregisterBg?.();
       cleanupWorktreeAt(worktreeDir, realWorkspace);
       if (this.abortController === ac) this.abortController = null;
       this.starting = false;

@@ -18,12 +18,17 @@ export type BackgroundActivityKind =
   | 'benchmark'
   | 'parallel-session';
 
+export type BackgroundActivityStatus = 'running' | 'stopping' | 'stop_failed';
+
 export interface BackgroundActivitySnapshot {
   id: string;
   kind: BackgroundActivityKind;
   label: string;
   detail?: string;
   startedAt: number;
+  /** Live lifecycle state: stays `'stopping'` until owner confirms termination via `unregister()`, or `'stop_failed'` if `cancel()` threw. */
+  status: BackgroundActivityStatus;
+  stopError?: string;
 }
 
 export interface BackgroundActivityRegistration {
@@ -47,7 +52,7 @@ export class BackgroundActivityRegistry {
 
   /**
    * Register an active background task. Returns an idempotent `unregister`
-   * function to call in the task's `finally` block.
+   * function to call in the task's `finally` block once termination is confirmed.
    */
   register(reg: BackgroundActivityRegistration): () => void {
     const entry: InternalEntry = {
@@ -56,6 +61,7 @@ export class BackgroundActivityRegistry {
       label: reg.label,
       detail: reg.detail,
       startedAt: Date.now(),
+      status: 'running',
       cancel: reg.cancel,
     };
     this.entries.set(reg.id, entry);
@@ -89,47 +95,79 @@ export class BackgroundActivityRegistry {
     if (changed) this.notify();
   }
 
-  /** Return serializable snapshots of all currently running background activities. */
+  /** Return serializable snapshots of all currently running or stopping background activities. */
   list(): BackgroundActivitySnapshot[] {
     return Array.from(this.entries.values())
-      .map(({ id, kind, label, detail, startedAt }) => ({
+      .map(({ id, kind, label, detail, startedAt, status, stopError }) => ({
         id,
         kind,
         label,
         ...(detail !== undefined ? { detail } : {}),
         startedAt,
+        status,
+        ...(stopError !== undefined ? { stopError } : {}),
       }))
       .sort((a, b) => a.startedAt - b.startedAt);
   }
 
-  /** Cancel a single background activity by ID. Returns true if it was active. */
+  /**
+   * Request cancellation of a single background activity by ID.
+   *
+   * - Transitions the entry to `'stopping'` and keeps it visible until the owner
+   *   confirms termination via its `unregister()` callback (so the footer never
+   *   claims idle while backend work is still unwinding).
+   * - If the cancel hook throws, marks the entry `'stop_failed'` with the error
+   *   message and keeps it in the registry so the user can see the failure and retry.
+   *
+   * Returns true if the cancel hook was invoked without throwing.
+   */
   cancel(id: string): boolean {
     const entry = this.entries.get(id);
     if (!entry) return false;
-    this.entries.delete(id);
+
+    entry.status = 'stopping';
+    entry.stopError = undefined;
     try {
       entry.cancel();
-    } catch {
-      // Best-effort cancellation — never throw out of stop control
+    } catch (err: unknown) {
+      if (this.entries.get(id) === entry) {
+        entry.status = 'stop_failed';
+        entry.stopError = err instanceof Error ? err.message : String(err);
+      }
+      this.notify();
+      return false;
     }
     this.notify();
     return true;
   }
 
-  /** Cancel every currently running background activity. Returns the number cancelled. */
+  /**
+   * Request cancellation of every registered background activity.
+   * Does not clear the registry upfront: each entry transitions to `'stopping'`
+   * (removed when its owner calls `unregister()`) or `'stop_failed'` if its hook throws.
+   * Returns the number of entries whose cancel hook returned without throwing.
+   */
   cancelAll(): number {
     const current = Array.from(this.entries.values());
     if (current.length === 0) return 0;
-    this.entries.clear();
+
+    let succeeded = 0;
     for (const entry of current) {
+      if (this.entries.get(entry.id) !== entry) continue;
+      entry.status = 'stopping';
+      entry.stopError = undefined;
       try {
         entry.cancel();
-      } catch {
-        // Best-effort cancellation
+        succeeded++;
+      } catch (err: unknown) {
+        if (this.entries.get(entry.id) === entry) {
+          entry.status = 'stop_failed';
+          entry.stopError = err instanceof Error ? err.message : String(err);
+        }
       }
     }
     this.notify();
-    return current.length;
+    return succeeded;
   }
 
   /** Subscribe to live registry changes. Returns an unsubscribe function. */

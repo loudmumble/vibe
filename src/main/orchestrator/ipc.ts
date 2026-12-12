@@ -3112,24 +3112,30 @@ function registerOrchestratorHandlers(): void {
         // Preserve live secretRedactionEnabled toggle state — managed via
         // orchestrator:set-secret-redaction, so stale renderer snapshots cannot overwrite it.
         settings.secretRedactionEnabled = existing.secretRedactionEnabled ?? isSecretRedactionEnabled();
-        // Preserve opt-in background LLM preferences unless explicitly specified in the payload
-        if (settings.passiveOptimizationEnabled === undefined) {
-          settings.passiveOptimizationEnabled = existing.passiveOptimizationEnabled ?? false;
-        }
-        if (settings.llmMemoryExtractionEnabled === undefined) {
-          settings.llmMemoryExtractionEnabled = existing.llmMemoryExtractionEnabled ?? false;
-        }
-        passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
+        // Preserve live opt-in background LLM consent — managed exclusively via
+        // orchestrator:set-background-preferences so stale ProviderSettings snapshots
+        // from unrelated settings edits can never silently re-enable or clobber opt-outs.
+        const prevPassive = existing.passiveOptimizationEnabled === true;
+        const prevMemExtract = existing.llmMemoryExtractionEnabled === true;
+        settings.passiveOptimizationEnabled = prevPassive;
+        settings.llmMemoryExtractionEnabled = prevMemExtract;
 
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
+        const saved = saveProviderSettings(settings);
+        if (!saved) {
+          pr.updateSettings(existing);
+          passiveOptimizer?.setEnabled(prevPassive);
+          return { success: false, error: 'Failed to save provider settings to disk' };
+        }
+
         pr.updateSettings(settings);
+        passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
         if (maxContextChanged) {
           const ollamaP = pr.getProvider('ollama');
           if (ollamaP && 'resetLoadedContext' in ollamaP) {
             (ollamaP as { resetLoadedContext: () => void }).resetLoadedContext();
           }
         }
-        saveProviderSettings(settings);
 
         try {
           await pr.refreshAllModels();

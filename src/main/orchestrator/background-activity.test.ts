@@ -11,7 +11,7 @@ import type { ProviderRegistry } from './providers/registry';
 import type { ModelManager } from './model-manager';
 
 describe('BackgroundActivityRegistry', () => {
-  it('tracks live tasks, notifies listeners, and invokes cancel hooks on stop / stopAll', () => {
+  it('keeps tasks visible in stopping state until owner unregisters, and keeps stop_failed tasks retryable when cancel throws', () => {
     const reg = new BackgroundActivityRegistry();
     const events: BackgroundActivitySnapshot[][] = [];
     const unsub = reg.onChange((snap) => events.push(snap));
@@ -21,7 +21,10 @@ describe('BackgroundActivityRegistry', () => {
     });
 
     const cancelA = vi.fn();
-    const cancelB = vi.fn();
+    let shouldThrowB = true;
+    const cancelB = vi.fn(() => {
+      if (shouldThrowB) throw new Error('stop RPC failed');
+    });
 
     const unregA = reg.register({
       id: 'task-a',
@@ -30,7 +33,7 @@ describe('BackgroundActivityRegistry', () => {
       detail: '0/5 iterations',
       cancel: cancelA,
     });
-    reg.register({
+    const unregB = reg.register({
       id: 'task-b',
       kind: 'autoresearch',
       label: 'AutoResearch',
@@ -39,21 +42,39 @@ describe('BackgroundActivityRegistry', () => {
     });
 
     expect(reg.list()).toHaveLength(2);
+    expect(reg.list().every((e) => e.status === 'running')).toBe(true);
+
     reg.update('task-a', { detail: '2/5 iterations' });
     expect(reg.list().find((e) => e.id === 'task-a')?.detail).toBe('2/5 iterations');
 
+    // Requesting cancel transitions to 'stopping' without hiding the task before owner finishes
     expect(reg.cancel('task-a')).toBe(true);
     expect(cancelA).toHaveBeenCalledTimes(1);
-    expect(reg.list().map((e) => e.id)).toEqual(['task-b']);
+    expect(reg.list().find((e) => e.id === 'task-a')?.status).toBe('stopping');
 
-    // Idempotent unregister after cancel is a no-op
+    // Owner confirms completion via unregister -> now task-a is removed
     unregA();
     expect(reg.list().map((e) => e.id)).toEqual(['task-b']);
 
-    expect(reg.cancelAll()).toBe(1);
+    // Idempotent second unregister is a no-op
+    unregA();
+    expect(reg.list().map((e) => e.id)).toEqual(['task-b']);
+
+    // Throwing cancel hook in cancelAll keeps task-b visible in stop_failed so stop can be retried
+    expect(reg.cancelAll()).toBe(0);
     expect(cancelB).toHaveBeenCalledTimes(1);
+    const failedB = reg.list().find((e) => e.id === 'task-b');
+    expect(failedB?.status).toBe('stop_failed');
+    expect(failedB?.stopError).toContain('stop RPC failed');
+
+    // Retrying cancel once hook recovers transitions to 'stopping', then unregB removes it
+    shouldThrowB = false;
+    expect(reg.cancel('task-b')).toBe(true);
+    expect(cancelB).toHaveBeenCalledTimes(2);
+    expect(reg.list().find((e) => e.id === 'task-b')?.status).toBe('stopping');
+    unregB();
     expect(reg.list()).toEqual([]);
-    expect(events.length).toBeGreaterThanOrEqual(4);
+    expect(events.length).toBeGreaterThanOrEqual(5);
 
     unsub();
   });
@@ -84,7 +105,8 @@ describe('extractMemoriesLLMAsync visibility, control, and interpolation', () =>
     const added: Array<Record<string, unknown>> = [];
     const store = {
       extractPotentialMemories: () => [],
-      add: async (entry: Record<string, unknown>) => {
+      add: async (entry: Record<string, unknown>, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal?.aborted) throw new Error('Memory write aborted');
         added.push(entry);
         return entry;
       },
@@ -157,6 +179,53 @@ describe('extractMemoriesLLMAsync visibility, control, and interpolation', () =>
     expect(seenPayload).toContain('Understood — I will use pnpm.');
     expect(seenPayload).not.toContain('${userMessage}');
     expect(added).toHaveLength(1);
+    expect(backgroundActivityRegistry.list()).toEqual([]);
+  });
+
+  it('stops writing further memories from a parsed batch once cancelled mid-write', async () => {
+    const added: Array<Record<string, unknown>> = [];
+    const store = {
+      extractPotentialMemories: () => [],
+      add: async (entry: Record<string, unknown>, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal?.aborted) throw new Error('Memory write aborted');
+        added.push(entry);
+        // Simulate user clicking Stop while the first entry is finishing
+        backgroundActivityRegistry.cancelAll();
+        return entry;
+      },
+    } as unknown as MemoryStore;
+
+    const pr = {
+      getSettings: () => ({ llmMemoryExtractionEnabled: true }),
+      getProvider: () => ({
+        stream: async function* () {
+          yield {
+            type: 'text',
+            text: JSON.stringify([
+              { type: 'preference', content: 'First fact' },
+              { type: 'preference', content: 'Second fact must not start after stop' },
+            ]),
+          };
+        },
+      }),
+    } as unknown as ProviderRegistry;
+
+    const mm = {
+      resolveModelForTier: () => ({ provider: 'ollama', model: 'qwen3:8b' }),
+    } as unknown as ModelManager;
+
+    await extractMemoriesLLMAsync(
+      'Please always remember these two facts for me.',
+      'Noted both facts.',
+      store,
+      pr,
+      mm,
+      'sisyphus',
+      'sess-abort-batch',
+    );
+
+    expect(added).toHaveLength(1);
+    expect(added[0]?.content).toBe('First fact');
     expect(backgroundActivityRegistry.list()).toEqual([]);
   });
 

@@ -742,7 +742,15 @@ export interface ElectronAPI {
   orchestratorSetSecretRedaction: (enabled: boolean)                     => Promise<IpcResult>;
   orchestratorBackgroundActivities: () => Promise<{
     success: boolean;
-    activities?: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number }>;
+    activities?: Array<{
+      id: string;
+      kind: string;
+      label: string;
+      detail?: string;
+      startedAt: number;
+      status?: 'running' | 'stopping' | 'stop_failed';
+      stopError?: string;
+    }>;
     passiveOptimizationEnabled?: boolean;
     llmMemoryExtractionEnabled?: boolean;
     error?: string;
@@ -750,13 +758,29 @@ export interface ElectronAPI {
   orchestratorStopBackgroundActivity: (id: string) => Promise<{
     success: boolean;
     stopped?: boolean;
-    activities?: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number }>;
+    activities?: Array<{
+      id: string;
+      kind: string;
+      label: string;
+      detail?: string;
+      startedAt: number;
+      status?: 'running' | 'stopping' | 'stop_failed';
+      stopError?: string;
+    }>;
     error?: string;
   }>;
   orchestratorStopAllBackgroundActivities: () => Promise<{
     success: boolean;
     stoppedCount?: number;
-    activities?: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number }>;
+    activities?: Array<{
+      id: string;
+      kind: string;
+      label: string;
+      detail?: string;
+      startedAt: number;
+      status?: 'running' | 'stopping' | 'stop_failed';
+      stopError?: string;
+    }>;
     error?: string;
   }>;
   orchestratorSetBackgroundPreferences: (prefs: {
@@ -769,7 +793,17 @@ export interface ElectronAPI {
     error?: string;
   }>;
   onOrchestratorBackgroundActivities: (
-    cb: (activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number }>) => void,
+    cb: (
+      activities: Array<{
+        id: string;
+        kind: string;
+        label: string;
+        detail?: string;
+        startedAt: number;
+        status?: 'running' | 'stopping' | 'stop_failed';
+        stopError?: string;
+      }>,
+    ) => void,
   ) => () => void;
   orchestratorSetUltrawork:        (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetGstack:           (enabled: boolean)                    => Promise<IpcResult>;

@@ -29,6 +29,7 @@ import SlashCommandPalette, {
   filterSlashCommands,
   type SlashCommandItem,
 } from './SlashCommandPalette';
+import BackgroundActivityMonitor from './BackgroundActivityMonitor';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {

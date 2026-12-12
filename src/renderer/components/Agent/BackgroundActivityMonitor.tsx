@@ -6,6 +6,8 @@ export interface BackgroundActivityView {
   label: string;
   detail?: string;
   startedAt: number;
+  status?: 'running' | 'stopping' | 'stop_failed';
+  stopError?: string;
 }
 
 function formatElapsed(startedAt: number, now: number): string {
@@ -31,6 +33,7 @@ const BackgroundActivityMonitor: React.FC = () => {
   const [llmMemExtractEnabled, setLlmMemExtractEnabled] = useState(false);
   const [open, setOpen] = useState(false);
   const [savingPref, setSavingPref] = useState(false);
+  const [prefError, setPrefError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -105,22 +108,29 @@ const BackgroundActivityMonitor: React.FC = () => {
 
   const handleTogglePref = async (patch: { passiveOptimizationEnabled?: boolean; llmMemoryExtractionEnabled?: boolean }) => {
     setSavingPref(true);
+    setPrefError(null);
     try {
       const res = await window.electronAPI.orchestratorSetBackgroundPreferences(patch);
-      if (res?.success) {
-        if (typeof res.passiveOptimizationEnabled === 'boolean') {
-          setPassiveOptEnabled(res.passiveOptimizationEnabled);
-        }
-        if (typeof res.llmMemoryExtractionEnabled === 'boolean') {
-          setLlmMemExtractEnabled(res.llmMemoryExtractionEnabled);
-        }
+      if (typeof res?.passiveOptimizationEnabled === 'boolean') {
+        setPassiveOptEnabled(res.passiveOptimizationEnabled);
       }
+      if (typeof res?.llmMemoryExtractionEnabled === 'boolean') {
+        setLlmMemExtractEnabled(res.llmMemoryExtractionEnabled);
+      }
+      if (!res?.success) {
+        setPrefError(res?.error || 'Failed to save background preference. Previous setting remains active.');
+      }
+    } catch (err: unknown) {
+      setPrefError(err instanceof Error ? err.message : 'Failed to save background preference.');
+      void refresh();
     } finally {
       setSavingPref(false);
     }
   };
 
   const count = activities.length;
+  const hasStopFailed = activities.some((a) => a.status === 'stop_failed');
+  const allStopping = count > 0 && activities.every((a) => a.status === 'stopping');
 
   return (
     <div ref={containerRef} className="relative flex-shrink-0">
@@ -132,20 +142,24 @@ const BackgroundActivityMonitor: React.FC = () => {
           if (next) void refresh();
         }}
         className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors ${
-          count > 0
-            ? 'bg-yellow/15 text-yellow border-yellow/40 hover:bg-yellow/25 animate-pulse'
-            : 'bg-surface0 text-subtext0 border-surface1 hover:text-text hover:border-surface2'
+          hasStopFailed
+            ? 'bg-red/15 text-red border-red/40 hover:bg-red/25'
+            : count > 0
+              ? 'bg-yellow/15 text-yellow border-yellow/40 hover:bg-yellow/25 animate-pulse'
+              : 'bg-surface0 text-subtext0 border-surface1 hover:text-text hover:border-surface2'
         }`}
         title={
-          count > 0
-            ? `${count} background agent/LLM task(s) running — click to inspect or stop`
-            : 'No background LLM tasks running — click to view background controls'
+          hasStopFailed
+            ? 'One or more background tasks failed to stop — click to retry'
+            : count > 0
+              ? `${count} background agent/LLM task(s) ${allStopping ? 'stopping' : 'running'} — click to inspect or stop`
+              : 'No background LLM tasks running — click to view background controls'
         }
       >
-        <span>{count > 0 ? '⚡' : '●'}</span>
+        <span>{hasStopFailed ? '⚠' : count > 0 ? '⚡' : '●'}</span>
         <span>
           {count > 0
-            ? `${count} bg: ${activities[0]?.label ?? 'running'}${count > 1 ? ` +${count - 1}` : ''}`
+            ? `${count} bg${allStopping ? ' (stopping)' : ''}: ${activities[0]?.label ?? 'running'}${count > 1 ? ` +${count - 1}` : ''}`
             : 'BG: idle'}
         </span>
       </button>
@@ -172,38 +186,57 @@ const BackgroundActivityMonitor: React.FC = () => {
                 No background LLM or agent tasks are currently running on the backend.
               </div>
             ) : (
-              activities.map((item) => (
-                <div key={item.id} className="px-3 py-2 flex items-start gap-2">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[11px] font-semibold text-text truncate">{item.label}</span>
-                      <span
-                        className={`px-1 py-0.2 rounded border text-[9px] font-mono ${
-                          KIND_BADGE[item.kind] ?? 'bg-surface1 text-subtext0 border-surface2'
-                        }`}
-                      >
-                        {item.kind}
-                      </span>
-                    </div>
-                    {item.detail && (
-                      <div className="text-[10px] text-subtext0 truncate mt-0.5" title={item.detail}>
-                        {item.detail}
+              activities.map((item) => {
+                const isStopping = item.status === 'stopping';
+                const isStopFailed = item.status === 'stop_failed';
+                return (
+                  <div key={item.id} className="px-3 py-2 flex items-start gap-2">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[11px] font-semibold text-text truncate">{item.label}</span>
+                        <span
+                          className={`px-1 py-0.2 rounded border text-[9px] font-mono ${
+                            KIND_BADGE[item.kind] ?? 'bg-surface1 text-subtext0 border-surface2'
+                          }`}
+                        >
+                          {item.kind}
+                        </span>
+                        {isStopping && (
+                          <span className="px-1 py-0.2 rounded border text-[9px] font-mono bg-peach/20 text-peach border-peach/30">
+                            stopping…
+                          </span>
+                        )}
+                        {isStopFailed && (
+                          <span className="px-1 py-0.2 rounded border text-[9px] font-mono bg-red/20 text-red border-red/30">
+                            stop failed
+                          </span>
+                        )}
                       </div>
-                    )}
-                    <div className="text-[9px] text-overlay1 font-mono mt-0.5">
-                      running {formatElapsed(item.startedAt, now)}
+                      {item.detail && (
+                        <div className="text-[10px] text-subtext0 truncate mt-0.5" title={item.detail}>
+                          {item.detail}
+                        </div>
+                      )}
+                      {isStopFailed && item.stopError && (
+                        <div className="text-[10px] text-red truncate mt-0.5" title={item.stopError}>
+                          {item.stopError}
+                        </div>
+                      )}
+                      <div className="text-[9px] text-overlay1 font-mono mt-0.5">
+                        {isStopping ? 'awaiting shutdown' : isStopFailed ? 'stop failed' : 'running'} · {formatElapsed(item.startedAt, now)}
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleStopOne(item.id)}
+                      className="px-2 py-1 rounded text-[10px] bg-red/15 text-red border border-red/30 hover:bg-red/30 transition-colors flex-shrink-0"
+                      title={isStopFailed ? `Retry stopping ${item.label}` : `Stop ${item.label}`}
+                    >
+                      {isStopFailed ? '↻ Retry' : isStopping ? '■ Stopping' : '■ Stop'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleStopOne(item.id)}
-                    className="px-2 py-1 rounded text-[10px] bg-red/15 text-red border border-red/30 hover:bg-red/30 transition-colors flex-shrink-0"
-                    title={`Stop ${item.label}`}
-                  >
-                    ■ Stop
-                  </button>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -212,6 +245,11 @@ const BackgroundActivityMonitor: React.FC = () => {
             <div className="text-[9px] uppercase tracking-wider font-semibold text-subtext0">
               Background LLM Permissions (Opt-In)
             </div>
+            {prefError && (
+              <div className="text-[10px] text-red bg-red/10 border border-red/30 rounded px-2 py-1">
+                {prefError}
+              </div>
+            )}
             <label className="flex items-start gap-2 text-[10px] text-text cursor-pointer">
               <input
                 type="checkbox"
@@ -238,7 +276,7 @@ const BackgroundActivityMonitor: React.FC = () => {
               <span>
                 <span className="font-medium">LLM Memory Extraction</span>
                 <span className="block text-[9px] text-subtext0">
-                  Off by default. Heuristic memory still runs locally with zero LLM calls.
+                  Off by default (no generative LLM calls; local heuristics still run and may call your configured local embedding endpoint when saving a memory). When enabled, sends the user &amp; assistant turn to your tier-routed provider, which may differ from the foreground chat model (including cloud providers if configured).
                 </span>
               </span>
             </label>
