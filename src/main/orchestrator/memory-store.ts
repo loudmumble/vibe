@@ -175,17 +175,29 @@ export class MemoryStore {
   /**
    * Add a new memory entry.
    * Deduplicates against existing entries with similar content.
+   *
+   * Commit boundary: when `options?.signal` is supplied and aborts before or
+   * during embedding generation, this call rejects without persisting the entry.
+   * Entries already persisted by earlier completed `add()` calls are not rolled back.
    */
-  async add(entry: {
-    type: MemoryType;
-    content: string;
-    pinned: boolean;
-    sourceSessionId?: string;
-    relevanceScore?: number;
-    importance?: number;
-    metadata?: Record<string, unknown>;
-    filePaths?: string[];
-  }): Promise<MemoryEntry> {
+  async add(
+    entry: {
+      type: MemoryType;
+      content: string;
+      pinned: boolean;
+      sourceSessionId?: string;
+      relevanceScore?: number;
+      importance?: number;
+      metadata?: Record<string, unknown>;
+      filePaths?: string[];
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<MemoryEntry> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new Error('Memory write aborted');
+    }
+
     this.refreshFromDisk();
 
     // Check for near-duplicate
@@ -193,6 +205,7 @@ export class MemoryStore {
       (e) => e.type === entry.type && e.content.toLowerCase() === entry.content.toLowerCase(),
     );
     if (existing) {
+      if (signal?.aborted) throw new Error('Memory write aborted');
       existing.referenceCount++;
       existing.relevanceScore = Math.min(2.0, existing.relevanceScore + 0.1);
       existing.lastReferencedAt = new Date().toISOString();
@@ -205,11 +218,16 @@ export class MemoryStore {
     const embeddingService = getEmbeddingService();
     let embedding: Float32Array | undefined;
     if (embeddingService) {
+      if (signal?.aborted) throw new Error('Memory write aborted');
       try {
         embedding = await embeddingService.embed(entry.content);
       } catch (err) {
         log.warn('[MemoryStore] Failed to generate embedding for new memory:', err);
       }
+    }
+
+    if (signal?.aborted) {
+      throw new Error('Memory write aborted');
     }
 
     // Reload after async embedding call in case another process inserted concurrently.
@@ -220,6 +238,7 @@ export class MemoryStore {
       (e) => e.type === entry.type && e.content.toLowerCase() === entry.content.toLowerCase(),
     );
     if (existingAfterEmbed) {
+      if (signal?.aborted) throw new Error('Memory write aborted');
       existingAfterEmbed.referenceCount++;
       existingAfterEmbed.relevanceScore = Math.min(2.0, existingAfterEmbed.relevanceScore + 0.1);
       existingAfterEmbed.lastReferencedAt = new Date().toISOString();

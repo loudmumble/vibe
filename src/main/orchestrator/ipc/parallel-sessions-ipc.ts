@@ -28,6 +28,7 @@ import {
   type CreateSlotOptions,
   type SessionSlotEvent,
 } from '../session-slot-manager';
+import { backgroundActivityRegistry } from '../background-activity';
 
 export interface ParallelSessionsIpcDeps {
   ipcMain: IpcMain;
@@ -213,6 +214,15 @@ export function registerParallelSessionsIpc(deps: ParallelSessionsIpcDeps): void
             ) as AgentId;
 
             permissionStore.beginRun();
+            const unregisterBg = backgroundActivityRegistry.register({
+              id: `parallel-slot:${slotId}:${runRequestId}`,
+              kind: 'parallel-session',
+              label: `Parallel Slot (${resolvedAgentId})`,
+              detail: prompt.replace(/\s+/g, ' ').trim().slice(0, 60),
+              cancel: () => {
+                sessionSlotManager.abortSlot(slotId);
+              },
+            });
             try {
               await loop.run({
                 requestId: runRequestId,
@@ -227,6 +237,7 @@ export function registerParallelSessionsIpc(deps: ParallelSessionsIpcDeps): void
                 autoAudit: options?.autoAudit ?? false,
               });
             } finally {
+              unregisterBg();
               permissionStore.endRun();
             }
           },

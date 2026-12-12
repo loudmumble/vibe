@@ -420,7 +420,7 @@ export class PiAgentLoop {
     const IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD = 6;
 
     const triggerMemoryExtraction = (text: string): void => {
-      if (this.memoryStore && text.length > 0) {
+      if (this.memoryStore && text.length > 0 && !signal?.aborted) {
         extractMemoriesLLMAsync(
           userMessage,
           text,
@@ -428,7 +428,8 @@ export class PiAgentLoop {
           this.providerRegistry,
           this.modelManager,
           agentId,
-          this.sessionManager.getSessionId()
+          this.sessionManager.getSessionId(),
+          signal,
         ).catch(err => log.error('[PiAgent] Memory extraction error:', err));
       }
     };

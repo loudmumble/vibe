@@ -740,6 +740,71 @@ export interface ElectronAPI {
   orchestratorSetAutoApprove:      (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetPathJailOverride: (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetSecretRedaction: (enabled: boolean)                     => Promise<IpcResult>;
+  orchestratorBackgroundActivities: () => Promise<{
+    success: boolean;
+    activities?: Array<{
+      id: string;
+      kind: string;
+      label: string;
+      detail?: string;
+      startedAt: number;
+      status?: 'running' | 'stopping' | 'stop_failed';
+      stopError?: string;
+    }>;
+    passiveOptimizationEnabled?: boolean;
+    llmMemoryExtractionEnabled?: boolean;
+    error?: string;
+  }>;
+  orchestratorStopBackgroundActivity: (id: string) => Promise<{
+    success: boolean;
+    stopped?: boolean;
+    activities?: Array<{
+      id: string;
+      kind: string;
+      label: string;
+      detail?: string;
+      startedAt: number;
+      status?: 'running' | 'stopping' | 'stop_failed';
+      stopError?: string;
+    }>;
+    error?: string;
+  }>;
+  orchestratorStopAllBackgroundActivities: () => Promise<{
+    success: boolean;
+    stoppedCount?: number;
+    activities?: Array<{
+      id: string;
+      kind: string;
+      label: string;
+      detail?: string;
+      startedAt: number;
+      status?: 'running' | 'stopping' | 'stop_failed';
+      stopError?: string;
+    }>;
+    error?: string;
+  }>;
+  orchestratorSetBackgroundPreferences: (prefs: {
+    passiveOptimizationEnabled?: boolean;
+    llmMemoryExtractionEnabled?: boolean;
+  }) => Promise<{
+    success: boolean;
+    passiveOptimizationEnabled?: boolean;
+    llmMemoryExtractionEnabled?: boolean;
+    error?: string;
+  }>;
+  onOrchestratorBackgroundActivities: (
+    cb: (
+      activities: Array<{
+        id: string;
+        kind: string;
+        label: string;
+        detail?: string;
+        startedAt: number;
+        status?: 'running' | 'stopping' | 'stop_failed';
+        stopError?: string;
+      }>,
+    ) => void,
+  ) => () => void;
   orchestratorSetUltrawork:        (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetGstack:           (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetUseFullPrompt:    (enabled: boolean)                    => Promise<IpcResult>;

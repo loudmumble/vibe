@@ -17,6 +17,7 @@ import { join, basename } from 'path';
 import { homedir } from 'os';
 import log from 'electron-log';
 import { redactSecrets } from './secret-redactor';
+import { backgroundActivityRegistry } from './background-activity';
 import type {
   BenchmarkCategory,
   BenchmarkTask,
@@ -1154,6 +1155,13 @@ export class BenchmarkRunner {
     this.activeRun = run;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
+    const unregisterBg = backgroundActivityRegistry.register({
+      id: `benchmark:${runId}`,
+      kind: 'benchmark',
+      label: 'Model Benchmark',
+      detail: modelIds.map((m) => m.model).slice(0, 2).join(', ') || `${modelIds.length} model(s)`,
+      cancel: () => this.abort(),
+    });
     onRunCreated?.(runId);
 
     const builtinTasks = BENCHMARK_TASKS;
@@ -1279,6 +1287,7 @@ export class BenchmarkRunner {
       run.status = 'error';
       run.error = msg;
     } finally {
+      unregisterBg();
       run.completedAt = new Date().toISOString();
       this.saveRun(run);
 
