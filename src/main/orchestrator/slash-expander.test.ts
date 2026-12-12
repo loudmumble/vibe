@@ -143,5 +143,87 @@ describe('SkillRegistry multi-file discovery, .agents/skills, jail, and read_ski
     const traversal = await readSkillResourceTool.execute({ skill: 'demo-skill', path: '../../secret.txt' }, ctx);
     expect(traversal.success).toBe(false);
     expect(traversal.output).toContain('Path traversal');
+
+    // Primary SKILL.md can be loaded via read_skill_resource, and formatForPrompt points bundled skills to it
+    const skillMd = await readSkillResourceTool.execute({ skill: 'demo-skill', path: 'SKILL.md' }, ctx);
+    expect(skillMd.success).toBe(true);
+    expect(skillMd.output).toContain('Demo skill with resources');
+    expect(sr.formatForPrompt()).toContain('read_skill_resource(skill="demo-skill", path="SKILL.md")');
+  });
+
+  it('rejects readResource if a loaded skill directory is replaced with a symlink to an external directory', () => {
+    const skillsRoot = path.join(tmpDir, 'skills-root');
+    const skillDir = path.join(skillsRoot, 'mutable-skill');
+    const externalDir = path.join(tmpDir, 'external-secrets');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.mkdirSync(externalDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      `---\nname: mutable-skill\ndescription: Skill loaded before swap\n---\n\nBody.`,
+    );
+    fs.writeFileSync(path.join(skillDir, 'note.md'), 'ORIGINAL_NOTE');
+    fs.writeFileSync(path.join(externalDir, 'note.md'), 'STOLEN_EXTERNAL_DATA');
+
+    const sr = new SkillRegistry();
+    sr.loadFromDir(skillsRoot, 'project', skillsRoot);
+    expect(sr.readResource('mutable-skill', 'note.md')).toMatchObject({ ok: true, content: 'ORIGINAL_NOTE' });
+
+    // Replace the loaded skill directory with a symlink pointing outside
+    fs.rmSync(skillDir, { recursive: true, force: true });
+    fs.symlinkSync(externalDir, skillDir);
+
+    const swapped = sr.readResource('mutable-skill', 'note.md');
+    expect(swapped.ok).toBe(false);
+    if (!swapped.ok) {
+      expect(swapped.error).toContain('changed or was replaced');
+    }
+  });
+
+  it('isolates in-flight runs from workspace switches via run-bound SkillRegistry snapshots', async () => {
+    const { bindSkillRegistryForRun, unbindSkillRegistryForRun } = await import('./tools/skill-resources');
+    const projA = path.join(tmpDir, 'proj-a');
+    const projB = path.join(tmpDir, 'proj-b');
+    fs.mkdirSync(path.join(projA, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(projB, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(projA, '.vibe', 'skills', 'shared-skill'), { recursive: true });
+    fs.mkdirSync(path.join(projB, '.vibe', 'skills', 'shared-skill'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projA, '.vibe', 'skills', 'shared-skill', 'SKILL.md'),
+      `---\nname: shared-skill\ndescription: Project A skill\n---\n\nA body.`,
+    );
+    fs.writeFileSync(path.join(projA, '.vibe', 'skills', 'shared-skill', 'ref.md'), 'FROM_PROJECT_A');
+
+    fs.writeFileSync(
+      path.join(projB, '.vibe', 'skills', 'shared-skill', 'SKILL.md'),
+      `---\nname: shared-skill\ndescription: Project B skill\n---\n\nB body.`,
+    );
+    fs.writeFileSync(path.join(projB, '.vibe', 'skills', 'shared-skill', 'ref.md'), 'FROM_PROJECT_B');
+
+    setBundledSkillsDir(path.join(tmpDir, 'no-bundled'));
+    const srA = new SkillRegistry();
+    srA.loadDefaults(projA);
+    const srB = new SkillRegistry();
+    srB.loadDefaults(projB);
+
+    // Start run in Project A, then switch global registry to Project B mid-run
+    bindSkillRegistryForRun('req-proj-a', srA, projA);
+    setSkillResourceRegistryProvider(() => srB);
+    try {
+      const res = await readSkillResourceTool.execute(
+        { skill: 'shared-skill', path: 'ref.md' },
+        {
+          sessionId: 's-a',
+          messageId: 'req-proj-a',
+          agentId: 'sisyphus',
+          abort: new AbortController().signal,
+          cwd: projA,
+        },
+      );
+      expect(res.success).toBe(true);
+      expect(res.output).toBe('FROM_PROJECT_A');
+    } finally {
+      unbindSkillRegistryForRun('req-proj-a');
+    }
   });
 });

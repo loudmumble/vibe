@@ -32,7 +32,7 @@ def split(text):
 
 
 def field(front, name):
-    m = re.search(rf"^{name}:\s*(.+)$", front, re.M)
+    m = re.search(rf"^{name}:[ \t]*(.+)$", front, re.M)
     if not m:
         return ""
     v = m.group(1).strip()

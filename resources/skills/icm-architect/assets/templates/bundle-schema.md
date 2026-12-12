@@ -19,11 +19,11 @@ Every note's first heading is its title. A planned note that is not written yet 
 
 ## Citations
 
-`"verbatim line" (key position)`. The key is the raw file's name without its extension, or a short name declared in `_meta/sources.txt` as `key = filename`. Position for a transcript is `mm:ss` or `h:mm:ss` (or a range, `12:30-13:05`); cite the timestamp that opens the paragraph. Position for a document is a page (`page 2`, `pp 4-5`); a document with `Page 1`, `Page 2` lines is checked by page, and any other document is matched anywhere. Paraphrase takes no quote marks. To keep a name out of a quote, cut it with `...`; never swap a word inside the marks. `_tools/quotes.py` checks every quote.
+`"verbatim line" (key position)`. The key is the raw file's name without its extension, or a short name declared in `_meta/sources.txt` as `key = filename`. Position for a transcript is `mm:ss` or `h:mm:ss` (or a range, `12:30-13:05`); cite the timestamp that opens the paragraph. Position for a document is a page (`page 2`, `pp 4-5`); a document with `Page 1`, `Page 2` lines is checked by page, and any other document is matched anywhere. Paraphrase takes no quote marks. To keep a name out of a quote, cut it with `...`; never swap a word inside the marks. Every verbatim quotation — including quotations shorter than eight words outside an "In their words" section — must carry a citation; `_tools/quotes.py` verifies all cited quotes, all bullets under "In their words", and warns on uncited quotes of 8+ words.
 
 ## Privacy
 
-People are described by role, never named, in every note, with neutral pronouns unless the source states them. Phrases that must never appear go in `_meta/keep-out.txt`, one per line; `_tools/quotes.py` fails on a whole-word hit anywhere outside `sources/raw/` and `_meta/`, so list each form of a word. Keep that file out of anything that is published.
+People are described by role, never named, in every note, with neutral pronouns unless the source states them. Phrases that must never appear go in `_meta/keep-out.txt`, one per line; `_tools/quotes.py` fails on a whole-word hit in any `.md` or `.txt` artifact outside `sources/raw/`, `_meta/`, `_tools/`, and `_templates/`, so list each form of a word (and check any other publishable formats separately before publication). Keep `_meta/keep-out.txt` out of anything that is published.
 
 ## Naming
 

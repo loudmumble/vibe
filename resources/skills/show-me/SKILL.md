@@ -48,16 +48,11 @@ src/
 └── transport/      # sends API requests
 ```
 
-- Show component interaction, control flow, or data flow with Mermaid:
+- Show component interaction, control flow, or data flow with a crisp ASCII / text sequence or flow diagram (Vibe's chat renderer renders fenced `text` blocks reliably without requiring a Mermaid plugin):
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant UI
-    participant Daemon
-    User->>UI: choose command
-    UI->>Daemon: send expanded prompt
-    Daemon-->>UI: stream result
+```text
+User ──► UI (OrchestratorPanel) ──► Main IPC (expandSlashCommand) ──► Engine
+  ◄────────────── stream result ◄───────────────────────────────────────┘
 ```
 
 - Use `diff` when the point is what changes and the surrounding shape already exists. Match the diff shape to the topic.
@@ -119,7 +114,7 @@ function expandSkill(command: string): string {
 }
 ```
 
-Use screenshots or video only when the point is actual rendered behavior that an explanatory HTML diagram would misrepresent. Link editable source with an `agents-in-the-cloud://file/...` URL when the user will benefit from inspecting it.
+Use screenshots or video only when the point is actual rendered behavior that a text diagram would misrepresent. When referencing editable source files, provide a copyable absolute path with line numbers (e.g. `` `/abs/path/to/file.ts:42` ``) rather than custom URI schemes such as `agents-in-the-cloud://`, which Vibe's Markdown renderer strips.
 
 ## Guidance
 

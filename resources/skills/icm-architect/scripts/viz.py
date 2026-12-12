@@ -129,8 +129,18 @@ def main():
     bundle = {"nodes": nodes, "bodies": bodies, "types": types, "palette": palette,
               "edges": [{"data": {"id": f"{s}__{t}", "source": s, "target": t}} for s, t in sorted(edges)],
               "root": max(degree, key=degree.get) if degree else (nodes[0]["data"]["id"] if nodes else "")}
-    data = json.dumps(bundle, ensure_ascii=False).replace("</", "<\\/")
-    html = SHELL.replace("__NAME__", json.dumps(" + ".join(names))).replace("__DATA__", data)
+    def html_safe_json(obj):
+        return (
+            json.dumps(obj, ensure_ascii=False)
+            .replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+
+    data = html_safe_json(bundle)
+    html = SHELL.replace("__NAME__", html_safe_json(" + ".join(names))).replace("__DATA__", data)
     out.write_text(html, encoding="utf-8", newline="\n")
     print(f"wrote {out.name}: {len(nodes)} nodes, {len(edges)} edges")
 
@@ -351,15 +361,16 @@ window.BUNDLE = __DATA__;
     typeSelect.appendChild(opt);
   }
 
-  // Build reverse-link index for backlinks
-  const backlinks = {};
+  // Build reverse-link index for backlinks (prototype-free to handle IDs like "constructor")
+  const backlinks = Object.create(null);
   for (const edge of bundle.edges) {
     const { source, target } = edge.data;
-    (backlinks[target] ||= []).push(source);
+    if (!backlinks[target]) backlinks[target] = [];
+    backlinks[target].push(source);
   }
 
-  // Look up node label/type by id
-  const nodeIndex = {};
+  // Look up node label/type by id (prototype-free)
+  const nodeIndex = Object.create(null);
   for (const n of bundle.nodes) nodeIndex[n.data.id] = n.data;
 
   const cy = cytoscape({
@@ -519,10 +530,44 @@ window.BUNDLE = __DATA__;
       tagsEl.textContent = "—";
     }
 
-    const body = bundle.bodies[conceptId] || "";
+    function sanitizeHtml(rawHtml) {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(rawHtml, "text/html");
+      const blockedTags = new Set(["script", "iframe", "object", "embed", "style", "link", "meta", "base", "form"]);
+      const urlAttrs = new Set(["href", "src", "xlink:href", "formaction", "action"]);
+      const isSafeUrl = (val) => {
+        const trimmed = val.trim().replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+        if (!trimmed) return true;
+        if (trimmed.startsWith("/") || trimmed.startsWith("#") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+          return true;
+        }
+        return /^https?:|^mailto:/.test(trimmed);
+      };
+      const walk = (root) => {
+        for (const el of Array.from(root.querySelectorAll("*"))) {
+          const tag = el.tagName.toLowerCase();
+          if (blockedTags.has(tag)) {
+            el.remove();
+            continue;
+          }
+          for (const attr of Array.from(el.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith("on") || name === "srcdoc") {
+              el.removeAttribute(attr.name);
+            } else if (urlAttrs.has(name) && !isSafeUrl(attr.value)) {
+              el.removeAttribute(attr.name);
+            }
+          }
+        }
+      };
+      walk(doc.body);
+      return doc.body.innerHTML;
+    }
+
+    const body = Object.prototype.hasOwnProperty.call(bundle.bodies, conceptId) ? bundle.bodies[conceptId] : "";
     const html = marked.parse(body, { breaks: false, gfm: true });
     const bodyEl = document.getElementById("detail-body");
-    bodyEl.innerHTML = html;
+    bodyEl.innerHTML = sanitizeHtml(html);
     rewriteInternalLinks(bodyEl);
 
     const bl = backlinks[conceptId] || [];

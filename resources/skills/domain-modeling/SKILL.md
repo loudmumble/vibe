@@ -60,9 +60,9 @@ When the user states how something works, check whether the code agrees. If you 
 
 ### Update CONTEXT.md inline
 
-When a term is resolved, update `CONTEXT.md` right there. Don't batch these up — capture them as they happen. Use the format in [CONTEXT-FORMAT.md](./CONTEXT-FORMAT.md).
+When a term is resolved, capture it right there rather than batching it up. Use the format in [CONTEXT-FORMAT.md](./CONTEXT-FORMAT.md).
 
-`CONTEXT.md` should be totally devoid of implementation details. Do not treat `CONTEXT.md` as a spec, a scratch pad, or a repository for implementation decisions. It is a glossary and nothing else.
+Keep domain glossary content free of implementation details, specs, or scratch notes. If the workspace already uses `CONTEXT.md` for ICM Architect pipeline routing or stage `Inputs`/`Outputs`/`Check` contracts, **preserve those existing ICM contracts intact** — place the domain glossary in a dedicated `## Ubiquitous Language / Domain Glossary` section or in a separate `DOMAIN-GLOSSARY.md` linked from `CONTEXT.md`.
 
 ### Offer ADRs sparingly
 

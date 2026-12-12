@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import IcmGraphModal, { type IcmGraphViewData } from './IcmGraphModal';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import IcmGraphModal from './IcmGraphModal';
+import type { IcmGraphData, IcmWorkspaceStatus } from '../../../main/orchestrator/icm-types';
 
 type WorkflowTab = 'speckit' | 'icm' | 'engineering';
 
@@ -12,18 +13,6 @@ interface WorkflowCard {
   description: string;
   placeholder?: string;
   badge?: string;
-}
-
-interface IcmStatusView {
-  cwd: string;
-  isIcmWorkspace: boolean;
-  hasAgentsMd: boolean;
-  hasContextMd: boolean;
-  hasToolsDir: boolean;
-  hasTemplatesDir: boolean;
-  installedScripts: string[];
-  stageContextFiles: string[];
-  graphPath: string | null;
 }
 
 const SPECKIT_STEPS: WorkflowCard[] = [
@@ -279,57 +268,91 @@ function injectIntoChat(text: string): void {
 }
 
 interface WorkflowsPanelProps {
-  onOpenFile?: (filePath: string) => void;
+  currentPath?: string | null;
+  onOpenIcmFile?: (graphCwd: string, relPath: string) => void | Promise<void>;
 }
 
-const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
+const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ currentPath, onOpenIcmFile }) => {
+  const normalizedWorkspace = currentPath ?? '';
   const [activeTab, setActiveTab] = useState<WorkflowTab>('speckit');
   const [activeCard, setActiveCard] = useState<string | null>(null);
-  const [userInput, setUserInput] = useState('');
+  const [draftsByCard, setDraftsByCard] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
   const [importStatus, setImportStatus] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
 
   // ICM workspace status & offline graph modal state
-  const [icmStatus, setIcmStatus] = useState<IcmStatusView | null>(null);
+  const [icmStatus, setIcmStatus] = useState<IcmWorkspaceStatus | null>(null);
   const [icmLoading, setIcmLoading] = useState(false);
   const [graphLoading, setGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
-  const [graphData, setGraphData] = useState<IcmGraphViewData | null>(null);
+  const [graphData, setGraphData] = useState<IcmGraphData | null>(null);
+
+  const activeWorkspaceRef = useRef(normalizedWorkspace);
+  const graphRequestSeqRef = useRef(0);
+  const statusRequestSeqRef = useRef(0);
 
   const refreshIcmStatus = useCallback(async () => {
+    const reqId = ++statusRequestSeqRef.current;
+    const reqWorkspace = activeWorkspaceRef.current;
     setIcmLoading(true);
     try {
       const res = await window.electronAPI.orchestratorIcmStatus();
+      if (statusRequestSeqRef.current !== reqId || activeWorkspaceRef.current !== reqWorkspace) {
+        return;
+      }
       if (res.success && res.status) {
-        setIcmStatus(res.status as IcmStatusView);
+        setIcmStatus(res.status);
       }
     } catch {
       // Ignore if orchestrator not initialized yet
     } finally {
-      setIcmLoading(false);
+      if (statusRequestSeqRef.current === reqId) {
+        setIcmLoading(false);
+      }
     }
   }, []);
+
+  // Clear stale graph & status state whenever the active workspace changes
+  useEffect(() => {
+    activeWorkspaceRef.current = normalizedWorkspace;
+    graphRequestSeqRef.current += 1;
+    statusRequestSeqRef.current += 1;
+    setGraphData(null);
+    setGraphError(null);
+    setGraphLoading(false);
+    setIcmStatus(null);
+  }, [normalizedWorkspace]);
 
   useEffect(() => {
     if (activeTab === 'icm') {
       void refreshIcmStatus();
     }
-  }, [activeTab, refreshIcmStatus]);
+  }, [activeTab, normalizedWorkspace, refreshIcmStatus]);
 
   const handleOpenIcmGraph = async () => {
+    const reqId = ++graphRequestSeqRef.current;
+    const reqWorkspace = activeWorkspaceRef.current;
     setGraphLoading(true);
     setGraphError(null);
     try {
       const res = await window.electronAPI.orchestratorIcmGraph();
+      if (graphRequestSeqRef.current !== reqId || activeWorkspaceRef.current !== reqWorkspace) {
+        return;
+      }
       if (res.success && res.graph) {
-        setGraphData(res.graph as IcmGraphViewData);
+        setGraphData(res.graph);
       } else {
         setGraphError(res.error ?? 'Failed to build ICM link graph.');
       }
     } catch (err) {
+      if (graphRequestSeqRef.current !== reqId || activeWorkspaceRef.current !== reqWorkspace) {
+        return;
+      }
       setGraphError(err instanceof Error ? err.message : 'Failed to build ICM link graph.');
     } finally {
-      setGraphLoading(false);
+      if (graphRequestSeqRef.current === reqId) {
+        setGraphLoading(false);
+      }
     }
   };
 
@@ -361,20 +384,27 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
   };
 
   const handleUseCard = (card: WorkflowCard, requireNonEmptyInput = false) => {
-    const trimmed = userInput.trim();
+    const draft = draftsByCard[card.id] ?? '';
+    const trimmed = draft.trim();
     if (requireNonEmptyInput && !trimmed) {
       setActiveCard(card.id);
       return;
     }
     const text = trimmed ? `${card.command} ${trimmed}` : card.command;
     injectIntoChat(text);
-    setUserInput('');
+    setDraftsByCard((prev) => {
+      if (!(card.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[card.id];
+      return next;
+    });
     setActiveCard(null);
   };
 
   const renderCard = (card: WorkflowCard, indexLabel?: string) => {
     const isActive = activeCard === card.id;
     const hasInput = Boolean(card.placeholder);
+    const cardDraft = draftsByCard[card.id] ?? '';
     const requiresInput = hasInput && card.placeholder!.endsWith(':') && !card.placeholder!.toLowerCase().includes('optional') && !card.placeholder!.toLowerCase().includes('leave blank');
 
     return (
@@ -388,7 +418,6 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
           type="button"
           onClick={() => {
             setActiveCard(isActive ? null : card.id);
-            setUserInput('');
           }}
           className="w-full flex items-center gap-2.5 px-3 py-2 text-left"
         >
@@ -419,8 +448,11 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
               <div className="flex gap-1.5">
                 <input
                   type="text"
-                  value={userInput}
-                  onChange={(e) => setUserInput(e.target.value)}
+                  value={cardDraft}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setDraftsByCard((prev) => ({ ...prev, [card.id]: value }));
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleUseCard(card, requiresInput);
                   }}
@@ -431,7 +463,7 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
                 <button
                   type="button"
                   onClick={() => handleUseCard(card, requiresInput)}
-                  disabled={requiresInput && !userInput.trim()}
+                  disabled={requiresInput && !cardDraft.trim()}
                   className="text-xs px-3 py-1.5 bg-mauve/20 text-mauve border border-mauve/30 rounded hover:bg-mauve/30 transition-colors disabled:opacity-40"
                 >
                   Run →
@@ -478,7 +510,6 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
               onClick={() => {
                 setActiveTab(tab.id);
                 setActiveCard(null);
-                setUserInput('');
               }}
               className={`px-2.5 py-1.5 text-[11px] font-medium rounded-t border-b-2 transition-colors ${
                 selected
@@ -611,13 +642,12 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ onOpenFile }) => {
       {graphData && (
         <IcmGraphModal
           graph={graphData}
-          cwd={icmStatus?.cwd ?? ''}
+          cwd={graphData.cwd}
           onClose={() => setGraphData(null)}
           onOpenFile={
-            onOpenFile && icmStatus?.cwd
+            onOpenIcmFile && graphData.cwd
               ? (relPath) => {
-                  const sep = icmStatus.cwd.endsWith('/') ? '' : '/';
-                  onOpenFile(`${icmStatus.cwd}${sep}${relPath}`);
+                  void onOpenIcmFile(graphData.cwd, relPath);
                   setGraphData(null);
                 }
               : undefined

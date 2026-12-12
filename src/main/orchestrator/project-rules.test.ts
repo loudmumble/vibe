@@ -167,4 +167,21 @@ describe('loadProjectRules', () => {
     expect(res.combined.indexOf('ROOT_AGENTS_L0')).toBeLessThan(res.combined.indexOf('ROOT_CONTEXT_L1'));
     expect(res.combined.indexOf('ROOT_CONTEXT_L1')).toBeLessThan(res.combined.indexOf('STAGE_CONTEXT_L2'));
   });
+
+  it('reserves character budget for AGENTS.md and .vibe/rules/*.md before adding a large root CONTEXT.md', () => {
+    const repo = path.join(tmpRoot, 'budget-repo');
+    const nested = path.join(repo, 'packages', 'core');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.vibe', 'rules'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'CONTEXT.md'), 'HUGE_ROOT_CONTEXT '.repeat(800));
+    fs.writeFileSync(path.join(repo, '.vibe', 'rules', '01-security.md'), 'CRITICAL_SECURITY_RULE');
+    fs.writeFileSync(path.join(nested, 'AGENTS.md'), 'NESTED_AGENTS_RULE');
+
+    const res = loadProjectRules(nested, { maxChars: 600 });
+    expect(res.combined).toContain('CRITICAL_SECURITY_RULE');
+    expect(res.combined).toContain('NESTED_AGENTS_RULE');
+    expect(res.combined.length).toBeLessThanOrEqual(600);
+  });
 });

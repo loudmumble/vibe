@@ -8,9 +8,17 @@
  */
 
 import { execFile } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { ToolContext, ToolDefinition, ToolResult } from '../types';
+import type {
+  IcmWorkspaceStatus,
+  IcmGraphNode,
+  IcmGraphEdge,
+  IcmGraphData,
+  IcmReadFileIpcResult,
+} from '../icm-types';
 import { isPathWithinRoot, resolveBundledSkillsDir } from '../bundled-skills-loader';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
 import { permissionStore } from '../permission-store';
@@ -18,46 +26,12 @@ import { toolRunnerClient } from '../tool-runner-client';
 import { writeFileTool } from './write';
 import { bashTool } from './bash';
 
+export type { IcmWorkspaceStatus, IcmGraphNode, IcmGraphEdge, IcmGraphData, IcmReadFileIpcResult };
+
 const ICM_SCRIPT_NAMES = ['links.py', 'viz.py', 'index.py', 'quotes.py'] as const;
 const MAX_EXEC_OUTPUT = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
-
-export interface IcmWorkspaceStatus {
-  cwd: string;
-  isIcmWorkspace: boolean;
-  hasAgentsMd: boolean;
-  hasContextMd: boolean;
-  hasToolsDir: boolean;
-  hasTemplatesDir: boolean;
-  installedScripts: string[];
-  stageContextFiles: string[];
-  graphPath: string | null;
-}
-
-export interface IcmGraphNode {
-  id: string;
-  label: string;
-  kind: string;
-  layer: string;
-  description?: string;
-  broken?: boolean;
-}
-
-export interface IcmGraphEdge {
-  source: string;
-  target: string;
-  kind: string;
-  broken?: boolean;
-}
-
-export interface IcmGraphData {
-  nodes: IcmGraphNode[];
-  links: IcmGraphEdge[];
-  brokenCount: number;
-  brokenLinks: string[];
-  summary: string;
-  sourceFile: string;
-}
+const MAX_GRAPH_FILE_READ_BYTES = 5 * 1024 * 1024;
 
 function getBundledIcmScriptsDir(): string | null {
   const bundled = resolveBundledSkillsDir();
@@ -80,6 +54,80 @@ function shellQuote(arg: string): string {
 function resolveTargetDir(rawDir: unknown, cwd: string): string {
   const requested = typeof rawDir === 'string' && rawDir.trim() ? rawDir.trim() : '.';
   return path.isAbsolute(requested) ? path.resolve(requested) : path.resolve(cwd, requested);
+}
+
+/**
+ * Validate that a destination file path (and its existing parent directory)
+ * resides strictly within `realWorkspace` and does not traverse or overwrite
+ * a symlink. Returns the canonical parent directory path on success.
+ */
+function ensureContainedOutputPath(
+  targetFile: string,
+  realWorkspace: string,
+): { ok: true; realParent: string; canonicalTarget: string } | { ok: false; error: string } {
+  const resolvedTarget = path.resolve(targetFile);
+  if (!isPathWithinRoot(resolvedTarget, realWorkspace)) {
+    return { ok: false, error: `Refusing output path outside workspace: ${targetFile}` };
+  }
+
+  const parentDir = path.dirname(resolvedTarget);
+  // Check existing path components between realWorkspace and parentDir for symlink escapes
+  const relParent = path.relative(realWorkspace, parentDir);
+  if (relParent.startsWith('..') || path.isAbsolute(relParent)) {
+    return { ok: false, error: `Refusing output parent outside workspace: ${parentDir}` };
+  }
+
+  let cursor = realWorkspace;
+  for (const seg of relParent.split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, seg);
+    try {
+      const lstat = fs.lstatSync(cursor);
+      if (lstat.isSymbolicLink()) {
+        return { ok: false, error: `Refusing to write through symlinked directory: ${cursor}` };
+      }
+      if (!lstat.isDirectory()) {
+        return { ok: false, error: `Expected directory at ${cursor}` };
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        break;
+      }
+      return { ok: false, error: `Cannot inspect output directory ${cursor}` };
+    }
+  }
+
+  // If destination file already exists, reject symlinks or anything outside workspace
+  try {
+    const lstat = fs.lstatSync(resolvedTarget);
+    if (lstat.isSymbolicLink()) {
+      return { ok: false, error: `Refusing to write to symlink destination: ${resolvedTarget}` };
+    }
+    if (!lstat.isFile()) {
+      return { ok: false, error: `Refusing to write to non-regular destination: ${resolvedTarget}` };
+    }
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return { ok: false, error: `Cannot inspect output path ${resolvedTarget}` };
+    }
+  }
+
+  fs.mkdirSync(parentDir, { recursive: true });
+  let realParent: string;
+  try {
+    realParent = fs.realpathSync(parentDir);
+  } catch {
+    return { ok: false, error: `Failed to resolve output directory: ${parentDir}` };
+  }
+  if (!isPathWithinRoot(realParent, realWorkspace)) {
+    return { ok: false, error: `Output directory escapes workspace root: ${parentDir}` };
+  }
+
+  const canonicalTarget = path.join(realParent, path.basename(resolvedTarget));
+  if (!isPathWithinRoot(canonicalTarget, realWorkspace)) {
+    return { ok: false, error: `Output path escapes workspace root: ${canonicalTarget}` };
+  }
+
+  return { ok: true, realParent, canonicalTarget };
 }
 
 function runPythonScriptLocal(
@@ -267,6 +315,7 @@ export function parseIcmGraphJsonl(
   sourceFile: string,
   brokenLinks: string[] = [],
   summary = '',
+  cwd = '',
 ): IcmGraphData {
   const nodeMap = new Map<string, IcmGraphNode>();
   const links: IcmGraphEdge[] = [];
@@ -325,6 +374,7 @@ export function parseIcmGraphJsonl(
   }
 
   return {
+    cwd,
     nodes: Array.from(nodeMap.values()),
     links,
     brokenCount,
@@ -335,8 +385,108 @@ export function parseIcmGraphJsonl(
 }
 
 /**
+ * Validate that a generated JSONL payload is a complete, non-truncated graph
+ * produced by `links.py --graph` (first non-empty line is `{"root": ...}` and
+ * every non-empty line parses as valid JSON).
+ */
+function isCompleteGraphJsonl(raw: string): boolean {
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return false;
+  try {
+    const first = JSON.parse(lines[0]) as Record<string, unknown>;
+    if (!first || typeof first !== 'object' || typeof first.root !== 'string') {
+      return false;
+    }
+    for (let i = 1; i < lines.length; i++) {
+      JSON.parse(lines[i]);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read a node file referenced by an ICM graph after validating that `relPath`
+ * resolves strictly inside the graph's canonical workspace root (`graphCwd`).
+ */
+export function readIcmGraphFile(graphCwd: string, relPath: string): IcmReadFileIpcResult {
+  if (!graphCwd || typeof graphCwd !== 'string') {
+    return { success: false, error: 'Missing graph workspace root.' };
+  }
+  if (!relPath || typeof relPath !== 'string' || relPath.includes('\0') || path.isAbsolute(relPath)) {
+    return { success: false, error: 'Invalid graph node file path.' };
+  }
+  const normalizedSegments = relPath.replace(/\\/g, '/').split('/');
+  if (normalizedSegments.some((seg) => seg === '..')) {
+    return { success: false, error: 'Path traversal is not permitted when opening graph nodes.' };
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(graphCwd));
+    if (!fs.statSync(realRoot).isDirectory()) {
+      return { success: false, error: 'Graph workspace root is not a directory.' };
+    }
+  } catch {
+    return { success: false, error: 'Graph workspace root does not exist.' };
+  }
+
+  const candidate = path.resolve(realRoot, relPath);
+  let realTarget: string;
+  let stat: fs.Stats;
+  try {
+    realTarget = fs.realpathSync(candidate);
+    stat = fs.statSync(realTarget);
+  } catch {
+    return { success: false, error: `File not found in workspace: ${relPath}` };
+  }
+
+  if (!isPathWithinRoot(realTarget, realRoot)) {
+    return { success: false, error: `Refusing to open file outside graph workspace: ${relPath}` };
+  }
+  if (!stat.isFile()) {
+    return { success: false, error: `Target is not a regular file: ${relPath}` };
+  }
+  if (stat.size > MAX_GRAPH_FILE_READ_BYTES) {
+    return { success: false, error: `File exceeds ${MAX_GRAPH_FILE_READ_BYTES} byte preview limit.` };
+  }
+
+  try {
+    const buf = fs.readFileSync(realTarget);
+    const sampleLen = Math.min(buf.length, 8192);
+    let isBinary = false;
+    for (let i = 0; i < sampleLen; i++) {
+      if (buf[i] === 0) {
+        isBinary = true;
+        break;
+      }
+    }
+    return {
+      success: true,
+      filePath: realTarget,
+      content: isBinary ? buf.subarray(0, 4096).toString('hex') : buf.toString('utf-8'),
+      isBinary,
+      fileSize: stat.size,
+    };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
  * Generate (or refresh) `.vibe/icm-graph.jsonl` using bundled `links.py --graph`
  * and return the parsed graph data for offline rendering inside Vibe.
+ *
+ * Security & reliability invariants:
+ * - Enforces Tool Runner isolation policy (`auto` / `required` / `off`) identical
+ *   to the agent validation path (`icm_validate`).
+ * - Validates canonical workspace containment and rejects symlinked `.vibe/` or
+ *   symlinked output targets before launching `links.py`.
+ * - Writes to a unique per-attempt temporary file so a failed refresh can never
+ *   return stale data from an older `.vibe/icm-graph.jsonl`, and validates complete
+ *   JSONL structure before accepting (preserving valid nonzero exits when broken
+ *   links are reported alongside a complete fresh graph).
  */
 export async function buildAndLoadIcmGraph(cwd: string): Promise<{ ok: true; graph: IcmGraphData } | { ok: false; error: string }> {
   if (!cwd) return { ok: false, error: 'No active workspace directory.' };
@@ -346,35 +496,130 @@ export async function buildAndLoadIcmGraph(cwd: string): Promise<{ ok: true; gra
   let realCwd: string;
   try {
     realCwd = fs.realpathSync(path.resolve(cwd));
+    if (!fs.statSync(realCwd).isDirectory()) {
+      return { ok: false, error: `Workspace path is not a directory: ${cwd}` };
+    }
   } catch {
     return { ok: false, error: `Workspace directory does not exist: ${cwd}` };
   }
 
-  const vibeDir = path.join(realCwd, '.vibe');
-  fs.mkdirSync(vibeDir, { recursive: true });
-  const graphFile = path.join(vibeDir, 'icm-graph.jsonl');
-  const linksScript = path.join(scriptsDir, 'links.py');
-
-  const res = await runPythonScriptLocal(linksScript, ['--graph', graphFile, realCwd], realCwd);
-  if (!fs.existsSync(graphFile)) {
+  // Enforce the same Tool Runner isolation policy as the agent validation path
+  const runnerMode = permissionStore.getRunnerMode();
+  const route = await toolRunnerClient.route('bash', runnerMode);
+  if (typeof route === 'string') {
     return {
       ok: false,
-      error: res.stderr || res.stdout || 'links.py did not produce graph output.',
+      error: `Tool runner (${runnerMode}) refused ICM graph generation: ${route}`,
     };
   }
 
-  const outLines = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const summary = outLines.length > 0 ? outLines[outLines.length - 1] : '';
-  const brokenLinks = outLines.length > 1 ? outLines.slice(0, -1) : [];
+  const finalGraphFile = path.join(realCwd, '.vibe', 'icm-graph.jsonl');
+  const finalCheck = ensureContainedOutputPath(finalGraphFile, realCwd);
+  if (!finalCheck.ok) {
+    return { ok: false, error: finalCheck.error };
+  }
+
+  const tempGraphFile = path.join(finalCheck.realParent, `icm-graph.${crypto.randomUUID()}.jsonl`);
+  const tempCheck = ensureContainedOutputPath(tempGraphFile, realCwd);
+  if (!tempCheck.ok) {
+    return { ok: false, error: tempCheck.error };
+  }
+
+  const linksScript = path.join(scriptsDir, 'links.py');
+  let stdout = '';
+  let stderr = '';
 
   try {
-    const raw = fs.readFileSync(graphFile, 'utf-8');
+    if (route === true) {
+      const cmd = [
+        'python3',
+        shellQuote(linksScript),
+        '--graph',
+        shellQuote(tempCheck.canonicalTarget),
+        shellQuote(realCwd),
+      ].join(' ');
+      const runnerCtx: ToolContext = {
+        sessionId: 'icm-graph-ipc',
+        messageId: `icm-graph-${Date.now()}`,
+        agentId: 'sisyphus',
+        abort: new AbortController().signal,
+        cwd: realCwd,
+      };
+      const runnerRes = await toolRunnerClient.execute(bashTool, { command: cmd }, runnerCtx);
+      stdout = runnerRes.output ?? '';
+      stderr = runnerRes.error ?? '';
+    } else {
+      const res = await runPythonScriptLocal(
+        linksScript,
+        ['--graph', tempCheck.canonicalTarget, realCwd],
+        realCwd,
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    }
+
+    // Verify this exact attempt created a fresh, non-symlink regular file within realCwd
+    let tempStat: fs.Stats;
+    try {
+      const lstat = fs.lstatSync(tempCheck.canonicalTarget);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return { ok: false, error: 'Refusing unexpected non-regular or symlinked graph output.' };
+      }
+      const realProduced = fs.realpathSync(tempCheck.canonicalTarget);
+      if (!isPathWithinRoot(realProduced, realCwd)) {
+        return { ok: false, error: 'Generated graph file resolved outside workspace root.' };
+      }
+      tempStat = fs.statSync(realProduced);
+    } catch {
+      return {
+        ok: false,
+        error: stderr || stdout || 'links.py failed without producing fresh graph output.',
+      };
+    }
+
+    if (tempStat.size === 0) {
+      return {
+        ok: false,
+        error: stderr || stdout || 'links.py produced an empty graph file.',
+      };
+    }
+
+    const raw = fs.readFileSync(tempCheck.canonicalTarget, 'utf-8');
+    if (!isCompleteGraphJsonl(raw)) {
+      return {
+        ok: false,
+        error: stderr || 'links.py produced incomplete or malformed graph JSONL output.',
+      };
+    }
+
+    // Best-effort atomic refresh of the cached `.vibe/icm-graph.jsonl` after re-checking destination
+    try {
+      const postCheck = ensureContainedOutputPath(finalGraphFile, realCwd);
+      if (postCheck.ok) {
+        fs.renameSync(tempCheck.canonicalTarget, postCheck.canonicalTarget);
+      }
+    } catch {
+      // Non-fatal: we already hold the validated fresh graph in `raw`
+    }
+
+    const outLines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const summary = outLines.length > 0 ? outLines[outLines.length - 1] : '';
+    const brokenLinks = outLines.length > 1 ? outLines.slice(0, -1) : [];
+
     return {
       ok: true,
-      graph: parseIcmGraphJsonl(raw, '.vibe/icm-graph.jsonl', brokenLinks, summary),
+      graph: parseIcmGraphJsonl(raw, '.vibe/icm-graph.jsonl', brokenLinks, summary, realCwd),
     };
   } catch (err: unknown) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    try {
+      if (fs.existsSync(tempCheck.canonicalTarget)) {
+        fs.rmSync(tempCheck.canonicalTarget, { force: true });
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 }
 
@@ -552,6 +797,17 @@ export const icmValidateTool: ToolDefinition = {
       };
     }
 
+    let realTargetDir: string;
+    try {
+      realTargetDir = fs.realpathSync(targetDir);
+    } catch {
+      return {
+        success: false,
+        output: `Target directory does not exist: ${targetDir}`,
+        error: 'Target directory not found',
+      };
+    }
+
     const scriptFile =
       op === 'links' || op === 'graph'
         ? path.join(scriptsDir, 'links.py')
@@ -559,8 +815,20 @@ export const icmValidateTool: ToolDefinition = {
           ? path.join(scriptsDir, 'index.py')
           : path.join(scriptsDir, 'quotes.py');
 
-    const graphOutput = path.join(targetDir, '.vibe', 'icm-graph.jsonl');
-    const scriptArgs = op === 'graph' ? ['--graph', graphOutput, targetDir] : [targetDir];
+    let graphOutput = path.join(realTargetDir, '.vibe', 'icm-graph.jsonl');
+    if (op === 'graph') {
+      const check = ensureContainedOutputPath(graphOutput, realTargetDir);
+      if (!check.ok) {
+        return {
+          success: false,
+          output: check.error,
+          error: check.error,
+        };
+      }
+      graphOutput = check.canonicalTarget;
+    }
+
+    const scriptArgs = op === 'graph' ? ['--graph', graphOutput, realTargetDir] : [realTargetDir];
 
     const runnerMode = permissionStore.getRunnerMode();
     const route = await toolRunnerClient.route('bash', runnerMode);
@@ -574,19 +842,14 @@ export const icmValidateTool: ToolDefinition = {
 
     if (route === true) {
       const cmdParts = [
-        op === 'graph' ? `mkdir -p ${shellQuote(path.dirname(graphOutput))} &&` : '',
         'python3',
         shellQuote(scriptFile),
         ...scriptArgs.map(shellQuote),
-      ].filter(Boolean);
+      ];
       return toolRunnerClient.execute(bashTool, { command: cmdParts.join(' ') }, ctx);
     }
 
-    if (op === 'graph') {
-      fs.mkdirSync(path.dirname(graphOutput), { recursive: true });
-    }
-
-    const res = await runPythonScriptLocal(scriptFile, scriptArgs, targetDir, ctx.abort);
+    const res = await runPythonScriptLocal(scriptFile, scriptArgs, realTargetDir, ctx.abort);
     const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join('\n');
 
     return {

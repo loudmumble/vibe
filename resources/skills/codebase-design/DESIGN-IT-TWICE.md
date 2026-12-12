@@ -16,9 +16,9 @@ Before spawning sub-agents, write a user-facing explanation of the problem space
 
 Show this to the user, then immediately proceed to Step 2. The user reads and thinks while the sub-agents work in parallel.
 
-### 2. Spawn sub-agents
+### 2. Spawn sub-agents (or design sequentially when delegation is unavailable)
 
-Spawn 3+ sub-agents in parallel. Each must produce a **radically different** interface for the deepened module.
+Spawn 3+ sub-agents in parallel when the `delegate` tool is available and permitted. Each must produce a **radically different** interface for the deepened module. If sub-agent delegation is prohibited or unavailable (including when `delegate` returns an unavailable error), produce the 3+ radically different designs yourself using the exact same distinct design constraints below and compare them in Step 3.
 
 Prompt each sub-agent with a separate technical brief (file paths, coupling details, dependency category from [DEEPENING.md](DEEPENING.md), what sits behind the seam). The brief is independent of the user-facing problem-space explanation in Step 1. Give each agent a different design constraint:
 

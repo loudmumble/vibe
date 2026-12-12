@@ -1,29 +1,18 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ForceGraph2D from 'react-force-graph-2d';
+import type { IcmGraphData, IcmGraphEdge, IcmGraphNode } from '../../../main/orchestrator/icm-types';
 
-export interface IcmGraphNodeView {
-  id: string;
-  label: string;
-  kind: string;
-  layer: string;
-  description?: string;
-  broken?: boolean;
-}
+export type IcmGraphNodeView = IcmGraphNode;
+export type IcmGraphEdgeView = IcmGraphEdge;
+export type IcmGraphViewData = IcmGraphData;
 
-export interface IcmGraphEdgeView {
-  source: string;
-  target: string;
-  kind: string;
-  broken?: boolean;
-}
-
-export interface IcmGraphViewData {
-  nodes: IcmGraphNodeView[];
-  links: IcmGraphEdgeView[];
-  brokenCount: number;
-  brokenLinks: string[];
-  summary: string;
-  sourceFile: string;
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const LAYER_COLORS: Record<string, string> = {
@@ -36,7 +25,7 @@ const LAYER_COLORS: Record<string, string> = {
 };
 
 interface IcmGraphModalProps {
-  graph: IcmGraphViewData;
+  graph: IcmGraphData;
   cwd: string;
   onClose: () => void;
   onOpenFile?: (relPath: string) => void;
@@ -48,6 +37,38 @@ const IcmGraphModal: React.FC<IcmGraphModalProps> = ({
   onClose,
   onOpenFile,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [dimensions, setDimensions] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      const width = Math.max(0, Math.floor(rect.width));
+      const height = Math.max(0, Math.floor(rect.height));
+      setDimensions((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+
+    updateSize();
+
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateSize);
+      return () => window.removeEventListener('resize', updateSize);
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const width = Math.max(0, Math.floor(entry.contentRect.width));
+        const height = Math.max(0, Math.floor(entry.contentRect.height));
+        setDimensions((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   const graphData = useMemo(
     () => ({
       nodes: graph.nodes.map((n) => ({ ...n })),
@@ -100,36 +121,40 @@ const IcmGraphModal: React.FC<IcmGraphModalProps> = ({
         </div>
 
         {/* Canvas */}
-        <div className="flex-1 relative bg-crust overflow-hidden">
+        <div ref={containerRef} className="flex-1 relative bg-crust overflow-hidden">
           {graph.nodes.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs text-subtext0">
               No markdown nodes found in this workspace yet. Run /icm.build to scaffold an ICM workspace.
             </div>
-          ) : (
+          ) : dimensions.width > 0 && dimensions.height > 0 ? (
             <ForceGraph2D
+              width={dimensions.width}
+              height={dimensions.height}
               graphData={graphData}
               backgroundColor="#11111b"
               nodeLabel={(node) => {
-                const n = node as IcmGraphNodeView;
-                return `${n.id}${n.description ? ` — ${n.description}` : ''}`;
+                const n = node as IcmGraphNode;
+                const safeId = escapeHtml(n.id ?? '');
+                const safeDesc = n.description ? ` — ${escapeHtml(n.description)}` : '';
+                return `${safeId}${safeDesc}`;
               }}
               nodeColor={(node) => {
-                const n = node as IcmGraphNodeView;
+                const n = node as IcmGraphNode;
                 return n.broken ? '#f38ba8' : (LAYER_COLORS[n.layer] ?? LAYER_COLORS.file);
               }}
               nodeRelSize={5}
-              linkColor={(link) => ((link as IcmGraphEdgeView).broken ? '#f38ba8' : 'rgba(148, 226, 213, 0.35)')}
+              linkColor={(link) => ((link as IcmGraphEdge).broken ? '#f38ba8' : 'rgba(148, 226, 213, 0.35)')}
               linkDirectionalArrowLength={4}
               linkDirectionalArrowRelPos={1}
               onNodeClick={(node) => {
-                const n = node as IcmGraphNodeView;
+                const n = node as IcmGraphNode;
                 if (onOpenFile && n.id) {
                   onOpenFile(n.id);
                 }
               }}
               nodeCanvasObjectMode={() => 'after'}
               nodeCanvasObject={(node, ctx, globalScale) => {
-                const n = node as IcmGraphNodeView & { x?: number; y?: number };
+                const n = node as IcmGraphNode & { x?: number; y?: number };
                 if (typeof n.x !== 'number' || typeof n.y !== 'number') return;
                 const fontSize = Math.max(9 / globalScale, 3);
                 ctx.font = `${fontSize}px monospace`;
@@ -139,7 +164,7 @@ const IcmGraphModal: React.FC<IcmGraphModalProps> = ({
                 ctx.fillText(n.label, n.x, n.y + 6);
               }}
             />
-          )}
+          ) : null}
         </div>
 
         {/* Broken links footer */}

@@ -32,10 +32,10 @@ except Exception:
     pass
 
 SKIP = {"node_modules", "_archive", "_templates", "raw"}
-LINK = re.compile(r"\[[^\]]*\]\((<[^>]+>|[^)\s]+)\)")
+LINK = re.compile(r'\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*\)')
 TICK = re.compile(r"`([^`\s]+)`")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-LINK_KEYS = re.compile(r"^(?:consumes|produces):\s*(.+)$", re.M)
+LINK_KEYS = re.compile(r"^(?:consumes|produces):[ \t]*(.+)$", re.M)
 IMPORT = re.compile(r"^@(\S+\.md)\s*$")
 
 
@@ -48,7 +48,7 @@ def front_matter(text):
 
 
 def field(front, name):
-    m = re.search(rf"^{name}:\s*(.+)$", front, re.M)
+    m = re.search(rf"^{name}:[ \t]*(.+)$", front, re.M)
     if not m:
         return ""
     v = m.group(1).strip()
@@ -80,17 +80,53 @@ def looks_like_path(s):
     return "/" in s or bool(re.search(r"\.\w{1,5}$", s))
 
 
+def validate_graph_output(raw_out: Path, root: Path) -> Path:
+    """Ensure --graph destination is not a symlink and resolves strictly inside root."""
+    candidate = raw_out if raw_out.is_absolute() else (Path.cwd() / raw_out)
+    if candidate.is_symlink():
+        sys.exit(f"error: refusing to write --graph to symlink: {raw_out}")
+    resolved_parent = candidate.parent.resolve()
+    try:
+        resolved_parent.relative_to(root)
+    except ValueError:
+        sys.exit(f"error: refusing to write --graph outside workspace root: {raw_out}")
+    # Reject any symlinked directory component between root and candidate.parent
+    cur = root
+    for part in resolved_parent.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            sys.exit(f"error: refusing to write --graph through symlinked directory: {cur}")
+    target = resolved_parent / candidate.name
+    if target.is_symlink():
+        sys.exit(f"error: refusing to write --graph to symlink: {target}")
+    try:
+        target.resolve().relative_to(root)
+    except ValueError:
+        sys.exit(f"error: refusing to write --graph outside workspace root: {raw_out}")
+    return target
+
+
 def main():
-    args, skip, graph_out = sys.argv[1:], set(SKIP), None
-    while "--skip" in args:
-        i = args.index("--skip")
-        skip.add(args[i + 1])
-        del args[i:i + 2]
-    if "--graph" in args:
-        i = args.index("--graph")
-        graph_out = Path(args[i + 1]).resolve()
-        del args[i:i + 2]
-    root = Path(args[0]).resolve() if args else Path(__file__).resolve().parent.parent
+    args, skip, graph_out_raw = sys.argv[1:], set(SKIP), None
+    positional = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--skip":
+            i += 1
+            while i < len(args) and not args[i].startswith("--"):
+                skip.add(args[i])
+                i += 1
+        elif a == "--graph":
+            if i + 1 >= len(args):
+                sys.exit("error: --graph requires a file path")
+            graph_out_raw = Path(args[i + 1])
+            i += 2
+        else:
+            positional.append(a)
+            i += 1
+    root = Path(positional[0]).resolve() if positional else Path(__file__).resolve().parent.parent
+    graph_out = validate_graph_output(graph_out_raw, root) if graph_out_raw is not None else None
 
     files = sorted(f for f in root.rglob("*.md")
                    if not any(p.startswith(".") or p in skip for p in f.relative_to(root).parts[:-1]))

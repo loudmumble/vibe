@@ -1100,7 +1100,7 @@ useEffect(() => {
   useEffect(() => {
     if (!orchIsRunning) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (
         showPersonaEditor ||
         showModelAssignments ||
@@ -2912,6 +2912,8 @@ useEffect(() => {
                     }
                     if (e.key === 'Escape') {
                       e.preventDefault();
+                      e.stopPropagation();
+                      e.nativeEvent.stopImmediatePropagation();
                       setSlashDismissed(true);
                       return;
                     }

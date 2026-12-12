@@ -29,7 +29,7 @@ try:
 except Exception:
     pass
 
-SKIP_DIRS = {"raw", "_meta", "_tools", "_templates", ".git"}
+SKIP_DIRS = {"_meta", "_tools", "_templates", ".git"}
 NOT_NOTES = {"index.md", "_index.md", "log.md", "agents.md", "claude.md", "gemini.md", "context.md"}
 TIME = r"\d+(?::\d+)+"
 QUOTE = re.compile(r'"([^"\n]+?)"\s*\(([A-Za-z0-9_.-]+)(?:\s+([^)]*))?\)')
@@ -47,7 +47,7 @@ problems, warnings, cuts = [], [], []
 
 def norm(s):
     s = s.lower().replace("’", "'").replace("'", "")
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", s)).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]+|_", " ", s, flags=re.UNICODE)).strip()
 
 
 def secs(t):
@@ -76,14 +76,34 @@ def match_in_order(pieces, haystack):
 
 def load_sources(root):
     raw = root / "sources" / "raw"
-    files = {p.stem: p for p in sorted(raw.glob("*")) if p.is_file()} if raw.exists() else {}
+    raw_resolved = raw.resolve() if raw.exists() else None
+    files = {}
+    if raw_resolved and raw_resolved.is_dir():
+        for p in sorted(raw.glob("*")):
+            try:
+                rp = p.resolve()
+                rp.relative_to(raw_resolved)
+            except ValueError:
+                continue
+            if rp.is_file():
+                files[p.stem] = rp
     aliases = root / "_meta" / "sources.txt"
     if aliases.exists():
         for line in aliases.read_text(encoding="utf-8-sig").splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 key, name = (x.strip() for x in line.split("=", 1))
-                if (raw / name).is_file():
-                    files[key] = raw / name
+                name_path = Path(name)
+                if not raw_resolved or name_path.is_absolute() or ".." in name_path.parts:
+                    problems.append(f"_meta/sources.txt: {key} -> {name} escapes sources/raw/")
+                    continue
+                cand = (raw / name_path).resolve()
+                try:
+                    cand.relative_to(raw_resolved)
+                except ValueError:
+                    problems.append(f"_meta/sources.txt: {key} -> {name} escapes sources/raw/")
+                    continue
+                if cand.is_file():
+                    files[key] = cand
                 else:
                     problems.append(f"_meta/sources.txt: {key} -> {name} is not in sources/raw/")
     sources = {}
@@ -93,9 +113,11 @@ def load_sources(root):
         for line in text.splitlines():
             m = re.match(rf"\s*(?:\*\*)?\[({TIME})\](?:\*\*)?\s*(.*)", line)
             if m:
-                paras.append((secs(m.group(1)), norm(m.group(2))))
+                paras.append([secs(m.group(1)), [m.group(2)]])
+            elif paras and line.strip():
+                paras[-1][1].append(line.strip())
         if paras:
-            sources[key] = ("timed", paras)
+            sources[key] = ("timed", [(t, norm(" ".join(chunks))) for t, chunks in paras])
             continue
         pages, current = {}, None
         for line in text.splitlines():
@@ -115,6 +137,8 @@ def load_sources(root):
 def check_quote(text, key, position, sources):
     """Return (error or None, warning or None, cut gaps)."""
     pieces = [norm(p) for p in re.split(r"\.\.\.|…", text) if norm(p)]
+    if not pieces:
+        return "quote contains no verifiable text", None, []
     if len(pieces) > 1 and any(len(p.split()) < 2 for p in pieces):
         return "a piece of a cut quote is too short to verify", None, []
     kind, data = sources[key]
@@ -173,13 +197,32 @@ def check_words_sections(rel, body, sources):
                 problems.append(f"{rel}: a bullet under 'In their words' has no cited quote: {line.strip()[:60]}")
 
 
+def is_skipped_path(rel_parts):
+    if SKIP_DIRS & set(rel_parts):
+        return True
+    if len(rel_parts) >= 2 and rel_parts[0] == "sources" and rel_parts[1] == "raw":
+        return True
+    return False
+
+
 def main():
     args = [a for a in sys.argv[1:] if a != "--show-cuts"]
     root = Path(args[0]).resolve() if args else Path(__file__).resolve().parent.parent
     sources = load_sources(root)
     keep_out = keep_out_patterns(root)
 
-    files = sorted(f for f in root.rglob("*.md") if not SKIP_DIRS & set(f.relative_to(root).parts))
+    # Scan publishable .txt files (e.g. draft.txt) for keep-out terms too
+    txt_files = sorted(
+        f for f in root.rglob("*.txt")
+        if not is_skipped_path(f.relative_to(root).parts)
+    )
+    for tf in txt_files:
+        rel_t = tf.relative_to(root).as_posix()
+        txt = tf.read_text(encoding="utf-8-sig", errors="replace")
+        if any(p.search(txt) for p in keep_out):
+            problems.append(f"{rel_t}: contains a phrase from _meta/keep-out.txt")
+
+    files = sorted(f for f in root.rglob("*.md") if not is_skipped_path(f.relative_to(root).parts))
     notes, quotes = 0, 0
     for f in files:
         rel = f.relative_to(root).as_posix()

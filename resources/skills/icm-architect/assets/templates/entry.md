@@ -9,7 +9,7 @@
 | `stages/` | the pipeline, in execution order |
 | `_shared/` | factory: rules and reference that never change per run |
 | `_templates/` | blank starters: new work is a copy, not a blank page |
-| `_tools/` | scripts the stages call; `links.py` checks every link and input path |
+| `_tools/` | scripts the stages call; `links.py` checks markdown links and input paths (for Obsidian vaults, also run a separate `[[wikilink]]` check before reporting all links pass) |
 | `setup/` | one-time factory configuration |
 
 ## Route by what just happened

@@ -37,7 +37,12 @@ import {
   gdbRunTool,
   reverseEngineeringTools,
 } from './reverse-engineering';
-import { readSkillResourceTool, setSkillResourceRegistryProvider } from './skill-resources';
+import {
+  readSkillResourceTool,
+  setSkillResourceRegistryProvider,
+  bindSkillRegistryForRun,
+  unbindSkillRegistryForRun,
+} from './skill-resources';
 import { icmInstallToolsTool, icmValidateTool, icmTools } from './icm-tools';
 import {
   runFreshReviewTool,
@@ -87,6 +92,8 @@ export {
   codeIntelligenceTools,
   readSkillResourceTool,
   setSkillResourceRegistryProvider,
+  bindSkillRegistryForRun,
+  unbindSkillRegistryForRun,
   icmInstallToolsTool,
   icmValidateTool,
   icmTools,

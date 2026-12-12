@@ -322,6 +322,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorExpandTpl:  (name: string, args: string)        => ipcRenderer.invoke('orchestrator:expand-template', name, args),
   orchestratorIcmStatus:  ()                                  => ipcRenderer.invoke('orchestrator:icm-status'),
   orchestratorIcmGraph:   ()                                  => ipcRenderer.invoke('orchestrator:icm-graph'),
+  orchestratorIcmReadFile: (graphCwd: string, relPath: string) => ipcRenderer.invoke('orchestrator:icm-read-file', graphCwd, relPath),
   orchestratorModels:     ()                                  => ipcRenderer.invoke('orchestrator:models'),
   orchestratorRefreshModels: ()                               => ipcRenderer.invoke('orchestrator:refresh-models'),
   orchestratorSetCwd:     (cwd: string)                       => ipcRenderer.invoke('orchestrator:set-cwd', cwd),

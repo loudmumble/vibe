@@ -11,6 +11,9 @@
  */
 
 import { execFile } from 'child_process';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
 import { promisify } from 'util';
 import type { ProviderId } from './types';
 import type { ProviderRegistry } from './providers/registry';
@@ -23,6 +26,9 @@ const execFileAsync = promisify(execFile);
 
 const MAX_DIFF_CHARS = 48_000;
 const GIT_TIMEOUT_MS = 15_000;
+const MAX_UNTRACKED_FILES = 50;
+const MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
+const UNTRACKED_EXCLUDE_RE = /(?:lock|\.(?:png|jpe?g|gif|pdf|woff2?|ico|zip|tar|gz|bin|exe|so|dylib|dll))$/i;
 const DIFF_EXCLUDES = [
   '--',
   '.',
@@ -144,18 +150,126 @@ export const FRESH_REVIEW_SCHEMA: Record<string, unknown> = {
 /** Safe git range/ref syntax check (no shell metacharacters or flag injection). */
 const SAFE_GIT_RANGE_RE = /^[a-zA-Z0-9._/@~^][a-zA-Z0-9._/@~^:-]*$/;
 
-async function gitQuiet(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
+interface GitExecError extends Error {
+  code?: number | string;
+  killed?: boolean;
+  stderr?: string;
+}
+
+async function gitExec(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+    signal,
+  });
+  return stdout;
+}
+
+/**
+ * Run an optional ref lookup (such as `@{u}` or `origin/main`) that may
+ * legitimately fail when no upstream or default remote branch exists, while
+ * still propagating real failures (aborts, timeouts, maxBuffer, non-git repo).
+ */
+async function gitOptionalRef(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
   try {
-    const { stdout } = await execFileAsync('git', args, {
-      cwd,
-      timeout: GIT_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
-      signal,
-    });
-    return stdout;
-  } catch {
-    return '';
+    return (await gitExec(cwd, args, signal)).trim();
+  } catch (err: unknown) {
+    const e = err as GitExecError;
+    const stderr = typeof e.stderr === 'string' ? e.stderr : '';
+    if (
+      signal?.aborted ||
+      e.killed ||
+      e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+      e.code === 'ENOENT' ||
+      /not a git repository/i.test(stderr)
+    ) {
+      throw err;
+    }
+    if (e.code === 1 || e.code === 128) {
+      return '';
+    }
+    throw err;
   }
+}
+
+async function hashGitIndex(cwd: string, signal?: AbortSignal): Promise<string> {
+  const relIndex = (await gitExec(cwd, ['rev-parse', '--git-path', 'index'], signal)).trim();
+  const absIndex = path.isAbsolute(relIndex) ? relIndex : path.resolve(cwd, relIndex);
+  try {
+    const bytes = await fs.promises.readFile(absIndex);
+    return crypto.createHash('sha256').update(bytes).digest('hex');
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return 'missing';
+    }
+    throw err;
+  }
+}
+
+async function collectUntrackedFilesDiff(cwd: string, signal?: AbortSignal): Promise<string> {
+  const rawList = await gitExec(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], signal);
+  if (!rawList) return '';
+
+  const relPaths = rawList
+    .split('\0')
+    .filter((p) => p.length > 0 && !UNTRACKED_EXCLUDE_RE.test(p));
+  if (relPaths.length === 0) return '';
+
+  const realRoot = fs.realpathSync(cwd);
+  const chunks: string[] = [];
+  let included = 0;
+
+  for (const relPath of relPaths) {
+    if (included >= MAX_UNTRACKED_FILES) {
+      chunks.push(`[...${relPaths.length - included} additional untracked file(s) omitted]`);
+      break;
+    }
+    const candidate = path.resolve(realRoot, relPath);
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    const relCheck = path.relative(realRoot, realTarget);
+    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(realTarget);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    if (stat.size > MAX_UNTRACKED_FILE_BYTES) {
+      chunks.push(`diff --git a/${relPath} b/${relPath}\nnew file (omitted: ${stat.size} bytes exceeds untracked preview cap)`);
+      included++;
+      continue;
+    }
+
+    const buf = await fs.promises.readFile(realTarget);
+    // Skip binary files containing NUL bytes in initial 8KB
+    const sampleLen = Math.min(buf.length, 8192);
+    let isBinary = false;
+    for (let i = 0; i < sampleLen; i++) {
+      if (buf[i] === 0) {
+        isBinary = true;
+        break;
+      }
+    }
+    if (isBinary) continue;
+
+    const text = buf.toString('utf-8');
+    const fileLines = text.length === 0 ? [] : text.replace(/\r\n/g, '\n').split('\n');
+    const addedLines = fileLines.map((l) => `+${l}`).join('\n');
+    chunks.push(
+      `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${fileLines.length} @@\n${addedLines}`,
+    );
+    included++;
+  }
+
+  return chunks.join('\n\n');
 }
 
 export async function collectFreshReviewDiff(
@@ -167,51 +281,85 @@ export async function collectFreshReviewDiff(
   let scopeDescription = '';
   const parts: string[] = [];
 
-  if (trimmedScope && SAFE_GIT_RANGE_RE.test(trimmedScope) && !trimmedScope.startsWith('-')) {
+  if (trimmedScope) {
+    if (!SAFE_GIT_RANGE_RE.test(trimmedScope) || trimmedScope.startsWith('-')) {
+      throw new Error(
+        `Invalid git review scope "${trimmedScope}": must be a valid git ref or range without leading dashes or shell metacharacters.`,
+      );
+    }
     scopeDescription = trimmedScope;
-    const rangeDiff = await gitQuiet(cwd, ['diff', trimmedScope, ...DIFF_EXCLUDES], signal);
+    const rangeDiff = await gitExec(cwd, ['diff', trimmedScope, ...DIFF_EXCLUDES], signal);
     if (rangeDiff.trim()) parts.push(`### git diff ${trimmedScope}\n${rangeDiff}`);
   } else {
+    // Verify this is a git working tree before optional ref lookups
+    await gitExec(cwd, ['rev-parse', '--is-inside-work-tree'], signal);
+
     // Default: commits ahead of upstream (or origin/main) plus working-tree changes
-    let baseRef = (await gitQuiet(cwd, ['rev-parse', '--abbrev-ref', '@{u}'], signal)).trim();
+    let baseRef = await gitOptionalRef(cwd, ['rev-parse', '--abbrev-ref', '@{u}'], signal);
     if (!baseRef) {
-      const hasOriginMain = (await gitQuiet(cwd, ['rev-parse', '--verify', 'origin/main'], signal)).trim();
+      const hasOriginMain = await gitOptionalRef(cwd, ['rev-parse', '--verify', 'origin/main'], signal);
       baseRef = hasOriginMain ? 'origin/main' : '';
     }
 
     if (baseRef) {
-      const mergeBase = (await gitQuiet(cwd, ['merge-base', 'HEAD', baseRef], signal)).trim();
+      const mergeBase = await gitOptionalRef(cwd, ['merge-base', 'HEAD', baseRef], signal);
       if (mergeBase) {
         scopeDescription = `${baseRef}...HEAD + uncommitted changes`;
-        const logSummary = (await gitQuiet(cwd, ['log', '--oneline', `${mergeBase}..HEAD`], signal)).trim();
+        const logSummary = (await gitExec(cwd, ['log', '--oneline', `${mergeBase}..HEAD`], signal)).trim();
         if (logSummary) parts.push(`### Commits (${mergeBase.slice(0, 8)}..HEAD)\n${logSummary}`);
-        const committedDiff = await gitQuiet(cwd, ['diff', `${mergeBase}..HEAD`, ...DIFF_EXCLUDES], signal);
+        const committedDiff = await gitExec(cwd, ['diff', `${mergeBase}..HEAD`, ...DIFF_EXCLUDES], signal);
         if (committedDiff.trim()) parts.push(`### Committed diff (${mergeBase.slice(0, 8)}..HEAD)\n${committedDiff}`);
+      } else {
+        scopeDescription = 'HEAD + uncommitted changes';
       }
     } else {
       scopeDescription = 'HEAD + uncommitted changes';
     }
 
-    const stagedDiff = await gitQuiet(cwd, ['diff', '--cached', ...DIFF_EXCLUDES], signal);
-    if (stagedDiff.trim()) parts.push(`### Staged diff\n${stagedDiff}`);
+    // Collect staged + unstaged diffs against a consistent Git index snapshot
+    let stagedDiff = '';
+    let unstagedDiff = '';
+    let consistent = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const indexBefore = await hashGitIndex(cwd, signal);
+      stagedDiff = await gitExec(cwd, ['diff', '--cached', ...DIFF_EXCLUDES], signal);
+      unstagedDiff = await gitExec(cwd, ['diff', ...DIFF_EXCLUDES], signal);
+      const indexAfter = await hashGitIndex(cwd, signal);
+      if (indexBefore === indexAfter) {
+        consistent = true;
+        break;
+      }
+    }
+    if (!consistent) {
+      throw new Error(
+        'Git index changed concurrently while collecting staged and unstaged diffs; retry fresh review once repository modifications settle.',
+      );
+    }
 
-    const unstagedDiff = await gitQuiet(cwd, ['diff', ...DIFF_EXCLUDES], signal);
+    if (stagedDiff.trim()) parts.push(`### Staged diff\n${stagedDiff}`);
     if (unstagedDiff.trim()) parts.push(`### Unstaged diff\n${unstagedDiff}`);
+
+    const untrackedDiff = await collectUntrackedFilesDiff(cwd, signal);
+    if (untrackedDiff.trim()) parts.push(`### Untracked files\n${untrackedDiff}`);
   }
 
-  let combined = parts.join('\n\n').trim();
+  const combined = parts.join('\n\n').trim();
+  // Redact the COMPLETE diff before truncating so credentials near the cap are never sliced unmasked
+  const redactedFull = redactSecrets(combined, { force: true });
+  const redacted = redactedFull !== combined;
+
+  let finalDiff = redactedFull;
   let truncated = false;
-  if (combined.length > MAX_DIFF_CHARS) {
-    combined = combined.slice(0, MAX_DIFF_CHARS) + '\n\n[...diff truncated to fit fresh-review context budget]';
+  if (finalDiff.length > MAX_DIFF_CHARS) {
+    finalDiff = finalDiff.slice(0, MAX_DIFF_CHARS) + '\n\n[...diff truncated to fit fresh-review context budget]';
     truncated = true;
   }
 
-  const redactedText = redactSecrets(combined, { force: true });
   return {
-    diff: redactedText,
+    diff: finalDiff,
     scopeDescription: scopeDescription || 'workspace changes',
     truncated,
-    redacted: redactedText !== combined,
+    redacted,
   };
 }
 
@@ -261,23 +409,47 @@ function normalizeFixCheck(raw: unknown): FreshReviewFixCheck | null {
 
 /**
  * Parse and normalize the structured JSON response from a fresh reviewer call.
- * Tolerates markdown code fences around JSON from local models.
+ * Parses raw JSON first; only if that fails does it unwrap a Markdown code fence
+ * enclosing the entire response (preventing fenced examples embedded inside
+ * valid JSON string fields from being extracted as the report).
  */
 export function parseFreshReviewResponse(rawText: string): FreshReviewReport {
-  let cleaned = rawText.trim();
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
-  if (fenceMatch) {
-    cleaned = fenceMatch[1].trim();
-  }
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  const cleaned = rawText.trim();
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(cleaned);
+  } catch {
+    const fullFenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(cleaned);
+    if (fullFenceMatch) {
+      parsedRaw = JSON.parse(fullFenceMatch[1].trim());
+    } else {
+      const firstBrace = cleaned.indexOf('{');
+      const lastBrace = cleaned.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        parsedRaw = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } else {
+        throw new Error('Fresh review response did not contain valid JSON.');
+      }
+    }
   }
 
-  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-  const mapFindings = (arr: unknown): FreshReviewFinding[] =>
-    Array.isArray(arr) ? arr.map(normalizeFinding).filter((f): f is FreshReviewFinding => f !== null) : [];
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    throw new Error('Fresh review response must be a JSON object.');
+  }
+  const parsed = parsedRaw as Record<string, unknown>;
+  if (
+    !Array.isArray(parsed.blocker) ||
+    !Array.isArray(parsed.major) ||
+    !Array.isArray(parsed.minor) ||
+    !Array.isArray(parsed.fixChecks)
+  ) {
+    throw new Error(
+      'Fresh review response is missing required report arrays (blocker, major, minor, fixChecks).',
+    );
+  }
+
+  const mapFindings = (arr: unknown[]): FreshReviewFinding[] =>
+    arr.map(normalizeFinding).filter((f): f is FreshReviewFinding => f !== null);
 
   return {
     blocker: mapFindings(parsed.blocker),
@@ -289,9 +461,9 @@ export function parseFreshReviewResponse(rawText: string): FreshReviewReport {
     upgradeRisk: typeof parsed.upgradeRisk === 'string' && parsed.upgradeRisk.trim()
       ? parsed.upgradeRisk.trim()
       : null,
-    fixChecks: Array.isArray(parsed.fixChecks)
-      ? parsed.fixChecks.map(normalizeFixCheck).filter((c): c is FreshReviewFixCheck => c !== null)
-      : [],
+    fixChecks: parsed.fixChecks
+      .map(normalizeFixCheck)
+      .filter((c): c is FreshReviewFixCheck => c !== null),
   };
 }
 
@@ -343,7 +515,13 @@ export function buildFreshReviewPrompts(
 /**
  * Resolve which provider + model should run the fresh review:
  *   1. Configured Auto-Auditor reviewer model (`autoAuditorConfig.auditorProvider` + `auditorModel`)
- *   2. Active default provider + model
+ *      when that provider is enabled and configured (`isProviderConfigured`).
+ *   2. Active default provider + model when no separate reviewer provider override is configured.
+ *
+ * Security: if an explicit Auto-Auditor reviewer provider was configured to a
+ * different provider than the active default and is currently disabled or
+ * unconfigured, fail closed rather than silently sending unpublished code to a
+ * substitute provider.
  */
 export function resolveFreshReviewerModel(providerRegistry: ProviderRegistry): {
   providerId: string;
@@ -354,15 +532,38 @@ export function resolveFreshReviewerModel(providerRegistry: ProviderRegistry): {
   };
   const audCfg = normalizeAutoAuditorConfig(settings.autoAuditorConfig);
 
-  const preferredModel = audCfg.auditorModel?.trim();
-  const preferredProvider = audCfg.auditorProvider?.trim() || settings.defaultProvider;
-  if (preferredModel && preferredProvider && providerRegistry.getProvider(preferredProvider as ProviderId)) {
-    return { providerId: preferredProvider, model: preferredModel };
+  const isConfigured = (id: string): boolean =>
+    Boolean(providerRegistry.getProvider(id as ProviderId)) &&
+    providerRegistry.isProviderConfigured(id as ProviderId);
+
+  const explicitProvider = audCfg.auditorProvider?.trim() || '';
+  const preferredModel = audCfg.auditorModel?.trim() || '';
+  const defaultProvider = settings.defaultProvider || 'ollama';
+  const defaultModel = settings.defaultModel || '';
+  const preferredProvider = explicitProvider || defaultProvider;
+
+  if (preferredModel && preferredProvider) {
+    if (isConfigured(preferredProvider)) {
+      return { providerId: preferredProvider, model: preferredModel };
+    }
+    if (explicitProvider && explicitProvider !== defaultProvider) {
+      throw new Error(
+        `Configured Auto-Auditor reviewer provider "${explicitProvider}" is disabled or not configured. Refusing to silently send workspace changes to substitute provider "${defaultProvider}". Enable "${explicitProvider}" or clear the Auto-Auditor reviewer override.`,
+      );
+    }
+  } else if (explicitProvider && explicitProvider !== defaultProvider && !isConfigured(explicitProvider)) {
+    throw new Error(
+      `Configured Auto-Auditor reviewer provider "${explicitProvider}" is disabled or not configured. Refusing to silently send workspace changes to substitute provider "${defaultProvider}". Enable "${explicitProvider}" or clear the Auto-Auditor reviewer override.`,
+    );
+  }
+
+  if (!isConfigured(defaultProvider)) {
+    throw new Error(`Default reviewer provider "${defaultProvider}" is disabled or not configured.`);
   }
 
   return {
-    providerId: settings.defaultProvider || 'ollama',
-    model: settings.defaultModel || '',
+    providerId: defaultProvider,
+    model: defaultModel,
   };
 }
 
@@ -415,12 +616,15 @@ export async function runFreshReview(
     throw new Error('No reviewer or default model is configured for fresh-agent review.');
   }
 
-  const { systemPrompt, userPrompt } = buildFreshReviewPrompts(
+  const { systemPrompt, userPrompt: rawUserPrompt } = buildFreshReviewPrompts(
     scopeDescription,
     diff,
     input.pushbacks ?? [],
     input.fixes ?? [],
   );
+  // Apply forced redaction to the complete outbound prompt (covering pushbacks, fixes, and diff)
+  const userPrompt = redactSecrets(rawUserPrompt, { force: true });
+  const anyRedacted = redacted || userPrompt !== rawUserPrompt;
 
   let rawResponse: string;
   if (deps.callReviewer) {
@@ -434,7 +638,7 @@ export async function runFreshReview(
     });
   } else {
     const provider = deps.providerRegistry.getProvider(providerId as ProviderId);
-    if (!provider) {
+    if (!provider || !deps.providerRegistry.isProviderConfigured(providerId as ProviderId)) {
       throw new Error(`Reviewer provider "${providerId}" is not available or disabled.`);
     }
     const settings = deps.providerRegistry.getSettings();
@@ -484,6 +688,6 @@ export async function runFreshReview(
     reviewerModel: model,
     scopeDescription,
     diffTruncated: truncated,
-    diffRedacted: redacted,
+    diffRedacted: anyRedacted,
   };
 }

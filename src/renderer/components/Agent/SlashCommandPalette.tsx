@@ -170,8 +170,8 @@ const SlashCommandPalette: React.FC<SlashCommandPaletteProps> = ({
               onMouseDown={(e) => {
                 // Prevent textarea blur before selection
                 e.preventDefault();
-                onSelect(item);
               }}
+              onClick={() => onSelect(item)}
               className={`w-full text-left px-3 py-2 flex items-start gap-2 transition-colors ${
                 isSelected ? 'bg-surface1 text-text' : 'text-text hover:bg-surface1/60'
               }`}

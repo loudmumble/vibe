@@ -49,12 +49,9 @@ The argument is a URL or pasted text, possibly with screenshots.
    - **Docs gap**: the experiment is the docs change, if one is warranted.
    - More than one experiment is fine when there are genuinely different approaches worth comparing. Don't pad.
 6. **Show it**:
-   - **UI changes** need screenshots or a short video. Run AgentsInTheCloud (`bun run web`), stage it via `docs/automation.md`, and capture with Playwright.
+   - **UI changes** need screenshots or a short video. Start the target project using its documented dev/preview command (e.g. from `package.json` or `README.md`), capture screenshots with Vibe's `browser_navigate` / `browser_screenshot` tools (or the target project's documented Playwright/capture command), and save them under `media/` next to `report.json` (reference them as `![caption](media/file.png)` or `<video src="media/demo.webm">`).
    - **CLI, installer, or other terminal changes**: put the real before/after output in fenced `text` blocks in the experiment body, trimmed to the lines that matter.
-   - **Running AgentsInTheCloud inside AgentsInTheCloud** has two traps:
-     - This workspace's `HTTP_PROXY`/`HTTPS_PROXY` are inherited by everything you start, so the inner instance's outbound traffic goes through the outer proxy and its policy. When a repro depends on the inner instance's own networking, unset them for that process and say so.
-     - A fresh instance opens a "Set up AgentsInTheCloud" dialog over every page. Dismiss it before capturing: `curl -X POST -H 'Origin: http://localhost:<port>' http://localhost:<port>/onboarding/finish`.
-   - If the real environment can't be reproduced (e.g. LAN networking from a nested instance), demonstrate the closest real thing (a real request through the real proxy, a script), and say plainly what you couldn't show.
+   - If the real environment can't be reproduced (e.g. hardware-specific or external-network behavior), demonstrate the closest real thing (a focused test, script, or mock repro) and say plainly what you couldn't show in `unverified`.
 7. **Recommend**: commit to one recommendation with a confidence level (`high` / `medium` / `low`) and the one reason that drives it.
 8. **Draft replies**: one per realistic decision (usually 2–3), in the maintainer's voice: friendly, informal, lighthearted, brief (see the copy guidelines in `AGENTS.md`). Never post anything yourself.
 

@@ -474,6 +474,8 @@ export interface Skill {
   description: string;
   filePath: string;
   baseDir: string;
+  /** Canonical realpath of baseDir recorded at discovery time for containment checks. */
+  realBaseDir?: string;
   source: 'user' | 'project' | 'path' | 'builtin';
   disableModelInvocation: boolean;
   content: string;

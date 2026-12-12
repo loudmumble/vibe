@@ -1,5 +1,6 @@
 import type { PublishConfig, DetectResult, PreviewResult, PublishRunResult, RegistryEntry } from '../../main/publish/publish-types';
 import type { MobileServerConfig } from '../../main/mobile-server-config';
+import type { IcmStatusIpcResult, IcmGraphIpcResult, IcmReadFileIpcResult } from '../../main/orchestrator/icm-types';
 
 export interface MobileConfigResult {
   success: boolean;
@@ -719,8 +720,9 @@ export interface ElectronAPI {
   orchestratorSkills:              ()                                   => Promise<IpcResult>;
   orchestratorTemplates:           ()                                   => Promise<IpcResult>;
   orchestratorExpandTpl:           (name: string, args: string)         => Promise<IpcResult>;
-  orchestratorIcmStatus:           ()                                   => Promise<{ success: boolean; status?: unknown; error?: string }>;
-  orchestratorIcmGraph:            ()                                   => Promise<{ success: boolean; graph?: unknown; error?: string }>;
+  orchestratorIcmStatus:           ()                                   => Promise<IcmStatusIpcResult>;
+  orchestratorIcmGraph:            ()                                   => Promise<IcmGraphIpcResult>;
+  orchestratorIcmReadFile:         (graphCwd: string, relPath: string)  => Promise<IcmReadFileIpcResult>;
   orchestratorModels:              ()                                   => Promise<IpcResult>;
   orchestratorRefreshModels:       ()                                   => Promise<IpcResult>;
   orchestratorSetCwd:              (cwd: string)                         => Promise<IpcResult>;

@@ -58,5 +58,5 @@ Write an inline visualization that is a list of the proposals, with each proposa
 Do not repeat the proposals, you only write them once.
 
 ### Fallback Presentation technique
-Write a html file into a temporary location that has pairs of proposal + background-section in foldout. Then also respond with the proposals without background sections inline, and after every proposal emit a link to the html file at the correct anchor, that when clicked, will open the html file at that proposals foldout. background sections always start collapsed. use ``fallback-render.html` (load via `read_skill_resource(skill="vplan", path="fallback-render.html")`)` as a template.
+Write an HTML file into a temporary location (e.g. `/tmp/vplan-<slug>.html`) that has pairs of proposal + background-section in foldouts (always starting collapsed), using `fallback-render.html` (load via `read_skill_resource(skill="vplan", path="fallback-render.html")`) as a template. Because Vibe's Markdown renderer strips `file:` links for security, respond with the concise proposals inline and provide the copyable absolute path to the HTML report (and offer or run the platform open command such as `xdg-open` / `open` with the user's approval) plus the anchor IDs (`#p1`, `#p2`, …) for each proposal's foldout.
 

@@ -7,34 +7,114 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const reportPath = process.argv[2];
+const rawArgs = process.argv.slice(2);
+let reportPath = '';
+let repoDir = process.cwd();
+for (let i = 0; i < rawArgs.length; i++) {
+  if (rawArgs[i] === '--repo' && i + 1 < rawArgs.length) {
+    repoDir = resolve(rawArgs[++i]);
+  } else if (!rawArgs[i].startsWith('--') && !reportPath) {
+    reportPath = rawArgs[i];
+  }
+}
+
 if (!reportPath) {
-  console.error('Usage: node render.mjs <path/to/report.json>');
+  console.error('Usage: node render.mjs <path/to/report.json> [--repo <repo-root>]');
   process.exit(1);
 }
 
 const resolvedReportPath = resolve(reportPath);
 const baseDir = dirname(resolvedReportPath);
+const realBaseDir = realpathSync(baseDir);
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const report = JSON.parse(readFileSync(resolvedReportPath, 'utf8'));
+
+const MAX_EMBED_MEDIA_BYTES = 10 * 1024 * 1024;
+const IMAGE_MIMES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+const VIDEO_MIMES = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+};
 
 function esc(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function embedLocalMedia(relPath, kind) {
+  const cleaned = String(relPath ?? '').trim();
+  if (!cleaned || cleaned.includes('\0') || cleaned.startsWith('/') || cleaned.includes('..')) {
+    return null;
+  }
+  const normalized = cleaned.replace(/\\/g, '/');
+  if (!normalized.startsWith('media/')) {
+    return null;
+  }
+  const ext = extname(normalized).toLowerCase();
+  const mime = kind === 'video' ? VIDEO_MIMES[ext] : IMAGE_MIMES[ext];
+  if (!mime) return null;
+
+  const mediaRoot = resolve(realBaseDir, 'media');
+  let realMediaRoot;
+  try {
+    realMediaRoot = realpathSync(mediaRoot);
+  } catch {
+    return null;
+  }
+  const relMediaCheck = relative(realBaseDir, realMediaRoot);
+  if (relMediaCheck.startsWith('..')) return null;
+
+  const candidate = resolve(realBaseDir, normalized);
+  let realTarget;
+  let stat;
+  try {
+    realTarget = realpathSync(candidate);
+    stat = statSync(realTarget);
+  } catch {
+    return null;
+  }
+  const relCheck = relative(realMediaRoot, realTarget);
+  if (!relCheck || relCheck.startsWith('..') || !stat.isFile() || stat.size > MAX_EMBED_MEDIA_BYTES) {
+    return null;
+  }
+  const b64 = readFileSync(realTarget).toString('base64');
+  return `data:${mime};base64,${b64}`;
 }
 
 function renderInlineMd(text) {
-  let out = esc(text);
+  const tokens = [];
+  const stash = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000T${idx}\u0000`;
+  };
+
+  // Validate and embed local media/ markdown images before escaping the rest
+  let work = String(text ?? '').replace(/!\[([^\]]*)\]\((media\/[^)\s]+)\)/g, (match, alt, src) => {
+    const dataUri = embedLocalMedia(src, 'image');
+    if (!dataUri) return match;
+    return stash(`<img src="${dataUri}" alt="${esc(alt)}" style="max-width:100%;border-radius:8px;margin:8px 0;" />`);
+  });
+
+  let out = esc(work);
   out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" rel="noopener noreferrer">$1</a>');
+  out = out.replace(/\u0000T(\d+)\u0000/g, (_m, i) => tokens[Number(i)] ?? '');
   return out;
 }
 
@@ -68,6 +148,16 @@ function renderSimpleMd(mdText) {
       codeBuf.push(line);
       continue;
     }
+    // Allow strictly validated local media/ video embeds (`<video ... src="media/...">`)
+    const videoMatch = /^\s*<video\b[^>]*\bsrc=["'](media\/[^"'\s]+)["'][^>]*>(?:<\/video>)?\s*$/i.exec(line);
+    if (videoMatch) {
+      flushList();
+      const dataUri = embedLocalMedia(videoMatch[1], 'video');
+      if (dataUri) {
+        blocks.push(`<video controls playsinline style="max-width:100%;border-radius:8px;margin:8px 0;" src="${dataUri}"></video>`);
+        continue;
+      }
+    }
     const listMatch = /^\s*[-*]\s+(.*)$/.exec(line);
     if (listMatch) {
       listBuf.push(listMatch[1]);
@@ -97,7 +187,7 @@ function getBranchDiff(branch, diffPaths) {
     if (Array.isArray(diffPaths) && diffPaths.length > 0) {
       args.push('--', ...diffPaths);
     }
-    return execFileSync('git', args, { cwd: baseDir, encoding: 'utf8', maxBuffer: 512 * 1024 });
+    return execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', maxBuffer: 512 * 1024 });
   } catch {
     return '';
   }
@@ -116,7 +206,7 @@ const html = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src data:;" />
 <title>Feedback Triage — ${esc(report.source?.label ?? 'Report')}</title>
 <style>
   :root { color-scheme: dark; }
@@ -193,12 +283,16 @@ const mdLines = [
   `- **Reporter:** ${report.reporter?.name ?? 'Unknown'}`,
   `- **Classification:** ${classification.type}`,
   `- **Goal:** ${report.goal ?? ''}`,
-  report.recommendation ? `- **Recommendation (${report.recommendation.confidence}):** ${report.recommendation.action} — ${report.recommendation.why}` : '',
+  ...(report.proposal ? [`- **Reporter Proposal:** ${report.proposal}`] : []),
+  ...(report.recommendation ? [`- **Recommendation (${report.recommendation.confidence}):** ${report.recommendation.action} — ${report.recommendation.why}`] : []),
   '',
   ...(claims.length > 0 ? ['## Verified Claims', '', ...claims.map((c) => `- **[${c.verdict}]** ${c.claim} — ${c.evidence}`), ''] : []),
   ...(experiments.length > 0 ? ['## Experiments', '', ...experiments.map((e) => `### ${e.title} (\`${e.branch}\`, confidence: ${e.confidence})\n\n${e.body}`), ''] : []),
+  ...(openQuestions.length > 0 ? ['## Open Questions', '', ...openQuestions.map((q) => `- **${q.question}** — ${q.recommendation ?? ''}`), ''] : []),
   ...(replies.length > 0 ? ['## Draft Replies', '', ...replies.map((r) => `### ${r.decision}\n\n${r.text}`), ''] : []),
-].filter((l) => l !== undefined);
+  ...(report.notes ? ['## Investigation Notes', '', String(report.notes), ''] : []),
+  ...(report.unverified ? ['## Unverified', '', String(report.unverified), ''] : []),
+];
 
 const outHtml = join(baseDir, 'report.html');
 const outMd = join(baseDir, 'report.md');

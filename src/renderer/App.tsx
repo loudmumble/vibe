@@ -384,6 +384,26 @@ const App: React.FC = () => {
     }
   }, [addFile, incrementAction]);
 
+  const handleOpenIcmGraphFile = useCallback(async (graphCwd: string, relPath: string) => {
+    const result = await window.electronAPI.orchestratorIcmReadFile(graphCwd, relPath);
+    if (result.success && result.content !== undefined && result.filePath) {
+      const name = result.filePath.split('/').pop() || 'Untitled';
+      if (result.isBinary) {
+        addFile({
+          name,
+          path: result.filePath,
+          content: '',
+          isModified: false,
+          language: 'plaintext',
+          binaryInfo: { fileSize: result.fileSize ?? 0, hexDump: result.content },
+        });
+      } else {
+        addFile({ name, path: result.filePath, content: result.content, isModified: false, language: '' });
+      }
+      incrementAction('filesOpened');
+    }
+  }, [addFile, incrementAction]);
+
   // Open a project folder: set the file-tree root AND propagate the working
   // directory to the orchestrator so the agent/model operates inside the opened
   // project (single source of truth for "the loaded project").
@@ -1081,7 +1101,7 @@ const App: React.FC = () => {
         <div style={{ display: rightPanel === 'speckit' ? 'flex' : 'none', flexDirection: 'column', height: '100%' }}>
           <ErrorBoundary name="Workflows">
             <Suspense fallback={<PanelLoader name="Workflows" />}>
-              <WorkflowsPanel onOpenFile={handleFileOpen} />
+              <WorkflowsPanel currentPath={currentPath} onOpenIcmFile={handleOpenIcmGraphFile} />
             </Suspense>
           </ErrorBoundary>
         </div>

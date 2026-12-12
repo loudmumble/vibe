@@ -20,18 +20,24 @@ import {
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry } from './prompt-templates';
 import { expandSlashCommand } from './slash-expander';
+import { PARALLEL_SAFE_TOOLS, PLAN_MODE_ALLOWED_TOOLS } from './tool-pipeline';
 import type { ProviderRegistry } from './providers/registry';
 
-function createMockProviderRegistry(settingsOverride: Record<string, unknown> = {}): ProviderRegistry {
+function createMockProviderRegistry(
+  settingsOverride: Record<string, unknown> = {},
+  configuredIds: string[] = ['openai', 'ollama', 'anthropic'],
+): ProviderRegistry {
   const settings = {
     defaultProvider: 'ollama',
     defaultModel: 'qwen3-coder:32b',
     autoAuditorConfig: {},
     ...settingsOverride,
   };
+  const configured = new Set(configuredIds);
   return {
     getSettings: () => settings,
     getProvider: (id: string) => (id === 'openai' || id === 'ollama' || id === 'anthropic' ? ({ id } as unknown) : undefined),
+    isProviderConfigured: (id: string) => configured.has(id),
   } as unknown as ProviderRegistry;
 }
 
@@ -102,7 +108,7 @@ describe('Fresh-Agent Review Engine', () => {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   });
 
-  it('prefers Auto-Auditor reviewer model when configured and falls back to default model', () => {
+  it('prefers configured Auto-Auditor reviewer model and fails closed rather than silently substituting an unconfigured explicit provider', () => {
     const withAuditor = createMockProviderRegistry({
       autoAuditorConfig: { auditorProvider: 'anthropic', auditorModel: 'claude-sonnet-4-5' },
     });
@@ -116,15 +122,32 @@ describe('Fresh-Agent Review Engine', () => {
       providerId: 'ollama',
       model: 'qwen3-coder:32b',
     });
+
+    // Explicit auditorProvider that is disabled/unconfigured must NOT silently leak to defaultProvider
+    const disabledAuditor = createMockProviderRegistry(
+      { autoAuditorConfig: { auditorProvider: 'anthropic', auditorModel: 'claude-sonnet-4-5' } },
+      ['ollama'],
+    );
+    expect(() => resolveFreshReviewerModel(disabledAuditor)).toThrow(/Refusing to silently send/);
+
+    // run_fresh_review must not be in PARALLEL_SAFE_TOOLS or PLAN_MODE_ALLOWED_TOOLS
+    expect(PARALLEL_SAFE_TOOLS.has('run_fresh_review')).toBe(false);
+    expect(PLAN_MODE_ALLOWED_TOOLS.has('run_fresh_review')).toBe(false);
   });
 
-  it('redacts secrets in git diff before sending to reviewer and parses structured response', async () => {
+  it('redacts secrets in git diff and assembled userPrompt (pushbacks/fixes), includes untracked files, and rejects invalid scopes/refs', async () => {
     const fakeKey = 'sk-proj-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6';
+    const pushbackKey = 'ghp_' + 'abcdef1234567890abcdef1234567890abcd';
     fs.writeFileSync(path.join(tmpRepo, 'app.ts'), `export const apiKey = "${fakeKey}";\n`);
 
     const collected = await collectFreshReviewDiff(tmpRepo);
     expect(collected.redacted).toBe(true);
     expect(collected.diff).not.toContain(fakeKey);
+
+    // Invalid non-blank scope must reject instead of falling back to default
+    await expect(collectFreshReviewDiff(tmpRepo, '--output=/tmp/evil')).rejects.toThrow(/Invalid git review scope/);
+    // Missing git ref must propagate error instead of returning an empty zero-findings diff
+    await expect(collectFreshReviewDiff(tmpRepo, 'nonexistent-ref-xyz..HEAD')).rejects.toThrow();
 
     const pr = createMockProviderRegistry({
       autoAuditorConfig: { auditorProvider: 'openai', auditorModel: 'gpt-5' },
@@ -133,7 +156,7 @@ describe('Fresh-Agent Review Engine', () => {
     const result = await runFreshReview(
       {
         cwd: tmpRepo,
-        pushbacks: ['minor style nit: intentional'],
+        pushbacks: [`minor style nit: token ${pushbackKey} was test-only`],
         fixes: [{ commit: 'abc1234', finding: 'Fixed null deref' }],
       },
       {
@@ -142,7 +165,7 @@ describe('Fresh-Agent Review Engine', () => {
           expect(req.providerId).toBe('openai');
           expect(req.model).toBe('gpt-5');
           expect(req.userPrompt).not.toContain(fakeKey);
-          expect(req.userPrompt).toContain('minor style nit: intentional');
+          expect(req.userPrompt).not.toContain(pushbackKey);
           expect(req.userPrompt).toContain('abc1234: Fixed null deref');
           return '```json\n' + JSON.stringify({
             blocker: [
@@ -169,14 +192,43 @@ describe('Fresh-Agent Review Engine', () => {
     expect(result.report.blocker).toHaveLength(1);
     expect(result.report.blocker[0]?.repro?.hit).toBe(true);
     expect(result.report.fixChecks[0]?.verdict).toBe('resolved');
+
+    // Untracked-only workspace must NOT be treated as empty
+    execFileSync('git', ['checkout', '--', 'app.ts'], { cwd: tmpRepo });
+    fs.writeFileSync(path.join(tmpRepo, 'brand-new.ts'), 'export const fresh = 42;\n');
+    const untrackedCollected = await collectFreshReviewDiff(tmpRepo);
+    expect(untrackedCollected.diff).toContain('brand-new.ts');
+    expect(untrackedCollected.diff).toContain('+export const fresh = 42;');
   });
 
-  it('builds prompts and parses minimal valid review responses', () => {
+  it('builds prompts, parses raw JSON containing embedded code fences first, and rejects empty {} reports', () => {
     const { systemPrompt, userPrompt } = buildFreshReviewPrompts('main...HEAD', 'diff --git a/a b/a', [], []);
     expect(systemPrompt).toContain('zero prior implementer bias');
     expect(userPrompt).toContain('Leave `fixChecks` as an empty array');
-    const parsed = parseFreshReviewResponse('{"blocker":[],"major":[],"minor":[],"serializedState":null,"upgradeRisk":"Schema v2 migration","fixChecks":[]}');
+
+    const withEmbeddedFence = JSON.stringify({
+      blocker: [],
+      major: [
+        {
+          title: 'Example with fence',
+          file: 'a.ts',
+          line: 1,
+          detail: 'See:\n```json\n{"not":"the report"}\n```',
+          suggestion: 'Fix it',
+          repro: null,
+        },
+      ],
+      minor: [],
+      serializedState: null,
+      upgradeRisk: 'Schema v2 migration',
+      fixChecks: [],
+    });
+    const parsed = parseFreshReviewResponse(withEmbeddedFence);
     expect(parsed.upgradeRisk).toBe('Schema v2 migration');
+    expect(parsed.major).toHaveLength(1);
+    expect(parsed.major[0]?.title).toBe('Example with fence');
+
+    expect(() => parseFreshReviewResponse('{}')).toThrow(/missing required report arrays/);
   });
 });
 
@@ -225,13 +277,14 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
     }
   });
 
-  it('land_side_branch_pr blocks non-/land runs, unattended runs, and protected branches', async () => {
-    const ac = new AbortController();
+  it('land_side_branch_pr blocks non-/land runs, unattended runs, protected branches, invalid base_branch, and secrets, while recognizing derived-signal runs by requestId', async () => {
+    const parentAc = new AbortController();
+    const derivedAc = new AbortController();
     const baseCtx = {
       sessionId: 's-land',
-      messageId: 'm1',
+      messageId: 'land-req-1',
       agentId: 'sisyphus' as const,
-      abort: ac.signal,
+      abort: derivedAc.signal, // Simulates AgentLoop passing a derived child AbortController
       cwd: tmpRepo,
     };
 
@@ -240,19 +293,47 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
     expect(unauth.success).toBe(false);
     expect(unauth.error).toContain('Not authorized');
 
-    // 2. Authorized /land run on main -> blocked
-    beginLandAuthorization(ac.signal);
+    // 2. Authorized /land run keyed by parent signal + requestId -> recognized even with derived signal
+    beginLandAuthorization(parentAc.signal, 'land-req-1');
     try {
       const onMain = await landSideBranchPrTool.execute({}, baseCtx);
       expect(onMain.success).toBe(false);
       expect(onMain.error).toContain('Protected branch');
 
-      // 3. Unattended run even with authorized signal -> blocked
+      // 3. Unattended run even with authorized signal/requestId -> blocked
       const unattended = await landSideBranchPrTool.execute({}, { ...baseCtx, unattended: true });
       expect(unattended.success).toBe(false);
       expect(unattended.error).toContain('Unattended');
+
+      // 4. Switch to a side branch with a local bare origin remote
+      const bareRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-land-remote-'));
+      try {
+        execFileSync('git', ['init', '--bare'], { cwd: bareRemote });
+        execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: tmpRepo });
+        execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: tmpRepo });
+
+        execFileSync('git', ['checkout', '-b', 'feat/side-test'], { cwd: tmpRepo });
+        const badBase = await landSideBranchPrTool.execute({ base_branch: 'bad base!' }, baseCtx);
+        expect(badBase.success).toBe(false);
+        expect(badBase.error).toContain('Invalid base_branch');
+
+        // 5. Commit a secret on the side branch -> pre-push secret scan must block before push
+        const leaked = 'sk-proj-' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4';
+        fs.writeFileSync(path.join(tmpRepo, 'leak.ts'), `export const k = "${leaked}";\n`);
+        execFileSync('git', ['add', 'leak.ts'], { cwd: tmpRepo });
+        execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'add leak'], { cwd: tmpRepo });
+        const blockedSecret = await landSideBranchPrTool.execute({ create_pr: false }, baseCtx);
+        expect(blockedSecret.success).toBe(false);
+        expect(blockedSecret.error).toContain('Secret');
+
+        // Confirm nothing was pushed to bare remote for feat/side-test
+        const refs = execFileSync('git', ['for-each-ref', 'refs/heads/feat/side-test'], { cwd: bareRemote, encoding: 'utf-8' });
+        expect(refs.trim()).toBe('');
+      } finally {
+        fs.rmSync(bareRemote, { recursive: true, force: true });
+      }
     } finally {
-      endLandAuthorization(ac.signal);
+      endLandAuthorization(parentAc.signal, 'land-req-1');
     }
 
     expect(isProtectedLandBranch('main')).toBe(true);
@@ -261,9 +342,17 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
     expect(isProtectedLandBranch('feat/my-side-branch')).toBe(false);
   });
 
-  it('feedback-triage render.mjs generates CSP-safe report.html and report.md under Node', () => {
+  it('feedback-triage render.mjs generates CSP-safe report.html (with embedded local media) and complete report.md under Node', () => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-triage-render-'));
     try {
+      const mediaDir = path.join(workDir, 'media');
+      fs.mkdirSync(mediaDir, { recursive: true });
+      // Minimal valid 1x1 PNG
+      fs.writeFileSync(
+        path.join(mediaDir, 'shot.png'),
+        Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+      );
+
       const reportJson = path.join(workDir, 'report.json');
       fs.writeFileSync(
         reportJson,
@@ -272,10 +361,14 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
           reporter: { name: 'alice', avatarUrl: '' },
           classification: { type: 'bug', reproduced: true },
           goal: 'I want builds to pass.',
+          proposal: 'Reporter suggested caching artifacts.',
           recommendation: { action: 'Apply small fix', confidence: 'high', why: 'Root cause confirmed.' },
-          claims: [{ claim: 'Fails on Node 22', verdict: 'true', evidence: 'Verified locally.' }],
+          claims: [{ claim: 'Fails on Node 22', verdict: 'true', evidence: 'Verified locally.\n\n![repro](media/shot.png)' }],
           experiments: [],
+          openQuestions: [{ question: 'Should we backport?', recommendation: 'No, next minor is enough.' }],
           replies: [{ decision: 'If merged', text: 'Fixed in PR.' }],
+          notes: 'Checked CI logs on Linux.',
+          unverified: 'Did not test Windows ARM64.',
         }),
       );
 
@@ -284,9 +377,15 @@ describe('workflow-tools security: write_handoff_doc & land_side_branch_pr', () 
 
       const html = fs.readFileSync(path.join(workDir, 'report.html'), 'utf-8');
       const md = fs.readFileSync(path.join(workDir, 'report.md'), 'utf-8');
-      expect(html).toContain('Content-Security-Policy');
+      expect(html).toContain("Content-Security-Policy");
+      expect(html).toContain('media-src data:;');
+      expect(html).toContain('data:image/png;base64,');
       expect(html).toContain('GitHub issue #1');
       expect(md).toContain('Apply small fix');
+      expect(md).toContain('Reporter suggested caching artifacts.');
+      expect(md).toContain('Should we backport?');
+      expect(md).toContain('Checked CI logs on Linux.');
+      expect(md).toContain('Did not test Windows ARM64.');
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
     }

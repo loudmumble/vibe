@@ -149,6 +149,12 @@ function validateDescription(description: string | undefined): string[] {
 
 export class SkillRegistry {
   private skills: Map<string, Skill> = new Map();
+  /** Canonical working directory passed to loadDefaults(), if any. */
+  private loadedCwd: string | null = null;
+
+  getLoadedCwd(): string | null {
+    return this.loadedCwd;
+  }
 
   // ── Discovery ───────────────────────────────────────────────────────────
 
@@ -312,6 +318,15 @@ export class SkillRegistry {
   loadDefaults(cwd: string): LoadSkillsResult {
     const allSkills: Skill[] = [];
     const allDiagnostics: SkillDiagnostic[] = [];
+    if (cwd) {
+      try {
+        this.loadedCwd = fs.realpathSync(path.resolve(cwd));
+      } catch {
+        this.loadedCwd = path.resolve(cwd);
+      }
+    } else {
+      this.loadedCwd = null;
+    }
 
     // 1. Built-in & bundled skills
     const builtinResult = this.loadBuiltins();
@@ -402,8 +417,10 @@ export class SkillRegistry {
   }
 
   /**
-   * Safely read a companion resource file inside a registered skill's `baseDir`.
-   * Rejects absolute paths, traversal segments, and symlinks escaping `baseDir`.
+   * Safely read a file inside a registered skill's canonical `realBaseDir`
+   * (including its primary `SKILL.md` and companion resources).
+   * Rejects absolute paths, traversal segments, directory symlink swaps after
+   * discovery, and file symlinks escaping `realBaseDir`.
    */
   readResource(
     skillName: string,
@@ -414,7 +431,7 @@ export class SkillRegistry {
     if (!skill) {
       return { ok: false, error: `Unknown skill "${skillName}".` };
     }
-    if (!skill.baseDir) {
+    if (!skill.baseDir || !skill.realBaseDir) {
       return { ok: false, error: `Skill "${skill.name}" has no companion resource directory.` };
     }
     if (!relativePath || relativePath.includes('\0') || path.isAbsolute(relativePath)) {
@@ -425,14 +442,21 @@ export class SkillRegistry {
       return { ok: false, error: `Path traversal is not allowed in resource path "${relativePath}".` };
     }
 
-    let realBase: string;
+    const pinnedRealBase = skill.realBaseDir;
+    let currentRealBase: string;
     try {
-      realBase = fs.realpathSync(skill.baseDir);
+      currentRealBase = fs.realpathSync(skill.baseDir);
     } catch {
       return { ok: false, error: `Skill directory for "${skill.name}" is unavailable.` };
     }
+    if (currentRealBase !== pinnedRealBase) {
+      return {
+        ok: false,
+        error: `Skill directory for "${skill.name}" changed or was replaced since discovery; refusing read.`,
+      };
+    }
 
-    const candidate = path.resolve(realBase, relativePath);
+    const candidate = path.resolve(pinnedRealBase, relativePath);
     let realTarget: string;
     let stat: fs.Stats;
     try {
@@ -442,7 +466,7 @@ export class SkillRegistry {
       return { ok: false, error: `Resource "${relativePath}" not found in skill "${skill.name}".` };
     }
 
-    if (!isPathWithinRoot(realTarget, realBase)) {
+    if (!isPathWithinRoot(realTarget, pinnedRealBase)) {
       return { ok: false, error: `Resource "${relativePath}" escapes skill "${skill.name}" directory.` };
     }
     if (!stat.isFile()) {
@@ -486,8 +510,9 @@ export class SkillRegistry {
 
     const lines = [
       '\n\nThe following skills provide specialized instructions for specific tasks.',
-      'Use `read_file` to load a disk skill\'s file when the task matches its description, or `read_skill_resource` to load companion references, templates, and scripts bundled with a skill.',
-      'When a skill file references a relative path, resolve it against the skill directory.',
+      'To load a bundled or directory-backed skill\'s instructions, call `read_skill_resource(skill="<name>", path="SKILL.md")` (never call `read_file` on bundled paths outside the workspace).',
+      'Use `read_skill_resource(skill="<name>", path="<resource>")` to load companion references, templates, and scripts listed under `<resources>`.',
+      'For workspace-local disk skills inside the current project, you may use either `read_skill_resource` or `read_file`.',
       '',
       '<available_skills>',
     ];
@@ -496,7 +521,11 @@ export class SkillRegistry {
       lines.push('  <skill>');
       lines.push(`    <name>${escapeXml(skill.name)}</name>`);
       lines.push(`    <description>${escapeXml(skill.description)}</description>`);
-      lines.push(`    <location>${escapeXml(skill.filePath)}</location>`);
+      if (skill.source === 'builtin' && skill.baseDir) {
+        lines.push(`    <location>read_skill_resource(skill="${escapeXml(skill.name)}", path="SKILL.md")</location>`);
+      } else {
+        lines.push(`    <location>${escapeXml(skill.filePath)}</location>`);
+      }
       if (skill.resources && skill.resources.length > 0) {
         lines.push(`    <resources>${escapeXml(skill.resources.slice(0, 20).join(', '))}</resources>`);
       }
@@ -621,6 +650,12 @@ export class SkillRegistry {
     };
     const body = parsed.body;
     const skillDir = path.dirname(filePath);
+    let realBaseDir: string | undefined;
+    try {
+      realBaseDir = fs.realpathSync(skillDir);
+    } catch {
+      return { skill: null, diagnostics };
+    }
     const parentDirName = path.basename(skillDir);
     const fileName = path.basename(filePath, '.md');
 
@@ -643,7 +678,7 @@ export class SkillRegistry {
       return { skill: null, diagnostics };
     }
 
-    const resources = isSkillMd ? enumerateSkillResources(skillDir) : [];
+    const resources = isSkillMd ? enumerateSkillResources(realBaseDir) : [];
 
     return {
       skill: {
@@ -651,6 +686,7 @@ export class SkillRegistry {
         description: fm.description,
         filePath,
         baseDir: skillDir,
+        realBaseDir,
         source,
         disableModelInvocation: fm['disable-model-invocation'] === true,
         content: body,

@@ -6,21 +6,88 @@
  * traverse outside the skill directory or access arbitrary host files.
  */
 
-import type { ToolDefinition, ToolResult } from '../types';
-import type { SkillRegistry } from '../skills';
+import * as fs from 'fs';
+import * as path from 'path';
+import type { ToolContext, ToolDefinition, ToolResult } from '../types';
+import { SkillRegistry } from '../skills';
 
 const MAX_RESOURCE_BYTES = 64 * 1024;
 
 let registryProvider: (() => SkillRegistry | null) | null = null;
+const runBoundRegistries = new Map<string, { registry: SkillRegistry; realCwd: string | null }>();
+
+function canonicalizeCwd(cwd: string | undefined): string | null {
+  if (!cwd) return null;
+  try {
+    return fs.realpathSync(path.resolve(cwd));
+  } catch {
+    return path.resolve(cwd);
+  }
+}
 
 export function setSkillResourceRegistryProvider(provider: (() => SkillRegistry | null) | null): void {
   registryProvider = provider;
 }
 
+/**
+ * Pin the active `SkillRegistry` snapshot to a specific run (`requestId`) and
+ * its workspace `cwd` so a mid-run workspace switch can never cause
+ * `read_skill_resource` to resolve a same-named skill from a successor project.
+ */
+export function bindSkillRegistryForRun(requestId: string, registry: SkillRegistry, cwd?: string): void {
+  if (!requestId) return;
+  runBoundRegistries.set(requestId, {
+    registry,
+    realCwd: canonicalizeCwd(cwd ?? registry.getLoadedCwd() ?? undefined),
+  });
+}
+
+export function unbindSkillRegistryForRun(requestId: string): void {
+  if (!requestId) return;
+  runBoundRegistries.delete(requestId);
+}
+
+function resolveRegistryForContext(ctx?: ToolContext): SkillRegistry | null {
+  const ctxCwd = canonicalizeCwd(ctx?.cwd);
+
+  if (ctx?.messageId) {
+    const bound = runBoundRegistries.get(ctx.messageId);
+    if (bound) {
+      if (!ctxCwd || !bound.realCwd || bound.realCwd === ctxCwd) {
+        return bound.registry;
+      }
+      // Run context cwd differs from bound snapshot: load an isolated registry for ctxCwd
+      const isolated = new SkillRegistry();
+      isolated.loadDefaults(ctxCwd);
+      return isolated;
+    }
+  }
+
+  const globalSr = registryProvider ? registryProvider() : null;
+  if (globalSr) {
+    const globalCwd = globalSr.getLoadedCwd();
+    if (!ctxCwd || !globalCwd || globalCwd === ctxCwd) {
+      return globalSr;
+    }
+    // Global registry was replaced by a workspace switch while this run kept its original ctx.cwd
+    const isolated = new SkillRegistry();
+    isolated.loadDefaults(ctxCwd);
+    return isolated;
+  }
+
+  if (ctxCwd) {
+    const isolated = new SkillRegistry();
+    isolated.loadDefaults(ctxCwd);
+    return isolated;
+  }
+
+  return null;
+}
+
 export const readSkillResourceTool: ToolDefinition = {
   id: 'read_skill_resource',
   description:
-    'Read a companion reference document, template, or script bundled inside a registered Vibe skill (e.g. skill="icm-architect", path="references/core.md"). Pass path="" or omit path to list available resources for that skill.',
+    'Read a skill\'s SKILL.md or a companion reference document, template, or script bundled inside a registered Vibe skill (e.g. skill="icm-architect", path="SKILL.md" or path="references/core.md"). Pass path="" or omit path to list available resources for that skill.',
   parameters: [
     {
       name: 'skill',
@@ -31,12 +98,12 @@ export const readSkillResourceTool: ToolDefinition = {
     {
       name: 'path',
       type: 'string',
-      description: 'Relative path inside the skill directory (e.g. "references/core.md" or "assets/templates/CONTEXT.md"). Omit or pass "" to list available resources.',
+      description: 'Relative path inside the skill directory (e.g. "SKILL.md", "references/core.md", or "assets/templates/CONTEXT.md"). Omit or pass "" to list available resources.',
       required: false,
     },
   ],
-  execute: async (args): Promise<ToolResult> => {
-    const sr = registryProvider ? registryProvider() : null;
+  execute: async (args, ctx: ToolContext): Promise<ToolResult> => {
+    const sr = resolveRegistryForContext(ctx);
     if (!sr) {
       return {
         success: false,

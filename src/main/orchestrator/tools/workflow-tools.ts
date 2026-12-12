@@ -5,6 +5,9 @@
  *      `upgradeRisk`, `fixChecks`).
  *   2. `write_handoff_doc` — writes a secret-redacted session handoff document to
  *      the OS temp directory with `0o600` permissions (for `/handoff`).
+ *   3. `land_side_branch_pr` — pushes a non-protected side branch after pre-push
+ *      secret scanning and opens/reconciles a PR. Strictly gated to explicit
+ *      user-invoked `/land` runs and an unwaivable interactive confirmation card.
  */
 
 import { execFile } from 'child_process';
@@ -22,20 +25,31 @@ const execFileAsync = promisify(execFile);
 
 /** Protected branches that `/land` may NEVER push to. */
 const PROTECTED_LAND_BRANCH_RE = /^(main|master|HEAD|production|prod|release\/.*)$/i;
+const SAFE_BRANCH_RE = /^[a-zA-Z0-9._/-]+$/;
 
-/** AbortSignals belonging to runs explicitly started by the user typing `/land`. */
+/**
+ * Authorized `/land` run registry.
+ * Keyed by BOTH AbortSignal (for direct-signal engines) AND run requestId
+ * (`ctx.messageId`, which survives derived AbortControllers such as AgentLoop's
+ * child AbortController). Always revoked in `ipc.ts`'s `finally` block.
+ */
 const authorizedLandSignals = new WeakSet<AbortSignal>();
+const authorizedLandRequestIds = new Set<string>();
 
-export function beginLandAuthorization(signal: AbortSignal): void {
+export function beginLandAuthorization(signal: AbortSignal, requestId?: string): void {
   if (signal) authorizedLandSignals.add(signal);
+  if (requestId) authorizedLandRequestIds.add(requestId);
 }
 
-export function endLandAuthorization(signal: AbortSignal): void {
+export function endLandAuthorization(signal: AbortSignal, requestId?: string): void {
   if (signal) authorizedLandSignals.delete(signal);
+  if (requestId) authorizedLandRequestIds.delete(requestId);
 }
 
-export function isLandAuthorized(signal: AbortSignal | undefined): boolean {
-  return Boolean(signal && authorizedLandSignals.has(signal));
+export function isLandAuthorized(signal: AbortSignal | undefined, requestId?: string): boolean {
+  if (signal && authorizedLandSignals.has(signal)) return true;
+  if (requestId && authorizedLandRequestIds.has(requestId)) return true;
+  return false;
 }
 
 export function isProtectedLandBranch(branch: string): boolean {
@@ -218,15 +232,74 @@ export const writeHandoffDocTool: ToolDefinition = {
   },
 };
 
+/**
+ * Scan commits about to be pushed on `branch` against `origin/<baseBranch>` (or `HEAD`)
+ * for secrets using Vibe's forced secret redactor so branch history containing
+ * credentials is blocked before touching the remote.
+ */
+async function scanBranchCommitsForSecrets(
+  cwd: string,
+  baseBranch: string,
+  signal?: AbortSignal,
+): Promise<{ clean: boolean; reason?: string }> {
+  let diffRange = '';
+  try {
+    const { stdout } = await execFileAsync('git', ['merge-base', 'HEAD', `origin/${baseBranch}`], {
+      cwd,
+      timeout: 10_000,
+      signal,
+    });
+    const mb = stdout.trim();
+    if (mb) diffRange = `${mb}..HEAD`;
+  } catch {
+    // origin/<baseBranch> may not exist locally; scan commits against empty tree or HEAD~20..HEAD
+  }
+
+  let patchText = '';
+  try {
+    const gitArgs = diffRange
+      ? ['log', '-p', '--no-color', diffRange]
+      : ['log', '-p', '--no-color', '-n', '20', 'HEAD'];
+    const { stdout } = await execFileAsync('git', gitArgs, {
+      cwd,
+      timeout: 15_000,
+      maxBuffer: 8 * 1024 * 1024,
+      signal,
+    });
+    patchText = stdout;
+  } catch (err: unknown) {
+    return {
+      clean: false,
+      reason: `Pre-push secret scan failed to inspect branch commits (${err instanceof Error ? err.message : String(err)}). Use Git ▸ Publish after verifying history.`,
+    };
+  }
+
+  // Only inspect added lines (+...) and commit messages so removed secrets don't false-positive
+  const inspectable = patchText
+    .split(/\r?\n/)
+    .filter((line) => !line.startsWith('-') && !line.startsWith('diff --git '))
+    .join('\n');
+
+  if (redactSecrets(inspectable, { force: true }) !== inspectable) {
+    return {
+      clean: false,
+      reason:
+        'Blocked: pre-push secret scan detected potential credentials, tokens, or private keys in commits on this branch. Scrub them from git history or use Vibe’s sanitized Git ▸ Publish pipeline.',
+    };
+  }
+
+  return { clean: true };
+}
+
 export const landSideBranchPrTool: ToolDefinition = {
   id: 'land_side_branch_pr',
   description:
-    'Push the current NON-PROTECTED side branch to origin and optionally open a Pull Request via gh CLI. Only authorized during an explicit user-invoked `/land` command; strictly blocks pushes to main/master and unattended runs.',
+    'Push the current NON-PROTECTED side branch to origin (with pre-push secret scanning, --no-follow-tags, explicit refs/heads/ refspec) and optionally open/reconcile a Pull Request via gh CLI. Only authorized during an explicit user-invoked `/land` command with explicit interactive confirmation.',
   parameters: [
     {
       name: 'base_branch',
       type: 'string',
-      description: 'Target PR base branch (default: "main").',
+      description: 'Target PR base branch (defaults to "main" only when omitted).',
       required: false,
       default: 'main',
     },
@@ -240,7 +313,7 @@ export const landSideBranchPrTool: ToolDefinition = {
     {
       name: 'pr_title',
       type: 'string',
-      description: 'Pull Request title (required when create_pr is true and no existing PR exists).',
+      description: 'Pull Request title (used when create_pr is true).',
       required: false,
     },
     {
@@ -266,13 +339,29 @@ export const landSideBranchPrTool: ToolDefinition = {
       };
     }
 
-    if (!isLandAuthorized(ctx.abort)) {
+    if (!isLandAuthorized(ctx.abort, ctx.messageId)) {
       return {
         success: false,
         output:
           'Blocked: Vibe GitHub containment only allows side-branch push/PR via an explicit user-invoked `/land` command. Ask the user to run `/land` or use Git ▸ Publish.',
         error: 'Not authorized outside /land',
       };
+    }
+
+    const shouldCreatePr = args.create_pr !== false;
+
+    // Validate base_branch BEFORE any remote write; default to "main" only when omitted/undefined.
+    let baseBranch = 'main';
+    if (args.base_branch !== undefined && args.base_branch !== null) {
+      const supplied = typeof args.base_branch === 'string' ? args.base_branch.trim() : '';
+      if (!supplied || !SAFE_BRANCH_RE.test(supplied) || supplied.startsWith('-') || supplied.includes('..')) {
+        return {
+          success: false,
+          output: `Blocked: invalid base_branch "${String(args.base_branch)}". Provide a valid branch name or omit base_branch to target "main".`,
+          error: 'Invalid base_branch',
+        };
+      }
+      baseBranch = supplied;
     }
 
     const cwd = ctx.cwd;
@@ -300,7 +389,7 @@ export const landSideBranchPrTool: ToolDefinition = {
       };
     }
 
-    if (!/^[a-zA-Z0-9._/-]+$/.test(branch) || branch.startsWith('-')) {
+    if (!SAFE_BRANCH_RE.test(branch) || branch.startsWith('-') || branch.includes('..')) {
       return {
         success: false,
         output: `Blocked: unsafe branch name "${branch}".`,
@@ -308,61 +397,121 @@ export const landSideBranchPrTool: ToolDefinition = {
       };
     }
 
-    const baseBranch =
-      typeof args.base_branch === 'string' && /^[a-zA-Z0-9._/-]+$/.test(args.base_branch.trim()) && !args.base_branch.trim().startsWith('-')
-        ? args.base_branch.trim()
-        : 'main';
-
-    // Push side branch to origin (never --force)
+    // Verify origin remote exists before pushing
     try {
-      const pushRes = await execFileAsync('git', ['push', '-u', 'origin', branch], {
+      const { stdout } = await execFileAsync('git', ['remote', 'get-url', 'origin'], {
+        cwd,
+        timeout: 5_000,
+        signal: ctx.abort,
+      });
+      if (!stdout.trim()) {
+        return { success: false, output: 'Blocked: git remote "origin" is not configured.', error: 'Missing origin remote' };
+      }
+    } catch {
+      return { success: false, output: 'Blocked: git remote "origin" is not configured.', error: 'Missing origin remote' };
+    }
+
+    // Pre-push secret scan on branch history (parity with Git ▸ Publish secret hygiene)
+    const secretScan = await scanBranchCommitsForSecrets(cwd, baseBranch, ctx.abort);
+    if (!secretScan.clean) {
+      return {
+        success: false,
+        output: secretScan.reason ?? 'Blocked by pre-push secret scan.',
+        error: 'Secret scan failed',
+      };
+    }
+
+    // Push side branch to origin with explicit refs/heads/ refspec and --no-follow-tags (never --force)
+    let pushLog = '';
+    try {
+      const refspec = `refs/heads/${branch}:refs/heads/${branch}`;
+      const pushRes = await execFileAsync('git', ['push', '--no-follow-tags', '-u', 'origin', refspec], {
         cwd,
         timeout: 60_000,
         signal: ctx.abort,
       });
-      const pushLog = [pushRes.stdout.trim(), pushRes.stderr.trim()].filter(Boolean).join('\n');
-
-      const shouldCreatePr = args.create_pr !== false;
-      if (!shouldCreatePr) {
-        return {
-          success: true,
-          output: `Pushed side branch "${branch}" to origin.\n${pushLog}`.trim(),
-          metadata: { branch, pushed: true },
-        };
-      }
-
-      const prTitle = typeof args.pr_title === 'string' && args.pr_title.trim() ? args.pr_title.trim() : `feat: ${branch}`;
-      const rawBody = typeof args.pr_body === 'string' ? args.pr_body : '';
-      const safeBody = redactSecrets(rawBody, { force: true });
-      const ghArgs = ['pr', 'create', '--base', baseBranch, '--head', branch, '--title', prTitle, '--body', safeBody];
-      if (args.draft === true) ghArgs.push('--draft');
-
-      try {
-        const prRes = await execFileAsync('gh', ghArgs, {
-          cwd,
-          timeout: 30_000,
-          signal: ctx.abort,
-        });
-        const prUrl = prRes.stdout.trim();
-        return {
-          success: true,
-          output: `Pushed side branch "${branch}" and created PR targeting "${baseBranch}":\n${prUrl}`,
-          metadata: { branch, baseBranch, prUrl, pushed: true },
-        };
-      } catch (prErr: unknown) {
-        const prMsg = prErr instanceof Error ? prErr.message : String(prErr);
-        return {
-          success: true,
-          output: `Pushed side branch "${branch}" to origin, but \`gh pr create\` did not complete (${prMsg}). You can open the PR manually on GitHub.`,
-          metadata: { branch, pushed: true, prError: prMsg },
-        };
-      }
+      pushLog = [pushRes.stdout.trim(), pushRes.stderr.trim()].filter(Boolean).join('\n');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return {
         success: false,
         output: `Failed to push side branch "${branch}": ${msg}`,
         error: msg,
+        metadata: { branch, baseBranch, pushed: false, prCreated: false },
+      };
+    }
+
+    if (!shouldCreatePr) {
+      return {
+        success: true,
+        output: `Pushed side branch "${branch}" to origin.\n${pushLog}`.trim(),
+        metadata: { branch, pushed: true, prCreated: false },
+      };
+    }
+
+    // Check if an open PR already exists for this branch (reconciles retries / lost acknowledgments)
+    try {
+      const existingRes = await execFileAsync('gh', ['pr', 'view', branch, '--json', 'url,state'], {
+        cwd,
+        timeout: 15_000,
+        signal: ctx.abort,
+      });
+      const existing = JSON.parse(existingRes.stdout) as { url?: string; state?: string };
+      if (existing.url && existing.state === 'OPEN') {
+        return {
+          success: true,
+          output: `Pushed side branch "${branch}" to origin. Existing open PR updated:\n${existing.url}`,
+          metadata: { branch, baseBranch, prUrl: existing.url, pushed: true, prCreated: true, prReconciled: true },
+        };
+      }
+    } catch {
+      // No existing PR — proceed to create one
+    }
+
+    const prTitle = typeof args.pr_title === 'string' && args.pr_title.trim() ? args.pr_title.trim() : `feat: ${branch}`;
+    const rawBody = typeof args.pr_body === 'string' ? args.pr_body : '';
+    const safeBody = redactSecrets(rawBody, { force: true });
+    const ghArgs = ['pr', 'create', '--base', baseBranch, '--head', branch, '--title', prTitle, '--body', safeBody];
+    if (args.draft === true) ghArgs.push('--draft');
+
+    try {
+      const prRes = await execFileAsync('gh', ghArgs, {
+        cwd,
+        timeout: 30_000,
+        signal: ctx.abort,
+      });
+      const prUrl = prRes.stdout.trim();
+      return {
+        success: true,
+        output: `Pushed side branch "${branch}" and created PR targeting "${baseBranch}":\n${prUrl}`,
+        metadata: { branch, baseBranch, prUrl, pushed: true, prCreated: true },
+      };
+    } catch (prErr: unknown) {
+      const prMsg = prErr instanceof Error ? prErr.message : String(prErr);
+      // Reconcile once in case gh created the PR before timing out / losing ack
+      try {
+        const checkRes = await execFileAsync('gh', ['pr', 'view', branch, '--json', 'url'], {
+          cwd,
+          timeout: 10_000,
+          signal: ctx.abort,
+        });
+        const found = JSON.parse(checkRes.stdout) as { url?: string };
+        if (found.url) {
+          return {
+            success: true,
+            output: `Pushed side branch "${branch}" and confirmed PR exists targeting "${baseBranch}":\n${found.url}`,
+            metadata: { branch, baseBranch, prUrl: found.url, pushed: true, prCreated: true, prReconciled: true },
+          };
+        }
+      } catch {
+        // Confirmed PR was not created
+      }
+
+      return {
+        success: false,
+        output: `Partial outcome: side branch "${branch}" WAS pushed to origin, but PR creation failed (${prMsg}). Re-run \`land_side_branch_pr\` or open the PR manually on GitHub.`,
+        error: `PR creation failed after push: ${prMsg}`,
+        metadata: { branch, baseBranch, pushed: true, prCreated: false, prError: prMsg },
       };
     }
   },
