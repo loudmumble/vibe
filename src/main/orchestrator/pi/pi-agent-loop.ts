@@ -735,8 +735,20 @@ export class PiAgentLoop {
               compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
               ...harnessCallbacks,
               logPrefix: '[PiAgent]',
-              onBeforeExecute: (normalizedId) => {
-                this.emit({ type: 'tool_call_start', requestId, toolCallId: tc.id, toolId: normalizedId });
+              onBeforeExecute: (normalizedId, parsedArgs) => {
+                this.emit({
+                  type: 'tool_call_start',
+                  requestId,
+                  toolCallId: tc.id,
+                  toolId: normalizedId,
+                  toolCall: {
+                    id: tc.id,
+                    toolId: normalizedId,
+                    input: parsedArgs,
+                    state: 'running',
+                    startedAt: Date.now(),
+                  },
+                });
               },
             }),
         });
@@ -1734,8 +1746,20 @@ export class PiAgentLoop {
             compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
             ...harnessCallbacks,
             logPrefix: '[PiAgent]',
-            onBeforeExecute: (normalizedId) => {
-              this.emit({ type: 'tool_call_start', requestId, toolCallId: tc.id, toolId: normalizedId });
+            onBeforeExecute: (normalizedId, parsedArgs) => {
+              this.emit({
+                type: 'tool_call_start',
+                requestId,
+                toolCallId: tc.id,
+                toolId: normalizedId,
+                toolCall: {
+                  id: tc.id,
+                  toolId: normalizedId,
+                  input: parsedArgs,
+                  state: 'running',
+                  startedAt: Date.now(),
+                },
+              });
             },
           }),
         });

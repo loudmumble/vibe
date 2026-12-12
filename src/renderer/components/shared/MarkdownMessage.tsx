@@ -103,8 +103,9 @@ export const MarkdownMessage: React.FC<{ content: string }> = React.memo(({ cont
 MarkdownMessage.displayName = 'MarkdownMessage';
 
 // ---------------------------------------------------------------------------
-// AssistantContent — renders assistant messages with styled gold blocks for
-// XML-format tool calls emitted by local models (bash, read_file, etc.)
+// AssistantContent & StructuredToolCallBlock — renders gold/yellow blocks for
+// both XML-format tool calls (local models) and structured native toolCalls
+// across all orchestrator backend engines.
 // ---------------------------------------------------------------------------
 
 const TOOL_NAMES = [
@@ -113,9 +114,56 @@ const TOOL_NAMES = [
   'list_dir', 'glob', 'search_code', 'search',
   'delegate', 'binary_analyze', 'decompile',
   'semantic_search', 'find_files', 'grep',
+  'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
+  'wiki_search', 'wiki_read', 'wiki_write', 'wiki_lint',
+  'graphify_query', 'graphify_path', 'graphify_explain',
+  'mona_pattern_create', 'mona_pattern_offset', 'mona_badchars', 'mona_xor_encode',
+  'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
+  'browser_navigate', 'browser_screenshot', 'browser_inspect', 'browser_click', 'browser_type',
+  'computer_use', 'tool_search', 'get_diagnostics', 'find_references', 'go_to_definition',
+  'task_complete', 'update_task_list',
 ];
 
 const TOOL_NAMES_PAT = TOOL_NAMES.join('|');
+
+/** True when `content` already contains an inline XML `<toolName>...</toolName>` block that AssistantContent will render. */
+export function hasInlineXmlToolCall(content: string, toolName: string): boolean {
+  if (!content || !toolName) return false;
+  const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`, 'i').test(content);
+}
+
+/** Extract a clean human-readable representation of structured tool call arguments. */
+export function formatStructuredToolArgs(args: unknown): string {
+  if (args == null) return '';
+  if (typeof args === 'string') return args.trim();
+  if (typeof args !== 'object' || Array.isArray(args)) return String(args);
+  const rec = args as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  if (keys.length === 0) return '';
+
+  const primaryKeys = ['command', 'cmd', 'path', 'file_path', 'directory', 'task', 'query', 'pattern', 'url', 'input'];
+  for (const pk of primaryKeys) {
+    const val = rec[pk];
+    if (typeof val === 'string' && val.trim()) {
+      const restKeys = keys.filter((k) => k !== pk && rec[k] !== undefined && rec[k] !== '');
+      if (restKeys.length === 0) return val.trim();
+      const extras = restKeys
+        .map((k) => {
+          const v = rec[k];
+          const s = typeof v === 'string' ? v : JSON.stringify(v);
+          return `${k}=${s.length > 80 ? `${s.slice(0, 77)}...` : s}`;
+        })
+        .join(', ');
+      return `${val.trim()}\n(${extras})`;
+    }
+  }
+  try {
+    return JSON.stringify(rec, null, 2);
+  } catch {
+    return String(args);
+  }
+}
 
 // Extract the primary human-readable argument from an XML tool body
 function extractPrimaryArg(body: string): string {
@@ -127,13 +175,21 @@ function extractPrimaryArg(body: string): string {
   return body.replace(/<[^>]+>/g, '').trim();
 }
 
-const ToolCallBlock: React.FC<{ toolName: string; body: string }> = ({ toolName, body }) => {
+export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknown; body?: string }> = ({
+  toolName,
+  args,
+  body,
+}) => {
   const [copied, setCopied] = useState(false);
-  const primaryArg = extractPrimaryArg(body) || body.trim();
+  const displayArg =
+    body !== undefined
+      ? (extractPrimaryArg(body) || body.trim())
+      : formatStructuredToolArgs(args);
   const label = toolName.replace(/_/g, ' ');
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(primaryArg).then(() => {
+    if (!displayArg) return;
+    navigator.clipboard.writeText(displayArg).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     }).catch(() => {});
@@ -143,17 +199,21 @@ const ToolCallBlock: React.FC<{ toolName: string; body: string }> = ({ toolName,
     <div className="my-1.5 rounded border border-yellow/25 bg-yellow/5 overflow-hidden font-mono text-xs">
       <div className="flex items-center justify-between px-2 py-0.5 bg-yellow/10 border-b border-yellow/20">
         <span className="text-[9px] font-bold text-yellow/80 uppercase tracking-widest">⟫ {label}</span>
-        <button
-          onClick={handleCopy}
-          className="text-[9px] text-yellow/50 hover:text-yellow px-1 py-0.5 rounded transition-colors"
-          title="Copy"
-        >
-          {copied ? '✓' : '⎘'}
-        </button>
+        {displayArg && (
+          <button
+            onClick={handleCopy}
+            className="text-[9px] text-yellow/50 hover:text-yellow px-1 py-0.5 rounded transition-colors"
+            title="Copy"
+          >
+            {copied ? '✓' : '⎘'}
+          </button>
+        )}
       </div>
-      <pre className="px-2 py-1.5 text-yellow/90 whitespace-pre-wrap break-all leading-relaxed m-0 bg-transparent">
-        {primaryArg}
-      </pre>
+      {displayArg && (
+        <pre className="px-2 py-1.5 text-yellow/90 whitespace-pre-wrap break-all leading-relaxed m-0 bg-transparent max-h-48 overflow-y-auto">
+          {displayArg}
+        </pre>
+      )}
     </div>
   );
 };
@@ -172,7 +232,7 @@ export const AssistantContent: React.FC<{ content: string }> = ({ content }) => 
       parts.push(<MarkdownMessage key={`txt-${lastIndex}`} content={textBefore} />);
     }
     parts.push(
-      <ToolCallBlock key={`tool-${match.index}`} toolName={match[1]} body={match[3]} />
+      <StructuredToolCallBlock key={`tool-${match.index}`} toolName={match[1]} body={match[3]} />
     );
     lastIndex = match.index + match[0].length;
   }

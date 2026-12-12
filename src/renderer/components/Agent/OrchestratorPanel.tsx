@@ -8,7 +8,12 @@ import { useEditorStore } from '../../stores/editorStore';
 import type { CustomPersonaConfig } from '../../types/electron';
 import ThinkingIndicator, { type ThinkingStatus } from './ThinkingIndicator';
 import { usePromptHistory } from '../../hooks/usePromptHistory';
-import MarkdownMessage, { AssistantContent } from '../shared/MarkdownMessage';
+import MarkdownMessage, {
+  AssistantContent,
+  StructuredToolCallBlock,
+  formatStructuredToolArgs,
+  hasInlineXmlToolCall,
+} from '../shared/MarkdownMessage';
 import MemoryPanel from './MemoryPanel';
 import ConversationTree from './ConversationTree';
 import DebugTimeline from './DebugTimeline';
@@ -2109,8 +2114,13 @@ useEffect(() => {
                   </div>
                 )}
 
-                {/* Assistant message — left-aligned with agent badge */}
-                {msg.role === 'assistant' && msg.content && (
+                {/* Assistant message — left-aligned with agent badge (renders prose and/or structured gold tool call blocks) */}
+                {msg.role === 'assistant' && (msg.content || (msg.toolCalls && msg.toolCalls.length > 0)) && (() => {
+                  const structuredCalls = (msg.toolCalls ?? []).filter(
+                    (tc) => tc.function?.name && !hasInlineXmlToolCall(msg.content || '', tc.function.name),
+                  );
+                  if (!msg.content && structuredCalls.length === 0) return null;
+                  return (
                   <div className="group">
                     <div className="flex gap-2 relative border-l-2 border-blue/20 pl-0.5 hover:border-blue/40 transition-colors rounded-sm">
                       {msg.entryId && (
@@ -2152,7 +2162,14 @@ useEffect(() => {
                             </details>
                           </div>
                         )}
-                        <AssistantContent content={msg.content} />
+                        {msg.content && <AssistantContent content={msg.content} />}
+                        {structuredCalls.map((tc, idx) => (
+                          <StructuredToolCallBlock
+                            key={tc.id || `${msg.id}-tc-${idx}`}
+                            toolName={tc.function.name}
+                            args={tc.function.arguments}
+                          />
+                        ))}
                         {msg.stats && showGenerationStats && (
                           <div className="mt-1 flex items-center gap-2 text-[9px] text-subtext0 font-mono">
                             <span>{msg.stats.tokensPerSecond.toFixed(1)} tok/s</span>
@@ -2189,7 +2206,8 @@ useEffect(() => {
                       );
                     })()}
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* System / error message */}
                 {msg.role === 'system' && (
@@ -2198,92 +2216,88 @@ useEffect(() => {
                   </div>
                 )}
 
-                {/* Tool message */}
+                {/* Tool message (green result block matching gold tool-call header) */}
                 {msg.role === 'tool' && msg.content && (
-                  <div className="ml-7 text-xs text-green bg-green/5 border border-green/20 rounded-lg px-3 py-1.5">
+                  <div className="ml-7 text-xs text-green bg-green/5 border border-green/20 rounded-lg px-3 py-1.5 font-mono">
                     {msg.toolName && (
-                      <span className="font-mono font-bold mr-2">{msg.toolName}:</span>
+                      <span className="font-bold mr-2 text-green/80">{msg.toolName}:</span>
                     )}
-                    <span className="whitespace-pre-wrap select-text">{msg.content}</span>
+                    <span className="whitespace-pre-wrap break-all select-text text-green/90">{msg.content}</span>
                   </div>
                 )}
               </div>
             ))}
 
-            {/* Tool call cards from orchestrator store */}
-            {toolCalls.map(tc => (
-              <div key={tc.id} className={`ml-7 border rounded-lg overflow-hidden bg-surface0/20 transition-colors ${
-                tc.state === 'running'   ? 'border-yellow/40' :
-                tc.state === 'completed' ? 'border-green/20'  :
-                tc.state === 'error'     ? 'border-red/30'    :
-                'border-surface1'
+            {/* Live tool call cards — consistent gold call header/body + green result across all engines */}
+            {toolCalls.map(tc => {
+              const formattedInput = formatStructuredToolArgs(tc.input);
+              return (
+              <div key={tc.id} className={`ml-7 border rounded overflow-hidden font-mono text-xs transition-colors ${
+                tc.state === 'error'
+                  ? 'border-red/35 bg-yellow/5'
+                  : 'border-yellow/25 bg-yellow/5'
               }`}>
 
-                {/* Card header: tool name + state badge + collapse toggle */}
-                <div className="w-full flex items-center gap-2 px-3 py-1.5 text-xs bg-surface0/30">
+                {/* Gold card header: ⟫ tool name + live state badge + collapse toggle */}
+                <div className="w-full flex items-center gap-2 px-2 py-1 bg-yellow/10 border-b border-yellow/20">
                   <button
                     onClick={() => toggleToolCallCollapse(tc.id)}
                     className="flex items-center gap-2 flex-1 min-w-0 text-left hover:opacity-80 transition-opacity"
                   >
-                    <span className="font-mono font-bold text-yellow truncate flex-1 flex items-center gap-1.5">
-                      <span className={`text-[9px] ${tc.state === 'running' ? 'animate-spin inline-block' : ''}`}>⚙</span>
-                      {tc.toolId}
+                    <span className="text-[10px] font-bold text-yellow/90 uppercase tracking-widest truncate flex-1 flex items-center gap-1.5">
+                      <span>⟫ {tc.toolId.replace(/_/g, ' ')}</span>
                     </span>
                     <span
-                      className={`flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                        tc.state === 'pending'   ? 'bg-blue/20 text-blue'      :
-                        tc.state === 'running'   ? 'bg-yellow/20 text-yellow'  :
-                        tc.state === 'completed' ? 'bg-green/20 text-green'    :
-                        tc.state === 'error'     ? 'bg-red/20 text-red'        :
+                      className={`flex-shrink-0 px-1.5 py-0.5 rounded text-[9px] font-semibold ${
+                        tc.state === 'pending'   ? 'bg-yellow/15 text-yellow/80' :
+                        tc.state === 'running'   ? 'bg-yellow/20 text-yellow animate-pulse' :
+                        tc.state === 'completed' ? 'bg-green/20 text-green'      :
+                        tc.state === 'error'     ? 'bg-red/20 text-red'          :
                         'bg-surface1 text-subtext0'
                       }`}
                     >
-                      {tc.state}
+                      {tc.state === 'running' ? 'running…' : tc.state === 'completed' ? '✓ done' : tc.state}
                     </span>
-                    <span className="text-subtext0 flex-shrink-0">
+                    <span className="text-yellow/60 flex-shrink-0 text-[10px]">
                       {tc.collapsed ? '▸' : '▾'}
                     </span>
                   </button>
                   <button
                     onClick={() => dismissToolCall(tc.id)}
-                    className="flex-shrink-0 text-subtext0 hover:text-red transition-colors ml-1"
+                    className="flex-shrink-0 text-yellow/50 hover:text-red transition-colors ml-1 text-[10px]"
                     title="Dismiss"
                   >
                     ✕
                   </button>
                 </div>
 
-                {/* Collapsible body */}
+                {/* Collapsible body: gold command/args + green output */}
                 {!tc.collapsed && (
-                  <div className="border-t border-surface1 px-3 py-2 space-y-2">
-                    {/* Input */}
-                    <div>
-                      <div className="text-[10px] text-subtext0 uppercase tracking-wide mb-1">Input</div>
-                      <pre className="text-xs text-subtext1 bg-surface0 rounded p-2 overflow-x-auto max-h-32 overflow-y-auto leading-relaxed">
-                        {JSON.stringify(tc.input, null, 2)}
+                  <div>
+                    {formattedInput && (
+                      <pre className="px-2 py-1.5 text-yellow/90 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent">
+                        {formattedInput}
                       </pre>
-                    </div>
-
-                    {/* Output */}
-                    {tc.output && (
-                      <div>
-                        <div className="text-[10px] text-subtext0 uppercase tracking-wide mb-1">Output</div>
-                        <pre className="text-xs text-subtext1 bg-surface0 rounded p-2 overflow-x-auto max-h-32 overflow-y-auto whitespace-pre-wrap break-all leading-relaxed">
-                          {tc.output}
-                        </pre>
-                      </div>
                     )}
 
-                    {/* Error */}
+                    {/* Green Output */}
+                    {tc.output && (
+                      <pre className="px-2 py-1.5 text-green/90 bg-green/5 border-t border-green/20 overflow-x-auto max-h-48 overflow-y-auto whitespace-pre-wrap break-all leading-relaxed m-0">
+                        {tc.output}
+                      </pre>
+                    )}
+
+                    {/* Red Error */}
                     {tc.error && (
-                      <div className="text-xs text-red bg-red/5 border border-red/20 rounded p-2">
+                      <div className="px-2 py-1.5 text-xs text-red bg-red/5 border-t border-red/20 whitespace-pre-wrap break-all">
                         {tc.error}
                       </div>
                     )}
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
 
             {/* Streaming text with cursor */}
             {streamingText && (() => {
@@ -2675,17 +2689,17 @@ useEffect(() => {
               const delegateAgent = isDelegation ? String((tc.input as Record<string, unknown>)?.agent_id ?? '') : '';
               const delegateTask = isDelegation ? String((tc.input as Record<string, unknown>)?.task ?? '').slice(0, 120) : '';
               return (
-                <div key={tc.id} className="flex items-center gap-1.5 text-xs text-mauve bg-mauve/10 border border-mauve/20 rounded px-2 py-0.5 mb-1 font-mono">
-                  <span className="w-1.5 h-1.5 bg-mauve rounded-full animate-pulse flex-shrink-0" />
+                <div key={tc.id} className="flex items-center gap-1.5 text-xs text-yellow bg-yellow/10 border border-yellow/25 rounded px-2 py-0.5 mb-1 font-mono">
+                  <span className="w-1.5 h-1.5 bg-yellow rounded-full animate-pulse flex-shrink-0" />
                   <span className="truncate flex-1">
                     {isDelegation && delegateAgent
                       ? `→ ${delegateAgent}: ${delegateTask || 'working...'}`
-                      : tc.toolId
+                      : `⟫ ${tc.toolId.replace(/_/g, ' ')}`
                     }
                   </span>
                   <button
                     onClick={() => dismissToolCall(tc.id)}
-                    className="ml-auto text-subtext0 hover:text-red flex-shrink-0 transition-colors"
+                    className="ml-auto text-yellow/60 hover:text-red flex-shrink-0 transition-colors"
                     title="Dismiss"
                   >
                     ✕
