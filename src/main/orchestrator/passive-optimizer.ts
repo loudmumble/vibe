@@ -80,21 +80,32 @@ export class PassiveOptimizer {
   private readonly baseDir: string;
   private readonly tracesDir: string;
   private readonly stateFile: string;
+  private enabled = false;
   private optimizationRunning = false;
   private lastOptimizationAt: number | null = null;
   private appliedImprovements: PassiveImprovement[] = [];
   private optimizationCallback: ((agentId: AgentId) => Promise<void>) | null = null;
 
-  constructor() {
+  constructor(options?: { enabled?: boolean }) {
     this.baseDir = join(homedir(), '.vibe', 'meta-harness');
     this.tracesDir = join(this.baseDir, 'passive-traces');
     this.stateFile = join(this.baseDir, 'passive-state.json');
+    this.enabled = options?.enabled === true;
 
     for (const dir of [this.baseDir, this.tracesDir]) {
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     }
 
     this.loadState();
+  }
+
+  /** Enable or disable automatic background Meta-Harness optimization. */
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
   }
 
   /** Register callback for when optimization should run */
@@ -144,7 +155,7 @@ export class PassiveOptimizer {
     }
 
     return {
-      enabled: true,
+      enabled: this.enabled,
       tracesCollected,
       lastOptimizationAt: this.lastOptimizationAt,
       nextOptimizationThreshold: TRACE_THRESHOLD,
@@ -186,6 +197,7 @@ export class PassiveOptimizer {
   // ── Private ────────────────────────────────────────────────────────────────
 
   private async maybeAutoOptimize(agentId: AgentId): Promise<void> {
+    if (!this.enabled) return;
     if (this.optimizationRunning) return;
     if (!this.optimizationCallback) return;
 

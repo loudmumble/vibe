@@ -113,16 +113,28 @@ export interface SessionInfo {
   firstMessage: string;
 }
 
+export type WorkflowCategory = 'builtin' | 'speckit' | 'icm' | 'design' | 'review' | 'git' | 'custom';
+
 export interface SkillInfo {
   name: string;
   description: string;
   source: string;
+  category?: WorkflowCategory;
+  composerButton?: boolean;
+  hotkey?: string;
+  aliases?: string[];
+  disableModelInvocation?: boolean;
+  resources?: string[];
 }
 
 export interface PromptTemplateInfo {
   name: string;
   description: string;
   source: string;
+  category?: WorkflowCategory;
+  composerButton?: boolean;
+  hotkey?: string;
+  aliases?: string[];
 }
 
 export interface ExtensionInfo {

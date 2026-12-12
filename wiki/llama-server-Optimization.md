@@ -137,4 +137,8 @@ llama-server \
 2. **Use --fit on**: Automatically optimizes GPU layer offloading for your VRAM
 3. **q8_0 cache**: KV cache quantization reduces VRAM ~50% with minimal quality impact
 4. **Separate embedding server**: Run embedding models on a different port with `--embedding` flag
-5. **Monitor with --slots**: Shows real-time inference stats and queue depth
+5. **Monitor with `--slots` & StatusBar `tok/s`**: Pass `--slots` on the server and watch Vibe's bottom StatusBar next to the context meter for live prompt-read and token-generation (`tok/s`) throughput metrics
+
+---
+
+*Last updated: December 2026*

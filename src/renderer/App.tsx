@@ -60,7 +60,7 @@ const MemoryPanel       = lazy(() => import('./components/Memory/MemoryPanel'));
 const DeepResearchPanel = lazy(() => import('./components/Manus/DeepResearchPanel'));
 const AutoResearchPanel = lazy(() => import('./components/Research/AutoResearchPanel'));
 import BinaryAnalysisPanel from './components/Binary/BinaryAnalysisPanel';
-const SpecKitPanel = lazy(() => import('./components/SpecKit/SpecKitPanel'));
+const WorkflowsPanel = lazy(() => import('./components/Workflows/WorkflowsPanel'));
 const LibraryPanel = lazy(() => import('./components/Library/LibraryPanel'));
 const MojoDojoPanel = lazy(() => import('./components/MojoDojo/MojoDojoPanel'));
 const MetaHarnessPanel = lazy(() => import('./components/MetaHarness/MetaHarnessPanel'));
@@ -127,7 +127,7 @@ const RIGHT_TABS: { id: RightPanel; label: string; icon: string }[] = [
   { id: 'tutor',      label: 'Tutor',      icon: '🎓' },
   { id: 'mentor',     label: 'Mentor',     icon: '👨‍🏫' },
   { id: 'persistent-memory', label: 'Memory', icon: '🧠' },
-  { id: 'speckit',    label: 'Spec-Kit',   icon: '📋' },
+  { id: 'speckit',    label: 'Workflows',  icon: '🧭' },
   { id: 'library',    label: 'Library',    icon: 'Lib' },
   { id: 'mojodojo',   label: 'MojoDojo',   icon: '🥋' },
   { id: 'meta-harness', label: 'Meta',       icon: '🧪' },
@@ -379,6 +379,26 @@ const App: React.FC = () => {
         });
       } else {
         addFile({ name, path: filePath, content: result.content, isModified: false, language: '' });
+      }
+      incrementAction('filesOpened');
+    }
+  }, [addFile, incrementAction]);
+
+  const handleOpenIcmGraphFile = useCallback(async (graphCwd: string, relPath: string) => {
+    const result = await window.electronAPI.orchestratorIcmReadFile(graphCwd, relPath);
+    if (result.success && result.content !== undefined && result.filePath) {
+      const name = result.filePath.split('/').pop() || 'Untitled';
+      if (result.isBinary) {
+        addFile({
+          name,
+          path: result.filePath,
+          content: '',
+          isModified: false,
+          language: 'plaintext',
+          binaryInfo: { fileSize: result.fileSize ?? 0, hexDump: result.content },
+        });
+      } else {
+        addFile({ name, path: result.filePath, content: result.content, isModified: false, language: '' });
       }
       incrementAction('filesOpened');
     }
@@ -1079,9 +1099,9 @@ const App: React.FC = () => {
       )}
       {visitedRight.has('speckit') && (
         <div style={{ display: rightPanel === 'speckit' ? 'flex' : 'none', flexDirection: 'column', height: '100%' }}>
-          <ErrorBoundary name="Spec-Kit">
-            <Suspense fallback={<PanelLoader name="Spec-Kit" />}>
-              <SpecKitPanel />
+          <ErrorBoundary name="Workflows">
+            <Suspense fallback={<PanelLoader name="Workflows" />}>
+              <WorkflowsPanel currentPath={currentPath} onOpenIcmFile={handleOpenIcmGraphFile} />
             </Suspense>
           </ErrorBoundary>
         </div>

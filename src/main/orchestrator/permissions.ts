@@ -23,6 +23,7 @@
  * one-call folder grant.
  */
 
+import { execFileSync } from 'child_process';
 import * as os from 'os';
 import * as path from 'path';
 import type { BrowserWindow } from 'electron';
@@ -232,7 +233,8 @@ export function mightRequireInteractiveApproval(req: {
   const { toolName, args } = req;
   if (toolName === UPDATE_TASK_LIST_TOOL_ID) return false;
 
-  // 1. Exfiltration screen
+  // 1. Exfiltration screen & unwaivable remote-publish gate
+  if (toolName === 'land_side_branch_pr') return true;
   if (mcpDefense.analyze(args).length > 0) return true;
 
   // 2. Folder access outside allowed roots (excluding hard-blocked / malformed multiline / bare root paths)
@@ -307,6 +309,45 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
         `Security Alert: Potential data exfiltration detected (${threats.join(', ')}). ` +
         `The ${toolName} call was blocked and not run. Do not retry it with the same data.`);
     }
+  }
+
+  // ── 1b. Unwaivable remote-publish confirmation for /land side-branch push ──
+  // Auto-approve mode and saved tool rules must NEVER waive remote Git pushes.
+  // Confirm the exact repository, remote URL, local side branch, and PR base.
+  if (toolName === 'land_side_branch_pr') {
+    let branchLabel = '(unknown)';
+    let pushDestinations: string[] = [];
+    try {
+      branchLabel = execFileSync('git', ['branch', '--show-current'], { cwd: req.cwd, encoding: 'utf-8', timeout: 3000 }).trim() || '(detached HEAD)';
+    } catch { /* ignore */ }
+    try {
+      const rawUrls = execFileSync('git', ['remote', 'get-url', '--push', '--all', 'origin'], { cwd: req.cwd, encoding: 'utf-8', timeout: 3000 });
+      pushDestinations = Array.from(
+        new Set(rawUrls.split(/\r?\n/).map((u) => u.trim()).filter(Boolean)),
+      );
+    } catch { /* ignore */ }
+    const remoteLabel = pushDestinations.length > 0 ? pushDestinations.join(', ') : '(no origin remote)';
+    const baseLabel = typeof args.base_branch === 'string' && args.base_branch.trim() ? args.base_branch.trim() : 'main';
+    const previewArgs = {
+      ...args,
+      repository: req.cwd,
+      remote: remoteLabel,
+      push_urls: pushDestinations,
+      branch: branchLabel,
+      base_branch: baseLabel,
+    };
+    const decision = await waitForApprovalDecision(req.window, req.requestId, toPrompt(toolName, previewArgs, {
+      kind: 'tool',
+      reason: 'risky',
+      warning: `Confirm publishing side branch "${branchLabel}" from ${req.cwd} to push destination(s) "${remoteLabel}"` +
+        `${args.create_pr === false ? '' : ` and opening a PR against "${baseLabel}"`}. ` +
+        `Auto-approve does not waive remote publishing.`,
+    }, []), { signal, followsToggle: false });
+    if (decision.outcome !== 'approved') {
+      if (decision.outcome === 'aborted') return result(false, 'aborted', deniedToolMessage(toolName, 'aborted'));
+      return result(false, 'denied', deniedToolMessage(toolName, decision.outcome));
+    }
+    return allowWithPendingGrant();
   }
 
   // ── 2. Folder access ────────────────────────────────────────────────────

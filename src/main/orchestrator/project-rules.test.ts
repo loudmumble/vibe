@@ -150,4 +150,52 @@ describe('loadProjectRules', () => {
     expect(res.combined.length).toBeLessThanOrEqual(600);
     expect(res.combined).toContain('[...project rules truncated to fit budget]');
   });
+
+  it('loads hierarchical CONTEXT.md alongside AGENTS.md and CLAUDE.md while enforcing repo-root jail', () => {
+    const repo = path.join(tmpRoot, 'icm-repo');
+    const stage = path.join(repo, 'stages', '01-intake');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(stage, { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'ROOT_AGENTS_L0');
+    fs.writeFileSync(path.join(repo, 'CONTEXT.md'), 'ROOT_CONTEXT_L1');
+    fs.writeFileSync(path.join(stage, 'CONTEXT.md'), 'STAGE_CONTEXT_L2');
+
+    const res = loadProjectRules(stage);
+    expect(res.combined.startsWith(UNTRUSTED_WORKSPACE_RULES_BANNER)).toBe(true);
+    expect(res.files).toHaveLength(3);
+    expect(res.combined.indexOf('ROOT_AGENTS_L0')).toBeLessThan(res.combined.indexOf('ROOT_CONTEXT_L1'));
+    expect(res.combined.indexOf('ROOT_CONTEXT_L1')).toBeLessThan(res.combined.indexOf('STAGE_CONTEXT_L2'));
+  });
+
+  it('reserves character budget for AGENTS.md and .vibe/rules/*.md before adding a large root CONTEXT.md', () => {
+    const repo = path.join(tmpRoot, 'budget-repo');
+    const nested = path.join(repo, 'packages', 'core');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.vibe', 'rules'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'CONTEXT.md'), 'HUGE_ROOT_CONTEXT '.repeat(800));
+    fs.writeFileSync(path.join(repo, '.vibe', 'rules', '01-security.md'), 'CRITICAL_SECURITY_RULE');
+    fs.writeFileSync(path.join(nested, 'AGENTS.md'), 'NESTED_AGENTS_RULE');
+
+    const res = loadProjectRules(nested, { maxChars: 600 });
+    expect(res.combined).toContain('CRITICAL_SECURITY_RULE');
+    expect(res.combined).toContain('NESTED_AGENTS_RULE');
+    expect(res.combined.length).toBeLessThanOrEqual(600);
+  });
+
+  it('reads all primary rules before CONTEXT.md so a symlinked root CONTEXT.md alias cannot skip a deeper AGENTS.md', () => {
+    const repo = path.join(tmpRoot, 'alias-repo');
+    const nested = path.join(repo, 'sub');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+
+    fs.writeFileSync(path.join(nested, 'AGENTS.md'), 'DEEP_PRIMARY_RULE');
+    fs.symlinkSync(path.join(nested, 'AGENTS.md'), path.join(repo, 'CONTEXT.md'));
+
+    const res = loadProjectRules(nested, { maxChars: 450 });
+    expect(res.combined).toContain('DEEP_PRIMARY_RULE');
+    expect(res.files).toEqual([path.join(nested, 'AGENTS.md')]);
+  });
 });

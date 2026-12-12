@@ -320,6 +320,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorSkills:     ()                                  => ipcRenderer.invoke('orchestrator:skills'),
   orchestratorTemplates:  ()                                  => ipcRenderer.invoke('orchestrator:templates'),
   orchestratorExpandTpl:  (name: string, args: string)        => ipcRenderer.invoke('orchestrator:expand-template', name, args),
+  orchestratorIcmStatus:  ()                                  => ipcRenderer.invoke('orchestrator:icm-status'),
+  orchestratorIcmGraph:   ()                                  => ipcRenderer.invoke('orchestrator:icm-graph'),
+  orchestratorIcmReadFile: (graphCwd: string, relPath: string) => ipcRenderer.invoke('orchestrator:icm-read-file', graphCwd, relPath),
   orchestratorModels:     ()                                  => ipcRenderer.invoke('orchestrator:models'),
   orchestratorRefreshModels: ()                               => ipcRenderer.invoke('orchestrator:refresh-models'),
   orchestratorSetCwd:     (cwd: string)                       => ipcRenderer.invoke('orchestrator:set-cwd', cwd),
@@ -343,6 +346,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorSetIdleCompact: (seconds: number)                => ipcRenderer.invoke('orchestrator:set-idle-compact', seconds),
   orchestratorGetCacheClock: ()                                => ipcRenderer.invoke('orchestrator:get-cache-clock'),
   orchestratorListSubagents: (parentSessionId?: string)        => ipcRenderer.invoke('orchestrator:list-subagents', parentSessionId),
+  orchestratorBackgroundActivities: ()                         => ipcRenderer.invoke('orchestrator:background-activities-list'),
+  orchestratorStopBackgroundActivity: (id: string)             => ipcRenderer.invoke('orchestrator:background-activity-stop', id),
+  orchestratorStopAllBackgroundActivities: ()                  => ipcRenderer.invoke('orchestrator:background-activity-stop-all'),
+  orchestratorSetBackgroundPreferences: (prefs: { passiveOptimizationEnabled?: boolean; llmMemoryExtractionEnabled?: boolean }) =>
+    ipcRenderer.invoke('orchestrator:set-background-preferences', prefs),
+  onOrchestratorBackgroundActivities: (cb: (activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number; status?: 'running' | 'stopping' | 'stop_failed'; stopError?: string }>) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number; status?: 'running' | 'stopping' | 'stop_failed'; stopError?: string }>) => cb(activities);
+    ipcRenderer.on('orchestrator:background-activities', handler);
+    return () => ipcRenderer.removeListener('orchestrator:background-activities', handler);
+  },
   orchestratorSetUltrawork:   (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-ultrawork', enabled),
   orchestratorSetGstack:      (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-gstack', enabled),
   orchestratorSetUseFullPrompt: (enabled: boolean)             => ipcRenderer.invoke('orchestrator:set-use-full-prompt', enabled),

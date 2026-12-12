@@ -309,6 +309,19 @@ export interface ProviderSettings {
   /** Opt-in idle cold-cache compaction delay in seconds (0 = disabled, default: 0). */
   idleCompactAfterSeconds?: number;
 
+  /**
+   * Opt-in background Meta-Harness optimization triggered by PassiveOptimizer after
+   * accumulating execution traces. Default: false (Meta-Harness runs only when the
+   * user starts it explicitly).
+   */
+  passiveOptimizationEnabled?: boolean;
+
+  /**
+   * Opt-in background LLM-assisted memory extraction after assistant responses.
+   * Default: false (fast local heuristic extraction still runs with zero LLM calls).
+   */
+  llmMemoryExtractionEnabled?: boolean;
+
   /** @deprecated Use approvalMode instead. Retained for backwards-compatibility on settings load. */
   autoApprove?: boolean;
 

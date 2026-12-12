@@ -1,0 +1,237 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { PromptTemplateRegistry } from './prompt-templates';
+import { SkillRegistry } from './skills';
+import { expandSlashCommand } from './slash-expander';
+import { setBundledSkillsDir } from './bundled-skills-loader';
+import { readSkillResourceTool, setSkillResourceRegistryProvider } from './tools/skill-resources';
+
+describe('expandSlashCommand', () => {
+  let tmpDir: string;
+  let templateRegistry: PromptTemplateRegistry;
+  let skillRegistry: SkillRegistry;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-slash-exp-'));
+    setBundledSkillsDir(path.join(tmpDir, 'empty-bundled'));
+    templateRegistry = new PromptTemplateRegistry();
+    templateRegistry.loadSpecKitTemplates();
+    skillRegistry = new SkillRegistry();
+    skillRegistry.loadBuiltins();
+  });
+
+  afterEach(() => {
+    setBundledSkillsDir(null);
+    setSkillResourceRegistryProvider(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('expands built-in prompt templates with $ARGUMENTS', () => {
+    const res = expandSlashCommand('/speckit.specify add OAuth login', templateRegistry, skillRegistry);
+    expect(res.matched).toBe(true);
+    expect(res.kind).toBe('template');
+    expect(res.name).toBe('speckit.specify');
+    expect(res.expanded).toContain('add OAuth login');
+    expect(res.expanded).toContain('Spec-Driven Development');
+  });
+
+  it('expands skills by name or alias and includes companion resource manifest', () => {
+    const bundledDir = path.join(tmpDir, 'bundled');
+    const skillDir = path.join(bundledDir, 'vplan');
+    fs.mkdirSync(path.join(skillDir, 'references'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      `---\nname: vplan\ndescription: Structured plan workflow\ncategory: design\naliases: [vibeplan, vibe-plan]\n---\n\nPlan carefully.`,
+    );
+    fs.writeFileSync(path.join(skillDir, 'references', 'guide.md'), '# Guide');
+
+    setBundledSkillsDir(bundledDir);
+    const sr = new SkillRegistry();
+    sr.loadBuiltins();
+
+    const byAlias = expandSlashCommand('/vibeplan refactor auth', templateRegistry, sr);
+    expect(byAlias.matched).toBe(true);
+    expect(byAlias.kind).toBe('skill');
+    expect(byAlias.name).toBe('vplan');
+    expect(byAlias.expanded).toContain('Plan carefully.');
+    expect(byAlias.expanded).toContain('references/guide.md');
+    expect(byAlias.expanded).toContain('refactor auth');
+  });
+
+  it('leaves Unix paths and unregistered slash prefixes untouched', () => {
+    for (const raw of ['/etc/hosts check this', '/home/user/project/file.ts', '/not-a-real-cmd arg', 'normal message']) {
+      const res = expandSlashCommand(raw, templateRegistry, skillRegistry);
+      expect(res.matched).toBe(false);
+      expect(res.expanded).toBe(raw);
+    }
+  });
+});
+
+describe('SkillRegistry multi-file discovery, .agents/skills, jail, and read_skill_resource', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-skills-disc-'));
+  });
+
+  afterEach(() => {
+    setBundledSkillsDir(null);
+    setSkillResourceRegistryProvider(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('discovers .agents/skills in a repo and rejects symlinks escaping the repo root', () => {
+    const repo = path.join(tmpDir, 'repo');
+    const outside = path.join(tmpDir, 'outside-secret');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.agents', 'skills', 'local-workflow'), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repo, '.agents', 'skills', 'local-workflow', 'SKILL.md'),
+      `---\nname: local-workflow\ndescription: Local repo workflow\ncategory: design\n---\n\nDo local workflow.`,
+    );
+    fs.writeFileSync(
+      path.join(outside, 'SKILL.md'),
+      `---\nname: escaped-skill\ndescription: Should be blocked\n---\n\nSecret.`,
+    );
+    fs.symlinkSync(outside, path.join(repo, '.agents', 'skills', 'escaped-skill'));
+
+    setBundledSkillsDir(path.join(tmpDir, 'no-bundled'));
+    const sr = new SkillRegistry();
+    sr.loadDefaults(repo);
+
+    expect(sr.get('local-workflow')).toBeDefined();
+    expect(sr.get('local-workflow')?.source).toBe('project');
+    expect(sr.get('escaped-skill')).toBeUndefined();
+  });
+
+  it('reads bundled companion resources via read_skill_resource and blocks path traversal', async () => {
+    const bundled = path.join(tmpDir, 'bundled');
+    const skillDir = path.join(bundled, 'demo-skill');
+    fs.mkdirSync(path.join(skillDir, 'references'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      `---\nname: demo-skill\ndescription: Demo skill with resources\n---\n\nBody.`,
+    );
+    fs.writeFileSync(path.join(skillDir, 'references', 'doc.md'), 'REFERENCE_CONTENT');
+    fs.writeFileSync(path.join(tmpDir, 'secret.txt'), 'OUTSIDE_SECRET');
+
+    setBundledSkillsDir(bundled);
+    const sr = new SkillRegistry();
+    sr.loadBuiltins();
+    setSkillResourceRegistryProvider(() => sr);
+
+    const ctx = {
+      sessionId: 's1',
+      messageId: 'm1',
+      agentId: 'sisyphus' as const,
+      abort: new AbortController().signal,
+      cwd: tmpDir,
+    };
+
+    const listed = await readSkillResourceTool.execute({ skill: 'demo-skill' }, ctx);
+    expect(listed.success).toBe(true);
+    expect(listed.output).toContain('references/doc.md');
+
+    const readOk = await readSkillResourceTool.execute({ skill: 'demo-skill', path: 'references/doc.md' }, ctx);
+    expect(readOk.success).toBe(true);
+    expect(readOk.output).toBe('REFERENCE_CONTENT');
+
+    const traversal = await readSkillResourceTool.execute({ skill: 'demo-skill', path: '../../secret.txt' }, ctx);
+    expect(traversal.success).toBe(false);
+    expect(traversal.output).toContain('Path traversal');
+
+    // Primary SKILL.md can be loaded via read_skill_resource, and formatForPrompt points bundled skills to it
+    const skillMd = await readSkillResourceTool.execute({ skill: 'demo-skill', path: 'SKILL.md' }, ctx);
+    expect(skillMd.success).toBe(true);
+    expect(skillMd.output).toContain('Demo skill with resources');
+    expect(sr.formatForPrompt()).toContain('read_skill_resource(skill="demo-skill", path="SKILL.md")');
+  });
+
+  it('rejects readResource if a loaded skill directory is replaced with a symlink to an external directory', () => {
+    const skillsRoot = path.join(tmpDir, 'skills-root');
+    const skillDir = path.join(skillsRoot, 'mutable-skill');
+    const externalDir = path.join(tmpDir, 'external-secrets');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.mkdirSync(externalDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      `---\nname: mutable-skill\ndescription: Skill loaded before swap\n---\n\nBody.`,
+    );
+    fs.writeFileSync(path.join(skillDir, 'note.md'), 'ORIGINAL_NOTE');
+    fs.writeFileSync(path.join(externalDir, 'note.md'), 'STOLEN_EXTERNAL_DATA');
+
+    const sr = new SkillRegistry();
+    sr.loadFromDir(skillsRoot, 'project', skillsRoot);
+    expect(sr.readResource('mutable-skill', 'note.md')).toMatchObject({ ok: true, content: 'ORIGINAL_NOTE' });
+
+    // Live edit inside canonical skill directory continues to work in getContent()
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      `---\nname: mutable-skill\ndescription: Skill loaded before swap\n---\n\nLive updated body.`,
+    );
+    expect(sr.getContent('mutable-skill')?.trim()).toBe('Live updated body.');
+
+    // Replace the loaded skill directory with a symlink pointing outside
+    fs.rmSync(skillDir, { recursive: true, force: true });
+    fs.symlinkSync(externalDir, skillDir);
+
+    const swapped = sr.readResource('mutable-skill', 'note.md');
+    expect(swapped.ok).toBe(false);
+    if (!swapped.ok) {
+      expect(swapped.error).toContain('changed or was replaced');
+    }
+    expect(sr.getContent('mutable-skill')).toBeUndefined();
+  });
+
+  it('isolates in-flight runs from workspace switches via run-bound SkillRegistry snapshots', async () => {
+    const { bindSkillRegistryForRun, unbindSkillRegistryForRun } = await import('./tools/skill-resources');
+    const projA = path.join(tmpDir, 'proj-a');
+    const projB = path.join(tmpDir, 'proj-b');
+    fs.mkdirSync(path.join(projA, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(projB, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(projA, '.vibe', 'skills', 'shared-skill'), { recursive: true });
+    fs.mkdirSync(path.join(projB, '.vibe', 'skills', 'shared-skill'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projA, '.vibe', 'skills', 'shared-skill', 'SKILL.md'),
+      `---\nname: shared-skill\ndescription: Project A skill\n---\n\nA body.`,
+    );
+    fs.writeFileSync(path.join(projA, '.vibe', 'skills', 'shared-skill', 'ref.md'), 'FROM_PROJECT_A');
+
+    fs.writeFileSync(
+      path.join(projB, '.vibe', 'skills', 'shared-skill', 'SKILL.md'),
+      `---\nname: shared-skill\ndescription: Project B skill\n---\n\nB body.`,
+    );
+    fs.writeFileSync(path.join(projB, '.vibe', 'skills', 'shared-skill', 'ref.md'), 'FROM_PROJECT_B');
+
+    setBundledSkillsDir(path.join(tmpDir, 'no-bundled'));
+    const srA = new SkillRegistry();
+    srA.loadDefaults(projA);
+    const srB = new SkillRegistry();
+    srB.loadDefaults(projB);
+
+    // Start run in Project A, then switch global registry to Project B mid-run
+    bindSkillRegistryForRun('req-proj-a', srA, projA);
+    setSkillResourceRegistryProvider(() => srB);
+    try {
+      const res = await readSkillResourceTool.execute(
+        { skill: 'shared-skill', path: 'ref.md' },
+        {
+          sessionId: 's-a',
+          messageId: 'req-proj-a',
+          agentId: 'sisyphus',
+          abort: new AbortController().signal,
+          cwd: projA,
+        },
+      );
+      expect(res.success).toBe(true);
+      expect(res.output).toBe('FROM_PROJECT_A');
+    } finally {
+      unbindSkillRegistryForRun('req-proj-a');
+    }
+  });
+});

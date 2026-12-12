@@ -50,7 +50,7 @@ The primary orchestrator agent. Named after the mythological figure who endlessl
 | ID | `sisyphus` |
 | Model | Claude Opus / Claude Sonnet |
 | Thinking Budget | 16000 tokens |
-| Max Iterations | 45 |
+| Max Iterations | 500 (set `0` for unlimited) |
 | Capabilities | Full orchestration, delegation, verification |
 
 **Personality**: Direct, efficient. SF Bay Area engineer mindset — work, delegate, verify, ship.
@@ -72,7 +72,7 @@ The heavy-lift orchestrator for complex, multi-system tasks.
 | ID | `atlas` |
 | Model | Claude Opus / Claude Sonnet |
 | Thinking Budget | 16000 tokens |
-| Max Iterations | 35 |
+| Max Iterations | 500 (set `0` for unlimited) |
 
 **When to Use**: Large refactors, cross-system integration, comprehensive audits.
 
@@ -85,7 +85,7 @@ The focused task executor. Works alone without delegation.
 | ID | `junior` |
 | Model | Claude Sonnet |
 | Thinking Budget | 10000 tokens |
-| Max Iterations | 25 |
+| Max Iterations | 500 (set `0` for unlimited) |
 
 **When to Use**: Simple, well-defined tasks. Single-file changes.
 
@@ -104,7 +104,7 @@ The default coding agent with full tool access.
 | ID | `build` |
 | Model | Claude Sonnet / qwen3-coder |
 | Tools | Read, Write, Execute, Git, Binary |
-| Max Iterations | 15 |
+| Max Iterations | 500 (set `0` for unlimited) |
 
 **Use Cases**:
 - Implement features
@@ -121,7 +121,7 @@ Analysis + implementation specialist.
 | ID | `metis` |
 | Model | Claude Sonnet |
 | Tools | Full suite |
-| Max Iterations | 25 |
+| Max Iterations | 500 (set `0` for unlimited) |
 
 **Use Cases**:
 - Complex implementations requiring deep analysis
@@ -137,6 +137,7 @@ Code generation specialist.
 | ID | `coder` |
 | Model | Claude Sonnet / qwen3-coder |
 | Tools | Full suite |
+| Max Iterations | 500 (set `0` for unlimited) |
 
 **Use Cases**:
 - Writing new functions/classes
@@ -381,6 +382,10 @@ Sub-agents run with the parent run's approval setting: if approval is on, their 
 the same approval card and wait (the native AgentLoop gives an Approve/Deny card that auto-denies after
 60 s, and honours saved rules from Settings ▸ Permissions).
 
+### Resumable Sub-Agents (`resume_subagent`)
+
+Delegated sub-agent runs are persisted in `subagent-store.ts` (inspectable via `orchestrator:list-subagents`), and stale `running` entries after a restart are swept to `interrupted`. Orchestrators can resume a prior sub-agent with follow-up instructions using `resume_subagent(run_id, task)` rather than starting from scratch.
+
 ### Multi-Level Delegation
 
 Agents can delegate to other agents (except Junior):
@@ -499,14 +504,34 @@ Create custom agent personas in Settings → Personas.
 
 ---
 
+## Workflows & Slash Commands
+
+Vibe integrates three workflow suites inside the tabbed **Workflows** panel (replacing the standalone SpecKit panel) and exposes every workflow directly from the Orchestrator prompt box via the live **`/` Slash-Command Palette** (`SlashCommandPalette.tsx`, `slash-expander.ts`):
+
+- **SpecKit** — `/speckit.constitution`, `/speckit.specify`, `/speckit.clarify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.implement`
+- **ICM Architect** — `/icm.build`, `/icm.restructure`, `/icm.walk-test`, `/icm.check-links`, `/icm.viz`, `/icm.index`, `/icm.check-quotes`, `/icm-architect` (plus interactive **ICM Graph Viewer** modal)
+- **Engineering Workflows** — 11 bundled skills (`/vplan`, `/grilling`, `/grill-with-docs`, `/domain-modeling`, `/codebase-design`, `/improve-codebase-architecture`, `/feedback-triage`, `/handoff`, `/show-me`, `/upstream-pr`, `/wait-what`) plus `/simplify`, `/rebase`, `/releasenotes`, fresh-agent **`/review`** (`run_fresh_review`), and gated side-branch PR publishing **`/land`** (`land_side_branch_pr`)
+
+---
+
+## Background Activity & Opt-In Controls
+
+No background LLM or agent call runs invisibly:
+
+- **`BackgroundActivityMonitor` (Orchestrator Footer)** — displays live running/stopping tasks across `meta-harness`, `passive-optimizer`, `memory-extraction`, `autoresearch`, `benchmark`, and `parallel-session` with elapsed time, model/phase details, per-task **Stop** / **Retry**, and **Stop All**. Tasks stay visible in `stopping…` until owners confirm termination or `stop_failed` with error details if cancellation throws.
+- **Opt-In Background LLM Permissions (Off by Default)** — both **Auto Meta-Harness Optimization** (`passiveOptimizationEnabled`) and **LLM Memory Extraction** (`llmMemoryExtractionEnabled`) default to `false` and are controlled exclusively via `orchestrator:set-background-preferences` so unrelated settings saves never silently re-enable them.
+- **Consistent Cross-Engine Visuals** — active tool/command executions render in **gold/amber** blocks and completed tool responses/reads render in **green** blocks across Pi.dev, OpenMythos, and Legacy engines.
+
+---
+
 ## Context Management
 
-### Context Compaction
+### 3-Way Compaction Mode
 
-When context approaches limits, Vibe automatically compacts:
-
-1. **Layer 1: Observation Masking** — Hides tool outputs from early conversation
-2. **Layer 2: LLM Summarization** — Summarizes entire conversation
+Choose how context compaction runs in the Context Monitor or Settings → Models:
+- **Harness (`deterministic`)** — Layer 1 observation masking and round-atomic clamping only (zero extra LLM calls).
+- **Hybrid (`hybrid`, default)** — Layer 1 observation masking first, falling back to Layer 2 LLM summarization when needed (nudge messages are filtered out of compaction summaries).
+- **Model (`model`)** — exposes `compact_context` so the model decides when and what to compact, backed by a ≥90% overflow safety guard.
 
 ### Compaction Output Format
 
@@ -530,6 +555,11 @@ When context approaches limits, Vibe automatically compacts:
 [Immediate next action]
 ```
 
+### Iteration Limits & Recent-Window Doom-Loop Guard
+
+- Primary coding/orchestrator agents (`sisyphus`, `atlas`, `junior`, `build`, `metis`, `coder`, `security`, `manus`) and new custom personas default to **500** iterations; enter **`0`** for **unlimited** steps.
+- Doom-loop detection tracks only a recent rolling turn window and recognizes shell write redirections/inline write scripts so legitimate verification re-reads and multi-step bash writes are not prematurely halted.
+
 ---
 
 ## Thinking/Reasoning Models
@@ -550,6 +580,7 @@ Thinking content appears as collapsible blocks:
 Thinking content is:
 - Stored in session history
 - Preserved across compaction
+- Live-redacted for secrets across streaming `thought_delta` chunks
 - Available for review
 
 ---
@@ -564,7 +595,7 @@ Thinking content is:
 | Complex implementation | Metis or Atlas |
 | Architecture review | Oracle |
 | Security audit | Security |
-| Code review | Momus |
+| Code review | Momus (or `/review` fresh agent) |
 | Research | Librarian or Manus |
 | Learning help | Tutor |
 
@@ -573,16 +604,16 @@ Thinking content is:
 1. **Be specific** — "Fix TypeError in auth.ts line 42" not "Fix the bug"
 2. **Provide context** — Include error messages, what you tried
 3. **State expected outcome** — "After this change, user can upload files up to 10MB"
-4. **Use task lists** — Complex tasks should emit `<task_list>` blocks
+4. **Use slash workflows** — Start with `/vplan`, `/grilling`, or `/speckit.specify` for structured tasks, and finish with `/review` and `/land`
 
 ---
 
 ## See Also
 
 - [Tool System](Tool-System.md) — Available tools
-- [Prompt Engineering](Prompt-Engineering.md) — Writing better prompts
-- [Configuration](Configuration.md) — Advanced settings
+- [Prompt Engineering](Prompt-Engineering.md) — Writing better prompts and slash commands
+- [Configuration](Configuration.md) — Advanced settings and background permissions
 
 ---
 
-*Last updated: November 2026*
+*Last updated: December 2026*

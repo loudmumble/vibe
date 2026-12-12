@@ -42,7 +42,7 @@ vibe/
 │   │   │   └── config-trust.ts        # ConfigTrustGuard (0600/0700 user-owned checks, symlink containment)
 │   │   ├── preload.ts                 # Context bridge
 │   │   ├── orchestrator/              # Agent system
-│   │   │   ├── ipc/                   # Modularized orchestrator IPC (auditor-ipc, permissions-hooks-ipc)
+│   │   │   ├── ipc/                   # Modularized orchestrator IPC (auditor-ipc, permissions-hooks-ipc, parallel-sessions-ipc)
 │   │   │   ├── agent-loop.ts          # LegacyAgentLoop (delegate sub-agent runner)
 │   │   │   ├── pi/pi-agent-loop.ts    # PiAgentLoop (default engine)
 │   │   │   ├── mythos/                # MythosAgentLoop (Prelude→Recurrence→Coda)
@@ -50,6 +50,14 @@ vibe/
 │   │   │   ├── harness-middleware.ts  # Cross-engine middleware (hooks, tool_search, mtime guard, >30 KB spilling, Plan Mode)
 │   │   │   ├── hooks-engine.ts        # PreToolUse/PostToolUse/PreCompact hooks + SHA-256 quarantine
 │   │   │   ├── streaming-tool-executor.ts # Early read-only parallel tool execution
+│   │   │   ├── background-activity.ts # Live background agent/LLM registry (running/stopping/stop_failed + Stop/Retry)
+│   │   │   ├── secret-redactor.ts     # Streaming-safe live secret redaction (streams, tool args/outputs, exports)
+│   │   │   ├── tool-sanitize.ts       # Unicode prompt-injection tool-output sanitizer
+│   │   │   ├── unattended-guard.ts    # Unattended shipping / protected-branch shell command guard
+│   │   │   ├── iteration-limits.ts    # Iteration limit resolver (0 = unlimited, default 500)
+│   │   │   ├── throughput.ts          # Live model read/write tokens/sec telemetry
+│   │   │   ├── slash-expander.ts      # Unified /command & bundled skill expander + bundled-skills-loader.ts
+│   │   │   ├── fresh-review-runner.ts # Isolated fresh-agent /review runner
 │   │   │   ├── compaction.ts          # Cache-aware compaction & atomic tool-pair grouping
 │   │   │   ├── project-rules.ts       # Hierarchical project rules (CLAUDE.md, AGENTS.md, .vibe/rules/*.md)
 │   │   │   ├── auto-auditor.ts        # Cross-model Autonomous Code Auditor + verify-gate.ts
@@ -59,23 +67,26 @@ vibe/
 │   │   │   ├── agents.ts              # 22 agent definitions
 │   │   │   ├── session-manager.ts     # Session persistence, compaction, forking
 │   │   │   ├── model-manager.ts       # Multi-provider routing
+│   │   │   ├── memory-store.ts        # OpenBrain persistent memory + memory-extractor.ts (opt-in user-only verbatim provenance)
 │   │   │   ├── tool-registry.ts       # Built-in tools with security & whole-~/.vibe hard-block
 │   │   │   ├── permissions.ts         # authorizeToolCall: data-leak screen, folder access, approval
 │   │   │   ├── permission-store.ts    # saved rules, ask mode, risky tools (~/.vibe/permissions.json)
-│   │   │   ├── approval-gate.ts       # approval cards: wait for the answer, live auto-approve
-│   │   │   ├── tool-runner-client.ts  # sends shell/file/git tools to the vibe-agent service
+│   │   │   ├── approval-gate.ts       # approval cards: strict turn-pausing barrier, live auto-approve
+│   │   │   ├── tool-runner-client.ts  # sends shell/file/git/binary tools (and unattended flag) to vibe-agent
 │   │   │   ├── image-parts.ts         # pasted-image & multimodal helpers (fixed-cost size estimates)
 │   │   │   ├── providers/             # Ollama, llama.cpp, Anthropic, OpenAI (+ /v1/responses), Google, OpenRouter
 │   │   │   ├── security/              # mcp-defense.ts (exfiltration screen + SHA-256 quarantine), offensive engines
-│   │   │   └── tools/                 # path-jail.ts, task-list.ts, code-intelligence.ts, computer-use.ts, tool-search.ts, file-state-tracker.ts, output-spiller.ts, …
+│   │   │   └── tools/                 # path-jail, post-edit-diagnostics, reverse-engineering, ide-engines, workflow-tools, icm-tools, skill-resources, code-intelligence, computer-use, output-spiller, …
 │   │   └── tool-runner/               # vibe-tool-runner service (runs as vibe-agent)
 │   │       ├── runner.ts              # socket server; bundled by scripts/build-tool-runner.mjs
-│   │       └── protocol.ts            # app ↔ service protocol
+│   │       └── protocol.ts            # app ↔ service protocol (with unattended flag propagation)
 │   │
+│   ├── mux/                           # VibeMux Rust TUI (Ratatui + in-house Rust VT engine)
 │   └── renderer/                      # React frontend
 │       ├── App.tsx                    # Root component
 │       ├── components/                # UI panels (30+)
-│       │   ├── Agent/                 # Agent panels
+│       │   ├── Agent/                 # OrchestratorPanel, BackgroundActivityMonitor, SlashCommandPalette
+│       │   ├── Workflows/             # Unified WorkflowsPanel (SpecKit, ICM Architect, Engineering Workflows) + IcmGraphModal
 │       │   ├── Exploitation/          # ROP/shellcode/format-string/exploit-gen panels
 │       │   ├── Binary/                # Binary Workbench (synced via targetStore)
 │       │   └── ...
@@ -85,6 +96,7 @@ vibe/
 │       │   ├── targetStore.ts         # Binary Workbench target & sandboxed GDB sync
 │       │   └── ...
 │       └── data/                      # Course data
+└── resources/skills/                  # 12 bundled workflow skills (icm-architect, vplan, grilling, domain-modeling, …)
 ```
 
 *(Removed stale unreferenced modules: `dual-provider-router.ts`, `judge-engine.ts`, `pi-subagent-spawner.ts`, `prompt-feedback-document.ts`, `subagent-loop.ts`, `storeMiddleware.ts`, `typedEvents.ts`.)*
@@ -96,9 +108,11 @@ vibe/
 All three agent engines — **`PiAgentLoop`** (default), **`MythosAgentLoop`**, and **`LegacyAgentLoop`** (delegate sub-agent runner) — share the unified **`ToolExecutionPipeline`** (`tool-pipeline.ts`) and cross-engine **`harness-middleware.ts`**:
 
 - **Deterministic Lifecycle Hooks** (`hooks-engine.ts`): `PreToolUse`, `PostToolUse`, and `PreCompact` hooks (workspace `.vibe/hooks.json` is SHA-256 quarantined until approved).
-- **Deferred `tool_search` & `StreamingToolExecutor`**: secondary tool schemas load on demand, while read-only tool calls begin executing in parallel as soon as they stream in.
-- **Reliability Guards**: per-session `mtime` staleness guard (`tools/file-state-tracker.ts`), automatic post-edit TypeScript `[Auto-Diagnostics]` (`tools/code-intelligence.ts`), and >30 KB output disk spilling to `/tmp/vibe-outputs` (`tools/output-spiller.ts`).
-- **Project Rules & Plan Mode**: hierarchical rules loaded from `CLAUDE.md`, `AGENTS.md`, and `.vibe/rules/*.md` (`project-rules.ts`), harness-enforced read-only **Plan Mode**, and session forking.
+- **Deferred `tool_search` & `StreamingToolExecutor`**: secondary tool schemas load on demand, while read-only tool calls begin executing in parallel as soon as they stream in (rechecking approval eligibility after each serial barrier).
+- **Runtime Safety & Reliability Guards**: per-session `mtime` staleness guard (`tools/file-state-tracker.ts`), multi-language post-edit LSP/CLI diagnostics (`tools/post-edit-diagnostics.ts`), Unicode tool-output sanitization (`tool-sanitize.ts`), streaming-safe live secret redaction (`secret-redactor.ts`), unattended shipping guardrails (`unattended-guard.ts`), recent-window doom-loop detection, and >30 KB secret-redacted output disk spilling to `/tmp/vibe-outputs` (`tools/output-spiller.ts`).
+- **Background Activity Registry & Opt-In LLM Gating** (`background-activity.ts`, `memory-extractor.ts`): tracks every non-foreground task with `running` / `stopping` / `stop_failed` lifecycle states and Stop/Retry hooks; keeps `passiveOptimizationEnabled` and `llmMemoryExtractionEnabled` off by default under `orchestrator:set-background-preferences`.
+- **Iteration Budgets & Throughput Telemetry**: `iteration-limits.ts` defaults primary agents to **500** steps with **`0` = unlimited**; `throughput.ts` computes live read/write `tok/s` displayed next to the StatusBar context meter.
+- **Project Rules, Slash Expansion & Plan Mode**: hierarchical rules loaded from `CLAUDE.md`, `AGENTS.md`, and `.vibe/rules/*.md` (`project-rules.ts`), unified `/` expansion (`slash-expander.ts`), harness-enforced read-only **Plan Mode**, and session forking.
 
 ### Execution Flow
 
@@ -115,7 +129,7 @@ All three agent engines — **`PiAgentLoop`** (default), **`MythosAgentLoop`**, 
          │
          ▼
 ┌───────────────────┐
-│  Call LLM         │ ← Stream response (prompt caching / multimodal)
+│  Call LLM         │ ← Stream response (prompt caching / multimodal / secret redaction)
 │  (Provider API)   │
 └────────┬──────────┘
          │
@@ -137,9 +151,9 @@ All three agent engines — **`PiAgentLoop`** (default), **`MythosAgentLoop`**, 
 └───────────────────┘         Loop back
 ```
 
-### Context Compaction (Cache-Aware + Two-Layer)
+### Context Compaction (3-Way + Cache-Aware)
 
-`compaction.ts` uses cache-aware compaction with **atomic tool-pair grouping** (never splitting a tool call from its result) alongside `PreCompact` hooks:
+`compaction.ts` supports **Harness (`deterministic`)**, **Hybrid (`hybrid`, default)**, and **Model (`model`, via `compact_context`)** compaction modes with **atomic tool-pair grouping** (never splitting a tool call from its result), nudge filtering, and `PreCompact` hooks:
 
 1. **Layer 1 — Observation Masking & Selective Truncation**: hides older tool outputs while keeping recent turns intact.
 2. **Layer 2 — LLM Summarization**: runs the dedicated compaction agent to produce a structured summary (Primary Request, Key Concepts, Files & Code, Errors & Fixes, Pending Tasks, Next Step).
@@ -165,17 +179,17 @@ interface ToolDefinition {
 ### Security Layers
 
 1. **Permission Filtering & Plan Mode** — Tools filtered by agent permissions and harness-enforced read-only Plan Mode
-2. **Authorization** (`permissions.ts`) — data-leak screen, folder-access card, approval by mode and saved rules
+2. **Authorization & Approval Barrier** (`permissions.ts`, `approval-gate.ts`) — data-leak screen, bare-root `/` block, folder-access card, strict turn-pausing approval by mode and saved rules
 3. **Path Jail & `ConfigTrustGuard`** — working directory, `/tmp`, or granted folders (real paths checked); `0600`/`0700` user-owned config checks and symlink containment
 4. **Hard-blocked locations** — **whole `~/.vibe`**, `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc/shadow`, … for reads and writes
-5. **Command Blocklist & Quarantine** — destructive patterns and GitHub containment in `bash`; SHA-256 quarantine for MCP servers and workspace `.vibe/hooks.json` under non-invertible precedence (`System > Hard-Blocked > User ~/.vibe/* > Workspace`)
-6. **Tool runner & Ephemeral Sandbox** — shell/file/git tools run as `vibe-agent`, backed by `bwrap` / Podman / Docker for `bash`, `tutor:run-tests`, hooks, and verification gates
+5. **Command Blocklist, Unattended Guard & Quarantine** — destructive patterns, GitHub containment (except explicitly approved side-branch `/land`), unattended shipping guard (`unattended-guard.ts`), and SHA-256 quarantine for MCP servers and workspace `.vibe/hooks.json` under non-invertible precedence (`System > Hard-Blocked > User ~/.vibe/* > Workspace`)
+6. **Tool runner & Ephemeral Sandbox** — shell/file/git/binary tools run as `vibe-agent`, backed by `bwrap` / Podman / Docker for `bash`, `gdb_run`, `tutor:run-tests`, hooks, and verification gates
 
 `registerBuiltins()` wraps the runner tools with `viaToolRunner()`, so every engine's `tool.execute` goes through the service when it is in use.
 
 ### Output Spilling & Truncation
 
-Large outputs exceeding **30 KB** automatically spill to `/tmp/vibe-outputs` (`tools/output-spiller.ts`) with a preview and path reference, and remaining outputs are capped against available context.
+Large outputs exceeding **30 KB** automatically spill to `/tmp/vibe-outputs` (`tools/output-spiller.ts`, secret-redacted before writing) with a preview and path reference, and remaining outputs are capped against available context.
 
 ---
 
@@ -267,15 +281,22 @@ messages
 
 ## IPC Architecture
 
-IPC handlers are modularized by domain under `src/main/ipc/` (`ai.ts`, `binary.ts`, `files.ts`, `mcp.ts`, `system.ts`, `terminal.ts`, `tutor.ts`, `workspace-ext.ts`, `shared.ts`, `index.ts`) and `src/main/orchestrator/ipc/` (`auditor-ipc.ts`, `permissions-hooks-ipc.ts`).
+IPC handlers are modularized by domain under `src/main/ipc/` (`ai.ts`, `binary.ts`, `files.ts`, `mcp.ts`, `system.ts`, `terminal.ts`, `tutor.ts`, `workspace-ext.ts`, `shared.ts`, `index.ts`) and `src/main/orchestrator/ipc/` (`auditor-ipc.ts`, `permissions-hooks-ipc.ts`, `parallel-sessions-ipc.ts`).
 
 ### Channel Map (Key Channels)
 
 | Channel | Direction | Purpose |
 |---------|-----------|---------|
-| `orchestrator:prompt` | R→M | Send message to agent |
+| `orchestrator:prompt` | R→M | Send message to agent (unified `/` slash expansion + iteration limits) |
 | `orchestrator:state` | R←M | Get agent state |
-| `orchestrator:stream` | M→R | Agent response streaming |
+| `orchestrator:stream` | M→R | Agent response streaming (secret-redacted) |
+| `orchestrator:background-activities-*` | R↔M | List, stop, stop-all, and subscribe (`orchestrator:background-activities`) to live background tasks |
+| `orchestrator:set-background-preferences` | R→M | Authoritative writer for opt-in `passiveOptimizationEnabled` & `llmMemoryExtractionEnabled` |
+| `orchestrator:set-secret-redaction` | R→M | Toggle live secret redaction (`secretRedactionEnabled`) |
+| `orchestrator:set-fallback-providers` / `check-fallbacks` | R↔M | Configure ordered provider failover chain & inspect cooldown/health status |
+| `orchestrator:get-cache-clock` / `set-idle-compact` | R↔M | Prompt-cache warmth clock & opt-in idle cold-cache compaction delay |
+| `orchestrator:list-subagents` | R←M | List persisted/resumable sub-agent runs (`subagent-store.ts`) |
+| `mcp:elicitation-response` | R→M | Answer interactive MCP Elicitation input requests from self-healing MCP servers |
 | `file:read` / `file:write` | R↔M | File operations |
 | `shell:execute` | R→M | Command execution |
 | `ai:chat-ollama-stream` | R→M | Ollama streaming |
@@ -521,7 +542,7 @@ The ⚙ Scope button (right side of header) opens a side drawer with:
 - Context budget and max tokens
 - Ralph Loop / Ultrawork / gstack toggles
 - Dual Model and GPU routing settings
-- Max iterations slider
+- Max iterations input (default 500; `0` = unlimited)
 
 This is where toggles live now — not in the header row.
 

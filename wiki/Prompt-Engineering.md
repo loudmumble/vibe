@@ -32,6 +32,20 @@ The system evaluates:
 
 ---
 
+## Slash-Command Palette & Bundled Skills
+
+Type `/` at the start of the Orchestrator prompt box to open the live **Slash-Command Palette** (`SlashCommandPalette.tsx`), which expands identically across all engines and the CLI via `slash-expander.ts` (ordinary Unix file paths such as `/etc/hosts` are never treated as slash commands):
+
+| Group | Commands |
+|-------|----------|
+| **SpecKit** | `/speckit.constitution`, `/speckit.specify`, `/speckit.clarify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.implement` |
+| **ICM Architect** | `/icm-architect`, `/icm.build`, `/icm.restructure`, `/icm.walk-test`, `/icm.check-links`, `/icm.viz`, `/icm.index`, `/icm.check-quotes` |
+| **Engineering Workflows** | `/vplan`, `/grilling`, `/grill-with-docs`, `/domain-modeling`, `/codebase-design`, `/improve-codebase-architecture`, `/feedback-triage`, `/handoff`, `/show-me`, `/upstream-pr`, `/wait-what`, `/review`, `/simplify`, `/land`, `/rebase`, `/releasenotes` |
+
+Bundled workflow skills live in `resources/skills/` and load companion templates/references on demand via the workspace-bound `read_skill_resource` tool.
+
+---
+
 ## Quick Templates
 
 Click **📋 Templates** next to the send button to access pre-built prompt templates.
@@ -279,4 +293,4 @@ I need to implement [feature].
 
 ---
 
-*Last updated: June 2026*
+*Last updated: December 2026*

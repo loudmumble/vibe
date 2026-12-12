@@ -45,6 +45,22 @@ import {
   processListTool,
   processManageTools,
 } from './process-manage';
+import {
+  readSkillResourceTool,
+  setSkillResourceRegistryProvider,
+  bindSkillRegistryForRun,
+  unbindSkillRegistryForRun,
+} from './skill-resources';
+import { icmInstallToolsTool, icmValidateTool, icmTools } from './icm-tools';
+import {
+  runFreshReviewTool,
+  writeHandoffDocTool,
+  landSideBranchPrTool,
+  workflowTools,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
+} from './workflow-tools';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -89,6 +105,20 @@ export {
   findReferencesTool,
   goToDefinitionTool,
   codeIntelligenceTools,
+  readSkillResourceTool,
+  setSkillResourceRegistryProvider,
+  bindSkillRegistryForRun,
+  unbindSkillRegistryForRun,
+  icmInstallToolsTool,
+  icmValidateTool,
+  icmTools,
+  runFreshReviewTool,
+  writeHandoffDocTool,
+  landSideBranchPrTool,
+  workflowTools,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
 };
 
 export const builtinTools: ToolDefinition[] = [
@@ -119,6 +149,9 @@ export const builtinTools: ToolDefinition[] = [
   updateTaskListTool,
   toolSearchTool,
   ...codeIntelligenceTools,
+  readSkillResourceTool,
+  ...icmTools,
+  ...workflowTools,
   graphifyQueryTool,
   graphifyPathTool,
   graphifyExplainTool,

@@ -50,6 +50,18 @@ Autonomously ingests security knowledge from a GitHub repo, wiki, or local direc
 
 ---
 
+## Direct Reverse-Engineering Tools
+
+In addition to the Binary Workbench UI panels, orchestrator agents have five direct reverse-engineering tools defined in `src/main/orchestrator/tools/reverse-engineering.ts` (PR #9):
+
+- **`callgraph_analyze`** — asynchronous `objdump`-based call graph with caller/callee filtering
+- **`hex_inspect`** — bounded hex dump and hex byte-pattern search (rejects FIFOs/special files)
+- **`rop_gadgets`** — asynchronous ROP gadget search with case-insensitive filtering
+- **`heap_analyze`** — workspace-scoped process heap/memory-map reader (`/proc/PID/maps`)
+- **`gdb_run`** — batch GDB debugging enforced under the configured isolation backend (`bwrap` / Podman / Docker), canonicalized binary path checks, protected-path exclusion, and credential environment filtering (never silently falls back to unisolated host execution)
+
+---
+
 ## CTF Tools Panel
 
 Access via `📊 CTF` in the right panel.
@@ -265,8 +277,10 @@ Vibe enforces layered, non-invertible security boundaries across configuration f
 
 - **Non-Invertible Precedence**: `System > Hard-Blocked > User ~/.vibe/* > Workspace`. Workspace files can never weaken or override user-level or system-level protections.
 - **`ConfigTrustGuard`** (`src/main/security/config-trust.ts`): validates that Vibe config files and directories are user-owned with strict `0600`/`0700` permissions and enforces symlink containment before loading.
-- **Whole-`~/.vibe` Hard-Block** (`tool-registry.ts`): the entire `~/.vibe` directory — alongside `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/sudoers`, and `/etc/ssh/` — is hard-blocked for every tool (reads and writes), even when Path Jail Override is enabled.
-- **`vibe-agent` Service Account + Ephemeral Sandbox** (`src/main/tool-runner/`, `src/main/orchestrator/sandbox.ts`): shell, file, git, and binary tools run as the unprivileged `vibe-agent` service account, paired with an **Ephemeral Sandbox** (`bwrap` / Podman / Docker) isolating `bash`, `tutor:run-tests`, lifecycle hooks, and Code Auditor verification gates. See [Configuration › Tool runner](Configuration.md#tool-runner-service-account).
+- **Whole-`~/.vibe` Hard-Block & Bare-Root Block** (`tool-registry.ts`): bare root paths (`/`) and the entire `~/.vibe` directory — alongside `~/.ssh`, `~/.gnupg`, `~/.aws`, `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/sudoers`, and `/etc/ssh/` — are hard-blocked for every tool (reads and writes), even when Path Jail Override is enabled.
+- **`vibe-agent` Service Account + Ephemeral Sandbox** (`src/main/tool-runner/`, `src/main/orchestrator/sandbox.ts`): shell, file, git, and binary tools run as the unprivileged `vibe-agent` service account, paired with an **Ephemeral Sandbox** (`bwrap` / Podman / Docker) isolating `bash`, `gdb_run`, `tutor:run-tests`, lifecycle hooks, and Code Auditor verification gates. See [Configuration › Tool runner](Configuration.md#tool-runner-service-account).
+- **Live Secret Redaction & Output Sanitization** (`secret-redactor.ts`, `tool-sanitize.ts`): streaming-safe secret masking across text/thinking deltas, tool args/outputs, approval previews, spilled files, and JSONL training exports, paired with Unicode prompt-injection sanitization on tool outputs.
+- **Unattended Shipping Guard & Gated `/land`** (`unattended-guard.ts`, `tools/workflow-tools.ts`): blocks unattended/AutoResearch shell commands from pushing, publishing, or mutating `main`/`master`; `/land` allows side-branch PRs only after a full outgoing commit + merge-commit secret scan and explicit interactive approval showing every configured push remote URL.
 - **SHA-256 Quarantine**: external MCP server configurations (`security/mcp-defense.ts`) and workspace `.vibe/hooks.json` (`hooks-engine.ts`) are hashed and quarantined whenever modified, requiring explicit user approval before executing.
 - **Sandboxed Visual `computer_use`** (`tools/computer-use.ts`): locked strictly to a 1280×800 headless Puppeteer viewport, gated by `DESTRUCTIVE_TOOLS` approval, SSRF checks, and an explicit Settings toggle.
 

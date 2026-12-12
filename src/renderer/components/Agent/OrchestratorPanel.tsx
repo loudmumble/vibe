@@ -23,6 +23,13 @@ import ModelPerformance from './ModelPerformance';
 import { extractPastedImages, toImagePayload, type PastedImage } from './sharedAgentUtils';
 import { ArenaCheckpointBar } from './ArenaCheckpointBar';
 import { ParallelSessionsBar } from './ParallelSessionsBar';
+import SlashCommandPalette, {
+  buildSlashCommandItems,
+  extractSlashQuery,
+  filterSlashCommands,
+  type SlashCommandItem,
+} from './SlashCommandPalette';
+import BackgroundActivityMonitor from './BackgroundActivityMonitor';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
@@ -788,6 +795,7 @@ useEffect(() => {
     modelAssignments,
     loadedExtensions,
     loadedSkills,
+    availableTemplates,
     showSessionBrowser,
     cwd,
     initialize,
@@ -875,27 +883,44 @@ useEffect(() => {
   // loadProviderModels is available for future UI use (provider model list loading)
   void loadProviderModels;
 
+  // ── Unified Slash Command & Workflow Palette ─────────────────────────────
+  const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+
+  const allSlashCommands = useMemo(
+    () => buildSlashCommandItems(availableTemplates, loadedSkills),
+    [availableTemplates, loadedSkills],
+  );
+
+  const slashQuery = useMemo(() => extractSlashQuery(orchInput), [orchInput]);
+
+  const matchingSlashCommands = useMemo(
+    () => (slashQuery !== null ? filterSlashCommands(allSlashCommands, slashQuery) : []),
+    [allSlashCommands, slashQuery],
+  );
+
+  const slashPaletteOpen = !slashDismissed && slashQuery !== null && matchingSlashCommands.length > 0;
+
+  const composerQuickButtons = useMemo(
+    () => allSlashCommands.filter((item) => item.composerButton),
+    [allSlashCommands],
+  );
+
+  const handleSelectSlashCommand = useCallback((item: SlashCommandItem) => {
+    setOrchInput(`/${item.name} `);
+    setSlashDismissed(true);
+    setSlashSelectedIdx(0);
+    orchInputRef.current?.focus();
+  }, []);
+
   // ── Orchestrator init on mount ───────────────────────────────────────────
-  // initialize() is idempotent — it checks the `initialized` flag internally
+  // initialize() is idempotent — it checks the `initialized` flag internally.
+  // Do NOT send unannounced warmup prompts to the backend LLM server on mount;
+  // every backend LLM call must be user-initiated or explicitly visible & controllable.
   useEffect(() => {
-    initialize()
-      .then(() => {
-        // Warmup: ping Ollama to preload the active model into VRAM so the first
-        // real request doesn't wait on model load time.
-        // SKIP warmup if the orchestrator is already running — a warmup for a different
-        // model could evict the model currently in use, causing empty responses.
-        const st = useOrchestratorStore.getState();
-        if (!st.isRunning) {
-          const activeAssignment = st.modelAssignments.find(a => a.agentId === st.activeAgent);
-          const warmupModel = activeAssignment?.modelName || st.defaultModel;
-          if (st.defaultProvider === 'ollama' && warmupModel) {
-            window.electronAPI.chatOllama([{ role: 'user', content: 'hi' }], warmupModel).catch(() => {});
-          }
-        }
-      })
-      .catch((err: unknown) => {
-        log.error('Orchestrator init failed:', err);
-      });
+    initialize().catch((err: unknown) => {
+      log.error('Orchestrator init failed:', err);
+    });
     loadCustomPersonas().catch((err: unknown) => {
       log.error('Load custom personas failed:', err);
     });
@@ -1075,7 +1100,7 @@ useEffect(() => {
   useEffect(() => {
     if (!orchIsRunning) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (
         showPersonaEditor ||
         showModelAssignments ||
@@ -3080,19 +3105,84 @@ useEffect(() => {
               );
             })()}
 
+            {/* Composer Quick-Action Workflow Chips (items with composerButton: true) */}
+            {!orchIsRunning && composerQuickButtons.length > 0 && (
+              <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
+                {composerQuickButtons.map((item) => (
+                  <button
+                    key={`${item.kind}:${item.name}`}
+                    type="button"
+                    onClick={() => {
+                      setOrchInput(`/${item.name}`);
+                      orchInputRef.current?.focus();
+                    }}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-surface0 border border-surface2 text-subtext0 hover:text-mauve hover:border-mauve/50 transition-colors"
+                    title={`${item.description}${item.hotkey ? ` (${item.hotkey})` : ''}`}
+                  >
+                    /{item.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Input controls row */}
-            <div className="flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">
+            <div className="relative flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">
+              {slashPaletteOpen && (
+                <SlashCommandPalette
+                  items={matchingSlashCommands}
+                  selectedIndex={Math.min(slashSelectedIdx, Math.max(0, matchingSlashCommands.length - 1))}
+                  onHover={setSlashSelectedIdx}
+                  onSelect={handleSelectSlashCommand}
+                />
+              )}
               <textarea
                 ref={orchInputRef}
                 data-agent-input
                 value={orchInput}
-                onChange={e => setOrchInput(e.target.value)}
+                onChange={e => {
+                  setOrchInput(e.target.value);
+                  setSlashDismissed(false);
+                  setSlashSelectedIdx(0);
+                }}
                 onPaste={e => {
                   void extractPastedImages(e.clipboardData).then(imgs => {
                     if (imgs.length) setOrchImages(prev => [...prev, ...imgs]);
                   });
                 }}
                 onKeyDown={e => {
+                  if (slashPaletteOpen) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setSlashSelectedIdx((i) => (i + 1) % matchingSlashCommands.length);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setSlashSelectedIdx((i) => (i - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
+                      return;
+                    }
+                    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                      const chosen = matchingSlashCommands[Math.min(slashSelectedIdx, matchingSlashCommands.length - 1)];
+                      if (chosen) {
+                        e.preventDefault();
+                        // If exact match on Enter, submit immediately; otherwise autocomplete with trailing space
+                        if (e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
+                          setSlashDismissed(true);
+                          orchSubmit();
+                        } else {
+                          handleSelectSlashCommand(chosen);
+                        }
+                        return;
+                      }
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.nativeEvent.stopImmediatePropagation();
+                      setSlashDismissed(true);
+                      return;
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); orchSubmit(); return; }
                   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
                     const ta = e.currentTarget;
@@ -3111,7 +3201,7 @@ useEffect(() => {
                 }}
                 placeholder={orchIsRunning
                   ? `Agent running… type to queue a follow-up`
-                  : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task\u2026`
+                  : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
                 }
                 className={`flex-1 bg-surface0 border rounded px-3 py-2 text-sm text-text placeholder-subtext0 resize-none outline-none transition-colors ${
                   orchIsRunning ? 'border-yellow/40 focus:border-yellow' : 'border-surface1 focus:border-mauve'
@@ -3299,45 +3389,49 @@ useEffect(() => {
           </div>
 
           {/* Status bar */}
-          <div className="flex items-center gap-3 px-3 py-1 bg-mantle border-t border-surface0 text-[10px] text-subtext0 flex-shrink-0 overflow-x-auto">
-            {/* Model + family */}
-            {activeModelName && (
-              <span className="flex-shrink-0">
-                {activeModelName}
-                {activeModelInfo?.capabilities.family
-                  ? ` · ${activeModelInfo.capabilities.family}`
-                  : ''}
-              </span>
-            )}
+          <div className="flex items-center gap-2 px-3 py-1 bg-mantle border-t border-surface0 text-[10px] text-subtext0 flex-shrink-0">
+            <BackgroundActivityMonitor />
 
-            {/* Tool support */}
-            {activeModelInfo && (
-              <span className={`flex-shrink-0 ${activeModelInfo.capabilities.supportsTools ? 'text-green' : 'text-subtext0'}`}>
-                tools: {activeModelInfo.capabilities.supportsTools ? '✓' : '✗'}
-              </span>
-            )}
+            <div className="flex items-center gap-3 flex-1 min-w-0 overflow-x-auto">
+              {/* Model + family */}
+              {activeModelName && (
+                <span className="flex-shrink-0">
+                  {activeModelName}
+                  {activeModelInfo?.capabilities.family
+                    ? ` · ${activeModelInfo.capabilities.family}`
+                    : ''}
+                </span>
+              )}
 
-            {/* Extensions */}
-            {loadedExtensions.length > 0 && (
-              <span className="flex-shrink-0">{loadedExtensions.length} ext</span>
-            )}
+              {/* Tool support */}
+              {activeModelInfo && (
+                <span className={`flex-shrink-0 ${activeModelInfo.capabilities.supportsTools ? 'text-green' : 'text-subtext0'}`}>
+                  tools: {activeModelInfo.capabilities.supportsTools ? '✓' : '✗'}
+                </span>
+              )}
 
-            {/* Skills */}
-            {loadedSkills.length > 0 && (
-              <span className="flex-shrink-0">{loadedSkills.length} skills</span>
-            )}
+              {/* Extensions */}
+              {loadedExtensions.length > 0 && (
+                <span className="flex-shrink-0">{loadedExtensions.length} ext</span>
+              )}
 
-            {/* CWD */}
-            {cwd && (
-              <span className="truncate" title={cwd}>{cwd}</span>
-            )}
+              {/* Skills */}
+              {loadedSkills.length > 0 && (
+                <span className="flex-shrink-0">{loadedSkills.length} skills</span>
+              )}
 
-            {/* Session ID */}
-            {activeSessionId && (
-              <span className="flex-shrink-0 ml-auto text-surface2">
-                {activeSessionId.slice(0, 8)}
-              </span>
-            )}
+              {/* CWD */}
+              {cwd && (
+                <span className="truncate" title={cwd}>{cwd}</span>
+              )}
+
+              {/* Session ID */}
+              {activeSessionId && (
+                <span className="flex-shrink-0 ml-auto text-surface2">
+                  {activeSessionId.slice(0, 8)}
+                </span>
+              )}
+            </div>
           </div>
 
         </div>
