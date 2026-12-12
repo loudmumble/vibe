@@ -736,6 +736,25 @@ export interface ElectronAPI {
   orchestratorSetAutoApprove:      (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetPathJailOverride: (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetSecretRedaction: (enabled: boolean)                     => Promise<IpcResult>;
+  orchestratorSetFallbackProviders: (fallbacks: Array<{ provider: string; model: string }>) => Promise<IpcResult>;
+  orchestratorCheckFallbacks: ()                                         => Promise<{
+    success: boolean;
+    fallbacks?: Array<{ provider: string; model: string; configured: boolean; keyCount: number; cooldownMs: number; status: 'ready' | 'cooldown' | 'unconfigured' }>;
+    error?: string;
+  }>;
+  orchestratorSetIdleCompact: (seconds: number)                          => Promise<IpcResult>;
+  orchestratorGetCacheClock: ()                                          => Promise<{
+    success: boolean;
+    clock?: {
+      sessionId: string;
+      status: 'warm' | 'cold' | 'local_kv' | 'unknown';
+      providerId: string | null;
+      model: string | null;
+      expiresAt: number | null;
+      remainingMs: number;
+      cacheReadTokens: number;
+    };
+  }>;
   orchestratorSetUltrawork:        (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetGstack:           (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetUseFullPrompt:    (enabled: boolean)                    => Promise<IpcResult>;

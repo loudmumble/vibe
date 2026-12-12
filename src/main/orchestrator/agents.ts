@@ -322,7 +322,7 @@ const WRITE_TOOLS = [
 ] as const;
 
 const EXEC_TOOLS = [
-  'bash',
+  'bash', 'process_start', 'process_output', 'process_input', 'process_stop', 'process_list',
 ] as const;
 
 const GIT_TOOLS = [

@@ -1,5 +1,7 @@
 import log from 'electron-log';
 import { spawn, execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { processRegistry } from '../../process-registry';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
@@ -7,6 +9,49 @@ import { getTMuxManager } from '../../tmux-manager';
 import { getSandboxConfig } from '../../sandbox/sandbox-config';
 import { buildSandboxCommand, resolveSandboxBackend } from '../../sandbox/execution-backend';
 import { checkHardenedShellFloor, checkUnattendedShippingGuard } from '../unattended-guard';
+import { wrapWithSystemdOomScope } from '../bg-process-manager';
+
+/**
+ * Recover gracefully when the requested `cwd` was deleted (e.g. a cleaned-up
+ * worktree or temp directory) by walking up to the nearest existing ancestor
+ * inside the workspace (falling back to `ctxCwd` or `os.tmpdir()`).
+ */
+export function resolveRecoverableCwd(
+  requestedCwd: string,
+  workspaceRoot: string,
+): { cwd: string; recoveredNotice: string | null } {
+  if (fs.existsSync(requestedCwd)) {
+    return { cwd: requestedCwd, recoveredNotice: null };
+  }
+  const absRoot = path.resolve(workspaceRoot);
+  let cursor = path.resolve(requestedCwd);
+  while (true) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+    if (fs.existsSync(cursor)) {
+      const rel = path.relative(absRoot, cursor);
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return {
+          cwd: cursor,
+          recoveredNotice: `[Recovered missing cwd "${requestedCwd}" -> "${cursor}"]\n`,
+        };
+      }
+      break;
+    }
+  }
+  if (fs.existsSync(absRoot)) {
+    return {
+      cwd: absRoot,
+      recoveredNotice: `[Recovered missing cwd "${requestedCwd}" -> "${absRoot}"]\n`,
+    };
+  }
+  const fallback = os.tmpdir();
+  return {
+    cwd: fallback,
+    recoveredNotice: `[Recovered missing cwd "${requestedCwd}" -> "${fallback}"]\n`,
+  };
+}
 
 // ── GitHub credential containment helpers (shared by spawn + tmux paths) ──────
 // The credential is the gate: an agent must be unable to obtain OR use a GitHub
@@ -132,9 +177,10 @@ export const bashTool: ToolDefinition = {
     }
 
     const rawCwd = args.cwd as string | undefined;
-    const cwd = rawCwd
+    const requestedCwd = rawCwd
       ? (path.isAbsolute(rawCwd) ? rawCwd : path.resolve(ctx.cwd, rawCwd))
       : ctx.cwd;
+    const { cwd, recoveredNotice } = resolveRecoverableCwd(requestedCwd, ctx.cwd);
 
     // Resolve-aware GitHub push block: catches a github remote under ANY name
     // (origin/upstream/SSH) by resolving its actual URL — not just the literal string.
@@ -198,9 +244,9 @@ export const bashTool: ToolDefinition = {
           
           const output = lastOutput.replace(/\x1b\[[0-9;]*[mGKHFJABCDST]/g, '').trim();
           if (!settled) {
-            return { success: false, output: `Command timed out after ${timeout}ms (TMUX isolated)`, metadata: { exitCode: -1, timedOut: true, cwd } };
+            return { success: false, output: `${recoveredNotice ?? ''}Command timed out after ${timeout}ms (TMUX isolated)`, metadata: { exitCode: -1, timedOut: true, cwd } };
           }
-          return { success: true, output: output || '(no output)', metadata: { exitCode: 0, cwd, isolated: true } };
+          return { success: true, output: `${recoveredNotice ?? ''}${output || '(no output)'}`, metadata: { exitCode: 0, cwd, isolated: true } };
         } catch (err) {
           return { success: false, output: `TMUX isolated command failed: ${err}`, metadata: { cwd } };
         }
@@ -234,8 +280,12 @@ export const bashTool: ToolDefinition = {
         })
       : null;
 
-    const spawnBin = built ? built.executable : '/bin/bash';
-    const spawnArgs = built ? built.args : ['-c', command];
+    // On Linux host runs (without bwrap/podman/docker), wrap in a transient user
+    // systemd scope with OOMPolicy=kill when available so runaway allocations
+    // cannot bring down the desktop/Electron session.
+    const hostCmd = built ? null : wrapWithSystemdOomScope('/bin/bash', ['-c', command]);
+    const spawnBin = built ? built.executable : hostCmd!.executable;
+    const spawnArgs = built ? built.args : hostCmd!.args;
     const spawnEnv: NodeJS.ProcessEnv = built ? { ...built.env } : safeEnv;
     for (const k of githubCredVarNames(spawnEnv)) delete spawnEnv[k];
     delete spawnEnv.VIBE_SUDO_PASSWORD;
@@ -284,6 +334,10 @@ export const bashTool: ToolDefinition = {
         clearTimeout(timer);
         processRegistry.unregister(child);
         ctx.abort?.removeEventListener('abort', onAbort);
+        if (recoveredNotice && result.output && !result.output.startsWith(recoveredNotice)) {
+          resolve({ ...result, output: `${recoveredNotice}${result.output}` });
+          return;
+        }
         resolve(result);
       };
 

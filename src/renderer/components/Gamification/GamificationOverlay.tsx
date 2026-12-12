@@ -87,6 +87,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
     contextUsage,
     contextLimit,
     throughput,
+    cacheClock,
     defaultModel: orchModel,
     providers: orchProviders,
   } = useOrchestratorStore();
@@ -96,6 +97,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
   const [resources, setResources] = useState<SystemResourcesData | null>(null);
   const [ccRunning, setCcRunning] = useState(false);
   const [ccAvailable, setCcAvailable] = useState(false);
+  const [cacheNow, setCacheNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!cacheClock || cacheClock.status !== 'warm' || !cacheClock.expiresAt) return;
+    setCacheNow(Date.now());
+    const id = setInterval(() => setCacheNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [cacheClock?.status, cacheClock?.expiresAt]);
 
   const pollResources = useCallback(async () => {
     try {
@@ -244,6 +253,37 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
               ) : (
                 <span className="text-overlay0 font-mono text-[11px] leading-none tabular-nums">— tok/s</span>
               )}
+            </div>
+          );
+        })()}
+
+        {cacheClock && cacheClock.status !== 'unknown' && (() => {
+          const isLocal = cacheClock.status === 'local_kv';
+          const remainingMs = cacheClock.expiresAt ? Math.max(0, cacheClock.expiresAt - cacheNow) : 0;
+          const isWarm = !isLocal && remainingMs > 0;
+          const mins = Math.floor(remainingMs / 60000);
+          const secs = Math.floor((remainingMs % 60000) / 1000);
+          const countdown = mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+          const label = isLocal
+            ? 'Local KV'
+            : isWarm
+              ? `Cache live · ${countdown}`
+              : 'Cache cold';
+          const color = isLocal ? 'text-sky' : isWarm ? 'text-green' : 'text-yellow';
+          const dotColor = isLocal ? 'bg-sky' : isWarm ? 'bg-green' : 'bg-yellow';
+          const tooltip = [
+            `Prompt Cache: ${label}`,
+            cacheClock.providerId ? `Provider: ${cacheClock.providerId}${cacheClock.model ? ` (${cacheClock.model})` : ''}` : '',
+            cacheClock.cacheReadTokens > 0 ? `Last cache hit: ${cacheClock.cacheReadTokens.toLocaleString()} tokens` : '',
+          ].filter(Boolean).join('\n');
+          return (
+            <div
+              className="flex items-center gap-1.5 border-r border-surface0 pr-4 cursor-help tabular-nums"
+              title={tooltip}
+              data-testid="statusbar-cache-clock"
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+              <span className={`${color} text-[10px] font-semibold`}>{label}</span>
             </div>
           );
         })()}
