@@ -1132,9 +1132,10 @@ export class BenchmarkRunner {
       warmup?: boolean;
       useVibePreamble?: boolean;
       customTasks?: Array<{ prompt: string; category?: string; name?: string; expectedKeywords?: string[] }>;
+      onRunCreated?: (runId: string) => void;
     } = {},
   ): Promise<BenchmarkRun> {
-    const { warmup = true, useVibePreamble = true, customTasks } = options;
+    const { warmup = true, useVibePreamble = true, customTasks, onRunCreated } = options;
 
     if (this.activeRun && this.activeRun.status === 'running') {
       throw new Error('A benchmark is already running');
@@ -1152,6 +1153,7 @@ export class BenchmarkRunner {
     this.activeRun = run;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
+    onRunCreated?.(runId);
 
     const builtinTasks = BENCHMARK_TASKS;
     const userTasks: BenchmarkTask[] = (customTasks ?? []).map((ct, idx) => ({
@@ -1269,9 +1271,7 @@ export class BenchmarkRunner {
         }
       }
 
-      if (!signal.aborted) {
-        run.status = 'completed';
-      }
+      run.status = signal.aborted ? 'cancelled' : 'completed';
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[BenchmarkRunner] Run failed: ' + msg);

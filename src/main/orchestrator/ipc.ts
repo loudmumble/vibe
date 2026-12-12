@@ -53,6 +53,14 @@ import { getAgent, listAgents } from './agents';
 import { createSecurityTools } from './tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
+  createAutoResearchTools,
+  createBenchmarkTools,
+  createLibraryTools,
+  createMojoDojoExtraTools,
+} from './tools/ide-engines';
+import { getAutoResearchEngine } from './autoresearch-engine';
+import { getLibraryInstance } from '../library-ipc';
+import {
   listCustomPersonas,
   addCustomPersona,
   updateCustomPersona,
@@ -629,6 +637,44 @@ export async function initializeOrchestrator(
   benchmarkRunner = new BenchmarkRunner(pr, mm, window);
   metaHarnessRunner = new MetaHarnessRunner(window, toolRegistry!, modelManager!, providerRegistry, skillRegistry!, templateRegistry!, cwd);
 
+  // 5a. Register IDE engine orchestrator tools (AutoResearch, Library, Benchmarks)
+  // Note: Meta-Harness is intentionally excluded so harness optimization stays strictly user-controlled.
+  try {
+    const ideEngineTools = [
+      ...createAutoResearchTools({
+        getEngine: () => getAutoResearchEngine(),
+        getDeps: () =>
+          orchestratorWindow && toolRegistry && modelManager && providerRegistry && skillRegistry && templateRegistry
+            ? {
+                window: orchestratorWindow,
+                toolRegistry,
+                modelManager,
+                providerRegistry,
+                skillRegistry,
+                templateRegistry,
+              }
+            : null,
+        getWindow: () => orchestratorWindow,
+      }),
+      ...createLibraryTools(() => getLibraryInstance()),
+      ...createBenchmarkTools({
+        getRunner: () => benchmarkRunner,
+        getDefaultModel: () => {
+          const settings = providerRegistry?.getSettings();
+          if (!settings?.defaultProvider || !settings?.defaultModel) return null;
+          return { provider: settings.defaultProvider, model: settings.defaultModel };
+        },
+        getProviderRegistry: () => providerRegistry,
+      }),
+    ];
+    for (const tool of ideEngineTools) {
+      tr.register(tool);
+    }
+    log.info('[orchestrator] IDE engine tools registered: ' + ideEngineTools.length);
+  } catch (ideErr: unknown) {
+    log.warn('[orchestrator] Failed to register IDE engine tools:', ideErr instanceof Error ? ideErr.message : String(ideErr));
+  }
+
   // 5b. Wire Passive Optimizer callback (instance already created before OrchestratorManager)
   passiveOptimizer.onOptimizationNeeded(async (agentId) => {
     if (!metaHarnessRunner) return;
@@ -802,6 +848,7 @@ export async function initializeOrchestrator(
       }
     },
   });
+  mojoDojoTools.push(...createMojoDojoExtraTools(() => mojoDojoClient));
 
   let mojoDojoToolsOffered = false;
   const offerMojoDojoTools = (connected: boolean): void => {
@@ -1817,41 +1864,55 @@ function registerOrchestratorHandlers(): void {
     }
   });
 
-  const syncWorkspaceForCwd = async (targetCwd: string): Promise<{ success: boolean; cwd?: string; error?: string }> => {
-    const wsResult = await workspaceManager.setCwd(targetCwd);
-    if (!wsResult.success) {
-      return { success: false, error: wsResult.error || ('Directory does not exist: ' + targetCwd) };
-    }
-    const resolvedCwd = wsResult.cwd;
-    orchestratorCwd = resolvedCwd;
-    resetTicketSystem(resolvedCwd);
-
-    const graphifyService = await resetGraphifyService(resolvedCwd);
-    void graphifyService.initialize().then((status) => {
-      log.info(`[Graphify] CWD-change check: installed=${status.installed}, graphBuilt=${status.graphBuilt}, nodes=${status.nodeCount}, edges=${status.edgeCount}`);
-      if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
-        orchestratorWindow.webContents.send('orchestrator:graphify-startup-status', status);
+  let syncWorkspaceQueue: Promise<unknown> = Promise.resolve();
+  const syncWorkspaceForCwd = (targetCwd: string): Promise<{ success: boolean; cwd?: string; error?: string }> => {
+    const run = async (): Promise<{ success: boolean; cwd?: string; error?: string }> => {
+      const wsResult = await workspaceManager.setCwd(targetCwd);
+      if (!wsResult.success) {
+        return { success: false, error: wsResult.error || ('Directory does not exist: ' + targetCwd) };
       }
-    }).catch((err: unknown) => {
-      log.warn('[Graphify] CWD-change check failed:', err instanceof Error ? err.message : String(err));
-    });
+      const resolvedCwd = wsResult.cwd;
+      orchestratorCwd = resolvedCwd;
+      resetTicketSystem(resolvedCwd);
 
-    const sr = new SkillRegistry();
-    sr.loadDefaults(resolvedCwd);
-    skillRegistry = sr;
+      const graphifyService = await resetGraphifyService(resolvedCwd);
+      void graphifyService.initialize().then((status) => {
+        log.info(`[Graphify] CWD-change check: installed=${status.installed}, graphBuilt=${status.graphBuilt}, nodes=${status.nodeCount}, edges=${status.edgeCount}`);
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:graphify-startup-status', status);
+        }
+      }).catch((err: unknown) => {
+        log.warn('[Graphify] CWD-change check failed:', err instanceof Error ? err.message : String(err));
+      });
 
-    const pt = new PromptTemplateRegistry();
-    pt.loadDefaults(resolvedCwd);
-    pt.loadSpecKitTemplates();
-    templateRegistry = pt;
+      const sr = new SkillRegistry();
+      sr.loadDefaults(resolvedCwd);
+      skillRegistry = sr;
 
-    undoManager = new UndoManager();
-    memoryStore = new MemoryStore(resolvedCwd);
-    if (toolRegistry) {
-      const { createCompileBrainTool } = require('./tools/compile-brain');
-      toolRegistry.register(createCompileBrainTool(memoryStore));
-    }
-    return { success: true, cwd: resolvedCwd };
+      const pt = new PromptTemplateRegistry();
+      pt.loadDefaults(resolvedCwd);
+      pt.loadSpecKitTemplates();
+      templateRegistry = pt;
+
+      if (metaHarnessRunner) {
+        if (metaHarnessRunner.isRunning()) {
+          metaHarnessRunner.queueWorkspaceUpdate(resolvedCwd, sr, pt);
+        } else {
+          metaHarnessRunner.updateWorkspace(resolvedCwd, sr, pt);
+        }
+      }
+
+      undoManager = new UndoManager();
+      memoryStore = new MemoryStore(resolvedCwd);
+      if (toolRegistry) {
+        const { createCompileBrainTool } = require('./tools/compile-brain');
+        toolRegistry.register(createCompileBrainTool(memoryStore));
+      }
+      return { success: true, cwd: resolvedCwd };
+    };
+    const next = syncWorkspaceQueue.then(run, run);
+    syncWorkspaceQueue = next.catch(() => {});
+    return next;
   };
 
   // ── orchestrator:load-session ──────────────────────────────────────────
@@ -4094,7 +4155,12 @@ function registerOrchestratorHandlers(): void {
     if (metaHarnessRunner.isRunning()) return { success: false, error: 'A meta-harness run is already in progress' };
     try {
       const typedConfig = config as import('./meta-harness-types').MetaHarnessConfig;
-      void metaHarnessRunner.start(typedConfig).catch((err: unknown) => {
+      const effectiveConfig: import('./meta-harness-types').MetaHarnessConfig = {
+        ...typedConfig,
+        approvalMode: typedConfig.approvalMode ?? (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm'),
+        approvalFollowsToggle: typedConfig.approvalFollowsToggle ?? true,
+      };
+      void metaHarnessRunner.start(effectiveConfig).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         log.error('[MetaHarness IPC] Run failed:', msg);
       });
@@ -4795,13 +4861,67 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: 'Orchestrator not initialized' };
       }
       const deps = { window: orchestratorWindow, toolRegistry, modelManager, providerRegistry, skillRegistry, templateRegistry };
-      // Fire-and-forget; progress is streamed via 'autoresearch:progress' events
-      engine.start(config, deps, (progress: unknown) => {
-        orchestratorWindow?.webContents.send('autoresearch:progress', progress);
-      }).catch((err: unknown) => {
-        log.error('[AutoResearch] start() threw:', err);
+      const effectiveConfig: ARConfig = {
+        ...config,
+        approvalMode: config.approvalMode ?? (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm'),
+        approvalFollowsToggle: config.approvalFollowsToggle ?? true,
+      };
+
+      let settled = false;
+      let resolveStartup!: (outcome: { ok: true; runId: string } | { ok: false; error: string }) => void;
+      const startupPromise = new Promise<{ ok: true; runId: string } | { ok: false; error: string }>((resolve) => {
+        resolveStartup = resolve;
       });
-      return { success: true };
+      const settle = (outcome: { ok: true; runId: string } | { ok: false; error: string }): void => {
+        if (settled) return;
+        settled = true;
+        resolveStartup(outcome);
+      };
+
+      const runPromise = engine.start(
+        effectiveConfig,
+        deps,
+        (progress: unknown) => {
+          if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+            orchestratorWindow.webContents.send('autoresearch:progress', progress);
+          }
+        },
+        (runId: string) => {
+          settle({ ok: true, runId });
+        },
+      );
+
+      void runPromise.then(
+        () => {
+          if (!settled) {
+            settle({ ok: true, runId: engine.getState().runId ?? '' });
+          }
+        },
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          log.error('[AutoResearch] start() threw:', err);
+          if (!settled) {
+            if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+              orchestratorWindow.webContents.send('autoresearch:progress', {
+                phase: 'error',
+                iteration: 0,
+                maxIterations: effectiveConfig.maxIterations,
+                bestMetric: null,
+                baselineMetric: null,
+                currentExperiment: null,
+                message: `Error: ${msg}`,
+              });
+            }
+            settle({ ok: false, error: msg });
+          }
+        },
+      );
+
+      const outcome = await startupPromise;
+      if (!outcome.ok) {
+        return { success: false, error: outcome.error };
+      }
+      return { success: true, runId: outcome.runId };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return { success: false, error: msg };

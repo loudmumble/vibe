@@ -18,7 +18,7 @@ import {
 } from './types';
 
 /** Argument names that hold a filesystem path in the built-in tools. */
-const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'directory', 'dir', 'cwd', 'output_path', 'outputPath', 'target_path'];
+const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'directory', 'dir', 'cwd', 'output_path', 'outputPath', 'target_path', 'workspacePath', 'sourceDir'];
 
 /** "~" or "~/…" → the user's home directory. Other values are returned as they are. */
 export function expandHomePath(value: string): string {
@@ -52,7 +52,7 @@ export {
   ToolResult,
 };
 
-const AGENT_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'wiki_write']);
+const AGENT_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'wiki_write', 'autoresearch_program_write', 'library_add_file']);
 const AGENT_EXECUTE_TOOLS = new Set([
   'bash', 'shell_execute', 'delegate',
   'browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect',
@@ -74,7 +74,7 @@ const AGENT_BINARY_TOOLS = new Set([
 
 /**
  * Enforce an agent's tool allowlist, blockedTools, deniedTools, and capability flags
- * (`canWrite`, `canExecute`, `canGit`, `canRead`, `canAnalyzeBinary`) at execution time.
+ * (`canWrite`, `canExecute`, `canGit`, `canRead`, `canAnalyzeBinary`, `canSearch`) at execution time.
  */
 export function isToolAllowedForAgent(
   agent: AgentDefinition | undefined,
@@ -116,6 +116,9 @@ export function isToolAllowedForAgent(
     }
     if (!perms.canAnalyzeBinary && AGENT_BINARY_TOOLS.has(toolId)) {
       return { allowed: false, reason: `Agent "${agent.id}" does not have binary analysis permission for "${toolId}".` };
+    }
+    if (!perms.canSearch && AGENT_SEARCH_TOOLS.has(toolId)) {
+      return { allowed: false, reason: `Agent "${agent.id}" does not have search permission (canSearch=false) for "${toolId}".` };
     }
   }
 
@@ -198,8 +201,7 @@ export class ToolRegistry {
 
   /**
    * Get tools filtered by agent permissions.
-   * If allowedTools is empty, all tools are allowed (minus denied ones).
-   * Shell/write/git permissions further restrict access.
+   * Delegates to `isToolAllowedForAgent` so tool filtering cannot diverge from execution checks.
    */
   getForAgent(_agentId: string, permissions: AgentPermissions): ToolDefinition[] {
     const shellTools = new Set(['bash', 'shell_execute', 'gdb_run', 'heap_analyze']);
@@ -361,14 +363,31 @@ export class ToolRegistry {
         normalizedId === 'glob' ||
         normalizedId === 'get_diagnostics' ||
         normalizedId === 'find_references' ||
-        normalizedId === 'go_to_definition'
+        normalizedId === 'go_to_definition' ||
+        normalizedId === 'library_add_file' ||
+        normalizedId === 'benchmark_generate_tasks'
       ) {
-        const filePath = String(args.path ?? args.file_path ?? args.file ?? args.directory ?? '');
-        if (filePath) {
-          const blocked = this._isSensitivePath(filePath, ctx.cwd);
-          if (blocked) {
-            return { success: false, output: `Blocked read of sensitive path: ${blocked}` };
+        for (const key of ['path', 'file_path', 'file', 'directory', 'sourceDir'] as const) {
+          const val = args[key];
+          if (typeof val === 'string' && val.trim()) {
+            const blocked = this._isSensitivePath(val, ctx.cwd);
+            if (blocked) {
+              return { success: false, output: `Blocked read of sensitive path: ${blocked}` };
+            }
           }
+        }
+      }
+
+      // ── Safety: sensitive path blocklist for AutoResearch program.md (including symlinks) ──
+      if (normalizedId === 'autoresearch_program_read' || normalizedId === 'autoresearch_program_write') {
+        const rawDir = typeof args.workspacePath === 'string' && args.workspacePath.trim()
+          ? expandHomePath(args.workspacePath.trim())
+          : ctx.cwd;
+        const absDir = path.isAbsolute(rawDir) ? rawDir : path.resolve(ctx.cwd, rawDir);
+        const programPath = path.join(absDir, 'program.md');
+        const blocked = this._isSensitivePath(programPath, ctx.cwd);
+        if (blocked) {
+          return { success: false, output: `Blocked access to sensitive path: ${blocked}` };
         }
       }
 

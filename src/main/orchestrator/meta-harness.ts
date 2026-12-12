@@ -46,9 +46,9 @@ export class MetaHarnessRunner {
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;
-  private readonly skillRegistry: SkillRegistry;
-  private readonly templateRegistry: PromptTemplateRegistry;
-  private readonly cwd: string;
+  private skillRegistry: SkillRegistry;
+  private templateRegistry: PromptTemplateRegistry;
+  private cwd: string;
 
   private readonly baseDir: string;
   private readonly runsDir: string;
@@ -61,8 +61,12 @@ export class MetaHarnessRunner {
   private activeRun: MetaHarnessRun | null = null;
   private abortController: AbortController | null = null;
   private readonly appliedVariants: Map<AgentId, AppliedVariant> = new Map();
+  private pendingWorkspace: { cwd: string; skillRegistry: SkillRegistry; templateRegistry: PromptTemplateRegistry } | null = null;
 
   clearAll(): void {
+    if (this.isRunning()) {
+      throw new Error('Cannot clear Meta-Harness state while a run is active.');
+    }
     this.activeRun = null;
     this.appliedVariants.clear();
     try {
@@ -139,6 +143,32 @@ export class MetaHarnessRunner {
       this.traceCollector,
       cwd,
     );
+  }
+
+  updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    if (this.isRunning()) {
+      throw new Error('Cannot replace Meta-Harness workspace while a run is active.');
+    }
+    this.pendingWorkspace = null;
+    this.cwd = cwd;
+    this.skillRegistry = skillRegistry;
+    this.templateRegistry = templateRegistry;
+    this.evaluator.updateWorkspace(cwd, skillRegistry, templateRegistry);
+    this.proposer.updateWorkspace(cwd, skillRegistry, templateRegistry);
+  }
+
+  /**
+   * Queue a workspace switch: applies immediately when idle, or pins the current
+   * workspace until the active run completes and applies the queued switch then.
+   */
+  queueWorkspaceUpdate(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): boolean {
+    if (this.isRunning()) {
+      this.pendingWorkspace = { cwd, skillRegistry, templateRegistry };
+      log.info(LOG_TAG + ' Deferred workspace switch until active run finishes: ' + cwd);
+      return false;
+    }
+    this.updateWorkspace(cwd, skillRegistry, templateRegistry);
+    return true;
   }
 
   // ── Public API ──────────────────────────────────────────────────────────────
@@ -233,13 +263,17 @@ export class MetaHarnessRunner {
         const traces = this.traceCollector.loadTracesForVariant(bestVariant.id);
         const iterBaseVariantId = bestVariant.id;
 
-        const proposerOutput = await this.proposer.propose({
-          currentVariant: bestVariant,
-          evaluation: bestEval,
-          traces,
-          iterationHistory: run.iterations,
-          candidatesPerIteration: config.candidatesPerIteration,
-        }, signal);
+        const proposerOutput = await this.proposer.propose(
+          {
+            currentVariant: bestVariant,
+            evaluation: bestEval,
+            traces,
+            iterationHistory: run.iterations,
+            candidatesPerIteration: config.candidatesPerIteration,
+          },
+          signal,
+          { approvalMode: config.approvalMode, approvalFollowsToggle: config.approvalFollowsToggle },
+        );
 
         if (signal.aborted) break;
 
@@ -406,6 +440,12 @@ export class MetaHarnessRunner {
       log.error(LOG_TAG + ' Run failed: ' + msg);
       run.error = msg;
       return this.finalizeRun(run, 'error');
+    } finally {
+      if (this.pendingWorkspace && !this.isRunning()) {
+        const next = this.pendingWorkspace;
+        this.pendingWorkspace = null;
+        this.updateWorkspace(next.cwd, next.skillRegistry, next.templateRegistry);
+      }
     }
   }
 

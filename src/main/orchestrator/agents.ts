@@ -314,6 +314,7 @@ Rules:
 
 const READ_TOOLS = [
   'read_file', 'list_dir', 'search_code', 'glob', 'task_complete',
+  'library_list', 'library_search', 'library_read',
 ] as const;
 
 const WRITE_TOOLS = [
@@ -373,6 +374,27 @@ const CALENDAR_TOOLS = [
 
 const MOJODOJO_TOOLS = [
   'mojodojo_benchmark', 'mojodojo_profile', 'mojodojo_compare',
+  'mojodojo_kb_search', 'mojodojo_kb_stats', 'mojodojo_list_models',
+  'mojodojo_specialize_check', 'mojodojo_evaluate',
+] as const;
+
+const AUTORESEARCH_TOOLS = [
+  'autoresearch_status', 'autoresearch_history',
+  'autoresearch_program_read', 'autoresearch_program_write',
+  'autoresearch_start', 'autoresearch_stop',
+] as const;
+
+const LIBRARY_READ_TOOLS = [
+  'library_list', 'library_search', 'library_read',
+] as const;
+
+const LIBRARY_WRITE_TOOLS = [
+  'library_add_page', 'library_add_wikipedia', 'library_add_file',
+] as const;
+
+const BENCHMARK_TOOLS = [
+  'benchmark_status', 'benchmark_history',
+  'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
 ] as const;
 
 // Karpathy LLM-wiki: agent-owned synthesis layer (read-back + self-curation).
@@ -386,7 +408,9 @@ const ALL_TOOLS = [
     ...GIT_TOOLS, ...BINARY_TOOLS, ...MONA_TOOLS, ...BROWSER_TOOLS,
     ...SECURITY_TOOLS, ...DELEGATE_TOOLS, ...SYSTEM_TOOLS, ...WIKI_TOOLS,
     ...GRAPHIFY_TOOLS, ...EMAIL_TOOLS, ...CALENDAR_TOOLS,
-    ...MOJODOJO_TOOLS,
+    ...MOJODOJO_TOOLS, ...AUTORESEARCH_TOOLS,
+    ...LIBRARY_READ_TOOLS, ...LIBRARY_WRITE_TOOLS,
+    ...BENCHMARK_TOOLS,
   ]),
 ];
 
@@ -509,7 +533,11 @@ export const AGENT_DEFINITIONS: Record<AgentId, AgentDefinition> = {
     mode: 'primary',
     framework: 'Native',
     systemPrompt: SYSTEM_PROMPT_BUILD,
-    tools: [...READ_TOOLS, ...WRITE_TOOLS, ...EXEC_TOOLS, ...GIT_TOOLS, ...BINARY_TOOLS],
+    tools: [
+      ...READ_TOOLS, ...WRITE_TOOLS, ...EXEC_TOOLS, ...GIT_TOOLS, ...BINARY_TOOLS,
+      ...MOJODOJO_TOOLS, ...AUTORESEARCH_TOOLS, ...LIBRARY_WRITE_TOOLS,
+      ...BENCHMARK_TOOLS,
+    ],
     maxIterations: 200,
     temperature: 0.1,
     topP: 0.9,

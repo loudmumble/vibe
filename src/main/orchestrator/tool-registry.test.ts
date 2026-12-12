@@ -152,6 +152,35 @@ describe('ToolRegistry getForAgent', () => {
     const ids = tools.map(t => t.id);
     expect(ids).toEqual(['read_file', 'glob']);
   });
+
+  it('delegates to isToolAllowedForAgent so IDE engine write/execute tools are excluded under read-only permissions', () => {
+    registry.register(makeTool('autoresearch_start'));
+    registry.register(makeTool('autoresearch_program_write'));
+    registry.register(makeTool('library_add_file'));
+    registry.register(makeTool('library_read'));
+    const ids = registry.getForAgent('explore', READ_ONLY_PERMISSIONS).map((t) => t.id);
+    expect(ids).toContain('library_read');
+    expect(ids).not.toContain('autoresearch_start');
+    expect(ids).not.toContain('autoresearch_program_write');
+    expect(ids).not.toContain('library_add_file');
+  });
+
+  it('blocks sensitive sourceDir on benchmark_generate_tasks even when benign path arg is also passed', async () => {
+    registry.register(makeTool('benchmark_generate_tasks'));
+    const res = await registry.execute(
+      'benchmark_generate_tasks',
+      { path: './safe', sourceDir: '~/.ssh' },
+      {
+        sessionId: 's1',
+        messageId: 'm1',
+        agentId: 'build',
+        abort: new AbortController().signal,
+        cwd: '/tmp/ws',
+      },
+    );
+    expect(res.success).toBe(false);
+    expect(res.output).toContain('Blocked read of sensitive path');
+  });
 });
 
 // ─── Safety: Path Jail ──────────────────────────────────────────────────────

@@ -19,6 +19,7 @@ import type {
 import { TraceCollector } from './meta-harness-trace';
 import { scoreResponse, BENCHMARK_TASKS } from './benchmark';
 import { AgentLoop } from './agent-loop';
+import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { ToolRegistry } from './tool-registry';
 import { SessionManager } from './session-manager';
 import { ModelManager } from './model-manager';
@@ -51,10 +52,10 @@ export class VariantEvaluator {
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;
-  private readonly skillRegistry: SkillRegistry;
-  private readonly templateRegistry: PromptTemplateRegistry;
+  private skillRegistry: SkillRegistry;
+  private templateRegistry: PromptTemplateRegistry;
   private readonly traceCollector: TraceCollector;
-  private readonly cwd: string;
+  private cwd: string;
 
   constructor(opts: {
     window: BrowserWindow;
@@ -74,6 +75,12 @@ export class VariantEvaluator {
     this.templateRegistry = opts.templateRegistry;
     this.traceCollector = opts.traceCollector;
     this.cwd = opts.cwd;
+  }
+
+  updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    this.cwd = cwd;
+    this.skillRegistry = skillRegistry;
+    this.templateRegistry = templateRegistry;
   }
 
   /**
@@ -193,18 +200,6 @@ export class VariantEvaluator {
       emitCallback,
     });
 
-    // Temporarily apply variant parameters & tool allowlist onto the target agent definition
-    // for this sequential evaluation task, restoring the original values in finally.
-    const agent = getAgent(variant.agentId);
-    const savedAgentConfig = {
-      temperature: agent.temperature,
-      topP: agent.topP,
-      maxIterations: agent.maxIterations,
-      thinkingBudget: agent.thinkingBudget,
-      maxTokens: agent.maxTokens,
-      tools: [...agent.tools],
-    };
-
     const taskAbort = new AbortController();
     const timeout = setTimeout(() => taskAbort.abort(), config.evaluationTimeoutMs);
     const onParentAbort = () => taskAbort.abort();
@@ -214,13 +209,6 @@ export class VariantEvaluator {
     }
 
     try {
-      agent.temperature = variant.temperature;
-      agent.topP = variant.topP;
-      agent.maxIterations = variant.maxIterations;
-      agent.thinkingBudget = variant.thinkingBudget;
-      agent.maxTokens = variant.maxTokens;
-      agent.tools = [...variant.tools] as AgentDefinition['tools'];
-
       const requestId = crypto.randomUUID().slice(0, 12);
 
       // Record the task prompt in the trace
@@ -231,16 +219,31 @@ export class VariantEvaluator {
         content: task.prompt,
       });
 
-      await evalLoop.run({
-        requestId,
-        agentId: variant.agentId,
-        userMessage: task.prompt,
-        signal: taskAbort.signal,
-        timeoutMs: config.evaluationTimeoutMs,
-        maxIterOverride: variant.maxIterations,
-        systemPromptOverride: variant.systemPrompt,
-        autoApprove: true,
-      });
+      const nestedSessionId = session.getSessionId();
+      enterNestedEngineSession(nestedSessionId);
+      try {
+        await evalLoop.run({
+          requestId,
+          agentId: variant.agentId,
+          userMessage: task.prompt,
+          signal: taskAbort.signal,
+          timeoutMs: config.evaluationTimeoutMs,
+          maxIterOverride: variant.maxIterations,
+          systemPromptOverride: variant.systemPrompt,
+          approvalMode: config.approvalMode ?? 'destructiveReqConfirm',
+          approvalFollowsToggle: config.approvalFollowsToggle ?? false,
+          agentOverride: {
+            temperature: variant.temperature,
+            topP: variant.topP,
+            maxIterations: variant.maxIterations,
+            thinkingBudget: variant.thinkingBudget,
+            maxTokens: variant.maxTokens,
+            tools: [...variant.tools] as AgentDefinition['tools'],
+          },
+        });
+      } finally {
+        leaveNestedEngineSession(nestedSessionId);
+      }
 
       // Extract response from the session
       const ctx = session.buildSessionContext();
@@ -266,12 +269,6 @@ export class VariantEvaluator {
       if (signal) {
         signal.removeEventListener('abort', onParentAbort);
       }
-      agent.temperature = savedAgentConfig.temperature;
-      agent.topP = savedAgentConfig.topP;
-      agent.maxIterations = savedAgentConfig.maxIterations;
-      agent.thinkingBudget = savedAgentConfig.thinkingBudget;
-      agent.maxTokens = savedAgentConfig.maxTokens;
-      agent.tools = savedAgentConfig.tools;
     }
 
     const totalLatencyMs = Date.now() - taskStart;

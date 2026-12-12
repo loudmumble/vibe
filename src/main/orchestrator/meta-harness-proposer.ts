@@ -7,6 +7,7 @@ import * as crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import log from 'electron-log';
 import { AgentLoop } from './agent-loop';
+import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { ToolRegistry } from './tool-registry';
 import { SessionManager } from './session-manager';
 import { ModelManager } from './model-manager';
@@ -49,10 +50,10 @@ export class ProposerEngine {
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;
-  private readonly skillRegistry: SkillRegistry;
-  private readonly templateRegistry: PromptTemplateRegistry;
+  private skillRegistry: SkillRegistry;
+  private templateRegistry: PromptTemplateRegistry;
   private readonly traceCollector: TraceCollector;
-  private readonly cwd: string;
+  private cwd: string;
 
   constructor(
     window: BrowserWindow,
@@ -74,9 +75,19 @@ export class ProposerEngine {
     this.cwd = cwd;
   }
 
+  updateWorkspace(cwd: string, skillRegistry: SkillRegistry, templateRegistry: PromptTemplateRegistry): void {
+    this.cwd = cwd;
+    this.skillRegistry = skillRegistry;
+    this.templateRegistry = templateRegistry;
+  }
+
   // ─── Public API ─────────────────────────────────────────────────────────
 
-  async propose(context: ProposerContext, signal?: AbortSignal): Promise<ProposerOutput> {
+  async propose(
+    context: ProposerContext,
+    signal?: AbortSignal,
+    approvalPolicy?: { approvalMode?: import('./providers/types').ApprovalMode; approvalFollowsToggle?: boolean },
+  ): Promise<ProposerOutput> {
     if (signal?.aborted) {
       return { diagnosis: 'Aborted before proposing.', hypotheses: [], candidates: [] };
     }
@@ -85,6 +96,7 @@ export class ProposerEngine {
 
     try {
       const session = SessionManager.inMemory();
+      const nestedSessionId = session.getSessionId();
       const subLoop = new AgentLoop({
         window: this.window,
         toolRegistry: this.toolRegistry,
@@ -98,14 +110,20 @@ export class ProposerEngine {
         emitCallback: () => {},
       });
 
-      await subLoop.run({
-        requestId: crypto.randomUUID().slice(0, 12),
-        agentId: 'daedalus',
-        userMessage: promptText,
-        signal,
-        autoApprove: true,
-        maxIterOverride: 5,
-      });
+      enterNestedEngineSession(nestedSessionId);
+      try {
+        await subLoop.run({
+          requestId: crypto.randomUUID().slice(0, 12),
+          agentId: 'daedalus',
+          userMessage: promptText,
+          signal,
+          approvalMode: approvalPolicy?.approvalMode ?? 'destructiveReqConfirm',
+          approvalFollowsToggle: approvalPolicy?.approvalFollowsToggle ?? false,
+          maxIterOverride: 5,
+        });
+      } finally {
+        leaveNestedEngineSession(nestedSessionId);
+      }
 
       if (signal?.aborted) {
         return { diagnosis: 'Aborted during proposing.', hypotheses: [], candidates: [] };

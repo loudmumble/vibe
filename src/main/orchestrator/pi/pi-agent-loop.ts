@@ -62,6 +62,7 @@ import type {
 } from '../providers/types';
 import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
 import { registerCompactionSession, unregisterCompactionSession } from '../tools/compact-context';
+import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -1443,7 +1444,9 @@ export class PiAgentLoop {
       subSession.appendMessage({ id: crypto.randomUUID().slice(0, 8), role: 'system', content: '<parent_context>\n' + contextBlock + '\n</parent_context>', agentId: subAgentId, timestamp: Date.now() });
     }
     const subSessionId = subSession.getSessionId();
+    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
+    if (parentNested) enterNestedEngineSession(subSessionId);
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
       // A sub-agent must not bypass the user's approval setting: with approval on,
@@ -1459,6 +1462,7 @@ export class PiAgentLoop {
         approvalFollowsToggle: this.currentRunFollowsToggle,
       });
     } finally {
+      if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
     }
     const subCtx = subSession.buildSessionContext();

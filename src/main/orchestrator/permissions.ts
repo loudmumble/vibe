@@ -45,7 +45,7 @@ import {
   type PathAccess,
   type PermissionRule,
 } from './permission-store';
-import { isPathAllowed } from './tools/path-jail';
+import { isBlockedPrivateWorktree, isPathAllowed } from './tools/path-jail';
 import { MCPDefense } from './security/mcp-defense';
 import { UPDATE_TASK_LIST_TOOL_ID } from './tools/task-list';
 import { getMcpServer } from '../mcp/mcp-config';
@@ -73,13 +73,39 @@ const FILE_TOOL_PATH_ARG: Readonly<Record<string, string | readonly string[]>> =
   git_fetch: 'cwd',
   git_pull: 'cwd',
   git_push: 'cwd',
+  autoresearch_program_read: 'workspacePath',
+  autoresearch_program_write: 'workspacePath',
+  autoresearch_start: 'workspacePath',
+  library_add_file: 'path',
+  benchmark_generate_tasks: 'sourceDir',
 };
 
 /** Tools whose path argument names a folder to work in (grant the folder itself). */
 const DIRECTORY_TOOLS: ReadonlySet<string> = new Set([
   'list_dir', 'glob', 'search_code', 'bash',
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
+  'autoresearch_start', 'benchmark_generate_tasks',
 ]);
+
+/** Tools whose folder-access check requires write permission (without letting a folder rule waive risky-tool approval). */
+const WRITE_PATH_TOOLS: ReadonlySet<string> = new Set([
+  ...WRITE_FILE_TOOLS,
+  'autoresearch_program_write',
+  'autoresearch_start',
+]);
+
+const AUTORESEARCH_PROGRAM_TOOLS: ReadonlySet<string> = new Set([
+  'autoresearch_program_read',
+  'autoresearch_program_write',
+]);
+
+function resolveToolTargetPath(toolName: string, rawPath: string | undefined, cwd: string): string | undefined {
+  if (AUTORESEARCH_PROGRAM_TOOLS.has(toolName)) {
+    const baseDir = rawPath ? path.resolve(cwd, expandHome(rawPath)) : path.resolve(cwd);
+    return path.join(baseDir, 'program.md');
+  }
+  return rawPath ? path.resolve(cwd, expandHome(rawPath)) : undefined;
+}
 
 const mcpDefense = new MCPDefense();
 
@@ -211,11 +237,16 @@ export function mightRequireInteractiveApproval(req: {
 
   // 2. Folder access outside allowed roots (excluding hard-blocked / malformed multiline / bare root paths)
   const rawPath = extractRawPathArg(toolName, args);
-  if (rawPath && !/[\r\n]/.test(rawPath)) {
-    const absPath = path.resolve(req.cwd, expandHome(rawPath));
-    const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
-    const blocked = req.sensitivePathReason?.(absPath) ?? null;
-    if (!blocked && !isFilesystemRoot(absPath) && !isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
+  const absTargetPath = (!rawPath || !/[\r\n]/.test(rawPath)) ? resolveToolTargetPath(toolName, rawPath, req.cwd) : undefined;
+  if (absTargetPath) {
+    const access: PathAccess = WRITE_PATH_TOOLS.has(toolName) ? 'write' : 'read';
+    const blocked = req.sensitivePathReason?.(absTargetPath) ?? null;
+    if (
+      !blocked &&
+      !isBlockedPrivateWorktree(absTargetPath, req.cwd) &&
+      !isFilesystemRoot(absTargetPath) &&
+      !isPathAllowed(absTargetPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)
+    ) {
       return true;
     }
   }
@@ -233,8 +264,7 @@ export function mightRequireInteractiveApproval(req: {
     risky.has(toolName) || isUntrustedMcpTool || agentRequires;
   if (!needsApproval) return false;
 
-  const absPath = rawPath && !/[\r\n]/.test(rawPath) ? path.resolve(req.cwd, expandHome(rawPath)) : undefined;
-  const writePath = WRITE_FILE_TOOLS.has(toolName) ? absPath : undefined;
+  const writePath = WRITE_FILE_TOOLS.has(toolName) ? absTargetPath : undefined;
   return permissionStore.findMatchingRule(toolName, args, writePath) === null;
 }
 
@@ -248,6 +278,14 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   });
   const { toolName, args, signal } = req;
   let writeFolderApproved = false;
+  let pendingOnceGrant: { target: string; access: PathAccess } | null = null;
+  const allowWithPendingGrant = (): AuthorizeResult => {
+    if (pendingOnceGrant) {
+      releases.push(permissionStore.grantOnce(pendingOnceGrant.target, pendingOnceGrant.access));
+      pendingOnceGrant = null;
+    }
+    return result(true, 'allowed');
+  };
 
   // Only updates the task drawer; nothing runs and nothing leaves the app.
   if (toolName === UPDATE_TASK_LIST_TOOL_ID) return result(true, 'allowed');
@@ -279,13 +317,17 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
     return result(false, 'blocked',
       `Invalid path argument for ${toolName}: path must be a single-line file or directory path, not multiline text.`);
   }
-  const absPath = rawPath ? path.resolve(req.cwd, expandHome(rawPath)) : undefined;
+  const absPath = resolveToolTargetPath(toolName, rawPath, req.cwd);
   if (absPath) {
-    const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
+    const access: PathAccess = WRITE_PATH_TOOLS.has(toolName) ? 'write' : 'read';
     const blocked = req.sensitivePathReason?.(absPath) ?? null;
     if (blocked) {
       return result(false, 'blocked',
         `Access to ${blocked} is blocked for every tool and cannot be approved. Do not retry; continue without it.`);
+    }
+    if (isBlockedPrivateWorktree(absPath, req.cwd)) {
+      return result(false, 'blocked',
+        `Access to active isolated experiment worktree ("${absPath}") is private to that run and cannot be approved from another session.`);
     }
     if (!isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
       if (isFilesystemRoot(absPath)) {
@@ -313,20 +355,29 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
         return result(false, decision.outcome, why);
       }
       if (decision.scope === 'once') {
-        releases.push(permissionStore.grantOnce(absPath, access));
+        // autoresearch_program_read/write validate both the workspace directory and workspace/program.md
+        // while keeping the sensitive-path check on the final program.md target above.
+        // Defer registering the grant until all subsequent approval checks succeed so no grant
+        // is live while a follow-up tool approval card is pending (or if it is denied/aborted).
+        const onceTarget =
+          toolName === 'autoresearch_program_read' || toolName === 'autoresearch_program_write'
+            ? path.dirname(absPath)
+            : absPath;
+        pendingOnceGrant = { target: onceTarget, access };
       } else {
         keepRule(decision, options);
       }
-      // Approving the write to this file is approving the write.
-      if (access === 'write') writeFolderApproved = true;
+      // Only plain file-write tools (write_file/edit_file) treat folder write approval as full tool approval;
+      // engine launchers (e.g. autoresearch_start) must still pass risky-tool approval below.
+      if (access === 'write' && WRITE_FILE_TOOLS.has(toolName)) writeFolderApproved = true;
     }
   }
 
-  if (writeFolderApproved) return result(true, 'allowed');
+  if (writeFolderApproved) return allowWithPendingGrant();
 
   // ── 3. Tool approval ────────────────────────────────────────────────────
   const liveMode = currentApprovalMode(req.runMode, req.followsToggle);
-  if (liveMode === 'autoApproveAll') return result(true, 'allowed');
+  if (liveMode === 'autoApproveAll') return allowWithPendingGrant();
 
   const risky = permissionStore.getRiskyTools();
   const isUntrustedMcpTool =
@@ -335,13 +386,13 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   const agentRequires = req.agent?.permissions?.requireConfirmation?.some((t) => t === toolName) ?? false;
   const needsApproval = liveMode === 'allReqApproval' || permissionStore.getAskMode() === 'all' ||
     risky.has(toolName) || isUntrustedMcpTool || agentRequires;
-  if (!needsApproval) return result(true, 'allowed');
+  if (!needsApproval) return allowWithPendingGrant();
 
   const writePath = WRITE_FILE_TOOLS.has(toolName) ? absPath : undefined;
   const matched = permissionStore.findMatchingRule(toolName, args, writePath);
   if (matched) {
     log.info(`[Permissions] "${toolName}" allowed by rule: ${describeRule(matched)}`);
-    return result(true, 'allowed');
+    return allowWithPendingGrant();
   }
 
   const options = ruleOptionsFor(toolName, args, writePath);
@@ -353,5 +404,5 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
     return result(false, decision.outcome, deniedToolMessage(toolName, decision.outcome));
   }
   keepRule(decision, options);
-  return result(true, 'allowed');
+  return allowWithPendingGrant();
 }

@@ -67,6 +67,18 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'get_diagnostics',
   'find_references',
   'go_to_definition',
+  'mojodojo_kb_search',
+  'mojodojo_kb_stats',
+  'mojodojo_list_models',
+  'mojodojo_specialize_check',
+  'autoresearch_status',
+  'autoresearch_history',
+  'autoresearch_program_read',
+  'library_list',
+  'library_search',
+  'library_read',
+  'benchmark_status',
+  'benchmark_history',
 ]);
 
 /** Returns true if a normalized tool ID is safe to run in parallel with other parallel-safe tools. */
@@ -456,7 +468,12 @@ export async function executeSingleToolCall(
 
     // Always route through toolRegistry.execute so sensitive-path, path-jail,
     // command blocklist, ~ expansion, and canary checks are enforced uniformly.
-    const rawResult = await toolRegistry.execute(normalizedId, effectiveArgs, toolCtx);
+    const effectiveToolCtx: ToolContext = {
+      ...toolCtx,
+      approvalMode: toolCtx.approvalMode ?? approvalMode,
+      approvalFollowsToggle: toolCtx.approvalFollowsToggle ?? followsToggle,
+    };
+    const rawResult = await toolRegistry.execute(normalizedId, effectiveArgs, effectiveToolCtx);
     const durationMs = Date.now() - execStartedAt;
 
     if (resolvedTargetPath && (rawResult.success ?? true) && (normalizedId === 'read_file' || MUTATING_FILE_TOOLS.has(normalizedId))) {

@@ -29,6 +29,10 @@ export interface AutoResearchConfig {
   maxIterations: number;
   timeLimitPerEvalMs: number;
   agentId: string;
+  /** Approval mode inherited by inner proposal loops (defaults to destructiveReqConfirm when omitted). */
+  approvalMode?: import('./providers/types').ApprovalMode;
+  /** Whether inner proposal loops follow the live Auto-approve tools toggle. */
+  approvalFollowsToggle?: boolean;
 }
 
 export interface Experiment {
@@ -68,6 +72,8 @@ export interface AutoResearchProgress {
 }
 
 export interface AutoResearchState {
+  runId?: string | null;
+  resultBranch?: string | null;
   status: 'idle' | 'running' | 'stopped' | 'error';
   config: AutoResearchConfig | null;
   baselineMetric: number | null;
