@@ -17,6 +17,7 @@ import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-
 import { registerPrivateWorktree, unregisterPrivateWorktree } from './tools/path-jail';
 import { permissionStore } from './permission-store';
 import { toolRunnerClient } from './tool-runner-client';
+import { backgroundActivityRegistry } from './background-activity';
 import { bashTool } from './tools/bash';
 import type { AgentId, ToolResult } from './types';
 import {
@@ -507,6 +508,16 @@ export class AutoResearchEngine {
       });
     };
 
+    const unregisterBg = backgroundActivityRegistry.register({
+      id: `autoresearch:${runId}`,
+      kind: 'autoresearch',
+      label: 'AutoResearch',
+      detail: normalizedConfig.metricName
+        ? `Optimizing ${normalizedConfig.metricName}`
+        : normalizedConfig.evalCommand.slice(0, 60),
+      cancel: () => this.stop(),
+    });
+
     try {
       emit('starting', `Starting autoresearch run (${runId}) in isolated worktree…`);
 
@@ -826,6 +837,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
         message: `Error: ${msg}`,
       });
     } finally {
+      unregisterBg();
       cleanupWorktreeAt(worktreeDir, realWorkspace);
       if (this.abortController === ac) this.abortController = null;
       this.starting = false;

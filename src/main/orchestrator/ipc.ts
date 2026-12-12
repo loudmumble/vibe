@@ -108,6 +108,7 @@ import type { GPUPoolEndpoint } from './providers/gpu-pool-router';
 import { getPryBridge } from './integrations/pry-bridge';
 import { registerPryTools, unregisterPryTools } from './integrations/pry-tools';
 import { getGraphifyService, resetGraphifyService } from './graphify-service';
+import { backgroundActivityRegistry } from './background-activity';
 import { getEmailService } from '../email/email-service';
 import { getCalendarService } from '../calendar/calendar-service';
 import type { CaldavConfig, CalendarEventCreate } from '../calendar/calendar-types';
@@ -167,6 +168,7 @@ let providerRegistry: ProviderRegistry | null = null;
 let benchmarkRunner: BenchmarkRunner | null = null;
 let metaHarnessRunner: MetaHarnessRunner | null = null;
 let passiveOptimizer: PassiveOptimizer | null = null;
+let unsubscribeBackgroundActivities: (() => void) | null = null;
 let activeRequestAbort: AbortController | null = null;
 let activeEngine: OrchestratorEngine = 'pi';
 let undoManager: UndoManager | null = null;
@@ -528,7 +530,18 @@ export async function initializeOrchestrator(
   } catch (err: unknown) {
     log.warn('[orchestrator] Failed to register compile-brain tool during init:', err instanceof Error ? err.message : String(err));
   }
-  passiveOptimizer = new PassiveOptimizer();
+  passiveOptimizer = new PassiveOptimizer({
+    enabled: provSettings.passiveOptimizationEnabled === true,
+  });
+
+  if (unsubscribeBackgroundActivities) {
+    unsubscribeBackgroundActivities();
+  }
+  unsubscribeBackgroundActivities = backgroundActivityRegistry.onChange((activities) => {
+    if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+      orchestratorWindow.webContents.send('orchestrator:background-activities', activities);
+    }
+  });
 
   // 3. Initialize OrchestratorManager early with these "base" services.
   orchestratorManager = new OrchestratorManager({
@@ -1637,6 +1650,86 @@ function registerOrchestratorHandlers(): void {
     log.info('[orchestrator:set-secret-redaction] ' + (next ? 'enabled' : 'disabled'));
     return { success: true, secretRedactionEnabled: next };
   });
+
+  // ── orchestrator:background-activities-* & preferences ───────────────────
+  ipcMain.handle('orchestrator:background-activities-list', async () => {
+    const settings = providerRegistry?.getSettings();
+    return {
+      success: true,
+      activities: backgroundActivityRegistry.list(),
+      passiveOptimizationEnabled: settings?.passiveOptimizationEnabled === true,
+      llmMemoryExtractionEnabled: settings?.llmMemoryExtractionEnabled === true,
+    };
+  });
+
+  ipcMain.handle('orchestrator:background-activity-stop', async (_event, id: string) => {
+    const stopped = typeof id === 'string' && id.trim() ? backgroundActivityRegistry.cancel(id.trim()) : false;
+    log.info(`[orchestrator:background-activity-stop] id=${id} stopped=${stopped}`);
+    return {
+      success: true,
+      stopped,
+      activities: backgroundActivityRegistry.list(),
+    };
+  });
+
+  ipcMain.handle('orchestrator:background-activity-stop-all', async () => {
+    const stoppedCount = backgroundActivityRegistry.cancelAll();
+    log.info(`[orchestrator:background-activity-stop-all] stoppedCount=${stoppedCount}`);
+    return {
+      success: true,
+      stoppedCount,
+      activities: backgroundActivityRegistry.list(),
+    };
+  });
+
+  ipcMain.handle(
+    'orchestrator:set-background-preferences',
+    async (
+      _event,
+      prefs: { passiveOptimizationEnabled?: boolean; llmMemoryExtractionEnabled?: boolean },
+    ) => {
+      if (!providerRegistry) {
+        return { success: false, error: 'Orchestrator not initialized' };
+      }
+      const settings = providerRegistry.getSettings();
+      const prevPassive = settings.passiveOptimizationEnabled;
+      const prevMemExtract = settings.llmMemoryExtractionEnabled;
+
+      const nextPassive =
+        typeof prefs?.passiveOptimizationEnabled === 'boolean'
+          ? prefs.passiveOptimizationEnabled
+          : settings.passiveOptimizationEnabled === true;
+      const nextMemExtract =
+        typeof prefs?.llmMemoryExtractionEnabled === 'boolean'
+          ? prefs.llmMemoryExtractionEnabled
+          : settings.llmMemoryExtractionEnabled === true;
+
+      settings.passiveOptimizationEnabled = nextPassive;
+      settings.llmMemoryExtractionEnabled = nextMemExtract;
+      const saved = saveProviderSettings(settings);
+      if (!saved) {
+        settings.passiveOptimizationEnabled = prevPassive;
+        settings.llmMemoryExtractionEnabled = prevMemExtract;
+        passiveOptimizer?.setEnabled(prevPassive === true);
+        return {
+          success: false,
+          error: 'Failed to save background preferences to disk',
+          passiveOptimizationEnabled: prevPassive === true,
+          llmMemoryExtractionEnabled: prevMemExtract === true,
+        };
+      }
+
+      passiveOptimizer?.setEnabled(nextPassive);
+      log.info(
+        `[orchestrator:set-background-preferences] passiveOptimization=${nextPassive}, llmMemoryExtraction=${nextMemExtract}`,
+      );
+      return {
+        success: true,
+        passiveOptimizationEnabled: nextPassive,
+        llmMemoryExtractionEnabled: nextMemExtract,
+      };
+    },
+  );
 
   // ── orchestrator:set-ultrawork ──────────────────────────────────────────
   ipcMain.handle('orchestrator:set-ultrawork', async (_event, enabled: boolean) => {
@@ -2919,6 +3012,14 @@ function registerOrchestratorHandlers(): void {
         // Preserve live secretRedactionEnabled toggle state — managed via
         // orchestrator:set-secret-redaction, so stale renderer snapshots cannot overwrite it.
         settings.secretRedactionEnabled = existing.secretRedactionEnabled ?? isSecretRedactionEnabled();
+        // Preserve opt-in background LLM preferences unless explicitly specified in the payload
+        if (settings.passiveOptimizationEnabled === undefined) {
+          settings.passiveOptimizationEnabled = existing.passiveOptimizationEnabled ?? false;
+        }
+        if (settings.llmMemoryExtractionEnabled === undefined) {
+          settings.llmMemoryExtractionEnabled = existing.llmMemoryExtractionEnabled ?? false;
+        }
+        passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
 
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         pr.updateSettings(settings);

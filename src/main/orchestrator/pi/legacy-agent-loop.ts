@@ -537,7 +537,7 @@ export class LegacyAgentLoop {
         });
 
         // RC4-5: Persistent memory extraction hook (async)
-        if (this.memoryStore && responseText.length > 0) {
+        if (this.memoryStore && responseText.length > 0 && !signal?.aborted) {
           extractMemoriesLLMAsync(
             userMessage,
             responseText,
@@ -545,7 +545,8 @@ export class LegacyAgentLoop {
             this.providerRegistry,
             this.modelManager,
             agentId,
-            this.sessionManager.getSessionId()
+            this.sessionManager.getSessionId(),
+            signal,
           ).catch(err => log.error('[Pi] Memory extraction error:', err));
         }
       }

@@ -23,6 +23,7 @@ import ModelPerformance from './ModelPerformance';
 import { extractPastedImages, toImagePayload, type PastedImage } from './sharedAgentUtils';
 import { ArenaCheckpointBar } from './ArenaCheckpointBar';
 import { ParallelSessionsBar } from './ParallelSessionsBar';
+import BackgroundActivityMonitor from './BackgroundActivityMonitor';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
@@ -864,26 +865,13 @@ useEffect(() => {
   void loadProviderModels;
 
   // ── Orchestrator init on mount ───────────────────────────────────────────
-  // initialize() is idempotent — it checks the `initialized` flag internally
+  // initialize() is idempotent — it checks the `initialized` flag internally.
+  // Do NOT send unannounced warmup prompts to the backend LLM server on mount;
+  // every backend LLM call must be user-initiated or explicitly visible & controllable.
   useEffect(() => {
-    initialize()
-      .then(() => {
-        // Warmup: ping Ollama to preload the active model into VRAM so the first
-        // real request doesn't wait on model load time.
-        // SKIP warmup if the orchestrator is already running — a warmup for a different
-        // model could evict the model currently in use, causing empty responses.
-        const st = useOrchestratorStore.getState();
-        if (!st.isRunning) {
-          const activeAssignment = st.modelAssignments.find(a => a.agentId === st.activeAgent);
-          const warmupModel = activeAssignment?.modelName || st.defaultModel;
-          if (st.defaultProvider === 'ollama' && warmupModel) {
-            window.electronAPI.chatOllama([{ role: 'user', content: 'hi' }], warmupModel).catch(() => {});
-          }
-        }
-      })
-      .catch((err: unknown) => {
-        log.error('Orchestrator init failed:', err);
-      });
+    initialize().catch((err: unknown) => {
+      log.error('Orchestrator init failed:', err);
+    });
     loadCustomPersonas().catch((err: unknown) => {
       log.error('Load custom personas failed:', err);
     });
@@ -3022,45 +3010,49 @@ useEffect(() => {
           </div>
 
           {/* Status bar */}
-          <div className="flex items-center gap-3 px-3 py-1 bg-mantle border-t border-surface0 text-[10px] text-subtext0 flex-shrink-0 overflow-x-auto">
-            {/* Model + family */}
-            {activeModelName && (
-              <span className="flex-shrink-0">
-                {activeModelName}
-                {activeModelInfo?.capabilities.family
-                  ? ` · ${activeModelInfo.capabilities.family}`
-                  : ''}
-              </span>
-            )}
+          <div className="flex items-center gap-2 px-3 py-1 bg-mantle border-t border-surface0 text-[10px] text-subtext0 flex-shrink-0">
+            <BackgroundActivityMonitor />
 
-            {/* Tool support */}
-            {activeModelInfo && (
-              <span className={`flex-shrink-0 ${activeModelInfo.capabilities.supportsTools ? 'text-green' : 'text-subtext0'}`}>
-                tools: {activeModelInfo.capabilities.supportsTools ? '✓' : '✗'}
-              </span>
-            )}
+            <div className="flex items-center gap-3 flex-1 min-w-0 overflow-x-auto">
+              {/* Model + family */}
+              {activeModelName && (
+                <span className="flex-shrink-0">
+                  {activeModelName}
+                  {activeModelInfo?.capabilities.family
+                    ? ` · ${activeModelInfo.capabilities.family}`
+                    : ''}
+                </span>
+              )}
 
-            {/* Extensions */}
-            {loadedExtensions.length > 0 && (
-              <span className="flex-shrink-0">{loadedExtensions.length} ext</span>
-            )}
+              {/* Tool support */}
+              {activeModelInfo && (
+                <span className={`flex-shrink-0 ${activeModelInfo.capabilities.supportsTools ? 'text-green' : 'text-subtext0'}`}>
+                  tools: {activeModelInfo.capabilities.supportsTools ? '✓' : '✗'}
+                </span>
+              )}
 
-            {/* Skills */}
-            {loadedSkills.length > 0 && (
-              <span className="flex-shrink-0">{loadedSkills.length} skills</span>
-            )}
+              {/* Extensions */}
+              {loadedExtensions.length > 0 && (
+                <span className="flex-shrink-0">{loadedExtensions.length} ext</span>
+              )}
 
-            {/* CWD */}
-            {cwd && (
-              <span className="truncate" title={cwd}>{cwd}</span>
-            )}
+              {/* Skills */}
+              {loadedSkills.length > 0 && (
+                <span className="flex-shrink-0">{loadedSkills.length} skills</span>
+              )}
 
-            {/* Session ID */}
-            {activeSessionId && (
-              <span className="flex-shrink-0 ml-auto text-surface2">
-                {activeSessionId.slice(0, 8)}
-              </span>
-            )}
+              {/* CWD */}
+              {cwd && (
+                <span className="truncate" title={cwd}>{cwd}</span>
+              )}
+
+              {/* Session ID */}
+              {activeSessionId && (
+                <span className="flex-shrink-0 ml-auto text-surface2">
+                  {activeSessionId.slice(0, 8)}
+                </span>
+              )}
+            </div>
           </div>
 
         </div>

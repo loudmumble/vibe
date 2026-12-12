@@ -1,0 +1,191 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  BackgroundActivityRegistry,
+  backgroundActivityRegistry,
+  type BackgroundActivitySnapshot,
+} from './background-activity';
+import { PassiveOptimizer } from './passive-optimizer';
+import { extractMemoriesLLMAsync } from './memory-extractor';
+import type { MemoryStore } from './memory-store';
+import type { ProviderRegistry } from './providers/registry';
+import type { ModelManager } from './model-manager';
+
+describe('BackgroundActivityRegistry', () => {
+  it('tracks live tasks, notifies listeners, and invokes cancel hooks on stop / stopAll', () => {
+    const reg = new BackgroundActivityRegistry();
+    const events: BackgroundActivitySnapshot[][] = [];
+    const unsub = reg.onChange((snap) => events.push(snap));
+    // Throwing subscriber must not break other subscribers
+    reg.onChange(() => {
+      throw new Error('destroyed window');
+    });
+
+    const cancelA = vi.fn();
+    const cancelB = vi.fn();
+
+    const unregA = reg.register({
+      id: 'task-a',
+      kind: 'meta-harness',
+      label: 'Meta-Harness (sisyphus)',
+      detail: '0/5 iterations',
+      cancel: cancelA,
+    });
+    reg.register({
+      id: 'task-b',
+      kind: 'autoresearch',
+      label: 'AutoResearch',
+      detail: 'Optimizing val_bpb',
+      cancel: cancelB,
+    });
+
+    expect(reg.list()).toHaveLength(2);
+    reg.update('task-a', { detail: '2/5 iterations' });
+    expect(reg.list().find((e) => e.id === 'task-a')?.detail).toBe('2/5 iterations');
+
+    expect(reg.cancel('task-a')).toBe(true);
+    expect(cancelA).toHaveBeenCalledTimes(1);
+    expect(reg.list().map((e) => e.id)).toEqual(['task-b']);
+
+    // Idempotent unregister after cancel is a no-op
+    unregA();
+    expect(reg.list().map((e) => e.id)).toEqual(['task-b']);
+
+    expect(reg.cancelAll()).toBe(1);
+    expect(cancelB).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([]);
+    expect(events.length).toBeGreaterThanOrEqual(4);
+
+    unsub();
+  });
+});
+
+describe('PassiveOptimizer opt-in gating', () => {
+  it('defaults to disabled and does not auto-trigger optimization callbacks', () => {
+    const opt = new PassiveOptimizer();
+    expect(opt.isEnabled()).toBe(false);
+    expect(opt.getStatus().enabled).toBe(false);
+
+    opt.setEnabled(true);
+    expect(opt.isEnabled()).toBe(true);
+    expect(opt.getStatus().enabled).toBe(true);
+  });
+});
+
+describe('extractMemoriesLLMAsync visibility, control, and interpolation', () => {
+  beforeEach(() => {
+    backgroundActivityRegistry.cancelAll();
+  });
+
+  afterEach(() => {
+    backgroundActivityRegistry.cancelAll();
+  });
+
+  const makeMockStore = () => {
+    const added: Array<Record<string, unknown>> = [];
+    const store = {
+      extractPotentialMemories: () => [],
+      add: async (entry: Record<string, unknown>) => {
+        added.push(entry);
+        return entry;
+      },
+    } as unknown as MemoryStore;
+    return { store, added };
+  };
+
+  it('skips LLM call completely when llmMemoryExtractionEnabled is false (default)', async () => {
+    const { store } = makeMockStore();
+    const streamSpy = vi.fn();
+    const pr = {
+      getSettings: () => ({ llmMemoryExtractionEnabled: false }),
+      getProvider: () => ({ stream: streamSpy }),
+    } as unknown as ProviderRegistry;
+    const mm = {
+      resolveModelForTier: () => ({ provider: 'ollama', model: 'qwen3:8b' }),
+    } as unknown as ModelManager;
+
+    await extractMemoriesLLMAsync(
+      'Please always use pnpm instead of npm in this repo.',
+      'Got it, I will use pnpm.',
+      store,
+      pr,
+      mm,
+      'sisyphus',
+      'sess-1',
+    );
+
+    expect(streamSpy).not.toHaveBeenCalled();
+    expect(backgroundActivityRegistry.list()).toEqual([]);
+  });
+
+  it('interpolates real messages, registers in backgroundActivityRegistry while running, and cleans up', async () => {
+    const { store, added } = makeMockStore();
+    let seenPayload = '';
+    let seenActiveDuringStream = false;
+
+    const pr = {
+      getSettings: () => ({ llmMemoryExtractionEnabled: true }),
+      getProvider: () => ({
+        stream: async function* (req: { messages: Array<{ role: string; content: string }> }) {
+          seenPayload = req.messages[1]?.content ?? '';
+          seenActiveDuringStream = backgroundActivityRegistry
+            .list()
+            .some((a) => a.kind === 'memory-extraction');
+          yield {
+            type: 'text',
+            text: JSON.stringify([{ type: 'preference', content: 'Prefer pnpm over npm' }]),
+          };
+        },
+      }),
+    } as unknown as ProviderRegistry;
+
+    const mm = {
+      resolveModelForTier: () => ({ provider: 'ollama', model: 'qwen3:8b' }),
+    } as unknown as ModelManager;
+
+    await extractMemoriesLLMAsync(
+      'Please always use pnpm instead of npm in this repo.',
+      'Understood — I will use pnpm.',
+      store,
+      pr,
+      mm,
+      'sisyphus',
+      'sess-2',
+    );
+
+    expect(seenActiveDuringStream).toBe(true);
+    expect(seenPayload).toContain('Please always use pnpm instead of npm');
+    expect(seenPayload).toContain('Understood — I will use pnpm.');
+    expect(seenPayload).not.toContain('${userMessage}');
+    expect(added).toHaveLength(1);
+    expect(backgroundActivityRegistry.list()).toEqual([]);
+  });
+
+  it('cancels opted-in LLM extraction immediately when parent AbortSignal is already aborted', async () => {
+    const { store } = makeMockStore();
+    const streamSpy = vi.fn();
+    const pr = {
+      getSettings: () => ({ llmMemoryExtractionEnabled: true }),
+      getProvider: () => ({ stream: streamSpy }),
+    } as unknown as ProviderRegistry;
+    const mm = {
+      resolveModelForTier: () => ({ provider: 'ollama', model: 'qwen3:8b' }),
+    } as unknown as ModelManager;
+
+    const ac = new AbortController();
+    ac.abort();
+
+    await extractMemoriesLLMAsync(
+      'Please always use pnpm instead of npm in this repo.',
+      'Got it.',
+      store,
+      pr,
+      mm,
+      'sisyphus',
+      'sess-3',
+      ac.signal,
+    );
+
+    expect(streamSpy).not.toHaveBeenCalled();
+    expect(backgroundActivityRegistry.list()).toEqual([]);
+  });
+});

@@ -1625,7 +1625,7 @@ export class AgentLoop {
       }
 
       // RC4-5/T11: Persistent memory extraction hook (async)
-      if (this.memoryStore && responseText.length > 0) {
+      if (this.memoryStore && responseText.length > 0 && !signal.aborted) {
         extractMemoriesLLMAsync(
           userMessage,
           responseText,
@@ -1633,7 +1633,8 @@ export class AgentLoop {
           this.providerRegistry,
           this.modelManager,
           agentId,
-          this.sessionManager.getSessionId()
+          this.sessionManager.getSessionId(),
+          signal,
         ).catch(err => log.error('[AgentLoop] Memory extraction error:', err));
       }
 
@@ -1832,7 +1833,6 @@ export class AgentLoop {
       providerRegistry: this.providerRegistry,
       skillRegistry: this.skillRegistry,
       templateRegistry: this.templateRegistry,
-      passiveOptimizer: this.passiveOptimizer ?? undefined,
       cwd: this.cwd,
       onEvent: this.emitCallback ?? undefined,
       parallelSlotId: this.parallelSlotId,

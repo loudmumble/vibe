@@ -1,10 +1,17 @@
+import * as crypto from 'crypto';
 import log from 'electron-log';
 import { MemoryStore, type MemoryType } from './memory-store';
 import { ProviderRegistry } from './providers/registry';
 import { ModelManager } from './model-manager';
+import { backgroundActivityRegistry } from './background-activity';
 
 /**
- * Shared utility to perform LLM-assisted background memory extraction across all agent loops.
+ * Shared utility to perform background memory extraction across all agent loops.
+ *
+ * - Fast local heuristic extraction always runs (zero LLM calls).
+ * - LLM-assisted extraction is strictly opt-in (`settings.llmMemoryExtractionEnabled === true`),
+ *   honors the parent run's `AbortSignal`, and registers itself in `backgroundActivityRegistry`
+ *   so the user has live visibility and a Stop control while it runs.
  */
 export async function extractMemoriesLLMAsync(
   userMessage: string,
@@ -14,10 +21,11 @@ export async function extractMemoriesLLMAsync(
   modelManager: ModelManager,
   agentId: string,
   sessionId: string,
+  parentSignal?: AbortSignal,
 ): Promise<void> {
   if (!memoryStore || userMessage.length < 10) return;
 
-  // 1. Fast path: Heuristic extraction
+  // 1. Fast path: Heuristic extraction (local only, zero LLM calls)
   const heuristicMemories = memoryStore.extractPotentialMemories(userMessage, assistantResponse);
   for (const mem of heuristicMemories) {
     await memoryStore.add({
@@ -30,10 +38,14 @@ export async function extractMemoriesLLMAsync(
     });
   }
 
+  // 2. Smart path: Opt-in LLM extraction (disabled by default to avoid surprise backend prompts)
+  const settings = providerRegistry.getSettings();
+  if (settings.llmMemoryExtractionEnabled !== true) return;
+  if (parentSignal?.aborted) return;
+
   // If the user's message is very long (e.g. pasted code), skip LLM extraction to save tokens/time
   if (userMessage.length > 3000) return;
 
-  // 2. Smart path: Async LLM extraction
   // Use tier 2 (quick) to keep it fast and cheap
   let extractionModel = modelManager.resolveModelForTier(2, agentId, 'review');
   if (!extractionModel) {
@@ -52,34 +64,49 @@ Return ONLY a valid JSON array of objects with keys:
 - "content" (concise summary of the fact)
 If nothing should be remembered, return []. Do not use markdown blocks.`;
 
-  const payload = `User: \${userMessage}\nAssistant: \${assistantResponse}`;
+  const payload = `User: ${userMessage}\nAssistant: ${assistantResponse}`;
+
+  const abortController = new AbortController();
+  const onParentAbort = (): void => abortController.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) return;
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timeoutId = setTimeout(() => abortController.abort(), 10_000);
+
+  const activityId = `mem-extract-${crypto.randomBytes(4).toString('hex')}`;
+  const unregister = backgroundActivityRegistry.register({
+    id: activityId,
+    kind: 'memory-extraction',
+    label: 'Memory Extraction',
+    detail: `${extractionModel.provider}/${extractionModel.model}`,
+    cancel: () => abortController.abort(),
+  });
 
   try {
-    const abortController = new AbortController();
-    setTimeout(() => abortController.abort(), 10000); // 10s max timeout
-
     const stream = provider.stream({
       model: extractionModel.model,
       messages: [
         { role: 'system', content: sysPrompt },
-        { role: 'user', content: payload }
+        { role: 'user', content: payload },
       ],
       temperature: 0.1,
       maxTokens: 300,
-      signal: abortController.signal
+      signal: abortController.signal,
     });
 
     let jsonStr = '';
     for await (const chunk of stream) {
+      if (abortController.signal.aborted) break;
       if (chunk.type === 'text') {
         jsonStr += chunk.text;
       }
     }
 
-    if (jsonStr) {
+    if (jsonStr && !abortController.signal.aborted) {
       jsonStr = jsonStr.trim();
-      if (jsonStr.startsWith('\`\`\`json')) jsonStr = jsonStr.replace(/\`\`\`json/g, '').replace(/\`\`\`/g, '').trim();
-      if (jsonStr.startsWith('\`\`\`')) jsonStr = jsonStr.replace(/\`\`\`/g, '').trim();
+      if (jsonStr.startsWith('```json')) jsonStr = jsonStr.replace(/```json/g, '').replace(/```/g, '').trim();
+      if (jsonStr.startsWith('```')) jsonStr = jsonStr.replace(/```/g, '').trim();
 
       const parsed = JSON.parse(jsonStr);
       if (Array.isArray(parsed)) {
@@ -87,7 +114,7 @@ If nothing should be remembered, return []. Do not use markdown blocks.`;
           if (!mem.type || !mem.content || typeof mem.content !== 'string') continue;
 
           // Deduplicate against heuristics
-          if (heuristicMemories.some(hm => hm.content.toLowerCase() === mem.content.toLowerCase())) continue;
+          if (heuristicMemories.some((hm) => hm.content.toLowerCase() === mem.content.toLowerCase())) continue;
 
           await memoryStore.add({
             type: mem.type as MemoryType,
@@ -96,7 +123,7 @@ If nothing should be remembered, return []. Do not use markdown blocks.`;
             sourceSessionId: sessionId,
             relevanceScore: 1.0,
             importance: 0.7, // LLM extractions have slightly higher importance
-            metadata: { learnedFrom: 'llm_extraction' }
+            metadata: { learnedFrom: 'llm_extraction' },
           });
         }
       }
@@ -104,5 +131,11 @@ If nothing should be remembered, return []. Do not use markdown blocks.`;
   } catch (err) {
     // Silent failure for background processing
     log.debug('[MemoryExtractor] Async LLM extraction failed:', err);
+  } finally {
+    clearTimeout(timeoutId);
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+    unregister();
   }
 }
