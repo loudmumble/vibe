@@ -1006,8 +1006,94 @@ describe('PiAgentLoop', () => {
         approvalMode: 'autoApproveAll',
       });
 
-      expect(requests.length).toBeLessThanOrEqual(10);
+      expect(requests.length).toBeLessThanOrEqual(12);
       expect(events.some((e) => e.type === 'done' && e.doneReason === 'doom_loop')).toBe(true);
+    });
+
+    it('does NOT trigger STOP REPEATING when re-reading files inspected >6 turns earlier during end-of-review verification', async () => {
+      // Simulate a read-only audit: inspect engine.rs & main.rs early, read 7 other files,
+      // then re-verify engine.rs, re-read main.rs twice, and expand line range before finishing.
+      const turns: ProviderStreamChunk[][] = [
+        // Turn 1: initial read of engine.rs
+        [
+          { type: 'text', text: 'Inspecting engine.' },
+          { type: 'tool_calls', toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'src/engine.rs', offset: 740, limit: 30 } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Turn 2: initial read of main.rs
+        [
+          { type: 'text', text: 'Inspecting main.' },
+          { type: 'tool_calls', toolCalls: [{ id: 'r2', name: 'read_file', arguments: { path: 'src/main.rs', offset: 56, limit: 15 } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Turns 3..9: read 7 other distinct files (slides turns 1..2 out of the 6-turn window)
+        ...Array.from({ length: 7 }, (_, i) => [
+          { type: 'text' as const, text: `Inspecting module ${i}.` },
+          { type: 'tool_calls' as const, toolCalls: [{ id: `mod-${i}`, name: 'read_file', arguments: { path: `src/mod${i}.rs`, offset: 1, limit: 30 } }] },
+          { type: 'done' as const, doneReason: 'tool_calls' as const },
+        ]),
+        // Turn 10: re-verify engine.rs from Turn 1
+        [
+          { type: 'text', text: 'Let me verify engine.rs.' },
+          { type: 'tool_calls', toolCalls: [{ id: 'v1', name: 'read_file', arguments: { path: 'src/engine.rs', offset: 740, limit: 30 } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Turn 11: re-verify main.rs from Turn 2
+        [
+          { type: 'text', text: 'Let me verify main.rs.' },
+          { type: 'tool_calls', toolCalls: [{ id: 'v2', name: 'read_file', arguments: { path: 'src/main.rs', offset: 56, limit: 15 } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Turn 12: accidental single re-read of main.rs 56..70
+        [
+          { type: 'text', text: 'Double-checking main.rs.' },
+          { type: 'tool_calls', toolCalls: [{ id: 'v3', name: 'read_file', arguments: { path: 'src/main.rs', offset: 56, limit: 15 } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Turn 13: expand range to 56..75
+        [
+          { type: 'text', text: 'Reading slightly more context in main.rs.' },
+          { type: 'tool_calls', toolCalls: [{ id: 'v4', name: 'read_file', arguments: { path: 'src/main.rs', offset: 56, limit: 20 } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        // Turn 14: present review plan cleanly
+        [
+          { type: 'text', text: 'Here is the complete review plan. <promise>DONE</promise>' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ];
+
+      const { provider, requests } = makeMockProvider(turns);
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'read_file',
+            description: 'Read file',
+            parameters: [
+              { name: 'path', type: 'string', description: 'path', required: true },
+              { name: 'offset', type: 'number', description: 'offset', required: false },
+              { name: 'limit', type: 'number', description: 'limit', required: false },
+            ],
+            execute: async (args) => ({
+              success: true,
+              output: `[File: ${String(args.path)}] [Showing lines ${String(args.offset)}-${Number(args.offset) + Number(args.limit) - 1}]`,
+            }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-verify-reread-ok',
+        agentId: 'build',
+        userMessage: 'Review this codebase and present a plan BEFORE making ANY changes.',
+        maxIterOverride: 25,
+        approvalMode: 'autoApproveAll',
+      });
+
+      const allUserMsgs = requests.flatMap((r) => r.messages.filter((m) => m.role === 'user').map((m) => m.content));
+      expect(allUserMsgs.some((c) => c.includes('STOP REPEATING:'))).toBe(false);
+      expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
     });
   });
 });
