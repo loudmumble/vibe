@@ -171,7 +171,6 @@ export const DESTRUCTIVE_TOOLS = new Set([
   'bash', 'write_file', 'edit_file', 'git_commit', 'git_stage', 'email_send', 'calendar_create', 'calendar_delete',
   'autoresearch_start', 'autoresearch_stop', 'autoresearch_program_write',
   'library_add_page', 'library_add_wikipedia', 'library_add_file',
-  'metaharness_start', 'metaharness_stop',
   'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
   'mojodojo_evaluate',
 ]);

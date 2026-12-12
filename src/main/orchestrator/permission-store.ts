@@ -284,8 +284,6 @@ export class PermissionStore {
       'library_add_page',
       'library_add_wikipedia',
       'library_add_file',
-      'metaharness_start',
-      'metaharness_stop',
       'benchmark_run',
       'benchmark_stop',
       'benchmark_generate_tasks',

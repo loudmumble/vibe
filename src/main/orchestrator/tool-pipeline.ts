@@ -74,9 +74,6 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'library_list',
   'library_search',
   'library_read',
-  'metaharness_status',
-  'metaharness_history',
-  'metaharness_variants',
   'benchmark_status',
   'benchmark_history',
 ]);

@@ -3,8 +3,10 @@
  *   1. MojoDojo (remaining HTTP client endpoints: KB search/stats, evaluate, models, specialize)
  *   2. AutoResearch (propose -> eval -> commit/revert autonomous experiment loop in isolated worktree)
  *   3. Library (read/search + approval-gated fd-bound raw source ingestion; never exposes human-only approve/review)
- *   4. Meta-Harness (self-improvement outer loop status, history, variants, start/stop)
- *   5. Benchmarks (model benchmark status, history, run/stop, self-play task generation)
+ *   4. Benchmarks (model benchmark status, history, run/stop, self-play task generation)
+ *
+ * Meta-Harness is intentionally NOT exposed as agent tools — harness self-optimization
+ * remains strictly user-controlled via the IDE UI.
  *
  * All engine-launching tools enforce:
  *   - Nested-session recursion guards (inner AgentLoops spawned by AutoResearch/MetaHarness cannot recurse)
@@ -20,7 +22,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { BrowserWindow } from 'electron';
 import log from 'electron-log';
-import type { AgentId, ToolContext, ToolDefinition, ToolResult } from '../types';
+import type { ToolContext, ToolDefinition, ToolResult } from '../types';
 import { ALL_PROVIDER_IDS, type ApprovalMode, type ProviderId } from '../providers/types';
 import type { ProviderRegistry } from '../providers/registry';
 import { isPathAllowed, pathDeniedMessage, realpathOfTarget } from './path-jail';
@@ -34,8 +36,6 @@ import {
 } from '../autoresearch-types';
 import type { AutoResearchDeps, AutoResearchEngine } from '../autoresearch-engine';
 import type { Library } from '../../library/library-manager';
-import type { MetaHarnessRunner } from '../meta-harness';
-import { DEFAULT_META_HARNESS_CONFIG, type MetaHarnessConfig } from '../meta-harness-types';
 import type { BenchmarkRunner, SelfPlayCategory } from '../benchmark';
 
 const MAX_LIBRARY_FILE_BYTES = 3_000_000;
@@ -1060,213 +1060,7 @@ export function createLibraryTools(getLibrary: () => Library): ToolDefinition[] 
   ];
 }
 
-// ─── 4. Meta-Harness Tools ───────────────────────────────────────────────────
-
-export interface MetaHarnessToolBridge {
-  getRunner: () => MetaHarnessRunner | null;
-  getCallerApprovalPolicy?: () => CallerApprovalPolicy;
-}
-
-export function createMetaHarnessTools(
-  bridgeOrGetRunner: MetaHarnessToolBridge | (() => MetaHarnessRunner | null),
-): ToolDefinition[] {
-  const bridge: MetaHarnessToolBridge =
-    typeof bridgeOrGetRunner === 'function' ? { getRunner: bridgeOrGetRunner } : bridgeOrGetRunner;
-  let ownedRun: { runId: string; ownerSessionId: string } | null = null;
-
-  return [
-    {
-      id: 'metaharness_status',
-      description: 'Check the status and active run progress of the Meta-Harness self-improvement optimizer.',
-      parameters: [],
-      execute: async (): Promise<ToolResult> => {
-        const runner = bridge.getRunner();
-        if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
-        const active = runner.getActiveRun();
-        return {
-          success: true,
-          output: JSON.stringify(
-            {
-              running: runner.isRunning(),
-              activeRun: active
-                ? {
-                    id: active.id,
-                    status: active.status,
-                    targetAgentId: active.config.targetAgentId,
-                    currentIteration: active.currentIteration,
-                    maxIterations: active.config.maxIterations,
-                    baselineScore: active.scoreHistory[0] ?? null,
-                    bestScore: active.bestScore,
-                    bestVariantId: active.bestVariantId,
-                  }
-                : null,
-            },
-            null,
-            2,
-          ),
-        };
-      },
-    },
-    {
-      id: 'metaharness_history',
-      description: 'List historical Meta-Harness optimization runs with baseline and best scores.',
-      parameters: [
-        { name: 'limit', type: 'number', description: 'Maximum runs to return (default: 10, max: 50)', required: false, default: 10 },
-      ],
-      execute: async (args): Promise<ToolResult> => {
-        const runner = bridge.getRunner();
-        if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
-        const limit = clampInt(args.limit, 10, 1, 50);
-        const runs = (runner.getHistory() ?? []).slice(0, limit).map((r) => ({
-          id: r.id,
-          status: r.status,
-          targetAgentId: r.config.targetAgentId,
-          startedAt: r.startedAt,
-          completedAt: r.completedAt,
-          baselineScore: r.scoreHistory?.[0] ?? null,
-          bestScore: r.bestScore,
-          bestVariantId: r.bestVariantId,
-          iterations: r.iterations?.length ?? 0,
-        }));
-        return { success: true, output: JSON.stringify({ count: runs.length, runs }, null, 2) };
-      },
-    },
-    {
-      id: 'metaharness_variants',
-      description: 'Inspect the candidate harness variants produced during a Meta-Harness run.',
-      parameters: [
-        { name: 'runId', type: 'string', description: 'Meta-Harness run ID', required: true },
-      ],
-      execute: async (args): Promise<ToolResult> => {
-        const runner = bridge.getRunner();
-        if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
-        const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
-        if (!runId) return { success: false, output: 'Missing required parameter: runId' };
-        const variants = runner.getVariantsForRun(runId).map((v) => ({
-          id: v.id,
-          parentId: v.parentId,
-          agentId: v.agentId,
-          generation: v.generation,
-          mutations: v.mutations,
-          createdAt: v.createdAt,
-        }));
-        return { success: true, output: JSON.stringify({ runId, count: variants.length, variants }, null, 2) };
-      },
-    },
-    {
-      id: 'metaharness_start',
-      description:
-        'Start a Meta-Harness prompt/parameter optimization run in the background for a target agent. ' +
-        'Does not auto-apply winning variants; inspect results via metaharness_status / metaharness_variants.',
-      parameters: [
-        { name: 'targetAgentId', type: 'string', description: 'Target agent ID to optimize (default: "build")', required: false, default: 'build' },
-        { name: 'maxIterations', type: 'number', description: 'Max optimization iterations (default: 5, max: 20)', required: false, default: 5 },
-        { name: 'candidatesPerIteration', type: 'number', description: 'Candidates per iteration (default: 2, max: 5)', required: false, default: 2 },
-        { name: 'evaluationTimeoutMs', type: 'number', description: 'Per-task eval timeout in ms (default: 60000, max: 300000)', required: false, default: 60000 },
-        { name: 'proposerModel', type: 'string', description: 'Optional proposer model override', required: false },
-        { name: 'evaluationModel', type: 'string', description: 'Optional evaluation model override', required: false },
-      ],
-      execute: async (args, ctx): Promise<ToolResult> => {
-        if (isNestedEngineSession(ctx.sessionId)) {
-          return { success: false, output: 'Refused: cannot start Meta-Harness recursively from inside an inner AutoResearch/MetaHarness session.' };
-        }
-        const runner = bridge.getRunner();
-        if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
-        if (runner.isRunning()) {
-          return { success: false, output: 'A Meta-Harness run is already in progress. Use metaharness_status or metaharness_stop.' };
-        }
-
-        const callerPolicy = bridge.getCallerApprovalPolicy?.() ?? {
-          approvalMode: 'destructiveReqConfirm' as ApprovalMode,
-          approvalFollowsToggle: false,
-        };
-
-        const config: MetaHarnessConfig = {
-          ...DEFAULT_META_HARNESS_CONFIG,
-          targetAgentId: (typeof args.targetAgentId === 'string' && args.targetAgentId.trim() ? args.targetAgentId.trim() : 'build') as AgentId,
-          taskSuiteId: 'default',
-          maxIterations: clampInt(args.maxIterations, 5, 1, 20),
-          candidatesPerIteration: clampInt(args.candidatesPerIteration, 2, 1, 5),
-          evaluationTimeoutMs: clampInt(args.evaluationTimeoutMs, 60_000, 10_000, 300_000),
-          approvalMode: callerPolicy.approvalMode,
-          approvalFollowsToggle: callerPolicy.approvalFollowsToggle,
-          ...(typeof args.proposerModel === 'string' && args.proposerModel.trim() ? { proposerModel: args.proposerModel.trim() } : {}),
-          ...(typeof args.evaluationModel === 'string' && args.evaluationModel.trim() ? { evaluationModel: args.evaluationModel.trim() } : {}),
-        };
-
-        const runPromise = runner.start(config);
-        const runId = runner.getActiveRun()?.id ?? ('mhr_' + crypto.randomUUID().slice(0, 12));
-        ownedRun = { runId, ownerSessionId: ctx.sessionId };
-        void runPromise.then(
-          () => {
-            if (ownedRun?.runId === runId) ownedRun = null;
-          },
-          (err: unknown) => {
-            if (ownedRun?.runId === runId) ownedRun = null;
-            log.error('[MetaHarness tool] Run failed:', err);
-          },
-        );
-
-        return {
-          success: true,
-          output:
-            `Meta-Harness started (runId: ${runId}) for agent "${config.targetAgentId}" (${config.maxIterations} iterations, ` +
-            `${config.candidatesPerIteration} candidates/iter). Monitor with metaharness_status or stop with metaharness_stop(runId="${runId}").`,
-          metadata: { runId, targetAgentId: config.targetAgentId, maxIterations: config.maxIterations },
-        };
-      },
-    },
-    {
-      id: 'metaharness_stop',
-      description:
-        'Abort the currently running Meta-Harness optimization run. Pass runId for a run started by this session, or global=true to stop an external/user run.',
-      parameters: [
-        { name: 'runId', type: 'string', description: 'Run ID returned by metaharness_start (required unless global=true)', required: false },
-        { name: 'global', type: 'boolean', description: 'Explicitly authorize stopping a run started outside this session (default: false)', required: false, default: false },
-      ],
-      execute: async (args, ctx): Promise<ToolResult> => {
-        if (isNestedEngineSession(ctx.sessionId)) {
-          return { success: false, output: 'Refused: inner AutoResearch/MetaHarness sessions cannot abort the parent run.' };
-        }
-        const runner = bridge.getRunner();
-        if (!runner) return { success: false, output: 'Meta-Harness runner is not initialized.' };
-        if (!runner.isRunning() && !ownedRun) {
-          return { success: false, output: 'No active Meta-Harness run to stop.' };
-        }
-        const activeRunId = runner.getActiveRun()?.id ?? ownedRun?.runId ?? null;
-        const requestedRunId = typeof args.runId === 'string' && args.runId.trim() ? args.runId.trim() : null;
-        const allowGlobal = args.global === true;
-
-        if (!allowGlobal) {
-          if (!ownedRun || ownedRun.ownerSessionId !== ctx.sessionId) {
-            return {
-              success: false,
-              output:
-                'Refused: the active Meta-Harness run was not started by this session. ' +
-                'Pass global=true (requires explicit approval) to stop an external or user-started run.',
-            };
-          }
-          if (!requestedRunId || requestedRunId !== ownedRun.runId) {
-            return {
-              success: false,
-              output: `Refused: runId mismatch (expected "${ownedRun.runId}", got "${requestedRunId ?? '(none)'}").`,
-            };
-          }
-        }
-
-        runner.abort();
-        ownedRun = null;
-        return {
-          success: true,
-          output: `Meta-Harness abort signal sent${activeRunId ? ` for run ${activeRunId}` : ''}. Poll metaharness_status to confirm termination.`,
-          metadata: { runId: activeRunId, global: allowGlobal },
-        };
-      },
-    },
-  ];
-}
-
-// ─── 5. Benchmark Tools ──────────────────────────────────────────────────────
+// ─── 4. Benchmark Tools ──────────────────────────────────────────────────────
 
 export interface BenchmarkToolBridge {
   getRunner: () => BenchmarkRunner | null;

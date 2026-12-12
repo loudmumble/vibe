@@ -8,14 +8,13 @@ import {
   createMojoDojoExtraTools,
   createAutoResearchTools,
   createLibraryTools,
-  createMetaHarnessTools,
   createBenchmarkTools,
   enterNestedEngineSession,
   leaveNestedEngineSession,
   isNestedEngineSession,
 } from './ide-engines';
 import { isToolAllowedForAgent, ToolRegistry } from '../tool-registry';
-import { getAgent } from '../agents';
+import { getAgent, listAgents } from '../agents';
 import { DESTRUCTIVE_TOOLS } from '../providers/types';
 import { isParallelSafeTool, PLAN_MODE_ALLOWED_TOOLS } from '../tool-pipeline';
 import { PermissionStore, permissionStore } from '../permission-store';
@@ -64,13 +63,18 @@ describe('IDE engine orchestrator tools', () => {
     const planAgent = getAgent('plan');
     const librarianAgent = getAgent('librarian');
 
-    // Build agent can access all new IDE engine tools
+    // Build agent can access all new IDE engine tools (except Meta-Harness, which is user-only)
     for (const id of [
       'mojodojo_kb_search', 'mojodojo_evaluate', 'autoresearch_start', 'autoresearch_status',
       'library_list', 'library_search', 'library_read', 'library_add_page',
-      'metaharness_status', 'metaharness_start', 'benchmark_status', 'benchmark_run',
+      'benchmark_status', 'benchmark_run',
     ]) {
       expect(isToolAllowedForAgent(buildAgent, id).allowed).toBe(true);
+    }
+
+    // Meta-Harness must NEVER be exposed directly to any orchestrator agent
+    for (const agent of listAgents()) {
+      expect(agent.tools.some((t) => t.startsWith('metaharness_'))).toBe(false);
     }
 
     // Read-only agents (plan, librarian) can read/search Library, but CANNOT launch engines or ingest
@@ -80,7 +84,6 @@ describe('IDE engine orchestrator tools', () => {
     expect(isToolAllowedForAgent(planAgent, 'autoresearch_program_write').allowed).toBe(false);
     expect(isToolAllowedForAgent(planAgent, 'library_add_page').allowed).toBe(false);
     expect(isToolAllowedForAgent(planAgent, 'library_add_file').allowed).toBe(false);
-    expect(isToolAllowedForAgent(planAgent, 'metaharness_start').allowed).toBe(false);
     expect(isToolAllowedForAgent(planAgent, 'benchmark_run').allowed).toBe(false);
     expect(isToolAllowedForAgent(planAgent, 'mojodojo_evaluate').allowed).toBe(false);
 
@@ -89,7 +92,6 @@ describe('IDE engine orchestrator tools', () => {
       'mojodojo_kb_search', 'mojodojo_kb_stats', 'mojodojo_list_models', 'mojodojo_specialize_check',
       'autoresearch_status', 'autoresearch_history', 'autoresearch_program_read',
       'library_list', 'library_search', 'library_read',
-      'metaharness_status', 'metaharness_history', 'metaharness_variants',
       'benchmark_status', 'benchmark_history',
     ]) {
       expect(isParallelSafeTool(id)).toBe(true);
@@ -100,7 +102,6 @@ describe('IDE engine orchestrator tools', () => {
     for (const id of [
       'autoresearch_start', 'autoresearch_stop', 'autoresearch_program_write',
       'library_add_page', 'library_add_wikipedia', 'library_add_file',
-      'metaharness_start', 'metaharness_stop',
       'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
       'mojodojo_evaluate',
     ]) {
@@ -475,22 +476,7 @@ describe('IDE engine orchestrator tools', () => {
     }
   });
 
-  it('Meta-Harness and Benchmark tools enforce recursion, strict model/customTasks validation, and run-scoped stop', async () => {
-    let mhRunning = false;
-    const mhStart = vi.fn().mockImplementation(async () => {
-      mhRunning = true;
-      return { id: 'mh_test_1' };
-    });
-    const mhAbort = vi.fn(() => { mhRunning = false; });
-    const mhRunner = {
-      isRunning: vi.fn(() => mhRunning),
-      getActiveRun: vi.fn(() => (mhRunning ? { id: 'mh_test_1', status: 'running' } : null)),
-      getHistory: vi.fn().mockReturnValue([]),
-      getVariantsForRun: vi.fn().mockReturnValue([]),
-      start: mhStart,
-      abort: mhAbort,
-    } as unknown as MetaHarnessRunner;
-
+  it('Benchmark tools enforce recursion, strict model/customTasks validation, and run-scoped stop', async () => {
     let bmRunning = false;
     let resolveBmRun!: () => void;
     const bmRun = vi.fn().mockImplementation(() => {
@@ -517,12 +503,6 @@ describe('IDE engine orchestrator tools', () => {
       isProviderConfigured: vi.fn((id: string) => id === 'llamacpp'),
     } as unknown as ProviderRegistry;
 
-    const mhTools = new Map(
-      createMetaHarnessTools({
-        getRunner: () => mhRunner,
-        getCallerApprovalPolicy: () => ({ approvalMode: 'destructiveReqConfirm', approvalFollowsToggle: true }),
-      }).map((t) => [t.id, t]),
-    );
     const bmTools = new Map(
       createBenchmarkTools({
         getRunner: () => bmRunner,
@@ -536,11 +516,8 @@ describe('IDE engine orchestrator tools', () => {
     const modelsParam = bmTools.get('benchmark_run')!.parameters.find((p) => p.name === 'models');
     expect(modelsParam?.description).toContain('configured default model');
 
-    // Recursion guard blocks both start tools inside nested sessions
+    // Recursion guard blocks benchmark_run inside nested sessions
     enterNestedEngineSession('nested-sess-1');
-    const mhNested = await mhTools.get('metaharness_start')!.execute({ targetAgentId: 'build' }, makeCtx(tmpDir, 'nested-sess-1'));
-    expect(mhNested.success).toBe(false);
-    expect(mhNested.output).toContain('recursively');
     const bmNested = await bmTools.get('benchmark_run')!.execute({}, makeCtx(tmpDir, 'nested-sess-1'));
     expect(bmNested.success).toBe(false);
     expect(bmNested.output).toContain('inner');
@@ -568,14 +545,7 @@ describe('IDE engine orchestrator tools', () => {
     expect(partialInvalidTasks.output).toContain('customTasks[1]');
     expect(bmRun).not.toHaveBeenCalled();
 
-    // Outer session can start both; MetaHarness inherits caller approval policy
-    const mhOk = await mhTools.get('metaharness_start')!.execute({ targetAgentId: 'build', maxIterations: 2 }, ctx);
-    expect(mhOk.success).toBe(true);
-    expect(mhStart).toHaveBeenCalledTimes(1);
-    const passedMhConfig = mhStart.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
-    expect(passedMhConfig?.approvalMode).toBe('destructiveReqConfirm');
-    expect(passedMhConfig?.approvalFollowsToggle).toBe(true);
-
+    // Outer session can start benchmark
     const bmOk = await bmTools.get('benchmark_run')!.execute({}, ctx);
     expect(bmOk.success).toBe(true);
     expect(bmRun).toHaveBeenCalledWith([{ provider: 'llamacpp', model: 'qwen4-35b' }], { warmup: false, useVibePreamble: false });
@@ -784,8 +754,6 @@ describe('IDE engine orchestrator tools', () => {
     const upgraded = store.getRiskyTools();
     expect(upgraded.has('autoresearch_start')).toBe(true);
     expect(upgraded.has('autoresearch_stop')).toBe(true);
-    expect(upgraded.has('metaharness_start')).toBe(true);
-    expect(upgraded.has('metaharness_stop')).toBe(true);
     expect(upgraded.has('benchmark_run')).toBe(true);
     expect(upgraded.has('benchmark_stop')).toBe(true);
     expect(upgraded.has('library_add_page')).toBe(true);
@@ -797,6 +765,6 @@ describe('IDE engine orchestrator tools', () => {
     const afterWaiver = reloaded.getRiskyTools();
     expect(afterWaiver.has('bash')).toBe(true);
     expect(afterWaiver.has('autoresearch_start')).toBe(false);
-    expect(afterWaiver.has('metaharness_start')).toBe(false);
+    expect(afterWaiver.has('benchmark_run')).toBe(false);
   });
 });

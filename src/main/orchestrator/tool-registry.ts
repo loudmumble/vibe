@@ -63,7 +63,6 @@ const AGENT_EXECUTE_TOOLS = new Set([
   'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate',
   'autoresearch_start', 'autoresearch_stop',
   'library_add_page', 'library_add_wikipedia',
-  'metaharness_start', 'metaharness_stop',
   'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
   'mojodojo_benchmark', 'mojodojo_profile', 'mojodojo_compare', 'mojodojo_evaluate',
 ]);

@@ -56,7 +56,6 @@ import {
   createAutoResearchTools,
   createBenchmarkTools,
   createLibraryTools,
-  createMetaHarnessTools,
   createMojoDojoExtraTools,
 } from './tools/ide-engines';
 import { getAutoResearchEngine } from './autoresearch-engine';
@@ -638,7 +637,8 @@ export async function initializeOrchestrator(
   benchmarkRunner = new BenchmarkRunner(pr, mm, window);
   metaHarnessRunner = new MetaHarnessRunner(window, toolRegistry!, modelManager!, providerRegistry, skillRegistry!, templateRegistry!, cwd);
 
-  // 5a. Register IDE engine orchestrator tools (AutoResearch, Library, Meta-Harness, Benchmarks)
+  // 5a. Register IDE engine orchestrator tools (AutoResearch, Library, Benchmarks)
+  // Note: Meta-Harness is intentionally excluded so harness optimization stays strictly user-controlled.
   try {
     const getCallerApprovalPolicy = () => ({
       approvalMode: (autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm') as import('./providers/types').ApprovalMode,
@@ -662,10 +662,6 @@ export async function initializeOrchestrator(
         getCallerApprovalPolicy,
       }),
       ...createLibraryTools(() => getLibraryInstance()),
-      ...createMetaHarnessTools({
-        getRunner: () => metaHarnessRunner,
-        getCallerApprovalPolicy,
-      }),
       ...createBenchmarkTools({
         getRunner: () => benchmarkRunner,
         getDefaultModel: () => {

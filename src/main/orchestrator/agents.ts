@@ -391,11 +391,6 @@ const LIBRARY_WRITE_TOOLS = [
   'library_add_page', 'library_add_wikipedia', 'library_add_file',
 ] as const;
 
-const METAHARNESS_TOOLS = [
-  'metaharness_status', 'metaharness_history', 'metaharness_variants',
-  'metaharness_start', 'metaharness_stop',
-] as const;
-
 const BENCHMARK_TOOLS = [
   'benchmark_status', 'benchmark_history',
   'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
@@ -414,7 +409,7 @@ const ALL_TOOLS = [
     ...GRAPHIFY_TOOLS, ...EMAIL_TOOLS, ...CALENDAR_TOOLS,
     ...MOJODOJO_TOOLS, ...AUTORESEARCH_TOOLS,
     ...LIBRARY_READ_TOOLS, ...LIBRARY_WRITE_TOOLS,
-    ...METAHARNESS_TOOLS, ...BENCHMARK_TOOLS,
+    ...BENCHMARK_TOOLS,
   ]),
 ];
 
@@ -540,7 +535,7 @@ export const AGENT_DEFINITIONS: Record<AgentId, AgentDefinition> = {
     tools: [
       ...READ_TOOLS, ...WRITE_TOOLS, ...EXEC_TOOLS, ...GIT_TOOLS, ...BINARY_TOOLS,
       ...MOJODOJO_TOOLS, ...AUTORESEARCH_TOOLS, ...LIBRARY_WRITE_TOOLS,
-      ...METAHARNESS_TOOLS, ...BENCHMARK_TOOLS,
+      ...BENCHMARK_TOOLS,
     ],
     maxIterations: 200,
     temperature: 0.1,
