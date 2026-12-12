@@ -723,83 +723,85 @@ function splitShellSegments(
   return { segments, hasUnclosedQuote };
 }
 
-/**
- * Parse a command segment's git subcommand + remaining args, locating the first
- * token whose basename is `git` (so leading shell syntax `{`, `then`, `do`,
- * `sudo -u root`, `env -i FOO=1`, `timeout 10`, `xargs`, etc. cannot hide `git`
- * for deny rules) while also reporting `isDirectInvocation` (true ONLY when
- * `git` is the actual executed command, after optional leading `VAR=val` /
- * `command`, so non-executed `git` args like `echo git checkout -b feat/x` can
- * never establish branch permission) and `hasRepoSelector`.
- */
-function parseGitSegment(tokens: string[]): {
+interface ParsedGitCandidate {
   subcommand: string;
   args: string[];
   hasRepoSelector: boolean;
   isDirectInvocation: boolean;
-} | null {
-  let idx = -1;
-  let gitTokenIdx = -1;
-  let hasRepoSelector = false;
+}
+
+/**
+ * Parse EVERY candidate `git` invocation in a command segment so deny rules
+ * (`push`, `tag`, `merge`) inspect all candidates (including multiple `find -exec`
+ * actions or `find -name git -exec git push ...`), while keeping
+ * `isDirectInvocation` strictly limited to the segment's actual executed command
+ * (after optional leading `VAR=val` / `command`) so non-executed `git` args can
+ * never establish branch permission.
+ */
+function parseGitSegments(tokens: string[]): ParsedGitCandidate[] {
+  const candidates: ParsedGitCandidate[] = [];
+  let sawEnvRepoSelector = false;
+
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (GIT_REPO_SELECTOR_ENV_RE.test(t)) {
-      hasRepoSelector = true;
+    const tok = tokens[i];
+    if (GIT_REPO_SELECTOR_ENV_RE.test(tok)) {
+      sawEnvRepoSelector = true;
     }
-    const cleaned = t.replace(/^\{+/, '');
+    const cleaned = tok.replace(/^\{+/, '');
     const bin = cleaned.split('/').pop()?.toLowerCase();
-    if (bin === 'git') {
-      gitTokenIdx = i;
-      idx = i + 1;
-      break;
-    }
-  }
-  if (idx < 0 || idx >= tokens.length) return null;
+    if (bin !== 'git') continue;
 
-  // Verify `git` is the actual executed command (only leading VAR=val or `command` allowed)
-  let isDirectInvocation = !tokens[gitTokenIdx].startsWith('{');
-  if (isDirectInvocation) {
-    for (let i = 0; i < gitTokenIdx; i++) {
-      const t = tokens[i];
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === 'command') continue;
-      isDirectInvocation = false;
+    // Direct invocation check is separate from deny-rule scanning: true ONLY when
+    // this `git` token is the actual executed command of the segment.
+    let isDirectInvocation = !tok.startsWith('{');
+    if (isDirectInvocation) {
+      for (let k = 0; k < i; k++) {
+        const prefixTok = tokens[k];
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(prefixTok) || prefixTok === 'command') continue;
+        isDirectInvocation = false;
+        break;
+      }
+    }
+
+    let idx = i + 1;
+    let hasRepoSelector = sawEnvRepoSelector;
+    while (idx < tokens.length) {
+      const t = tokens[idx];
+      if (t === '--') {
+        idx++;
+        break;
+      }
+      if (GIT_REPO_SELECTOR_FLAGS.has(t)) {
+        hasRepoSelector = true;
+        idx += 2;
+        continue;
+      }
+      if (GIT_REPO_SELECTOR_PREFIX_RE.test(t)) {
+        hasRepoSelector = true;
+        idx++;
+        continue;
+      }
+      if (GIT_GLOBAL_VALUE_FLAGS.has(t)) {
+        idx += 2; // skip flag and its operand
+        continue;
+      }
+      if (t.startsWith('-')) {
+        idx++;
+        continue;
+      }
       break;
+    }
+    if (idx < tokens.length) {
+      candidates.push({
+        subcommand: tokens[idx].toLowerCase(),
+        args: tokens.slice(idx + 1),
+        hasRepoSelector,
+        isDirectInvocation,
+      });
     }
   }
 
-  while (idx < tokens.length) {
-    const t = tokens[idx];
-    if (t === '--') {
-      idx++;
-      break;
-    }
-    if (GIT_REPO_SELECTOR_FLAGS.has(t)) {
-      hasRepoSelector = true;
-      idx += 2;
-      continue;
-    }
-    if (GIT_REPO_SELECTOR_PREFIX_RE.test(t)) {
-      hasRepoSelector = true;
-      idx++;
-      continue;
-    }
-    if (GIT_GLOBAL_VALUE_FLAGS.has(t)) {
-      idx += 2; // skip flag and its operand
-      continue;
-    }
-    if (t.startsWith('-')) {
-      idx++;
-      continue;
-    }
-    break;
-  }
-  if (idx >= tokens.length) return null;
-  return {
-    subcommand: tokens[idx].toLowerCase(),
-    args: tokens.slice(idx + 1),
-    hasRepoSelector,
-    isDirectInvocation,
-  };
+  return candidates;
 }
 
 /** True if a segment invokes a directory-changing builtin (`cd`, `pushd`, `popd`). */
@@ -915,7 +917,7 @@ function inspectUnattendedShellCommand(
     };
   }
 
-  // 1. Inspect git segments & recursive string-taking wrappers.
+  // 1. Inspect every git candidate & recursive string-taking wrapper per segment.
   for (const seg of segments) {
     // Control-flow proof: only an unambiguous `&&`-chain (with no `||` short-circuit
     // that could skip checkout with exit status 0, and outside subshells) proves
@@ -935,8 +937,10 @@ function inspectUnattendedShellCommand(
       state.knownCurrentBranch = null;
     }
 
-    const git = parseGitSegment(seg.tokens);
-    if (git) {
+    const gitCandidates = parseGitSegments(seg.tokens);
+    let directGitHandled = false;
+
+    for (const git of gitCandidates) {
       if (git.subcommand === 'push') {
         return {
           blocked: true,
@@ -949,24 +953,12 @@ function inspectUnattendedShellCommand(
           reason: 'Unattended run guardrail: "git tag" is blocked during autonomous/background runs (even with auto-approve enabled).',
         };
       }
-      if (git.subcommand === 'checkout' || git.subcommand === 'switch') {
-        // Establish branch evidence ONLY when `git` is directly executed (not an
-        // argument to `echo` etc.), targets the current repository without repo
-        // selectors, runs outside a subshell, and cannot have been skipped by `||`.
-        const canEstablishBranch =
-          !seg.inSubshell &&
-          git.isDirectInvocation &&
-          !git.hasRepoSelector &&
-          !state.sawOrInCurrentChain &&
-          (seg.prevOp === 'start' || seg.prevOp === 'seq' || seg.prevOp === '&&');
-        state.knownCurrentBranch = canEstablishBranch
-          ? extractCheckedOutBranch(git.subcommand, git.args)
-          : null;
-      } else if (git.subcommand === 'merge') {
-        // Reject unattended merges unless this command explicitly created a
-        // non-protected destination branch in the same repository via an
+      if (git.subcommand === 'merge') {
+        // Reject unattended merges unless this segment is a direct merge targeting
+        // an explicitly created non-protected branch in the same repository via an
         // unambiguous `&&` chain.
         const isPermittedDest =
+          git.isDirectInvocation &&
           !seg.inSubshell &&
           !git.hasRepoSelector &&
           seg.prevOp === '&&' &&
@@ -980,7 +972,25 @@ function inspectUnattendedShellCommand(
               'Unattended run guardrail: "git merge" is blocked during autonomous/background runs unless targeting an explicitly created non-protected branch in the same repository.',
           };
         }
+        directGitHandled = true;
       }
+    }
+
+    // Update branch evidence strictly from a direct `git checkout`/`git switch`
+    // invocation; invalidate `knownCurrentBranch` after any other HEAD-changing
+    // git operation or intervening command whose effects cannot be established.
+    const directGit = gitCandidates.find((g) => g.isDirectInvocation);
+    if (directGit && (directGit.subcommand === 'checkout' || directGit.subcommand === 'switch')) {
+      const canEstablishBranch =
+        !seg.inSubshell &&
+        !directGit.hasRepoSelector &&
+        !state.sawOrInCurrentChain &&
+        (seg.prevOp === 'start' || seg.prevOp === 'seq' || seg.prevOp === '&&');
+      state.knownCurrentBranch = canEstablishBranch
+        ? extractCheckedOutBranch(directGit.subcommand, directGit.args)
+        : null;
+    } else if (!directGitHandled) {
+      state.knownCurrentBranch = null;
     }
 
     // Recursively inspect wrapped command strings (`eval`, `xargs`, `sh -c`, etc.)

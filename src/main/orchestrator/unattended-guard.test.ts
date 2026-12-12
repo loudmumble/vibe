@@ -149,6 +149,12 @@ describe('unattended-guard', () => {
     expect(checkUnattendedShippingGuard('bash', { command: 'true || git checkout -b feat/x && git merge main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x || true && git merge main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: '(git checkout -b feat/x) && git merge main' }, true).blocked).toBe(true);
+    // Multiple git candidates in one segment (e.g. find -exec) must all be scanned
+    expect(checkUnattendedShippingGuard('bash', { command: 'find . -exec git status \\; -exec git push origin main \\;' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'find . -name git -exec git push origin main \\;' }, true).blocked).toBe(true);
+    // Intervening HEAD-changing or unknown commands between checkout and merge must invalidate branch evidence
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git symbolic-ref HEAD refs/heads/main && git merge feat/y' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && ./switch-branch.sh && git merge feat/y' }, true).blocked).toBe(true);
     // Explicitly creating a new non-protected branch via `&&` in the same repo before merging is permitted
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git merge main' }, true).blocked).toBe(false);
   });
