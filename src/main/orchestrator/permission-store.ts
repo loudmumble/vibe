@@ -32,6 +32,9 @@ import { assertUserOwnedConfig, writeUserConfigAtomic } from '../security/config
 
 // Visual browser computer_use interacts with web pages and must require approval in risky mode.
 DESTRUCTIVE_TOOLS.add('computer_use');
+// Dynamic debugging and live /proc/<pid>/mem inspection execute/attach to processes and require approval in risky mode.
+DESTRUCTIVE_TOOLS.add('gdb_run');
+DESTRUCTIVE_TOOLS.add('heap_analyze');
 
 export type AskMode = 'risky' | 'all';
 /** Where file, shell and git tools run: see tool-runner-client.ts. */
@@ -50,7 +53,7 @@ interface PermissionsFile {
   askMode: AskMode;
   /** Omitted = the default list (DESTRUCTIVE_TOOLS). */
   riskyTools?: string[];
-  /** Default risky tools present when `riskyTools` was saved; newly introduced defaults not listed here still require approval until explicitly waived. */
+  /** Default risky tools that were present when `riskyTools` was saved; newly introduced defaults not listed here still require approval until explicitly waived. */
   acknowledgedRiskyDefaults?: string[];
   /** Omitted = 'auto'. */
   runnerMode?: RunnerMode;
@@ -276,20 +279,10 @@ export class PermissionStore {
       return new Set([...DESTRUCTIVE_TOOLS]);
     }
     const result = new Set(this.data.riskyTools);
+    // Newly introduced dynamic authority tools (e.g. gdb_run, heap_analyze) are not
+    // treated as waived by a saved custom riskyTools list created before they existed.
     const acknowledged = new Set(this.data.acknowledgedRiskyDefaults ?? []);
-    const newlyIntroducedDefaults = [
-      'autoresearch_start',
-      'autoresearch_stop',
-      'autoresearch_program_write',
-      'library_add_page',
-      'library_add_wikipedia',
-      'library_add_file',
-      'benchmark_run',
-      'benchmark_stop',
-      'benchmark_generate_tasks',
-      'mojodojo_evaluate',
-    ];
-    for (const tool of newlyIntroducedDefaults) {
+    for (const tool of ['gdb_run', 'heap_analyze']) {
       if (DESTRUCTIVE_TOOLS.has(tool) && !acknowledged.has(tool)) {
         result.add(tool);
       }

@@ -57,17 +57,16 @@ const ToolCallCard: React.FC<{
   collapsed: boolean;
   onToggle: () => void;
 }> = ({ name, input, collapsed, onToggle }) => (
-  <div className={`rounded border ${toolBadgeClass(name)} bg-surface0 text-[11px] font-mono overflow-hidden`}>
+  <div className="rounded border border-yellow/25 bg-yellow/5 text-[11px] font-mono overflow-hidden">
     <button
       onClick={onToggle}
-      className="w-full flex items-center gap-1.5 px-2 py-1 hover:bg-surface1 transition-colors text-left"
+      className="w-full flex items-center gap-1.5 px-2 py-1 bg-yellow/10 hover:bg-yellow/15 border-b border-yellow/20 transition-colors text-left"
     >
-      <span className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${toolDotClass(name)}`} />
-      <span className="font-semibold">{name}</span>
-      <span className="ml-auto text-overlay0">{collapsed ? '\u25B6' : '\u25BC'}</span>
+      <span className="text-[10px] font-bold text-yellow/90 uppercase tracking-widest">⟫ {name.replace(/_/g, ' ')}</span>
+      <span className="ml-auto text-yellow/60">{collapsed ? '\u25B6' : '\u25BC'}</span>
     </button>
     {!collapsed && (
-      <pre className="px-2 pb-2 text-subtext1 overflow-x-auto whitespace-pre-wrap max-h-60">
+      <pre className="px-2 py-1.5 text-yellow/90 overflow-x-auto whitespace-pre-wrap break-all max-h-60 m-0 bg-transparent">
         {JSON.stringify(input, null, 2)}
       </pre>
     )}
@@ -80,16 +79,16 @@ const ToolResultCard: React.FC<{
   collapsed: boolean;
   onToggle: () => void;
 }> = ({ content, isError, collapsed, onToggle }) => (
-  <div className={`rounded border ${isError ? 'border-red text-red' : 'border-surface2 text-subtext0'} bg-base text-[10px] font-mono overflow-hidden`}>
+  <div className={`rounded border ${isError ? 'border-red/30 bg-red/5 text-red' : 'border-green/20 bg-green/5 text-green'} text-[10px] font-mono overflow-hidden`}>
     <button
       onClick={onToggle}
-      className="w-full flex items-center gap-1.5 px-2 py-0.5 hover:bg-surface0 transition-colors text-left"
+      className={`w-full flex items-center gap-1.5 px-2 py-0.5 transition-colors text-left ${isError ? 'hover:bg-red/10' : 'hover:bg-green/10'}`}
     >
-      <span className="text-overlay0">{isError ? '\u2717 error' : '\u2713 result'}</span>
-      <span className="ml-auto text-overlay0">{collapsed ? '\u25B6' : '\u25BC'}</span>
+      <span>{isError ? '\u2717 error' : '\u2713 result'}</span>
+      <span className="ml-auto opacity-70">{collapsed ? '\u25B6' : '\u25BC'}</span>
     </button>
     {!collapsed && (
-      <pre className="px-2 pb-1.5 overflow-x-auto whitespace-pre-wrap max-h-48 text-subtext0">
+      <pre className={`px-2 py-1.5 overflow-x-auto whitespace-pre-wrap break-all max-h-48 border-t m-0 bg-transparent ${isError ? 'border-red/20 text-red/90' : 'border-green/20 text-green/90'}`}>
         {content}
       </pre>
     )}

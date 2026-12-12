@@ -27,6 +27,7 @@ import { globTool } from '../orchestrator/tools/glob';
 import { listDirTool } from '../orchestrator/tools/list-dir';
 import { binaryAnalyzeTool } from '../orchestrator/tools/binary-analyze';
 import { decompileTool } from '../orchestrator/tools/decompile';
+import { reverseEngineeringTools } from '../orchestrator/tools/reverse-engineering';
 import { gitTools } from '../orchestrator/tools/git';
 import {
   DEFAULT_TOOL_RUNNER_SOCKET,
@@ -49,7 +50,7 @@ function logLine(level: 'info' | 'warn' | 'error', msg: string): void {
 
 const TOOLS = new Map<string, ToolDefinition>();
 for (const t of [readFileTool, writeFileTool, editFileTool, bashTool, searchCodeTool, globTool, listDirTool,
-  binaryAnalyzeTool, decompileTool, ...gitTools]) {
+  binaryAnalyzeTool, decompileTool, ...reverseEngineeringTools, ...gitTools]) {
   if (RUNNER_TOOL_IDS.includes(t.id)) TOOLS.set(t.id, t);
 }
 

@@ -154,10 +154,12 @@ export interface StreamEvent {
   requestId: string;
   delta?: string;
   accumulated?: string;
-  toolCall?: ToolCallDisplay;
+  toolCall?: Omit<ToolCallDisplay, 'collapsed'> & { collapsed?: boolean };
   toolCallId?: string;
+  toolId?: string;
+  input?: Record<string, unknown>;
   result?: { output: string; error?: string };
-  toolCalls?: Array<{ id: string; function: { name: string; arguments: Record<string, unknown> } }>;
+  toolCalls?: Array<{ id: string; function: { name: string; arguments: Record<string, unknown> | string } }>;
   agentId?: string;
   current?: number;
   max?: number;
@@ -1478,8 +1480,20 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           const localOnlyMessages = s.messages.filter(
             (m) => !backendIds.has(m.id) && (m.timestamp ?? 0) > latestBackendTs,
           );
+          const persistedToolCallIds = new Set<string>();
+          for (const m of backendMessages) {
+            if (Array.isArray(m.toolCalls)) {
+              for (const tc of m.toolCalls) {
+                if (tc.id) persistedToolCallIds.add(tc.id);
+              }
+            }
+          }
+          const remainingToolCalls = s.toolCalls.filter(
+            (tc) => tc.state !== 'completed' || !persistedToolCallIds.has(tc.id),
+          );
           const updates: Partial<OrchestratorState> = {
             messages: [...backendMessages, ...localOnlyMessages],
+            ...(remainingToolCalls.length !== s.toolCalls.length ? { toolCalls: remainingToolCalls } : {}),
             streamingText: '',
             streamingThoughts: '',
           };
@@ -1736,15 +1750,85 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         break;
       }
 
+      case 'tool_calls': {
+        if (isForeignRequest()) break;
+        flushStreamBuffer();
+        const incoming = event.toolCalls;
+        if (!Array.isArray(incoming) || incoming.length === 0) break;
+        set((s) => {
+          const existingIds = new Set(s.toolCalls.map((tc) => tc.id));
+          const added: ToolCallDisplay[] = [];
+          for (const raw of incoming) {
+            const id = raw.id;
+            if (!id || existingIds.has(id)) continue;
+            const rawArgs = raw.function?.arguments;
+            let input: Record<string, unknown> = {};
+            if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+              input = rawArgs as Record<string, unknown>;
+            } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+              try {
+                const parsed = JSON.parse(rawArgs);
+                input = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                  ? (parsed as Record<string, unknown>)
+                  : { input: rawArgs };
+              } catch {
+                input = { input: rawArgs };
+              }
+            }
+            added.push({
+              id,
+              toolId: raw.function?.name || 'tool',
+              input,
+              state: 'running',
+              startedAt: Date.now(),
+              collapsed: false,
+            });
+            existingIds.add(id);
+          }
+          return added.length > 0 ? { toolCalls: [...s.toolCalls, ...added] } : {};
+        });
+        break;
+      }
+
       case 'tool_call_start': {
         if (isForeignRequest()) break;
         flushStreamBuffer();
-        if (!event.toolCall) break;
-        const tc: ToolCallDisplay = {
-          ...event.toolCall,
-          collapsed: false,
-        };
-        set((s) => ({ toolCalls: [...s.toolCalls, tc] }));
+        const id = event.toolCall?.id ?? event.toolCallId;
+        const toolId = event.toolCall?.toolId ?? event.toolId;
+        if (!id && !toolId) break;
+        const resolvedId = id ?? crypto.randomUUID().slice(0, 8);
+        const resolvedToolId = toolId ?? 'tool';
+        const resolvedInput = event.toolCall?.input ?? event.input ?? {};
+        set((s) => {
+          const idx = s.toolCalls.findIndex((existing) => existing.id === resolvedId);
+          if (idx >= 0) {
+            const next = [...s.toolCalls];
+            const prev = next[idx];
+            next[idx] = {
+              ...prev,
+              toolId: resolvedToolId || prev.toolId,
+              input: Object.keys(resolvedInput).length > 0 ? resolvedInput : prev.input,
+              state: 'running',
+              startedAt: prev.startedAt ?? Date.now(),
+            };
+            return { toolCalls: next };
+          }
+          const tc: ToolCallDisplay = {
+            ...(event.toolCall ?? {
+              id: resolvedId,
+              toolId: resolvedToolId,
+              input: resolvedInput,
+              state: 'running' as const,
+              startedAt: Date.now(),
+            }),
+            id: resolvedId,
+            toolId: resolvedToolId,
+            input: resolvedInput,
+            state: 'running',
+            collapsed: false,
+          };
+          return { toolCalls: [...s.toolCalls, tc] };
+        });
         break;
       }
 
@@ -2174,12 +2258,6 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         // The correct limit is already in the store from iteration/done events.
         break;
       }
-
-      case 'tool_calls':
-        flushStreamBuffer();
-        // Batch tool call notification — individual calls are tracked via tool_call_start/end.
-        // Log for debugging but don't duplicate state management.
-        break;
 
       case 'custom': {
         const data = (event as unknown as { data?: Record<string, unknown> }).data;

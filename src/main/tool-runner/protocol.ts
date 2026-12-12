@@ -31,6 +31,7 @@ export const RUNNER_TOOL_IDS: readonly string[] = [
   'list_dir', 'glob', 'search_code',
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
   'binary_analyze', 'decompile',
+  'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
 ];
 
 /** The serializable part of a ToolContext (the abort signal becomes "close the socket"). */
