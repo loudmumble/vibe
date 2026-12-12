@@ -3,6 +3,7 @@ import NumberInput from '../common/NumberInput';
 import { useAutoResearchStore, DEFAULT_CONFIG } from '../../stores/autoResearchStore';
 import { DEFAULT_PROGRAM_MD } from '../../../main/orchestrator/autoresearch-types';
 import type { Experiment } from '../../../main/orchestrator/autoresearch-types';
+import { AUTORESEARCH_EVAL_PRESETS } from '../../../main/orchestrator/autoresearch-presets';
 
 const PHASE_LABELS: Record<string, string> = {
   idle: 'Idle',
@@ -319,6 +320,28 @@ export const AutoResearchPanel: React.FC = () => {
                   />
                 </div>
                 <div>
+                  <label className="block text-[10px] text-[var(--text-muted)] mb-1">
+                    Quick Eval Presets <span className="font-normal">(fills command, metric &amp; direction)</span>
+                  </label>
+                  <div className="flex flex-wrap gap-1.5 mb-2">
+                    {AUTORESEARCH_EVAL_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() =>
+                          store.setConfigForm({
+                            evalCommand: preset.evalCommand,
+                            metricName: preset.metricName,
+                            metricDirection: preset.metricDirection,
+                          })
+                        }
+                        title={`${preset.description} (${preset.ecosystem})`}
+                        className="px-2 py-0.5 text-[10px] rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] transition-colors"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
                   <label className="block text-[10px] text-[var(--text-muted)] mb-1">Eval command <span className="text-[var(--text-muted)] font-normal">(any shell command — prints a metric)</span></label>
                   <input
                     type="text"

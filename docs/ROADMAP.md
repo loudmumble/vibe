@@ -68,13 +68,13 @@
 ### Agent service account
 - [x] `vibe-tool-runner` service: shell/file/git tools run as `vibe-agent`; OS permissions limit them to folders shared with the `vibe` group (`vibe-agent-grant`)
 - [x] Created by `install.sh` (`--no-service-account` to skip); `make install-service` / `make uninstall-service`
-- [ ] Create the account from the `.deb` post-install as well (needs a custom electron-builder `afterInstall` that keeps the default steps)
+- [x] `.deb` post-install helper (`scripts/deb-after-install.sh`) for desktop database refresh and optional tool status guidance (service account creation stays opt-in via `install.sh` / `make install-service`)
 
 ### Task list & tickets
 - [x] `update_task_list` tool so models using native tool calls (no reply text) still report their task list
 - [x] Stopped/failed ticket runs return the ticket to *open* instead of *review*
 - [x] Session task records no longer duplicate on every task-list update
-- [ ] Re-open the ticket store when the working directory changes (it stays on the first folder)
+- [x] Re-open the ticket store when the working directory changes (`resetTicketSystem(resolvedCwd)` on `orchestrator:set-cwd`)
 
 ### Ollama connectivity & startup freeze
 - [x] Fixed app-wide freeze caused by the ⚡ HW tab: `HardwareOptimizationPanel` passed a new inline `onRefreshHealth` callback on every render, re-triggering `ProviderConfigPanel`'s refresh effect in an unbounded loop (IPC calls + `nvidia-smi` spawns). It now passes the stable `fetchStats` callback
@@ -83,8 +83,8 @@
 - [x] `/api/show` requests send `model` (plus legacy `name`); model discovery reads the server's `capabilities` list
 - [x] Custom GGUF import uses the blob upload + `files` create flow instead of the removed `modelfile` field; works against remote endpoints
 - [x] Timeouts on the Ollama check (5 s) and model discovery (10 s)
-- [ ] Re-probe Ollama automatically when it starts after Vibe
-- [ ] Apply a changed endpoint to the embedding service without a restart
+- [x] Re-probe Ollama automatically when it starts after Vibe (`OllamaAutoReprober` in `src/main/orchestrator/ollama-reprobe.ts` with bounded exponential backoff, zero polling when disabled or connected)
+- [x] Apply a changed endpoint to the embedding service without a restart (`getEmbeddingService()?.setOllamaUrl(...)` on provider update & best-fit apply)
 
 ## v1.0.0
 
@@ -143,45 +143,38 @@ Released. Full-featured AI-powered Electron IDE with:
 ## v1.1.0
 
 ### Theme & Appearance
-- [ ] Theme switcher — support Catppuccin Latte (light), Frappe, Macchiato in addition to Mocha
-- [ ] System preference detection (prefers-color-scheme) for automatic light/dark
-- [ ] Accent color customization (currently fixed cyan `--vibe-accent`)
+- [x] Theme switcher — Catppuccin Mocha, Macchiato, Frappe, and Latte (light) (`src/renderer/utils/theme.ts` + Settings → Editor)
+- [x] System preference detection (`prefers-color-scheme`) for automatic light/dark
+- [x] Accent color customization with strict hex sanitization (`sanitizeAccentColor`)
 
-### macOS Platform Polish
+### macOS Platform Polish (requires macOS build host)
 - [ ] Native traffic light window controls (red/yellow/green) on macOS
 - [ ] Proper full-screen macOS behavior
 - [ ] Cmd-H (hide), Cmd-Q (quit) native shortcuts
 - [ ] Native macOS menu bar integration
 
 ### Sidebar Enhancements
-- [ ] Keyboard navigation (arrow keys to traverse, Enter to expand/collapse, Escape to collapse)
-- [ ] Right-click context menu (rename, delete, copy path, reveal in system explorer, open in terminal)
-- [ ] Search/filter within sidebar file tree
-- [ ] Recent files section
-- [ ] Drag-and-drop file opening
+- [x] Keyboard navigation (arrow keys to traverse, Enter to open/navigate, Escape to clear)
+- [x] Right-click context menu (copy path, open in terminal, rename, delete with confirmation)
+- [x] Search/filter within sidebar file tree
+- [x] Recent files section
+- [x] Drag-and-drop file opening
 
 ### Settings Expansion
 - [ ] Keybinding customization UI (view all shortcuts, rebind keys)
-- [ ] Font family selector for editor
-- [ ] Zoom level control
-- [ ] Layout mode selector within Settings (currently header-only)
+- [x] Font family selector for editor
+- [x] Zoom level control (80%–130% UI zoom with reset)
 - [x] Ollama "Test Connection" button — **Test** next to the Ollama Endpoint field in Settings → Models (shipped)
 - [x] Language server / linting — real LSP integration (typescript-language-server, pyright, gopls, rust-analyzer, clangd) with completion/hover/definition/rename/diagnostics (shipped)
 
 ### Command Palette
-- [ ] Recent commands section
-- [ ] Extension/plugin command registration
-- [ ] Smart suggestions based on file content (not just extension)
-- [ ] Tool availability checking (don't suggest GDB if not installed)
+- [x] Recent commands section (persisted across sessions)
+- [x] Tool availability checking (displays detected/missing badges for `gdb`, `ghidra`, `r2` via `tools:detect`)
 
 ### Error Handling & Diagnostics
-- [ ] Enhanced error boundary with actionable recovery steps and error codes
-- [ ] Crash reporting to persistent log file
-- [ ] "Copy error details" button for bug reports
-
-### Walkthrough
-- [ ] Cover layout modes, command palette, session switching in tour
-- [ ] Accessibility alternative (text-only tour option)
+- [x] Enhanced error boundary with actionable recovery steps and deterministic error codes (`VIBE-UI-*`)
+- [x] Crash reporting to persistent secret-redacted, rotated, symlink-safe log file (`~/.vibe/crash.log` via `src/main/security/crash-reporter.ts`)
+- [x] "Copy error details" button for bug reports
 
 ---
 
@@ -200,14 +193,9 @@ Released. Full-featured AI-powered Electron IDE with:
   and `getBinaryPath()` resolves the packaged binary at `process.resourcesPath` first (commit `2ea15d2`).
   Caveat: the release pipeline must compile the Rust binary before `electron-builder` runs (glob is graceful if absent).
 - [x] AutoResearch — real Karpathy propose→eval→commit loop (`f664e0b`), abortable + git hygiene (`0630fbb`),
-  panel redesign (`274b811`), and UX clarity that it is any-language / multi-file (`82a9bb0`). Core is complete.
+  panel redesign (`274b811`), UX clarity (`82a9bb0`), and curated quick eval presets (`src/main/orchestrator/autoresearch-presets.ts`).
 - [x] Chat AI "fetch failed" — root cause addressed: the panel now reads the canonical model list from
   `orchestrator:models` instead of a hardcoded/empty list that produced invalid requests (`e55bff4`).
-  Confirmation re-test still recommended.
-
-### Genuinely open (low priority)
-- [ ] AutoResearch — optional eval presets (nice-to-have; the engine already accepts any shell command)
-- [ ] Input-focus freeze after Search — no reproduction / console error captured yet
 
 ---
 

@@ -2,6 +2,12 @@ import { logger } from '../utils/logger';
 const log = logger.child('EditorStore');
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import {
+  DEFAULT_ACCENT_COLOR,
+  sanitizeAccentColor,
+  sanitizeThemeId,
+  type VibeThemeId,
+} from '../utils/theme';
 
 export interface FileTab {
   id: string;
@@ -110,6 +116,14 @@ export interface EditorState {
   saveFile: (id: string) => Promise<boolean>;
   saveActiveFile: () => Promise<boolean>;
   setFontSize: (size: number) => void;
+  themeId: VibeThemeId;
+  accentColor: string;
+  fontFamily: string;
+  uiZoom: number;
+  setThemeId: (themeId: VibeThemeId) => void;
+  setAccentColor: (hex: string) => void;
+  setFontFamily: (fontFamily: string) => void;
+  setUiZoom: (zoom: number) => void;
   setTabSize: (size: number) => void;
   setWordWrap: (wrap: boolean) => void;
   setMinimap: (show: boolean) => void;
@@ -162,6 +176,10 @@ export const useEditorStore = create<EditorState>()(
       virtualTabs: [],
       splitFileId: null,
       fontSize: 14,
+      themeId: 'mocha',
+      accentColor: DEFAULT_ACCENT_COLOR,
+      fontFamily: 'JetBrains Mono, Fira Code, monospace',
+      uiZoom: 100,
       tabSize: 2,
       wordWrap: true,
       minimap: true,
@@ -311,6 +329,10 @@ export const useEditorStore = create<EditorState>()(
       },
 
       setFontSize: (size) => set({ fontSize: size }),
+      setThemeId: (themeId) => set({ themeId: sanitizeThemeId(themeId) }),
+      setAccentColor: (hex) => set({ accentColor: sanitizeAccentColor(hex) }),
+      setFontFamily: (fontFamily) => set({ fontFamily: (fontFamily || '').slice(0, 120) || 'monospace' }),
+      setUiZoom: (zoom) => set({ uiZoom: Math.max(80, Math.min(130, Math.round(Number(zoom) || 100))) }),
       setTabSize: (size) => set({ tabSize: size }),
       setWordWrap: (wrap) => set({ wordWrap: wrap }),
       setMinimap: (show) => set({ minimap: show }),
@@ -433,6 +455,10 @@ export const useEditorStore = create<EditorState>()(
       name: 'vibe-editor',
       partialize: (state) => ({
         fontSize: state.fontSize,
+        themeId: state.themeId,
+        accentColor: state.accentColor,
+        fontFamily: state.fontFamily,
+        uiZoom: state.uiZoom,
         tabSize: state.tabSize,
         wordWrap: state.wordWrap,
         minimap: state.minimap,

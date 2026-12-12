@@ -229,6 +229,8 @@ export interface ElectronAPI {
   // File operations
   readFile:        (filePath: string)                       => Promise<{ success: boolean; content?: string; isBinary?: boolean; fileSize?: number; message?: string; error?: string }>;
   writeFile:       (filePath: string, content: string)      => Promise<{ success: boolean; error?: string }>;
+  renameFile:      (oldPath: string, newPath: string)       => Promise<{ success: boolean; path?: string; error?: string }>;
+  deleteFile:      (targetPath: string)                     => Promise<{ success: boolean; error?: string }>;
   fileExists:      (filePath: string)                       => Promise<boolean>;
   listDir:         (dirPath: string)                        => Promise<{ success: boolean; files?: DirEntry[]; error?: string }>;
   listAllFiles:    (root: string)                           => Promise<{ success: boolean; files?: string[]; truncated?: boolean; error?: string }>;
@@ -1080,6 +1082,7 @@ export interface ElectronAPI {
     config: { backend: string; allowNetworkInAgent: boolean; containerImage: string };
     resolved: string;
   }>;
+  reportCrash:       (input: { code?: string; component?: string; message: string; stack?: string }) => Promise<{ success: boolean; logPath?: string; error?: string }>;
 
   // ─── MCP Servers ───────────────────────────────────────────────────────────
   mcpListServers:    () => Promise<unknown[]>;

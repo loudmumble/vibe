@@ -41,6 +41,20 @@ class CrashReporter {
   private async sendReport(report: CrashReport): Promise<void> {
     log.error('Crash report:', report.message, report.stack);
 
+    try {
+      const api = (window as unknown as { electronAPI?: { reportCrash?: (payload: { code?: string; component?: string; message: string; stack?: string }) => Promise<unknown> } }).electronAPI;
+      if (api?.reportCrash) {
+        await api.reportCrash({
+          code: report.type === 'unhandledrejection' ? 'VIBE-REJ' : 'VIBE-ERR',
+          component: report.type,
+          message: report.message,
+          stack: [report.stack, report.componentStack].filter(Boolean).join('\n'),
+        });
+      }
+    } catch {
+      // Never throw inside crash reporter
+    }
+
     if (!this.enabled || !this.endpoint) return;
 
     try {

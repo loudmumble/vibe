@@ -15,6 +15,12 @@ import { AccountsSettingsPanel } from './AccountsSettingsPanel';
 import { PermissionsSettingsPanel } from './PermissionsSettingsPanel';
 import { McpSettingsPanel } from './McpSettingsPanel';
 import { RemoteSshPanel } from './RemoteSshPanel';
+import {
+  CATPPUCCIN_THEMES,
+  PRESET_ACCENT_COLORS,
+  sanitizeAccentColor,
+  type VibeThemeId,
+} from '../../utils/theme';
 
 const ModelsPanel = React.lazy(() => import('../Agent/ModelsPanel'));
 
@@ -109,8 +115,10 @@ const SettingsPanel: React.FC = () => {
           addSnippet, removeSnippet } = useEditorStore();
   const { fontSize, tabSize, wordWrap, minimap, lineNumbers, autocompleteEnabled,
           aiActionsEnabled, lspCompletionsEnabled,
+          themeId, accentColor, fontFamily, uiZoom,
           setFontSize, setTabSize, setWordWrap, setMinimap, setLineNumbers,
-          setAutocompleteEnabled, setAiActionsEnabled, setLspCompletionsEnabled } = useEditorStore();
+          setAutocompleteEnabled, setAiActionsEnabled, setLspCompletionsEnabled,
+          setThemeId, setAccentColor, setFontFamily, setUiZoom } = useEditorStore();
   const { setOllamaStatus, setAvailableModels,
           systemPrompt, setSystemPrompt,
           systemPromptPresets, activePresetId, categoryPromptMap,
@@ -1264,6 +1272,89 @@ const SettingsPanel: React.FC = () => {
 
 
         {activeTab === 'editor' && <>
+          <div className="panel p-3 space-y-3">
+            <h3 className="text-sm font-semibold text-mauve">Appearance &amp; Theme</h3>
+            <label className="flex items-center justify-between">
+              <span className="text-xs text-subtext0">Theme Palette</span>
+              <select
+                value={themeId}
+                onChange={e => setThemeId(e.target.value as VibeThemeId)}
+                className="input text-xs py-0.5"
+              >
+                <option value="mocha">{CATPPUCCIN_THEMES.mocha.label}</option>
+                <option value="macchiato">{CATPPUCCIN_THEMES.macchiato.label}</option>
+                <option value="frappe">{CATPPUCCIN_THEMES.frappe.label}</option>
+                <option value="latte">{CATPPUCCIN_THEMES.latte.label}</option>
+                <option value="system">System (Auto Light/Dark)</option>
+              </select>
+            </label>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-subtext0">Accent Color</span>
+                <div className="flex items-center gap-1.5">
+                  {PRESET_ACCENT_COLORS.map((preset) => (
+                    <button
+                      key={preset.hex}
+                      type="button"
+                      title={preset.label}
+                      onClick={() => setAccentColor(preset.hex)}
+                      className={`w-4 h-4 rounded-full border transition-transform ${
+                        accentColor.toUpperCase() === preset.hex.toUpperCase()
+                          ? 'border-white scale-110'
+                          : 'border-surface1 hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: preset.hex }}
+                    />
+                  ))}
+                  <input
+                    type="text"
+                    value={accentColor}
+                    onChange={(e) => setAccentColor(sanitizeAccentColor(e.target.value))}
+                    className="input text-[10px] font-mono py-0.5 px-1.5 w-20"
+                    title="6-digit hex color (e.g. #00CED1)"
+                  />
+                </div>
+              </div>
+            </div>
+            <label className="flex items-center justify-between">
+              <span className="text-xs text-subtext0">Editor Font Family</span>
+              <select
+                value={fontFamily}
+                onChange={e => setFontFamily(e.target.value)}
+                className="input text-xs py-0.5 max-w-[200px]"
+              >
+                <option value="JetBrains Mono, Fira Code, monospace">JetBrains Mono</option>
+                <option value="Fira Code, JetBrains Mono, monospace">Fira Code</option>
+                <option value="Cascadia Code, Consolas, monospace">Cascadia Code</option>
+                <option value="Iosevka, monospace">Iosevka</option>
+                <option value="monospace">System Monospace</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between">
+              <span className="text-xs text-subtext0">UI Zoom ({uiZoom}%)</span>
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min={80}
+                  max={130}
+                  step={5}
+                  value={uiZoom}
+                  onChange={e => setUiZoom(parseInt(e.target.value, 10))}
+                  className="w-28"
+                />
+                {uiZoom !== 100 && (
+                  <button
+                    type="button"
+                    onClick={() => setUiZoom(100)}
+                    className="text-[10px] text-blue hover:underline"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </label>
+          </div>
+
           <div className="panel p-3 space-y-3">
             <h3 className="text-sm font-semibold text-blue">Editor Options</h3>
             <label className="flex items-center justify-between">

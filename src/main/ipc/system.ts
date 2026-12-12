@@ -13,6 +13,7 @@ import {
 import { lspManager, fileUri } from '../lsp-manager';
 import { getSandboxConfig, setSandboxConfig, type SandboxConfig } from '../sandbox/sandbox-config';
 import { detectSandboxBackends, resolveSandboxBackend } from '../sandbox/execution-backend';
+import { writeCrashReport, type CrashReportInput } from '../security/crash-reporter';
 import { STATS_PATH, errMsg, setActiveWindow, getActiveWindow } from './shared';
 
 export function registerSystemHandlers(mainWindow: BrowserWindow): void {
@@ -186,5 +187,10 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
       config,
       resolved: resolveSandboxBackend(config.backend),
     };
+  });
+
+  // ── Crash Reporting (local redacted ~/.vibe/crash.log) ─────────────────────
+  ipcMain.handle('system:report-crash', async (_event, input: CrashReportInput) => {
+    return writeCrashReport(input);
   });
 }

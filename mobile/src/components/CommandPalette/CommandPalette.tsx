@@ -75,21 +75,22 @@ export function CommandPalette({ visible, onClose, onSwitchTab }: CommandPalette
 
     // Panel navigation
     const panels: { id: string; icon: string; label: string; desc: string; tab: string }[] = [
-      { id: 'editor',   icon: '✏️',  label: 'Editor',     desc: 'Switch to code editor',      tab: 'editor' },
-      { id: 'files',    icon: '📁', label: 'File Browser', desc: 'Browse project files',       tab: 'files' },
-      { id: 'ai',       icon: '🤖', label: 'AI Chat',     desc: 'Open AI assistant',          tab: 'ai' },
-      { id: 'terminal', icon: '⌨️',  label: 'Terminal',    desc: 'Remote terminal session',    tab: 'terminal' },
-      { id: 'settings', icon: '⚙️',  label: 'Settings',    desc: 'App and editor settings',    tab: 'settings' },
-      { id: 'search',   icon: '🔎', label: 'Search',      desc: 'Search across files',        tab: 'search' },
-      { id: 'git',      icon: '⎇',  label: 'Git',         desc: 'Version control',            tab: 'git' },
-      { id: 'security', icon: '🔐', label: 'Security Tools', desc: 'CTF, JWT, encoding, hashing', tab: 'security' },
-      { id: 'agent',    icon: '🪨', label: 'Agent',          desc: 'Orchestrator AI agent',       tab: 'agent' },
-      { id: 'processes', icon: '📊', label: 'Processes',   desc: 'Remote process manager',      tab: 'processes' },
-      { id: 'network', icon: '🌐', label: 'Network',       desc: 'Ping, port scan, headers',    tab: 'network' },
-      { id: 'exploit', icon: '💣', label: 'Exploits',      desc: 'Payload generator templates', tab: 'exploit' },
-      // Fleet / agent remote-control is shelved until v1.2.0 (post public GitHub release).
-      // FleetPanel + services remain in the tree, just not reachable from the UI.
-      // { id: 'fleet', icon: '🛰️', label: 'Fleet', desc: 'Fleet control plane', tab: 'fleet' },
+      { id: 'agent',     icon: '🤖', label: 'Orchestrator Agent', desc: 'Full remote desktop agent + approvals + bg monitor', tab: 'agent' },
+      { id: 'editor',    icon: '✏️',  label: 'Editor',            desc: 'Switch to code editor',      tab: 'editor' },
+      { id: 'files',     icon: '📁', label: 'File Browser',       desc: 'Browse local & desktop host files', tab: 'files' },
+      { id: 'terminal',  icon: '⌨️',  label: 'Terminal',          desc: 'Remote terminal session',    tab: 'terminal' },
+      { id: 'workflows', icon: '🧭', label: 'Workflows',          desc: 'Spec-Kit, ICM Architect, Engineering', tab: 'workflows' },
+      { id: 'tickets',   icon: '📋', label: 'TaskTracker',        desc: 'Desktop tickets CRUD & execution', tab: 'tickets' },
+      { id: 'memory',    icon: '🧠', label: 'Persistent Memory',  desc: 'OpenBrain memories & compile', tab: 'memory' },
+      { id: 'hub',       icon: '🔬', label: 'Remote Hub',         desc: 'AutoResearch, Code Auditor, Benchmarks', tab: 'hub' },
+      { id: 'ai',        icon: '💬', label: 'Quick AI Chat',      desc: 'Open lightweight AI chat',   tab: 'ai' },
+      { id: 'git',       icon: '⎇',  label: 'Git',                desc: 'Version control',            tab: 'git' },
+      { id: 'search',    icon: '🔎', label: 'Search',             desc: 'Search across files',        tab: 'search' },
+      { id: 'processes', icon: '📊', label: 'Processes',          desc: 'Remote process manager',      tab: 'processes' },
+      { id: 'security',  icon: '🔐', label: 'Security Tools',     desc: 'CTF, JWT, encoding, hashing', tab: 'security' },
+      { id: 'network',   icon: '🌐', label: 'Network',            desc: 'Ping, port scan, headers',    tab: 'network' },
+      { id: 'exploit',   icon: '💣', label: 'Exploits',           desc: 'Payload generator templates', tab: 'exploit' },
+      { id: 'settings',  icon: '⚙️',  label: 'Settings',          desc: 'App, connection & desktop remote settings', tab: 'settings' },
     ];
 
     for (const p of panels) {

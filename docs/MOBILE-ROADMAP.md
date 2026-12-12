@@ -115,30 +115,20 @@ vibe-mobile's 11 desktop-dialog sites are mostly **host-filesystem** browsing vi
 
 ## 3. Phases (grounded; what's done vs. to-do)
 
-### Phase 0 — Transport completion (backend bridge DONE; mobile-side remains)
-- [done] api-server mTLS + SPIFFE identity + PTY-WS + SSE — kept.
-- [DONE `1481de6`] **Generic RPC dispatcher** — `ipc-bridge.ts` wraps `ipcMain.handle` (no edits
-      to the 371 handlers) → `GET /api/channels`, `POST /api/rpc {channel,args}`. The synthetic
-      API event's `sender.send` fans out so the ~5 `event.sender` streaming handlers work too.
-- [DONE `1481de6`] **Emit bus** — `installEmitTap(mainWindow)` wraps `webContents.send` (no edits
-      to the ~53 emit sites) → `GET /api/events` SSE of `{channel,args}` for ALL push events.
-      Additive: originals still run; existing `/api/orchestrator/stream` untouched. 6 headless
-      tests; 273 suite green.
-- [ ] **Native mTLS module** in RN (client cert from darkwarden in the secure keystore) — the
-      one genuinely-native Phase-0 piece; needs a device session.
-- [ ] **`@vibe/transport` SDK** in mobile = network impl of the `electronAPI` interface, talking
-      to `/api/rpc` + `/api/events`. *Also the test harness (see §5).*
-- [ ] Non-native file picker for the 11 dialog sites.
-- [ ] (optional) Migrate mobile's hand-written api-server routes (git/processes/orchestrator) to
-      go through `/api/rpc` so they auto-track new channels.
+### Phase 0 — Transport completion (LAN HTTP/RPC/Send/SSE/WS DONE; native mTLS remains device-gated)
+- [x] api-server mTLS + SPIFFE identity + PTY-WS + SSE — kept.
+- [x] **Generic RPC & Send dispatchers** — `ipc-bridge.ts` wraps `ipcMain.handle` and `ipcMain.on` → `GET /api/channels`, `POST /api/rpc {channel,args}`, `POST /api/send {channel,args}` with sensitive-path & desktop-only channel enforcement (`src/main/api-server-security.test.ts`).
+- [x] **Emit bus** — `installEmitTap(mainWindow)` wraps `webContents.send` → `GET /api/events` SSE of `{channel,args}` for ALL push events.
+- [x] **Mobile Transport & Typed Remote SDK** (`mobile/src/services/transport.ts` + `mobile/src/services/vibeApi.ts`): full `rpc()`, `send()`, `subscribeEvents()`, `wsUrl()`, and desktop-only restriction guard verified by headless Jest contract tests (`parity-contract.test.ts`).
+- [x] Non-native remote host file browser (`FileBrowser.tsx` with browse, open, save, create, rename, delete, and Link CWD via `orchestrator:set-cwd`).
+- [ ] **Native mTLS module** in RN (client cert from darkwarden in the secure keystore) — the one genuinely-native Phase-0 piece; requires a physical Android/iOS device session & darkwarden CA.
 
-### Track A — Vibe remote dev/monitoring/control (screens exist; wire to transport)
-- [ ] A1 wire existing mobile screens to `@vibe/transport` (not stubs).
-- [ ] A2 **monitor mode first** (watch `orchestrator:stream`, sessions, tickets, resources) —
-      low risk, fast win — then **control** (prompts, tool approvals, stop).
-- [ ] A3 remote terminal (PTY-WS exists) + remote file browser.
+### Track A — Vibe remote dev/monitoring/control (COMPLETE for LAN remote parity)
+- [x] A1 wire mobile screens to `transport.ts` / `vibeApi.ts`: **AgentPanel** (all 22+ desktop agents & custom personas, Engine/Plan/Auto-Approve/Compaction/Iteration `0` controls, Sessions/Fork/Rewind, Slash commands, gold tool calls + green results, Context + `tok/s` meter), **WorkflowsPanel** (Spec-Kit, ICM Architect, Engineering), **TicketsPanel** (CRUD + Execute), **MemoryPanel** (OpenBrain CRUD + Compile), **RemoteHubPanel** (AutoResearch + presets, Code Auditor, Benchmarks), and **RemoteSettingsPanel** (Providers, Models, Permissions, Tool Runner, Secret Redaction, Sandbox, MCP).
+- [x] A2 **Monitor + Control**: live `orchestrator:stream`, live **Tool Approval Cards** (`orchestrator:approval_request` → `POST /api/send`), live **Background Activity Monitor** (Stop / Retry / Stop All + opt-in toggles), and live **MCP Elicitation Modal**.
+- [x] A3 remote terminal (`RemoteTerminal` over authenticated PTY-WS) + full remote file browser & editor saving (`file:write`, `file:rename`, `file:delete`, `orchestrator:set-cwd`).
 
-### Track B — S-A fleet control layer (NEW in mobile; backend client exists desktop-side)
+### Track B — S-A fleet control layer (deferred to v1.2.0 / requires external darkwarden)
 - [ ] B1 **fleet read**: consume State API (`:9877`) + `loopd` seeds (directives/projects/
       roster) → dashboards (agent/seed status, session inbox).
 - [ ] B2 **fleet control**: issue directives / master-task actions.

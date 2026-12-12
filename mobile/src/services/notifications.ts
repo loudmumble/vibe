@@ -15,16 +15,21 @@ Notifications.setNotificationHandler({
   }),
 });
 
+function isPermissionGranted(res: unknown): boolean {
+  const perm = res as { status?: string; granted?: boolean } | null | undefined;
+  return perm?.status === 'granted' || perm?.granted === true;
+}
+
 /** Request permission and return a push token (null if denied or no EAS project). */
 export async function registerForPush(): Promise<string | null> {
   try {
     const current = await Notifications.getPermissionsAsync();
-    let status = current.status;
-    if (status !== 'granted') {
+    let granted = isPermissionGranted(current);
+    if (!granted) {
       const req = await Notifications.requestPermissionsAsync();
-      status = req.status;
+      granted = isPermissionGranted(req);
     }
-    if (status !== 'granted') return null;
+    if (!granted) return null;
     try {
       const token = await Notifications.getExpoPushTokenAsync();
       return token.data;

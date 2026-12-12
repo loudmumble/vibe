@@ -66,6 +66,11 @@ export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
   const [remoteEntries, setRemoteEntries] = useState<RemoteEntry[]>([]);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
+  const [newRemoteFileName, setNewRemoteFileName] = useState('');
+  const [showNewRemote, setShowNewRemote] = useState(false);
+  const [selectedRemoteEntry, setSelectedRemoteEntry] = useState<RemoteEntry | null>(null);
+  const [renameRemoteValue, setRenameRemoteValue] = useState('');
 
   const loadRemoteDir = useCallback(async (dirPath: string) => {
     setRemoteLoading(true);
@@ -114,6 +119,64 @@ export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
     });
     notifyFileOpened();
   }, [addFile, notifyFileOpened, loadRemoteDir]);
+
+  const linkRemoteFolderToDesktop = useCallback(async () => {
+    const res = await rpc<{ success: boolean; error?: string }>('orchestrator:set-cwd', [remotePath]);
+    if (res.success && res.result?.success !== false) {
+      setRemoteNotice(`Linked desktop workspace to ${remotePath}`);
+      setTimeout(() => setRemoteNotice(null), 3000);
+    } else {
+      setRemoteError(res.error ?? res.result?.error ?? 'Failed to link workspace');
+    }
+  }, [remotePath]);
+
+  const createRemoteFile = useCallback(async () => {
+    const name = newRemoteFileName.trim();
+    if (!name || name.includes('/') || name.includes('..')) {
+      setRemoteError('Invalid filename');
+      return;
+    }
+    const target = `${remotePath.replace(/\/+$/, '')}/${name}`;
+    const res = await rpc<{ success: boolean; error?: string }>('file:write', [target, '']);
+    if (!res.success || !res.result?.success) {
+      setRemoteError(res.error ?? res.result?.error ?? 'Failed to create file');
+      return;
+    }
+    setNewRemoteFileName('');
+    setShowNewRemote(false);
+    await loadRemoteDir(remotePath);
+    addFile({ name, path: target, content: '', language: '', isModified: false, isRemote: true });
+    notifyFileOpened();
+  }, [newRemoteFileName, remotePath, loadRemoteDir, addFile, notifyFileOpened]);
+
+  const handleRenameRemote = useCallback(async () => {
+    if (!selectedRemoteEntry) return;
+    const nextName = renameRemoteValue.trim();
+    if (!nextName || nextName.includes('/') || nextName.includes('..')) {
+      setRemoteError('Invalid new name');
+      return;
+    }
+    const parent = selectedRemoteEntry.path.replace(/\/[^/]+$/, '');
+    const nextPath = `${parent}/${nextName}`;
+    const res = await rpc<{ success: boolean; error?: string }>('file:rename', [selectedRemoteEntry.path, nextPath]);
+    if (!res.success || !res.result?.success) {
+      setRemoteError(res.error ?? res.result?.error ?? 'Rename failed');
+    } else {
+      setSelectedRemoteEntry(null);
+      await loadRemoteDir(remotePath);
+    }
+  }, [selectedRemoteEntry, renameRemoteValue, remotePath, loadRemoteDir]);
+
+  const handleDeleteRemote = useCallback(async () => {
+    if (!selectedRemoteEntry) return;
+    const res = await rpc<{ success: boolean; error?: string }>('file:delete', [selectedRemoteEntry.path]);
+    if (!res.success || !res.result?.success) {
+      setRemoteError(res.error ?? res.result?.error ?? 'Delete failed');
+    } else {
+      setSelectedRemoteEntry(null);
+      await loadRemoteDir(remotePath);
+    }
+  }, [selectedRemoteEntry, remotePath, loadRemoteDir]);
 
   const switchSource = useCallback((next: FileSource) => {
     setSource(next);
@@ -238,7 +301,14 @@ export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
   );
 
   const renderRemoteItem = ({ item }: { item: RemoteEntry }) => (
-    <TouchableOpacity style={styles.fileRow} onPress={() => openRemoteFile(item)}>
+    <TouchableOpacity
+      style={styles.fileRow}
+      onPress={() => openRemoteFile(item)}
+      onLongPress={() => {
+        setSelectedRemoteEntry(item);
+        setRenameRemoteValue(item.name);
+      }}
+    >
       <Text style={styles.fileIcon}>{getIcon(item.name, item.isDirectory, false)}</Text>
       <Text style={[styles.fileName, item.isDirectory && styles.dirName]} numberOfLines={1}>
         {item.name}
@@ -262,9 +332,17 @@ export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
               </TouchableOpacity>
             </>
           ) : (
-            <TouchableOpacity onPress={() => loadRemoteDir(remotePath)} style={styles.refreshBtn}>
-              <Text style={styles.refreshText}>{'↻'}</Text>
-            </TouchableOpacity>
+            <>
+              <TouchableOpacity onPress={linkRemoteFolderToDesktop} style={styles.refreshBtn}>
+                <Text style={[styles.refreshText, { color: colors.green, fontSize: 11 }]}>Link CWD</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => setShowNewRemote((v) => !v)} style={styles.refreshBtn}>
+                <Text style={styles.refreshText}>{'+'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => loadRemoteDir(remotePath)} style={styles.refreshBtn}>
+                <Text style={styles.refreshText}>{'↻'}</Text>
+              </TouchableOpacity>
+            </>
           )}
         </View>
       </View>
@@ -331,6 +409,51 @@ export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
             />
           </View>
 
+          {showNewRemote && (
+            <View style={[styles.breadcrumb, { gap: 6 }]}>
+              <TextInput
+                style={styles.remotePathInput}
+                value={newRemoteFileName}
+                onChangeText={setNewRemoteFileName}
+                placeholder="new-file.ts"
+                placeholderTextColor={colors.overlay0}
+                autoCapitalize="none"
+                autoCorrect={false}
+                onSubmitEditing={createRemoteFile}
+              />
+              <TouchableOpacity onPress={createRemoteFile} style={styles.upBtn}>
+                <Text style={[styles.upBtnText, { color: colors.green }]}>Create</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {selectedRemoteEntry && (
+            <View style={[styles.breadcrumb, { flexDirection: 'column', alignItems: 'stretch', gap: 6 }]}>
+              <Text style={{ color: colors.text, fontSize: 11 }}>
+                Selected: {selectedRemoteEntry.name} (long-press any file to rename/delete)
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                <TextInput
+                  style={styles.remotePathInput}
+                  value={renameRemoteValue}
+                  onChangeText={setRenameRemoteValue}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TouchableOpacity onPress={handleRenameRemote} style={styles.upBtn}>
+                  <Text style={[styles.upBtnText, { color: colors.blue }]}>Rename</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={handleDeleteRemote} style={styles.upBtn}>
+                  <Text style={[styles.upBtnText, { color: colors.red }]}>Delete</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => setSelectedRemoteEntry(null)} style={styles.upBtn}>
+                  <Text style={styles.upBtnText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
+          {remoteNotice && <Text style={[styles.remoteError, { color: colors.green }]}>{remoteNotice}</Text>}
           {remoteError && <Text style={styles.remoteError}>{remoteError}</Text>}
 
           {remoteLoading ? (

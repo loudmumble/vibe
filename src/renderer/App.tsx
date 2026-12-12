@@ -26,6 +26,7 @@ import { useOrchestratorStore, selectIsOrchestratorActive } from './stores/orche
 import WalkthroughOverlay from './components/Walkthrough/WalkthroughOverlay';
 import { FirstRunSetup } from './components/Setup/FirstRunSetup';
 import { shellQuote } from './utils/shellQuote';
+import { applyThemeToDocument } from './utils/theme';
 // Lazy panel imports — only loaded when first activated
 const CodeEditor         = lazy(() => import('./components/Editor/CodeEditor'));
 const AIPanel            = lazy(() => import('./components/AI/AIPanel'));
@@ -530,8 +531,39 @@ const App: React.FC = () => {
       void useEditorStore.getState().restoreSession();
     })();
 
+    // Apply persisted Catppuccin theme, accent color, font family, and UI zoom
+    const applyAppearance = () => {
+      const s = useEditorStore.getState();
+      applyThemeToDocument(s.themeId, s.accentColor);
+      if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.style.setProperty('--vibe-editor-font', s.fontFamily);
+        document.documentElement.style.fontSize = `${Math.max(80, Math.min(130, s.uiZoom || 100))}%`;
+      }
+    };
+    applyAppearance();
+    const unsubAppearance = useEditorStore.subscribe((state, prev) => {
+      if (
+        state.themeId !== prev.themeId ||
+        state.accentColor !== prev.accentColor ||
+        state.fontFamily !== prev.fontFamily ||
+        state.uiZoom !== prev.uiZoom
+      ) {
+        applyAppearance();
+      }
+    });
+    const mediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: light)')
+      : null;
+    const onSchemeChange = () => {
+      if (useEditorStore.getState().themeId === 'system') applyAppearance();
+    };
+    mediaQuery?.addEventListener?.('change', onSchemeChange);
+
     // IPC event listeners — capture unsubscribe functions returned by preload
-    const unsubs: Array<unknown> = [];
+    const unsubs: Array<unknown> = [
+      unsubAppearance,
+      () => mediaQuery?.removeEventListener?.('change', onSchemeChange),
+    ];
     unsubs.push(window.electronAPI.onFileOpen(handleFileOpen));
     unsubs.push(window.electronAPI.onFolderOpen((p) => { void openProject(p); }));
     unsubs.push(window.electronAPI.onAITogglePanel(() => {

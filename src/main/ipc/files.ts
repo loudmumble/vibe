@@ -176,6 +176,40 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
+  ipcMain.handle('file:rename', async (_e, oldPath: string, newPath: string) => {
+    try {
+      if (!oldPath || !newPath || typeof oldPath !== 'string' || typeof newPath !== 'string') {
+        return { success: false, error: 'Invalid path' };
+      }
+      const resolvedOld = path.resolve(oldPath);
+      const resolvedNew = path.resolve(newPath);
+      if (resolvedOld === '/' || resolvedNew === '/' || resolvedOld === resolvedNew) {
+        return { success: false, error: 'Refused unsafe rename target' };
+      }
+      await fs.promises.rename(resolvedOld, resolvedNew);
+      return { success: true, path: resolvedNew };
+    } catch (err: unknown) {
+      return { success: false, error: errMsg(err) };
+    }
+  });
+
+  ipcMain.handle('file:delete', async (_e, targetPath: string) => {
+    try {
+      if (!targetPath || typeof targetPath !== 'string') {
+        return { success: false, error: 'Invalid path' };
+      }
+      const resolved = path.resolve(targetPath);
+      const home = path.resolve(process.env.HOME || '/');
+      if (resolved === '/' || resolved === home || resolved.length <= 3) {
+        return { success: false, error: 'Refused to delete root or home directory' };
+      }
+      await fs.promises.rm(resolved, { recursive: true, force: false });
+      return { success: true };
+    } catch (err: unknown) {
+      return { success: false, error: errMsg(err) };
+    }
+  });
+
   ipcMain.handle('file:list-dir', async (_e, dirPath: string) => {
     try {
       const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
