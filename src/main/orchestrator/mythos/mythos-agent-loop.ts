@@ -51,6 +51,7 @@ import { DEFAULT_AGENT_MAX_ITERATIONS, resolveIterationLimit, formatIterationLim
 import { redactStreamEvent } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
 import { bumpContextGeneration, recordCacheEvent } from '../prompt-cache-clock';
+import { subagentStore } from '../subagent-store';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
 import { resolveEffectiveContextLimit } from '../context-limit';
@@ -1162,6 +1163,7 @@ export class MythosAgentLoop {
       contextBudgetChars: Math.max(0, Math.floor((this.currentContextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
       unattended: this.currentUnattended,
       onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
+      onResumeSubAgent: (subagentId: string, followUp?: string) => this.resumeSubAgent(subagentId, followUp, signal),
     };
 
     const harnessCallbacks = buildHarnessToolCallbacks({
@@ -1291,6 +1293,8 @@ export class MythosAgentLoop {
   // return the last 3 assistant messages. Mirrors AgentLoop.runSubAgent() so that
   // orchestrator agents (sisyphus, atlas) can use the delegate tool in Mythos engine.
   async runSubAgent(subAgentId: AgentId, task: string, signal?: AbortSignal): Promise<string> {
+    const parentSessionId = this.sessionManager.getSessionId();
+    const record = subagentStore.createRun({ parentSessionId, agentId: subAgentId, task, cwd: this.cwd });
     const subSession = SessionManager.inMemory();
     const parentCtx = this.sessionManager.buildSessionContext();
     const contextParts: string[] = [];
@@ -1305,9 +1309,10 @@ export class MythosAgentLoop {
       subSession.appendMessage({ id: this.genId(), role: 'system', content: '<parent_context>\n' + contextBlock + '\n</parent_context>', agentId: subAgentId, timestamp: Date.now() });
     }
     const subSessionId = subSession.getSessionId();
-    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
+    const parentNested = isNestedEngineSession(parentSessionId);
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
     if (parentNested) enterNestedEngineSession(subSessionId);
+    let runErr: unknown = null;
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
       const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle);
@@ -1321,13 +1326,79 @@ export class MythosAgentLoop {
         approvalFollowsToggle: this.currentRunFollowsToggle,
         unattended: this.currentUnattended,
       });
+    } catch (err: unknown) {
+      runErr = err;
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
     }
     const subCtx = subSession.buildSessionContext();
+    const persistedMsgs = subCtx.messages.map((m) => ({
+      role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+      content: m.content ?? '',
+      timestamp: m.timestamp ?? Date.now(),
+    }));
+    if (runErr || signal?.aborted) {
+      const errMsg = runErr instanceof Error ? runErr.message : signal?.aborted ? 'Aborted by user' : String(runErr);
+      subagentStore.failRun(record.id, errMsg, Boolean(signal?.aborted), persistedMsgs);
+      if (runErr) throw runErr;
+      return `[Sub-agent ${record.id} interrupted — resume with resume_subagent("${record.id}")]`;
+    }
     const assistantMsgs = subCtx.messages.filter(m => m.role === 'assistant' && m.content?.trim()).slice(-3);
-    return assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Sub-agent produced no output]';
+    const summary = assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Sub-agent produced no output]';
+    subagentStore.completeRun(record.id, summary, persistedMsgs);
+    return `${summary}\n\n[subagent_id: ${record.id}]`;
+  }
+
+  async resumeSubAgent(subagentId: string, followUp?: string, signal?: AbortSignal): Promise<string> {
+    const record = subagentStore.getRun(subagentId);
+    if (!record) throw new Error(`Sub-agent session "${subagentId}" not found.`);
+    const subSession = SessionManager.inMemory();
+    for (const m of record.messages) {
+      subSession.appendMessage({ id: this.genId(), role: m.role, content: m.content, agentId: record.agentId as AgentId, timestamp: m.timestamp });
+    }
+    const resumePrompt = followUp || 'Continue from where you left off and complete the remaining work for the original task.';
+    subagentStore.updateMessages(record.id, record.messages, { status: 'running', error: undefined });
+    const subSessionId = subSession.getSessionId();
+    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
+    registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
+    if (parentNested) enterNestedEngineSession(subSessionId);
+    let runErr: unknown = null;
+    try {
+      const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: record.cwd || this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
+      const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle);
+      await subLoop.run({
+        requestId: crypto.randomUUID().slice(0, 8),
+        agentId: record.agentId as AgentId,
+        userMessage: resumePrompt,
+        signal,
+        autoApprove: liveMode === 'autoApproveAll',
+        approvalMode: liveMode,
+        approvalFollowsToggle: this.currentRunFollowsToggle,
+        unattended: this.currentUnattended,
+      });
+    } catch (err: unknown) {
+      runErr = err;
+    } finally {
+      if (parentNested) leaveNestedEngineSession(subSessionId);
+      unregisterCompactionSession(subSessionId, subSession);
+    }
+    const subCtx = subSession.buildSessionContext();
+    const persistedMsgs = subCtx.messages.map((m) => ({
+      role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+      content: m.content ?? '',
+      timestamp: m.timestamp ?? Date.now(),
+    }));
+    if (runErr || signal?.aborted) {
+      const errMsg = runErr instanceof Error ? runErr.message : signal?.aborted ? 'Aborted by user' : String(runErr);
+      subagentStore.failRun(record.id, errMsg, Boolean(signal?.aborted), persistedMsgs);
+      if (runErr) throw runErr;
+      return `[Sub-agent ${record.id} interrupted again]`;
+    }
+    const assistantMsgs = subCtx.messages.filter(m => m.role === 'assistant' && m.content?.trim()).slice(-3);
+    const summary = assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Resumed sub-agent produced no output]';
+    subagentStore.completeRun(record.id, summary, persistedMsgs);
+    return `${summary}\n\n[subagent_id: ${record.id}]`;
   }
 
   private _persistTasks(tasks: Array<{ id: string; content: string; status: TaskItemStatus; priority?: 'high' | 'medium' | 'low' }>): void {

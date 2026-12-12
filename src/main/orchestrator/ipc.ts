@@ -61,6 +61,7 @@ import {
 import { getAutoResearchEngine } from './autoresearch-engine';
 import { providerFailover } from './provider-failover';
 import { getCacheWindow } from './prompt-cache-clock';
+import { subagentStore } from './subagent-store';
 import { getLibraryInstance } from '../library-ipc';
 import {
   listCustomPersonas,
@@ -1692,6 +1693,18 @@ function registerOrchestratorHandlers(): void {
   ipcMain.handle('orchestrator:get-cache-clock', async () => {
     const sid = sessionManager?.getSessionId() ?? 'default';
     return { success: true, clock: getCacheWindow(sid) };
+  });
+
+  // Mark any leftover 'running' sub-agents from a prior crash/quit as 'interrupted'
+  try { subagentStore.sweepStaleRunning(); } catch { /* best-effort */ }
+
+  // ── orchestrator:list-subagents ────────────────────────────────────────────
+  ipcMain.handle('orchestrator:list-subagents', async (_event, parentSessionId?: string) => {
+    try {
+      return { success: true, subagents: subagentStore.listRuns(parentSessionId) };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   // ── orchestrator:set-ultrawork ──────────────────────────────────────────

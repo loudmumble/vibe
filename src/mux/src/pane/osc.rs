@@ -181,6 +181,204 @@ fn parse_osc52_clipboard_write(body: &[u8]) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
+/// Bounded max payload for agent telemetry OSC 7501 / 7577 sequences (4 KiB).
+const AGENT_OSC_MAX_PAYLOAD_BYTES: usize = 4096;
+
+/// Live agent execution status reported by CLI agents via `OSC 7501;<state>[;<detail>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentOscState {
+    Working,
+    Blocked,
+    Idle,
+    Done,
+    Error,
+}
+
+impl AgentOscState {
+    #[allow(dead_code)]
+    pub fn as_badge(self) -> &'static str {
+        match self {
+            AgentOscState::Working => "working",
+            AgentOscState::Blocked => "blocked",
+            AgentOscState::Idle => "idle",
+            AgentOscState::Done => "done",
+            AgentOscState::Error => "error",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "working" | "running" | "busy" => Some(Self::Working),
+            "blocked" | "waiting" | "approval" | "input" => Some(Self::Blocked),
+            "idle" | "ready" => Some(Self::Idle),
+            "done" | "complete" | "completed" => Some(Self::Done),
+            "error" | "failed" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Resumable session metadata reported via `OSC 7577;<session_id>[;<label>[;<cwd>]]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSessionMeta {
+    pub session_id: String,
+    pub label: Option<String>,
+    pub cwd: Option<String>,
+}
+
+/// Parsed agent telemetry event emitted from a pane's PTY output stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentOscEvent {
+    State {
+        state: AgentOscState,
+        detail: Option<String>,
+    },
+    Session(AgentSessionMeta),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AgentOscParserState {
+    #[default]
+    Ground,
+    Escape,
+    OscBody,
+    OscEscape,
+}
+
+/// Parses `OSC 7501` (agent status) and `OSC 7577` (resumable session metadata)
+/// sequences from raw PTY output chunks, retaining the latest state & session info.
+#[derive(Debug, Default)]
+pub(crate) struct AgentStateOscTracker {
+    state: AgentOscParserState,
+    body: Vec<u8>,
+    latest_state: Option<AgentOscState>,
+    latest_detail: Option<String>,
+    session_meta: Option<AgentSessionMeta>,
+    pending: Vec<AgentOscEvent>,
+}
+
+impl AgentStateOscTracker {
+    pub(crate) fn observe(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            match self.state {
+                AgentOscParserState::Ground => {
+                    if byte == 0x1b {
+                        self.state = AgentOscParserState::Escape;
+                    }
+                }
+                AgentOscParserState::Escape => {
+                    if byte == b']' {
+                        self.body.clear();
+                        self.state = AgentOscParserState::OscBody;
+                    } else if byte == 0x1b {
+                        self.state = AgentOscParserState::Escape;
+                    } else {
+                        self.state = AgentOscParserState::Ground;
+                    }
+                }
+                AgentOscParserState::OscBody => match byte {
+                    0x07 => {
+                        self.finalize();
+                        self.state = AgentOscParserState::Ground;
+                    }
+                    0x1b => self.state = AgentOscParserState::OscEscape,
+                    _ => self.body.push(byte),
+                },
+                AgentOscParserState::OscEscape => {
+                    if byte == b'\\' {
+                        self.finalize();
+                        self.state = AgentOscParserState::Ground;
+                    } else {
+                        self.body.push(0x1b);
+                        self.body.push(byte);
+                        self.state = AgentOscParserState::OscBody;
+                    }
+                }
+            }
+
+            if self.body.len() > AGENT_OSC_MAX_PAYLOAD_BYTES {
+                self.body.clear();
+                self.state = AgentOscParserState::Ground;
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        if let Some(event) = parse_agent_osc_body(&self.body) {
+            match &event {
+                AgentOscEvent::State { state, detail } => {
+                    self.latest_state = Some(*state);
+                    self.latest_detail = detail.clone();
+                }
+                AgentOscEvent::Session(meta) => {
+                    self.session_meta = Some(meta.clone());
+                }
+            }
+            self.pending.push(event);
+        }
+        self.body.clear();
+    }
+
+    pub(crate) fn drain_pending(&mut self) -> Vec<AgentOscEvent> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn latest_state(&self) -> Option<AgentOscState> {
+        self.latest_state
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn latest_detail(&self) -> Option<&str> {
+        self.latest_detail.as_deref()
+    }
+
+    pub(crate) fn session_meta(&self) -> Option<&AgentSessionMeta> {
+        self.session_meta.as_ref()
+    }
+}
+
+fn parse_agent_osc_body(body: &[u8]) -> Option<AgentOscEvent> {
+    let text = std::str::from_utf8(body).ok()?;
+    let (code, payload) = text.split_once(';')?;
+    match code {
+        "7501" => {
+            let (raw_state, raw_detail) = match payload.split_once(';') {
+                Some((s, d)) => (s, Some(d)),
+                None => (payload, None),
+            };
+            let state = AgentOscState::parse(raw_state)?;
+            let detail = raw_detail
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
+            Some(AgentOscEvent::State { state, detail })
+        }
+        "7577" => {
+            let mut parts = payload.splitn(3, ';');
+            let session_id = parts.next()?.trim();
+            if session_id.is_empty() {
+                return None;
+            }
+            let label = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let cwd = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(AgentOscEvent::Session(AgentSessionMeta {
+                session_id: session_id.to_string(),
+                label,
+                cwd,
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn foreground_job_is_shell(job: &crate::platform::ForegroundJob, shell_pid: u32) -> bool {
     job.processes.iter().any(|process| process.pid == shell_pid)
 }
@@ -702,5 +900,56 @@ mod tests {
 
         assert_eq!(pane_default_theme(&pane).background, host_theme.background);
         assert_eq!(pane_default_theme(&pane).foreground, host_theme.foreground);
+    }
+
+    #[test]
+    fn agent_osc_tracker_parses_7501_states_bel_and_st() {
+        let mut tracker = AgentStateOscTracker::default();
+        tracker.observe(b"\x1b]7501;working;running tests\x07");
+        assert_eq!(tracker.latest_state(), Some(AgentOscState::Working));
+        assert_eq!(tracker.latest_detail(), Some("running tests"));
+        let events = tracker.drain_pending();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            AgentOscEvent::State {
+                state: AgentOscState::Working,
+                detail: Some("running tests".to_string()),
+            }
+        );
+
+        tracker.observe(b"\x1b]7501;blocked;approval\x1b\\");
+        assert_eq!(tracker.latest_state(), Some(AgentOscState::Blocked));
+        assert_eq!(tracker.latest_state().unwrap().as_badge(), "blocked");
+
+        tracker.observe(b"\x1b]7501;done\x07");
+        assert_eq!(tracker.latest_state(), Some(AgentOscState::Done));
+    }
+
+    #[test]
+    fn agent_osc_tracker_parses_7577_session_meta_across_split_chunks() {
+        let mut tracker = AgentStateOscTracker::default();
+        tracker.observe(b"prefix\x1b]7577;sess-abc");
+        assert!(tracker.session_meta().is_none());
+        tracker.observe(b";build;/home/user/repo\x07suffix");
+        let meta = tracker.session_meta().expect("session meta parsed");
+        assert_eq!(meta.session_id, "sess-abc");
+        assert_eq!(meta.label.as_deref(), Some("build"));
+        assert_eq!(meta.cwd.as_deref(), Some("/home/user/repo"));
+        assert_eq!(tracker.drain_pending().len(), 1);
+    }
+
+    #[test]
+    fn agent_osc_tracker_ignores_unknown_codes_and_oversized_payloads() {
+        let mut tracker = AgentStateOscTracker::default();
+        tracker.observe(b"\x1b]7501;nonsense\x07\x1b]9999;foo\x07");
+        assert!(tracker.latest_state().is_none());
+        assert!(tracker.drain_pending().is_empty());
+
+        let mut big = Vec::from(&b"\x1b]7501;working;"[..]);
+        big.extend(std::iter::repeat_n(b'a', 5000));
+        big.push(0x07);
+        tracker.observe(&big);
+        assert!(tracker.latest_state().is_none());
     }
 }

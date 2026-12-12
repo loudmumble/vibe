@@ -54,7 +54,7 @@ export {
 
 const AGENT_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'wiki_write', 'autoresearch_program_write', 'library_add_file']);
 const AGENT_EXECUTE_TOOLS = new Set([
-  'bash', 'shell_execute', 'delegate',
+  'bash', 'shell_execute', 'delegate', 'resume_subagent',
   'browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect',
   'email_list', 'email_read', 'email_send',
   'calendar_list', 'calendar_create', 'calendar_delete',

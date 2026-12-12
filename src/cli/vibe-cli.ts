@@ -17,6 +17,37 @@ import { PromptTemplateRegistry } from '../main/orchestrator/prompt-templates';
 import { PiAgentLoop } from '../main/orchestrator/pi/pi-agent-loop';
 import { MemoryStore } from '../main/orchestrator/memory-store';
 
+export type CliAgentOscState = 'working' | 'blocked' | 'idle' | 'done' | 'error';
+
+/** Format an OSC 7501 agent state badge sequence for terminal multiplexers (vibe-mux, etc.). */
+export function formatOsc7501(state: CliAgentOscState, detail?: string): string {
+  const cleanDetail = detail ? detail.replace(/[\x00-\x1f\x7f;]/g, ' ').trim().slice(0, 120) : '';
+  return cleanDetail ? `\x1b]7501;${state};${cleanDetail}\x07` : `\x1b]7501;${state}\x07`;
+}
+
+/** Format an OSC 7577 resumable session metadata sequence. */
+export function formatOsc7577(sessionId: string, label?: string, cwd?: string): string {
+  const clean = (s?: string) => (s ?? '').replace(/[\x00-\x1f\x7f;]/g, ' ').trim();
+  const sid = clean(sessionId);
+  if (!sid) return '';
+  const parts = [sid];
+  const lbl = clean(label);
+  const dir = clean(cwd);
+  if (lbl || dir) parts.push(lbl);
+  if (dir) parts.push(dir);
+  return `\x1b]7577;${parts.join(';')}\x07`;
+}
+
+/** Emit an OSC telemetry sequence to stdout when running in a TTY (opt-out via VIBE_NO_OSC_STATUS=1). */
+export function emitAgentOsc(sequence: string, stream: { isTTY?: boolean; write: (s: string) => unknown } = process.stdout): boolean {
+  if (!sequence || process.env.VIBE_NO_OSC_STATUS === '1' || !stream.isTTY) return false;
+  try {
+    stream.write(sequence);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface CLIConfig {
   provider: 'ollama' | 'llamacpp' | 'anthropic' | 'openai' | 'openrouter' | 'google';
@@ -294,14 +325,40 @@ export class VibeCLIAgent extends EventEmitter {
     this.printBanner();
     this.printHelp();
 
+    emitAgentOsc(formatOsc7577(this.sessionManager.getSessionId(), this.config.agent, this.config.projectDir));
+    emitAgentOsc(formatOsc7501('idle', 'ready'));
+
     this.rl = readline.createInterface({
       input: process.stdin,
       output: process.stdout,
       prompt: `${COLORS.green}vibe${COLORS.reset} > `,
     });
 
+    // Esc Esc (within 600ms while idle) recalls the previous user prompt into the
+    // readline buffer for quick inline editing & resending.
+    let lastEscAt = 0;
+    const onKeypress = (_str: string, key?: { name?: string }) => {
+      if (this.isProcessing || key?.name !== 'escape') return;
+      const now = Date.now();
+      if (now - lastEscAt <= 600) {
+        lastEscAt = 0;
+        const lastUserMsg = [...this.state.messages].reverse().find((m) => m.role === 'user');
+        if (lastUserMsg && this.rl) {
+          this.rl.write(null, { ctrl: true, name: 'u' });
+          this.rl.write(lastUserMsg.content);
+        }
+      } else {
+        lastEscAt = now;
+      }
+    };
+    if (process.stdin.isTTY) {
+      readline.emitKeypressEvents(process.stdin, this.rl);
+      process.stdin.on('keypress', onKeypress);
+    }
+
     this.rl.on('SIGINT', () => {
       if (this.abortActiveRun()) {
+        emitAgentOsc(formatOsc7501('idle', 'aborted'));
         console.log('\n' + COLORS.yellow + 'Aborted current request.' + COLORS.reset);
         return;
       }
@@ -329,6 +386,8 @@ export class VibeCLIAgent extends EventEmitter {
     });
 
     this.rl.on('close', () => {
+      process.stdin.off('keypress', onKeypress);
+      emitAgentOsc(formatOsc7501('done', 'exit'));
       this.printSessionSummary();
       process.exit(0);
     });
@@ -338,9 +397,12 @@ export class VibeCLIAgent extends EventEmitter {
 
   async runOneShot(prompt: string): Promise<string> {
     this.printBanner();
+    emitAgentOsc(formatOsc7577(this.sessionManager.getSessionId(), this.config.agent, this.config.projectDir));
+    emitAgentOsc(formatOsc7501('working', 'oneshot'));
 
     const onSigInt = () => {
       if (this.abortActiveRun()) {
+        emitAgentOsc(formatOsc7501('idle', 'aborted'));
         console.log('\n' + COLORS.yellow + 'Aborted.' + COLORS.reset);
       } else {
         process.exit(130);
@@ -355,14 +417,19 @@ export class VibeCLIAgent extends EventEmitter {
       console.log('\n' + COLORS.cyan + 'Response:' + COLORS.reset);
       console.log(response);
 
+      emitAgentOsc(formatOsc7501('done', 'oneshot'));
       this.printSessionSummary();
       return response;
+    } catch (err) {
+      emitAgentOsc(formatOsc7501('error', err instanceof Error ? err.message : 'failed'));
+      throw err;
     } finally {
       process.off('SIGINT', onSigInt);
     }
   }
 
   private respondToApproval(approvalId: string, approved: boolean): void {
+    emitAgentOsc(formatOsc7501('working', approved ? 'approved' : 'denied'));
     const emitter = ipcMain as unknown as { emit?: (channel: string, ...args: unknown[]) => boolean };
     if (typeof emitter?.emit === 'function') {
       emitter.emit('orchestrator:approval_response', {}, { approvalId, approved, scope: 'once' });
@@ -429,6 +496,7 @@ export class VibeCLIAgent extends EventEmitter {
 
   private async handleUserMessage(input: string): Promise<void> {
     this.isProcessing = true;
+    emitAgentOsc(formatOsc7501('working', this.config.agent));
 
     try {
       this.addMessage('user', input);
@@ -444,9 +512,12 @@ export class VibeCLIAgent extends EventEmitter {
       }
 
       this.addMessage('assistant', response);
+      emitAgentOsc(formatOsc7501('idle', 'ready'));
     } catch (err: unknown) {
       this.clearLine();
-      console.error(COLORS.red + 'Error: ' + (err instanceof Error ? err.message : String(err)) + COLORS.reset);
+      const msg = err instanceof Error ? err.message : String(err);
+      emitAgentOsc(formatOsc7501('error', msg));
+      console.error(COLORS.red + 'Error: ' + msg + COLORS.reset);
     } finally {
       this.isProcessing = false;
     }
@@ -469,6 +540,7 @@ export class VibeCLIAgent extends EventEmitter {
       onToolCall: (name) => {
         this.clearLine();
         clearedThinking = false;
+        emitAgentOsc(formatOsc7501('working', `tool:${name}`));
         console.log(COLORS.yellow + `⚙ Tool: ${name}` + COLORS.reset);
         this.state.toolsUsed.push(name);
       },
@@ -477,10 +549,14 @@ export class VibeCLIAgent extends EventEmitter {
         console.log(color + `  → ${success ? 'OK' : 'ERROR'}: ${output.slice(0, 200)}` + COLORS.reset);
       },
       onDone: () => {},
-      onError: (error) => console.error(COLORS.red + `[Error: ${error}]` + COLORS.reset),
+      onError: (error) => {
+        emitAgentOsc(formatOsc7501('error', error));
+        console.error(COLORS.red + `[Error: ${error}]` + COLORS.reset);
+      },
       onApprovalRequest: (req) => {
         this.clearLine();
         clearedThinking = false;
+        emitAgentOsc(formatOsc7501('blocked', `approval:${req.toolName}`));
         this.promptApproval(req, abortController.signal);
       },
     });

@@ -1,6 +1,6 @@
 import { logger } from '../../utils/logger';
 const log = logger;
-import React, { useState, useRef, useEffect, useCallback } from 'react';import { createPortal } from 'react-dom';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';import { createPortal } from 'react-dom';
 import NumberInput from '../common/NumberInput';
 import { useOrchestratorStore, type AgentId, type OrchestratorEngine, type MultimodalAttachment } from '../../stores/orchestratorStore';
 import { useAIStore } from '../../stores/aiStore';
@@ -592,6 +592,18 @@ export const OrchestratorPanel: React.FC<{
   const pendingApprovals           = useOrchestratorStore(s => s.pendingApprovals);
   const respondApproval            = useOrchestratorStore(s => s.respondApproval);
   const [showScope,             setShowScope]             = useState(false);
+  // Inline prompt rewind (Esc Esc when idle -> ←/→ pick turn -> Enter forks & loads into composer)
+  const [rewindIndex,           setRewindIndex]           = useState<number | null>(null);
+  const lastIdleEscAtRef                                  = useRef<number>(0);
+  // Pending MCP elicitation/create request modal
+  const [pendingElicitation,    setPendingElicitation]    = useState<{
+    requestId: string;
+    serverId: string;
+    message: string;
+    requestedSchema?: Record<string, unknown>;
+  } | null>(null);
+  const [elicitFormValues,      setElicitFormValues]      = useState<Record<string, string>>({});
+  const [elicitError,           setElicitError]           = useState<string | null>(null);
   const approvalRequest = pendingApprovals[0] ?? null;
   /** Which offered rule "Allow for this run" / "Always allow" keeps. */
   const [approvalOptionId,      setApprovalOptionId]      = useState<string>('');
@@ -1103,6 +1115,125 @@ useEffect(() => {
     showComparison,
     showDiagnostic,
     showPerformance,
+  ]);
+
+  // Subscribe to MCP elicitation/create requests from main process
+  useEffect(() => {
+    const unsub = window.electronAPI.onMcpElicitationRequest?.((req) => {
+      setPendingElicitation(req);
+      setElicitFormValues({});
+      setElicitError(null);
+    });
+    return () => { unsub?.(); };
+  }, []);
+
+  // Inline prompt rewind (Esc Esc within 600ms while idle):
+  //   ← / ↑ walks older user turns, → / ↓ walks newer, Enter forks session at
+  //   that turn (non-destructive) and loads prompt into composer, Esc cancels.
+  const userMessageIndices = useMemo(() => {
+    const indices: number[] = [];
+    orchMessages.forEach((m, i) => {
+      if (m.role === 'user' && m.content?.trim()) indices.push(i);
+    });
+    return indices;
+  }, [orchMessages]);
+
+  const commitPromptRewind = useCallback(async (userListPos: number) => {
+    const msgIdx = userMessageIndices[userListPos];
+    if (msgIdx === undefined) {
+      setRewindIndex(null);
+      return;
+    }
+    const targetMsg = orchMessages[msgIdx];
+    const priorEntryMsg = orchMessages.slice(0, msgIdx).reverse().find((m) => m.entryId);
+    setRewindIndex(null);
+    if (priorEntryMsg?.entryId) {
+      await forkSession(priorEntryMsg.entryId);
+    }
+    setOrchInput(targetMsg.content);
+    setTimeout(() => orchInputRef.current?.focus(), 0);
+  }, [userMessageIndices, orchMessages, forkSession]);
+
+  useEffect(() => {
+    if (orchIsRunning) {
+      if (rewindIndex !== null) setRewindIndex(null);
+      return;
+    }
+    const onIdleKeyDown = (e: KeyboardEvent) => {
+      if (
+        showPersonaEditor ||
+        showModelAssignments ||
+        showAgentDropdown ||
+        showExportDropdown ||
+        showMemoryPanel ||
+        showTreeView ||
+        showScope ||
+        showTemplates ||
+        showTimeline ||
+        showComparison ||
+        showDiagnostic ||
+        showPerformance ||
+        pendingElicitation
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+
+      if (rewindIndex !== null) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setRewindIndex(null);
+          return;
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          setRewindIndex((idx) => (idx === null ? null : Math.max(0, idx - 1)));
+          return;
+        }
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          setRewindIndex((idx) => (idx === null ? null : Math.min(userMessageIndices.length - 1, idx + 1)));
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          void commitPromptRewind(rewindIndex);
+          return;
+        }
+        return;
+      }
+
+      if (e.key === 'Escape' && userMessageIndices.length > 0) {
+        const now = Date.now();
+        if (now - lastIdleEscAtRef.current <= 600) {
+          e.preventDefault();
+          lastIdleEscAtRef.current = 0;
+          setRewindIndex(userMessageIndices.length - 1);
+        } else {
+          lastIdleEscAtRef.current = now;
+        }
+      }
+    };
+    window.addEventListener('keydown', onIdleKeyDown);
+    return () => window.removeEventListener('keydown', onIdleKeyDown);
+  }, [
+    orchIsRunning,
+    rewindIndex,
+    userMessageIndices,
+    commitPromptRewind,
+    showPersonaEditor,
+    showModelAssignments,
+    showAgentDropdown,
+    showExportDropdown,
+    showMemoryPanel,
+    showTreeView,
+    showScope,
+    showTemplates,
+    showTimeline,
+    showComparison,
+    showDiagnostic,
+    showPerformance,
+    pendingElicitation,
   ]);
 
   // ── Drain pending message queue when agent finishes ──────────────────────
@@ -2802,6 +2933,152 @@ useEffect(() => {
                 ))}
               </div>
             )}
+
+            {/* Inline Esc-Esc Prompt Rewind bar */}
+            {rewindIndex !== null && userMessageIndices[rewindIndex] !== undefined && (() => {
+              const target = orchMessages[userMessageIndices[rewindIndex]];
+              const preview = (target?.content ?? '').replace(/\s+/g, ' ').slice(0, 90);
+              return (
+                <div
+                  className="mb-2 px-2.5 py-1.5 rounded border border-mauve/50 bg-mauve/10 flex items-center justify-between gap-2 text-[11px]"
+                  data-testid="prompt-rewind-bar"
+                >
+                  <div className="min-w-0 flex items-center gap-2">
+                    <span className="font-semibold text-mauve shrink-0">
+                      Rewind {rewindIndex + 1}/{userMessageIndices.length}
+                    </span>
+                    <span className="text-text truncate font-mono">
+                      &ldquo;{preview}{(target?.content?.length ?? 0) > 90 ? '…' : ''}&rdquo;
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0 text-[10px] text-subtext0">
+                    <button
+                      onClick={() => setRewindIndex((i) => (i === null ? null : Math.max(0, i - 1)))}
+                      disabled={rewindIndex <= 0}
+                      className="px-1.5 py-0.5 rounded bg-surface1 hover:bg-surface2 disabled:opacity-40"
+                      title="Previous user prompt (←)"
+                    >←</button>
+                    <button
+                      onClick={() => setRewindIndex((i) => (i === null ? null : Math.min(userMessageIndices.length - 1, i + 1)))}
+                      disabled={rewindIndex >= userMessageIndices.length - 1}
+                      className="px-1.5 py-0.5 rounded bg-surface1 hover:bg-surface2 disabled:opacity-40"
+                      title="Next user prompt (→)"
+                    >→</button>
+                    <button
+                      onClick={() => void commitPromptRewind(rewindIndex)}
+                      className="px-2 py-0.5 rounded bg-mauve text-crust font-semibold hover:opacity-90"
+                      title="Fork session at this turn and edit prompt (Enter)"
+                    >Fork &amp; Edit ↵</button>
+                    <button
+                      onClick={() => setRewindIndex(null)}
+                      className="px-1.5 py-0.5 rounded bg-surface1 hover:bg-surface2"
+                      title="Cancel rewind (Esc)"
+                    >Esc</button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* MCP Elicitation request card */}
+            {pendingElicitation && (() => {
+              const schemaProps = (pendingElicitation.requestedSchema?.properties ?? {}) as Record<
+                string,
+                { type?: string; title?: string; description?: string }
+              >;
+              const requiredSet = new Set<string>(
+                Array.isArray(pendingElicitation.requestedSchema?.required)
+                  ? (pendingElicitation.requestedSchema?.required as string[])
+                  : [],
+              );
+              const fields = Object.entries(schemaProps);
+              const submitElicitation = async (action: 'accept' | 'decline' | 'cancel') => {
+                const content: Record<string, unknown> = {};
+                if (action === 'accept') {
+                  for (const [k, spec] of fields) {
+                    const raw = elicitFormValues[k] ?? '';
+                    if (spec.type === 'number' || spec.type === 'integer') {
+                      const num = Number(raw);
+                      if (raw.trim() !== '' && Number.isFinite(num)) content[k] = num;
+                    } else if (spec.type === 'boolean') {
+                      content[k] = raw === 'true';
+                    } else if (raw !== '') {
+                      content[k] = raw;
+                    }
+                  }
+                }
+                const res = await window.electronAPI.mcpElicitationResponse?.(
+                  pendingElicitation.requestId,
+                  action === 'accept' ? { action, content } : { action },
+                );
+                if (res && !res.success && res.error) {
+                  setElicitError(res.error);
+                  return;
+                }
+                setPendingElicitation(null);
+                setElicitFormValues({});
+                setElicitError(null);
+              };
+              return (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  className="mb-2 p-3 rounded-lg border border-sky/50 bg-mantle shadow-lg space-y-2 text-xs"
+                  data-testid="mcp-elicitation-modal"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-sky">
+                      MCP Input Request · {pendingElicitation.serverId}
+                    </span>
+                    <button
+                      onClick={() => void submitElicitation('cancel')}
+                      className="text-subtext0 hover:text-text text-[11px]"
+                    >✕</button>
+                  </div>
+                  <p className="text-text">{pendingElicitation.message}</p>
+                  {fields.length > 0 && (
+                    <div className="space-y-1.5">
+                      {fields.map(([key, spec]) => (
+                        <label key={key} className="block text-[11px] text-subtext0">
+                          <span>
+                            {spec.title || key}
+                            {requiredSet.has(key) && <span className="text-red ml-0.5">*</span>}
+                          </span>
+                          {spec.type === 'boolean' ? (
+                            <select
+                              value={elicitFormValues[key] ?? 'false'}
+                              onChange={(e) => setElicitFormValues((prev) => ({ ...prev, [key]: e.target.value }))}
+                              className="mt-0.5 w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-text"
+                            >
+                              <option value="false">false</option>
+                              <option value="true">true</option>
+                            </select>
+                          ) : (
+                            <input
+                              type={spec.type === 'number' || spec.type === 'integer' ? 'number' : 'text'}
+                              value={elicitFormValues[key] ?? ''}
+                              onChange={(e) => setElicitFormValues((prev) => ({ ...prev, [key]: e.target.value }))}
+                              placeholder={spec.description || key}
+                              className="mt-0.5 w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-text"
+                            />
+                          )}
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  {elicitError && <div className="text-[11px] text-red">{elicitError}</div>}
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      onClick={() => void submitElicitation('decline')}
+                      className="px-2.5 py-1 rounded bg-surface1 text-subtext0 hover:text-text text-[11px]"
+                    >Decline</button>
+                    <button
+                      onClick={() => void submitElicitation('accept')}
+                      className="px-2.5 py-1 rounded bg-sky text-crust font-semibold text-[11px] hover:opacity-90"
+                    >Submit</button>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Input controls row */}
             <div className="flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">

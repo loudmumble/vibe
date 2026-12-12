@@ -19,7 +19,7 @@ import {
   browserType,
 } from './browser';
 import { computerUseTool } from './computer-use';
-import { delegateTool } from './delegate';
+import { delegateTool, resumeSubagentTool } from './delegate';
 import { youtubeTranscriptTool } from './youtube-transcript';
 import { taskCompleteTool } from './task-complete';
 import { updateTaskListTool } from './task-list';
@@ -80,6 +80,7 @@ export {
   browserType,
   computerUseTool,
   delegateTool,
+  resumeSubagentTool,
   youtubeTranscriptTool,
   taskCompleteTool,
   updateTaskListTool,
@@ -112,6 +113,7 @@ export const builtinTools: ToolDefinition[] = [
   browserType,
   computerUseTool,
   delegateTool,
+  resumeSubagentTool,
   youtubeTranscriptTool,
   taskCompleteTool,
   updateTaskListTool,
