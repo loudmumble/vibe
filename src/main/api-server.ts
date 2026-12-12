@@ -513,6 +513,8 @@ const BLOCKED_RPC_EXACT = new Set(['ai:get-provider-key', 'config:export', 'conf
 const RPC_FILE_PATH_CHANNELS = new Set([
   'file:read',
   'file:write',
+  'file:rename',
+  'file:delete',
   'file:list-dir',
   'file:list-all',
   'file:stat',
@@ -521,7 +523,7 @@ const RPC_FILE_PATH_CHANNELS = new Set([
   'agent:write-file',
 ]);
 
-function isBlockedRpcChannel(channel: string): boolean {
+export function isBlockedRpcChannel(channel: string): boolean {
   return (
     channel.startsWith('library:') ||
     channel.startsWith('publish:') ||
@@ -539,7 +541,7 @@ function isWithinDir(target: string, root: string): boolean {
  * - Must stay within the user's home directory (both resolved and realpath)
  * - Must never target hard-blocked sensitive paths (~/.vibe, ~/.vibe_config.json, ~/.ssh, ~/.gnupg, ~/.aws, /etc/*)
  */
-function validateRpcFilePath(rawPath: unknown): string | null {
+export function validateRpcFilePath(rawPath: unknown): string | null {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     return 'Missing or invalid file path';
   }
@@ -611,6 +613,13 @@ async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): P
     if (deniedReason) {
       jsonResponse(res, 403, { success: false, error: deniedReason });
       return;
+    }
+    if (channel === 'file:rename') {
+      const deniedDest = validateRpcFilePath(args[1]);
+      if (deniedDest) {
+        jsonResponse(res, 403, { success: false, error: deniedDest });
+        return;
+      }
     }
   }
   try {

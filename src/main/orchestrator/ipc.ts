@@ -118,6 +118,7 @@ import { AthenaIngestor } from './knowledge/athena-ingestor';
 import { ModelProbeEngine } from './model-probe-engine';
 import { BestFitEngine } from './best-fit-engine';
 import type { GPUPoolEndpoint } from './providers/gpu-pool-router';
+import { OllamaAutoReprober } from './ollama-reprobe';
 import { getPryBridge } from './integrations/pry-bridge';
 import { registerPryTools, unregisterPryTools } from './integrations/pry-tools';
 import { getGraphifyService, resetGraphifyService } from './graphify-service';
@@ -195,6 +196,7 @@ let probesEngine: RedTeamProbeEngine | null = null;
 let evasionEngine: AdaptiveEvasionEngine | null = null;
 let athenaIngestor: AthenaIngestor | null = null;
 let modelProbeEngine: ModelProbeEngine | null = null;
+let ollamaReprober: OllamaAutoReprober | null = null;
 let sessionDb: SessionDB | null = null;
 
 let orchestratorWindow: BrowserWindow | null = null;
@@ -647,6 +649,31 @@ export async function initializeOrchestrator(
         data: { subType: 'models_refreshed' },
       });
     }
+
+    // Arm background Ollama auto-reprobe if Ollama is enabled but unavailable at launch.
+    ollamaReprober?.stop();
+    ollamaReprober = new OllamaAutoReprober({
+      isOllamaEnabled: () => !!providerRegistry?.getSettings().providers.ollama?.enabled,
+      getOllamaModelCount: () => providerRegistry?.getProviderModels('ollama').length ?? 0,
+      probeOllama: async () => {
+        if (!providerRegistry) return 0;
+        await providerRegistry.refreshProviderModels('ollama');
+        return providerRegistry.getProviderModels('ollama').length;
+      },
+      onRecovered: (count) => {
+        log.info(`[orchestrator] Ollama recovered automatically with ${count} model(s)`);
+        modelManager?.assignModelsToAgents();
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:stream', {
+            type: 'custom',
+            requestId: 'system',
+            data: { subType: 'models_refreshed' },
+          });
+        }
+      },
+    });
+    ollamaReprober.startIfDisconnected();
+    app.once('before-quit', () => { ollamaReprober?.stop(); });
   }).catch(err => {
     log.error('[orchestrator] GPU detection or model refresh failed during init:', err);
   });
@@ -3092,6 +3119,14 @@ function registerOrchestratorHandlers(): void {
         } catch (refreshErr: unknown) {
           const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
           log.warn('[orchestrator:configure-provider] Model refresh for ' + pid + ' failed: ' + msg);
+        }
+      }
+
+      if (pid === 'ollama') {
+        if (merged.enabled && pr.getProviderModels('ollama').length === 0) {
+          ollamaReprober?.resetAndArm();
+        } else {
+          ollamaReprober?.stop();
         }
       }
 

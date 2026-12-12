@@ -265,12 +265,58 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     { id: 'cmd-openfile',            icon: '📂',   label: 'Open File',            description: 'Open a file from disk',                    category: 'command', shortcut: 'Ctrl+O', action: onOpenFile },
   ], [contextSuggestions, onSwitchBottomPanel, onSwitchRightPanel, onShowBottom, onNewFile, onOpenFile]);
 
-  const filtered = query.trim()
-    ? commands.filter(c =>
-        c.label.toLowerCase().includes(query.toLowerCase()) ||
-        c.description.toLowerCase().includes(query.toLowerCase())
-      )
-    : commands;
+  const RECENT_STORAGE_KEY = 'vibe-command-palette-recent';
+  const [recentIds, setRecentIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(RECENT_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [toolStatus, setToolStatus] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    window.electronAPI?.detectTools?.().then((res) => {
+      if (cancelled || !res?.success || !res.tools) return;
+      const map: Record<string, boolean> = {};
+      const entries = res.tools as unknown as Record<string, { found?: boolean }>;
+      for (const [k, v] of Object.entries(entries)) {
+        map[k] = Boolean(v?.found);
+      }
+      setToolStatus(map);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [isOpen]);
+
+  const COMMAND_TOOL_REQUIREMENT: Record<string, { bin: string; label: string }> = {
+    'panel-gdb': { bin: 'gdb', label: 'gdb' },
+    'ctx-gdb': { bin: 'gdb', label: 'gdb' },
+    'panel-decompiler': { bin: 'ghidra', label: 'ghidra' },
+    'ctx-decompile': { bin: 'ghidra', label: 'ghidra' },
+    'panel-rop': { bin: 'r2', label: 'r2' },
+    'ctx-rop': { bin: 'r2', label: 'r2' },
+  };
+
+  const orderedCommands = useMemo(() => {
+    if (query.trim()) {
+      const q = query.toLowerCase();
+      return commands.filter(c =>
+        c.label.toLowerCase().includes(q) ||
+        c.description.toLowerCase().includes(q)
+      );
+    }
+    if (recentIds.length === 0) return commands;
+    const byId = new Map(commands.map((c) => [c.id, c]));
+    const recents = recentIds.map((id) => byId.get(id)).filter((c): c is CommandItem => Boolean(c));
+    const recentSet = new Set(recents.map((c) => c.id));
+    return [...recents, ...commands.filter((c) => !recentSet.has(c.id))];
+  }, [commands, query, recentIds]);
+
+  const filtered = orderedCommands;
 
   const open = useCallback(() => {
     setIsOpen(true);
@@ -285,6 +331,11 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, []);
 
   const activate = useCallback((item: CommandItem) => {
+    setRecentIds((prev) => {
+      const next = [item.id, ...prev.filter((id) => id !== item.id)].slice(0, 6);
+      try { localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
     item.action();
     close();
   }, [close]);
@@ -337,33 +388,52 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
           {filtered.length === 0 ? (
             <div className="text-center text-subtext0 text-sm py-6">No results</div>
           ) : (
-            filtered.map((item, idx) => (
-              <button
-                key={item.id}
-                className={`w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-surface0 transition-colors ${idx === selectedIndex ? 'bg-surface0' : ''}`}
-                onClick={() => activate(item)}
-              >
-                <span className="flex-shrink-0 w-5 text-center">{item.icon}</span>
-                <div className="flex-1 min-w-0">
-                  <div className="text-sm text-text">{item.label}</div>
-                  <div className="text-xs text-subtext0 truncate">{item.description}</div>
-                </div>
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  {item.shortcut && (
-                    <kbd className="text-xs text-subtext0 bg-surface1 px-1.5 py-0.5 rounded">{item.shortcut}</kbd>
-                  )}
-                  <span className={`text-xs px-1.5 py-0.5 rounded ${
-                    item.category === 'ai-suggested'
-                      ? 'bg-mauve/20 text-mauve'
-                      : item.category === 'panel'
-                        ? 'bg-surface0 text-subtext0'
+            filtered.map((item, idx) => {
+              const isRecent = !query.trim() && recentIds.includes(item.id);
+              const req = COMMAND_TOOL_REQUIREMENT[item.id];
+              const reqChecked = req && req.bin in toolStatus;
+              const reqFound = req ? toolStatus[req.bin] : true;
+              return (
+                <button
+                  key={item.id}
+                  className={`w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-surface0 transition-colors ${idx === selectedIndex ? 'bg-surface0' : ''}`}
+                  onClick={() => activate(item)}
+                >
+                  <span className="flex-shrink-0 w-5 text-center">{item.icon}</span>
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm text-text flex items-center gap-1.5">
+                      <span>{item.label}</span>
+                      {isRecent && (
+                        <span className="text-[10px] px-1 py-0.2 rounded bg-blue/15 text-blue">Recent</span>
+                      )}
+                    </div>
+                    <div className="text-xs text-subtext0 truncate">{item.description}</div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    {reqChecked && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+                          reqFound ? 'bg-green/15 text-green' : 'bg-yellow/15 text-yellow'
+                        }`}
+                        title={reqFound ? `${req.label} detected on PATH` : `${req.label} not found on PATH`}
+                      >
+                        {reqFound ? `✓ ${req.label}` : `! ${req.label}`}
+                      </span>
+                    )}
+                    {item.shortcut && (
+                      <kbd className="text-xs text-subtext0 bg-surface1 px-1.5 py-0.5 rounded">{item.shortcut}</kbd>
+                    )}
+                    <span className={`text-xs px-1.5 py-0.5 rounded ${
+                      item.category === 'ai-suggested'
+                        ? 'bg-mauve/20 text-mauve'
                         : 'bg-surface0 text-subtext0'
-                  }`}>
-                    {item.category === 'ai-suggested' ? '\u{1F916} AI' : item.category === 'panel' ? 'Panel' : 'Cmd'}
-                  </span>
-                </div>
-              </button>
-            ))
+                    }`}>
+                      {item.category === 'ai-suggested' ? '\u{1F916} AI' : item.category === 'panel' ? 'Panel' : 'Cmd'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })
           )}
         </div>
         <div className="border-t border-surface0 px-4 py-2 flex items-center gap-4 text-xs text-subtext0">

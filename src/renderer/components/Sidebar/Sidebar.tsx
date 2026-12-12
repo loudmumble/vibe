@@ -6,7 +6,9 @@ interface DirEntry { name: string; isDirectory: boolean; path: string }
 interface FileNodeProps {
   entry: DirEntry;
   depth: number;
+  selectedPath: string | null;
   onFileSelect: (path: string) => void;
+  onContextMenu: (e: React.MouseEvent, entry: DirEntry) => void;
 }
 
 const FILE_ICONS: Record<string, string> = {
@@ -24,12 +26,13 @@ const filterAndSortEntries = (entries: DirEntry[]): DirEntry[] =>
       return a.name.localeCompare(b.name);
     });
 
-const FileNode: React.FC<FileNodeProps> = ({ entry, depth, onFileSelect }) => {
+const FileNode: React.FC<FileNodeProps> = ({ entry, depth, selectedPath, onFileSelect, onContextMenu }) => {
   const [expanded, setExpanded] = useState(false);
   const [children, setChildren] = useState<DirEntry[]>([]);
   const { files } = useEditorStore();
 
   const isOpen = files.some(f => f.path === entry.path);
+  const isSelected = selectedPath === entry.path;
 
   const expand = async () => {
     if (!expanded) {
@@ -54,15 +57,23 @@ const FileNode: React.FC<FileNodeProps> = ({ entry, depth, onFileSelect }) => {
     <div>
       <div
         className={`flex items-center py-0.5 cursor-pointer hover:bg-surface0 rounded transition-colors text-sm
-          ${isOpen ? 'text-blue' : 'text-text'}`}
+          ${isOpen ? 'text-blue' : 'text-text'} ${isSelected ? 'bg-surface0/80' : ''}`}
         style={{ paddingLeft: `${depth * 12 + 8}px` }}
         onClick={() => entry.isDirectory ? void expand() : onFileSelect(entry.path)}
+        onContextMenu={(e) => onContextMenu(e, entry)}
       >
         <span className="mr-1.5 text-xs">{icon}</span>
         <span className="truncate">{entry.name}</span>
       </div>
       {expanded && children.map(c => (
-        <FileNode key={c.path} entry={c} depth={depth + 1} onFileSelect={onFileSelect} />
+        <FileNode
+          key={c.path}
+          entry={c}
+          depth={depth + 1}
+          selectedPath={selectedPath}
+          onFileSelect={onFileSelect}
+          onContextMenu={onContextMenu}
+        />
       ))}
     </div>
   );
@@ -101,7 +112,23 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
   const [history, setHistory] = useState<string[]>([]);
   const [entries, setEntries] = useState<DirEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [filterText, setFilterText] = useState('');
+  const [selectedIdx, setSelectedIdx] = useState<number>(-1);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [recentExpanded, setRecentExpanded] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; entry: DirEntry } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{ entry: DirEntry; value: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DirEntry | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const orchestratorCwd = useOrchestratorStore((s) => s.cwd);
+  const recentPaths = useEditorStore((s) => s.recentPaths);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [contextMenu]);
 
   useEffect(() => {
     if (currentPath) {
@@ -144,6 +171,7 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
     }
     rootPathRef.current = targetDir;
     setRootPath(targetDir);
+    setSelectedIdx(-1);
     void loadDir(targetDir);
   };
 
@@ -176,10 +204,6 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
       if (!r.canceled && r.filePaths.length > 0) {
         const folder = r.filePaths[0];
         navigateTo(folder, true);
-        // Propagate the opened folder as the project cwd (single source of truth) so the
-        // orchestrator re-inits Memory + Graphify/ArchMentor + sessions for it. Without
-        // this, opening via the Explorer left cwd empty → ArchMentor "No project loaded"
-        // and memoryStore was never created for the project.
         if (onOpenFolder) {
           onOpenFolder(folder);
         } else {
@@ -191,11 +215,103 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
     }
   };
 
+  const visibleEntries = filterText.trim()
+    ? entries.filter((e) => e.name.toLowerCase().includes(filterText.trim().toLowerCase()))
+    : entries;
+
+  const selectedPath = selectedIdx >= 0 && selectedIdx < visibleEntries.length
+    ? visibleEntries[selectedIdx].path
+    : null;
+
+  const handleTreeKeyDown = (e: React.KeyboardEvent) => {
+    if (visibleEntries.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSelectedIdx((i) => Math.min(visibleEntries.length - 1, i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Enter' && selectedIdx >= 0 && selectedIdx < visibleEntries.length) {
+      e.preventDefault();
+      const target = visibleEntries[selectedIdx];
+      if (target.isDirectory) navigateTo(target.path, true);
+      else onFileSelect(target.path);
+    } else if (e.key === 'Escape') {
+      setFilterText('');
+      setSelectedIdx(-1);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    const dropped = Array.from(e.dataTransfer.files || []);
+    for (const f of dropped) {
+      const filePath = (f as File & { path?: string }).path;
+      if (filePath) onFileSelect(filePath);
+    }
+  };
+
+  const handleEntryContextMenu = (e: React.MouseEvent, entry: DirEntry) => {
+    e.preventDefault();
+    setActionError(null);
+    setContextMenu({ x: e.clientX, y: e.clientY, entry });
+  };
+
+  const handleRenameSubmit = async () => {
+    if (!renameTarget) return;
+    const trimmed = renameTarget.value.trim();
+    if (!trimmed || trimmed === renameTarget.entry.name || trimmed.includes('/') || trimmed.includes('\\')) {
+      setRenameTarget(null);
+      return;
+    }
+    const parent = getParentDir(renameTarget.entry.path);
+    if (!parent) {
+      setRenameTarget(null);
+      return;
+    }
+    const sep = isWindowsPath(renameTarget.entry.path) ? '\\' : '/';
+    const newPath = parent.endsWith(sep) ? `${parent}${trimmed}` : `${parent}${sep}${trimmed}`;
+    try {
+      const res = await window.electronAPI.renameFile?.(renameTarget.entry.path, newPath);
+      if (res && !res.success) {
+        setActionError(res.error || 'Rename failed');
+      } else if (rootPath) {
+        await loadDir(rootPath);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenameTarget(null);
+    }
+  };
+
+  const handleDeleteConfirm = async () => {
+    if (!deleteTarget) return;
+    try {
+      const res = await window.electronAPI.deleteFile?.(deleteTarget.path);
+      if (res && !res.success) {
+        setActionError(res.error || 'Delete failed');
+      } else if (rootPath) {
+        await loadDir(rootPath);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleteTarget(null);
+    }
+  };
+
   const linkedCwd = orchestratorCwd;
   const isLinkedToChat = Boolean(rootPath && orchestratorCwd && rootPath === orchestratorCwd);
 
   return (
-    <div className="h-full flex flex-col bg-mantle">
+    <div
+      className={`h-full flex flex-col bg-mantle relative ${isDragOver ? 'ring-1 ring-inset ring-blue' : ''}`}
+      onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
+      onDragLeave={() => setIsDragOver(false)}
+      onDrop={handleDrop}
+    >
       {/* Single-row Explorer header: linked-folder button | <- | ^ | New File | Open Directory (+ Refresh) */}
       <div
         data-testid="explorer-toolbar"
@@ -304,7 +420,59 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto py-1">
+      <div
+        className="flex-1 overflow-y-auto py-1 outline-none"
+        tabIndex={0}
+        onKeyDown={handleTreeKeyDown}
+      >
+        {rootPath && entries.length > 0 && (
+          <div className="px-2 pb-1">
+            <input
+              type="text"
+              value={filterText}
+              onChange={(e) => { setFilterText(e.target.value); setSelectedIdx(0); }}
+              placeholder="Filter files…"
+              aria-label="Filter files"
+              className="w-full px-2 py-0.5 text-[11px] bg-crust border border-surface1 rounded text-text placeholder-subtext0 outline-none focus:border-blue"
+            />
+          </div>
+        )}
+
+        {actionError && (
+          <div className="mx-2 mb-1 px-2 py-1 text-[10px] rounded bg-red/15 text-red flex items-center justify-between">
+            <span className="truncate">{actionError}</span>
+            <button type="button" onClick={() => setActionError(null)} className="ml-1">×</button>
+          </div>
+        )}
+
+        {renameTarget && (
+          <div className="mx-2 mb-1 p-1.5 rounded bg-surface0 border border-surface1 flex items-center gap-1">
+            <input
+              type="text"
+              autoFocus
+              value={renameTarget.value}
+              onChange={(e) => setRenameTarget({ ...renameTarget, value: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRenameSubmit();
+                if (e.key === 'Escape') setRenameTarget(null);
+              }}
+              className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] bg-crust border border-surface1 rounded text-text outline-none"
+            />
+            <button type="button" onClick={() => void handleRenameSubmit()} className="text-[10px] px-1.5 py-0.5 rounded bg-blue/20 text-blue">Save</button>
+            <button type="button" onClick={() => setRenameTarget(null)} className="text-[10px] px-1 text-subtext0">×</button>
+          </div>
+        )}
+
+        {deleteTarget && (
+          <div className="mx-2 mb-1 p-1.5 rounded bg-red/10 border border-red/30 text-[10px] space-y-1">
+            <div className="text-red truncate">Delete {deleteTarget.name}?</div>
+            <div className="flex items-center gap-1.5">
+              <button type="button" onClick={() => void handleDeleteConfirm()} className="px-1.5 py-0.5 rounded bg-red/20 text-red hover:bg-red/30">Confirm</button>
+              <button type="button" onClick={() => setDeleteTarget(null)} className="px-1.5 py-0.5 rounded bg-surface0 text-subtext0">Cancel</button>
+            </div>
+          </div>
+        )}
+
         {isLoading && (
           <div className="p-3 text-center text-subtext0 text-xs">Loading...</div>
         )}
@@ -315,13 +483,107 @@ const Sidebar: React.FC<Props> = ({ currentPath, onFileSelect, onOpenFolder }) =
             <button onClick={openFolder} className="mt-2 btn-secondary text-xs px-2 py-1">Open Folder</button>
           </div>
         )}
-        {!isLoading && rootPath && entries.length === 0 && (
-          <div className="p-3 text-center text-subtext0 text-xs">Empty folder</div>
+        {!isLoading && rootPath && visibleEntries.length === 0 && (
+          <div className="p-3 text-center text-subtext0 text-xs">
+            {filterText.trim() ? 'No matching files' : 'Empty folder'}
+          </div>
         )}
-        {entries.map(e => (
-          <FileNode key={e.path} entry={e} depth={0} onFileSelect={onFileSelect} />
+        {visibleEntries.map(e => (
+          <FileNode
+            key={e.path}
+            entry={e}
+            depth={0}
+            selectedPath={selectedPath}
+            onFileSelect={onFileSelect}
+            onContextMenu={handleEntryContextMenu}
+          />
         ))}
+
+        {recentPaths.length > 0 && (
+          <div className="mt-2 pt-1.5 border-t border-surface0 px-2">
+            <button
+              type="button"
+              onClick={() => setRecentExpanded((v) => !v)}
+              className="w-full flex items-center justify-between text-[10px] uppercase tracking-wider text-subtext0 hover:text-text py-0.5"
+            >
+              <span>Recent Files ({recentPaths.length})</span>
+              <span>{recentExpanded ? '▾' : '▸'}</span>
+            </button>
+            {recentExpanded && (
+              <div className="mt-1 space-y-0.5">
+                {recentPaths.slice(0, 8).map((rp) => {
+                  const base = rp.split(/[\\/]/).filter(Boolean).pop() || rp;
+                  return (
+                    <button
+                      key={rp}
+                      type="button"
+                      onClick={() => onFileSelect(rp)}
+                      title={rp}
+                      className="w-full text-left truncate text-xs px-1.5 py-0.5 rounded text-subtext0 hover:text-text hover:bg-surface0"
+                    >
+                      📄 {base}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
+
+      {contextMenu && (
+        <div
+          className="fixed z-50 bg-crust border border-surface1 rounded-lg shadow-xl py-1 min-w-[150px] text-xs"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="w-full text-left px-3 py-1.5 hover:bg-surface0 text-text"
+            onClick={() => {
+              navigator.clipboard?.writeText(contextMenu.entry.path).catch(() => {});
+              setContextMenu(null);
+            }}
+          >
+            Copy Path
+          </button>
+          <button
+            type="button"
+            className="w-full text-left px-3 py-1.5 hover:bg-surface0 text-text"
+            onClick={() => {
+              const dir = contextMenu.entry.isDirectory
+                ? contextMenu.entry.path
+                : (getParentDir(contextMenu.entry.path) ?? contextMenu.entry.path);
+              window.dispatchEvent(new CustomEvent('vibe:run-in-terminal', {
+                detail: { command: `cd ${JSON.stringify(dir)}` },
+              }));
+              setContextMenu(null);
+            }}
+          >
+            Open in Terminal
+          </button>
+          <button
+            type="button"
+            className="w-full text-left px-3 py-1.5 hover:bg-surface0 text-text"
+            onClick={() => {
+              setRenameTarget({ entry: contextMenu.entry, value: contextMenu.entry.name });
+              setContextMenu(null);
+            }}
+          >
+            Rename
+          </button>
+          <button
+            type="button"
+            className="w-full text-left px-3 py-1.5 hover:bg-red/15 text-red"
+            onClick={() => {
+              setDeleteTarget(contextMenu.entry);
+              setContextMenu(null);
+            }}
+          >
+            Delete
+          </button>
+        </div>
+      )}
 
       {rootPath && (
         <div className="px-3 py-1.5 border-t border-surface0 text-xs text-subtext0 flex items-center justify-between gap-2" title={rootPath}>

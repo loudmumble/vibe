@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // File operations
   readFile:       (filePath: string)                      => ipcRenderer.invoke('file:read', filePath),
   writeFile:      (filePath: string, content: string)     => ipcRenderer.invoke('file:write', filePath, content),
+  renameFile:     (oldPath: string, newPath: string)      => ipcRenderer.invoke('file:rename', oldPath, newPath),
+  deleteFile:     (targetPath: string)                    => ipcRenderer.invoke('file:delete', targetPath),
   fileExists:     (filePath: string)                      => ipcRenderer.invoke('file:exists', filePath),
   listDir:        (dirPath: string)                       => ipcRenderer.invoke('file:list-dir', dirPath),
   listAllFiles:   (root: string)                          => ipcRenderer.invoke('file:list-all', root),
@@ -906,6 +908,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   sandboxStatus:     (forceRefresh?: boolean) => ipcRenderer.invoke('sandbox:status', forceRefresh),
   sandboxGetConfig:  () => ipcRenderer.invoke('sandbox:get-config'),
   sandboxSetConfig:  (config: Record<string, unknown>) => ipcRenderer.invoke('sandbox:set-config', config),
+  reportCrash:       (input: { code?: string; component?: string; message: string; stack?: string }) => ipcRenderer.invoke('system:report-crash', input),
 
   // ─── MCP Servers ───────────────────────────────────────────────────────────
   mcpListServers:    () => ipcRenderer.invoke('mcp:list-servers'),

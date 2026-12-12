@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, TouchableOpacity, StatusBar, StyleSheet, AppState } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, StatusBar, StyleSheet, AppState } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { TabBar } from './src/components/TabBar/TabBar';
@@ -16,6 +16,11 @@ import { ProcessManagerPanel } from './src/components/Panels/ProcessManagerPanel
 import { NetworkAnalyzerPanel } from './src/components/Panels/NetworkAnalyzerPanel';
 import { ExploitGeneratorPanel } from './src/components/Panels/ExploitGeneratorPanel';
 import { FleetPanel } from './src/components/Fleet/FleetPanel';
+import { WorkflowsPanel } from './src/components/Workflows/WorkflowsPanel';
+import { TicketsPanel } from './src/components/Tickets/TicketsPanel';
+import { MemoryPanel } from './src/components/Memory/MemoryPanel';
+import { RemoteHubPanel } from './src/components/Remote/RemoteHubPanel';
+import { RemoteSettingsPanel } from './src/components/Settings/RemoteSettingsPanel';
 import { OfflineGuard } from './src/components/Common/OfflineGuard';
 import { ErrorBoundary } from './src/components/Common/ErrorBoundary';
 import { useNetworkStatus } from './src/hooks/useNetworkStatus';
@@ -28,12 +33,12 @@ import { hydrateIdentity, isIdentityExpired, getToken } from './src/services/ide
 import { registerForPush, notify } from './src/services/notifications';
 import { colors } from './src/theme/colors';
 
-type BottomTab = 'editor' | 'ai' | 'files' | 'terminal' | 'settings';
+type BottomTab = 'editor' | 'agent' | 'files' | 'terminal' | 'settings';
 
 const BOTTOM_TABS: { id: BottomTab; icon: string; label: string }[] = [
   { id: 'files',    icon: '📁', label: 'Files' },
   { id: 'editor',   icon: '✏️',  label: 'Editor' },
-  { id: 'ai',       icon: '🤖', label: 'AI' },
+  { id: 'agent',    icon: '🤖', label: 'Agent' },
   { id: 'terminal', icon: '⌨️',  label: 'Terminal' },
   { id: 'settings', icon: '⚙️',  label: 'Settings' },
 ];
@@ -46,8 +51,8 @@ function EditorView() {
     return (
       <View style={styles.emptyEditor}>
         <Text style={styles.vibeTitle}>Vibe Mobile</Text>
-        <Text style={styles.vibeSubtitle}>AI-powered IDE for Android</Text>
-        <Text style={styles.vibeHint}>Open a file or create a new one to start editing</Text>
+        <Text style={styles.vibeSubtitle}>Full-Parity Remote Companion IDE</Text>
+        <Text style={styles.vibeHint}>Open a local or host file, or tap Agent / Command Palette (⌘)</Text>
       </View>
     );
   }
@@ -66,7 +71,7 @@ function SettingsView() {
   const conn = useConnectionStore((s) => s.connection);
 
   return (
-    <View style={styles.settingsContainer}>
+    <ScrollView style={styles.settingsContainer}>
       <View style={styles.settingsHeader}>
         <Text style={styles.settingsTitle}>Settings</Text>
       </View>
@@ -92,6 +97,8 @@ function SettingsView() {
 
       <ConnectionSettings />
 
+      <RemoteSettingsPanel />
+
       <View style={styles.settingsSection}>
         <Text style={styles.sectionLabel}>AI CONNECTION</Text>
         <View style={styles.settingRow}>
@@ -107,15 +114,33 @@ function SettingsView() {
           <Text style={styles.settingValue}>{conn.host}:{conn.apiPort}</Text>
         </View>
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
-// Overlay panels accessible via Command Palette (not in bottom nav)
-type OverlayPanel = 'search' | 'git' | 'security' | 'agent' | 'processes' | 'network' | 'exploit' | 'fleet' | null;
+// Overlay panels accessible via Command Palette
+type OverlayPanel =
+  | 'ai'
+  | 'search'
+  | 'git'
+  | 'security'
+  | 'workflows'
+  | 'tickets'
+  | 'memory'
+  | 'hub'
+  | 'processes'
+  | 'network'
+  | 'exploit'
+  | 'fleet'
+  | null;
+
+const OVERLAY_SET = new Set<string>([
+  'ai', 'search', 'git', 'security', 'workflows', 'tickets', 'memory', 'hub',
+  'processes', 'network', 'exploit', 'fleet',
+]);
 
 export default function App() {
-  const [activeTab, setActiveTab] = React.useState<BottomTab>('editor');
+  const [activeTab, setActiveTab] = React.useState<BottomTab>('agent');
   const [overlayPanel, setOverlayPanel] = React.useState<OverlayPanel>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = React.useState(false);
   const networkState = useNetworkStatus();
@@ -124,8 +149,6 @@ export default function App() {
   // Handle share intents from other apps
   useShareIntent();
 
-  // Load persisted AI chat history + hydrate the fleet identity & API token from the secure keystore +
-  // register for fleet/kill push alerts.
   React.useEffect(() => {
     loadHistory();
     void hydrateIdentity().then(() => {
@@ -137,10 +160,6 @@ export default function App() {
     void registerForPush();
   }, [loadHistory]);
 
-  // D2 — keystore lifecycle: on each return to foreground, re-hydrate the identity from the
-  // secure keystore (it may have been renewed/cleared while backgrounded) and warn when the
-  // certificate has expired so the operator can re-enroll. (The events SSE stream reconnects
-  // itself via react-native-sse's pollingInterval.)
   React.useEffect(() => {
     const sub = AppState.addEventListener('change', (next) => {
       if (next !== 'active') return;
@@ -168,12 +187,10 @@ export default function App() {
   }, [networkState, flushQueue]);
 
   const handleSwitchTab = React.useCallback((tab: string) => {
-    // Check if it's an overlay panel
-    if (tab === 'search' || tab === 'git' || tab === 'security' || tab === 'agent' || tab === 'processes' || tab === 'network' || tab === 'exploit' || tab === 'fleet') {
-      setOverlayPanel(tab);
+    if (OVERLAY_SET.has(tab)) {
+      setOverlayPanel(tab as OverlayPanel);
       return;
     }
-    // Otherwise switch bottom tab and dismiss overlay
     if (BOTTOM_TABS.some(t => t.id === tab)) {
       setOverlayPanel(null);
       setActiveTab(tab as BottomTab);
@@ -202,6 +219,7 @@ export default function App() {
                 <TouchableOpacity style={styles.overlayBack} onPress={() => setOverlayPanel(null)}>
                   <Text style={styles.overlayBackText}>{'← Back'}</Text>
                 </TouchableOpacity>
+                {overlayPanel === 'ai' && <AIPanel />}
                 {overlayPanel === 'search' && <SearchPanel />}
                 {overlayPanel === 'git' && (
                   <OfflineGuard networkState={networkState} panelName="Git">
@@ -209,9 +227,24 @@ export default function App() {
                   </OfflineGuard>
                 )}
                 {overlayPanel === 'security' && <SecurityToolsPanel />}
-                {overlayPanel === 'agent' && (
-                  <OfflineGuard networkState={networkState} panelName="Agent">
-                    <AgentPanel />
+                {overlayPanel === 'workflows' && (
+                  <OfflineGuard networkState={networkState} panelName="Workflows">
+                    <WorkflowsPanel onLaunchWorkflow={() => { setOverlayPanel(null); setActiveTab('agent'); }} />
+                  </OfflineGuard>
+                )}
+                {overlayPanel === 'tickets' && (
+                  <OfflineGuard networkState={networkState} panelName="Tickets">
+                    <TicketsPanel />
+                  </OfflineGuard>
+                )}
+                {overlayPanel === 'memory' && (
+                  <OfflineGuard networkState={networkState} panelName="Memory">
+                    <MemoryPanel />
+                  </OfflineGuard>
+                )}
+                {overlayPanel === 'hub' && (
+                  <OfflineGuard networkState={networkState} panelName="Remote Hub">
+                    <RemoteHubPanel />
                   </OfflineGuard>
                 )}
                 {overlayPanel === 'processes' && (
@@ -226,7 +259,11 @@ export default function App() {
             ) : (
               <>
                 {activeTab === 'editor' && <EditorView />}
-                {activeTab === 'ai' && <AIPanel />}
+                {activeTab === 'agent' && (
+                  <OfflineGuard networkState={networkState} panelName="Agent">
+                    <AgentPanel />
+                  </OfflineGuard>
+                )}
                 {activeTab === 'files' && (
                   <FileBrowser onFileOpened={() => { setOverlayPanel(null); setActiveTab('editor'); }} />
                 )}

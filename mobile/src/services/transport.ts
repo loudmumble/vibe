@@ -118,6 +118,39 @@ export async function rpc<T = unknown>(
   }
 }
 
+export interface SendResult {
+  success: boolean;
+  delivered?: boolean;
+  error?: string;
+}
+
+/**
+ * Dispatch a fire-and-forget ipcMain.on channel (such as orchestrator:approval_response)
+ * through POST /api/send.
+ */
+export async function send(
+  channel: string,
+  args: unknown[] = [],
+  signal?: AbortSignal,
+): Promise<SendResult> {
+  const c = conn();
+  try {
+    const res = await fetch(`${apiBase(c)}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders(c) },
+      body: JSON.stringify({ channel, args }),
+      signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as SendResult;
+    if (!res.ok) {
+      return { success: false, error: body.error ?? `HTTP ${res.status}` };
+    }
+    return body;
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** The list of channels the connected backend exposes (for capability discovery). */
 export async function listChannels(signal?: AbortSignal): Promise<string[]> {
   const c = conn();
