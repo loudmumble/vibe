@@ -356,7 +356,11 @@ describe('tool-pipeline', () => {
       expect(out.result.success).toBe(true);
       expect(out.result.output).toBe('read:src/index.ts');
       expect(onBeforeExecute).toHaveBeenCalledWith('read_file', { path: 'src/index.ts' });
-      expect(executeSpy).toHaveBeenCalledWith('read_file', { path: 'src/index.ts' }, ctx);
+      expect(executeSpy).toHaveBeenCalledWith(
+        'read_file',
+        { path: 'src/index.ts' },
+        expect.objectContaining({ ...ctx, approvalMode: 'autoApproveAll', approvalFollowsToggle: false }),
+      );
       expect(release).toHaveBeenCalledTimes(1);
     });
 
