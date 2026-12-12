@@ -20,7 +20,8 @@ use super::{
     osc::{
         contains_scrollback_clear_sequence, current_transient_default_color_owner,
         maybe_filter_primary_screen_scrollback_clear, restore_host_terminal_theme_if_needed,
-        write_host_terminal_theme, DefaultColorOscTracker, Osc52Forwarder,
+        write_host_terminal_theme, AgentOscEvent, AgentOscState, AgentSessionMeta,
+        AgentStateOscTracker, DefaultColorOscTracker, Osc52Forwarder,
     },
 };
 
@@ -78,6 +79,8 @@ pub(crate) struct ProcessBytesResult {
     pub request_render: bool,
     pub render_delay: Option<Duration>,
     pub clipboard_writes: Vec<Vec<u8>>,
+    #[allow(dead_code)]
+    pub agent_osc_events: Vec<AgentOscEvent>,
 }
 
 pub(crate) struct VtPaneTerminal {
@@ -94,6 +97,7 @@ pub(crate) struct VtPaneCore {
     pub transient_default_color_owner_pgid: Option<u32>,
     pub default_color_tracker: DefaultColorOscTracker,
     pub osc52_forwarder: Osc52Forwarder,
+    pub agent_osc_tracker: AgentStateOscTracker,
 }
 
 pub(crate) struct PaneTerminal {
@@ -103,6 +107,16 @@ pub(crate) struct PaneTerminal {
 impl PaneTerminal {
     pub(crate) fn new(vt: VtPaneTerminal) -> Self {
         Self { vt }
+    }
+
+    #[allow(dead_code)]
+    pub fn agent_osc_state(&self) -> Option<AgentOscState> {
+        self.vt.agent_osc_state()
+    }
+
+    #[allow(dead_code)]
+    pub fn agent_session_meta(&self) -> Option<AgentSessionMeta> {
+        self.vt.agent_session_meta()
     }
 
     pub fn process_pty_bytes(
@@ -283,9 +297,26 @@ impl VtPaneTerminal {
                 transient_default_color_owner_pgid: None,
                 default_color_tracker: DefaultColorOscTracker::default(),
                 osc52_forwarder: Osc52Forwarder::default(),
+                agent_osc_tracker: AgentStateOscTracker::default(),
             }),
             key_encoder: Mutex::new(key_encoder),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn agent_osc_state(&self) -> Option<AgentOscState> {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| core.agent_osc_tracker.latest_state())
+    }
+
+    #[allow(dead_code)]
+    pub fn agent_session_meta(&self) -> Option<AgentSessionMeta> {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| core.agent_osc_tracker.session_meta().cloned())
     }
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
@@ -345,6 +376,7 @@ impl VtPaneTerminal {
                 request_render: false,
                 render_delay: None,
                 clipboard_writes: Vec::new(),
+                agent_osc_events: Vec::new(),
             };
         };
 
@@ -361,6 +393,8 @@ impl VtPaneTerminal {
 
         core.osc52_forwarder.observe(bytes);
         let clipboard_writes = core.osc52_forwarder.drain_pending();
+        core.agent_osc_tracker.observe(bytes);
+        let agent_osc_events = core.agent_osc_tracker.drain_pending();
 
         let alternate_screen = core
             .terminal
@@ -419,6 +453,7 @@ impl VtPaneTerminal {
             render_delay: (!synchronized_output && has_kitty_graphics_sequence)
                 .then_some(KITTY_GRAPHICS_REDRAW_SETTLE),
             clipboard_writes,
+            agent_osc_events,
         }
     }
 

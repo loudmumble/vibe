@@ -328,10 +328,12 @@ Right-click for: AI review/refactor, Git stage/revert hunk. The breadcrumb bar t
 | Setting | Values | Default |
 |---------|--------|---------|
 | Approval mode | *Ask for risky tools* · *Ask for every tool* · *Auto-approve* | Ask for risky tools |
-| Risky tools | any tools; *Restore default* | `bash`, `write_file`, `edit_file`, `git_stage`, `git_commit`, `email_send`, `calendar_create`, `calendar_delete`, `computer_use` |
+| Risky tools | any tools; *Restore default* | `bash`, `write_file`, `edit_file`, `git_stage`, `git_commit`, `email_send`, `calendar_create`, `calendar_delete`, `computer_use`, `gdb_run`, `heap_analyze`, `process_start`, `process_input`, `process_stop`, `land_side_branch_pr` |
 | Saved rules | list with *Revoke* / *Revoke all* | none |
 | Tool runner | *Automatic* · *Always* · *Off* | Automatic |
 | Live Secret Redaction | on / off (`secretRedactionEnabled` via `orchestrator:set-secret-redaction`) | On |
+| Provider Failover Chain | ordered `{ provider, model }[]` (`fallbackProviders` via `orchestrator:set-fallback-providers`) | none |
+| Idle Cold-Cache Compaction | seconds (`idleCompactAfterSeconds`, `0` = disabled, min `30`s) | `0` (disabled) |
 
 *Auto-approve* is the same switch as the chat's **Auto-approve tools** checkbox (it can be flipped
 while an agent is running). Folder-access cards, possible-data-leak cards, and explicit `/land` push

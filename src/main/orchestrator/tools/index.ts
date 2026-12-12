@@ -19,7 +19,7 @@ import {
   browserType,
 } from './browser';
 import { computerUseTool } from './computer-use';
-import { delegateTool } from './delegate';
+import { delegateTool, resumeSubagentTool } from './delegate';
 import { youtubeTranscriptTool } from './youtube-transcript';
 import { taskCompleteTool } from './task-complete';
 import { updateTaskListTool } from './task-list';
@@ -37,6 +37,14 @@ import {
   gdbRunTool,
   reverseEngineeringTools,
 } from './reverse-engineering';
+import {
+  processStartTool,
+  processOutputTool,
+  processInputTool,
+  processStopTool,
+  processListTool,
+  processManageTools,
+} from './process-manage';
 import {
   readSkillResourceTool,
   setSkillResourceRegistryProvider,
@@ -74,6 +82,12 @@ export {
   heapAnalyzeTool,
   gdbRunTool,
   reverseEngineeringTools,
+  processStartTool,
+  processOutputTool,
+  processInputTool,
+  processStopTool,
+  processListTool,
+  processManageTools,
   semanticSearchTool,
   browserNavigate,
   browserScreenshot,
@@ -82,6 +96,7 @@ export {
   browserType,
   computerUseTool,
   delegateTool,
+  resumeSubagentTool,
   youtubeTranscriptTool,
   taskCompleteTool,
   updateTaskListTool,
@@ -111,6 +126,7 @@ export const builtinTools: ToolDefinition[] = [
   writeFileTool,
   editFileTool,
   bashTool,
+  ...processManageTools,
   searchCodeTool,
   globTool,
   listDirTool,
@@ -127,6 +143,7 @@ export const builtinTools: ToolDefinition[] = [
   browserType,
   computerUseTool,
   delegateTool,
+  resumeSubagentTool,
   youtubeTranscriptTool,
   taskCompleteTool,
   updateTaskListTool,

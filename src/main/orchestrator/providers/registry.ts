@@ -21,6 +21,7 @@ import type {
 } from './types';
 import { ALL_PROVIDER_IDS, DEFAULT_OLLAMA_URL } from './types';
 import { setRuntimeSecretValues, setSecretRedactionEnabled } from '../secret-redactor';
+import { providerFailover } from '../provider-failover';
 import { OllamaProvider } from './ollama';
 import { AnthropicProvider } from './anthropic';
 import { OpenAIProvider } from './openai';
@@ -82,6 +83,8 @@ export function createDefaultProviderSettings(): ProviderSettings {
     autoApprove: false,
     pathJailOverride: false,
     secretRedactionEnabled: true,
+    fallbackProviders: [],
+    idleCompactAfterSeconds: 0,
     maxIterOverride: undefined,
     maxIterOverrideVersion: 2,
   };
@@ -110,6 +113,11 @@ export class ProviderRegistry {
       for (const conf of Object.values(settings.providers)) {
         if (!conf) continue;
         if (typeof conf.apiKey === 'string' && conf.apiKey.trim()) secrets.push(conf.apiKey.trim());
+        if (Array.isArray(conf.apiKeys)) {
+          for (const k of conf.apiKeys) {
+            if (typeof k === 'string' && k.trim()) secrets.push(k.trim());
+          }
+        }
         if (conf.google?.geminiApiKey) secrets.push(conf.google.geminiApiKey);
         if (Array.isArray(conf.google?.accounts)) {
           for (const acct of conf.google.accounts) {
@@ -153,6 +161,7 @@ export class ProviderRegistry {
       provider.configure(config);
       this.cachedModels.delete(providerId);
     }
+    providerFailover.clearProviderHealth(providerId);
     this.syncSecretRedactor(this.settings);
   }
 
@@ -160,6 +169,7 @@ export class ProviderRegistry {
     this.settings = settings;
     log.info(`[ProviderRegistry] Settings updated. Enabled providers: ${this.getEnabledProviderIds().join(', ') || 'none'}. Default provider: ${settings.defaultProvider}`);
     this.cachedModels.clear();
+    providerFailover.clearProviderHealth();
     for (const providerId of ALL_PROVIDER_IDS) {
       const config = settings.providers[providerId];
       if (config) {

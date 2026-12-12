@@ -1,15 +1,24 @@
-import { ipcMain } from 'electron';
+import { BrowserWindow, ipcMain } from 'electron';
 import {
   type McpServerConfig,
   upsertMcpServer,
   removeMcpServer,
 } from '../mcp/mcp-config';
-import { mcpClientManager } from '../mcp/mcp-client-manager';
+import { mcpClientManager, type McpElicitationResponse } from '../mcp/mcp-client-manager';
 
 const SERVER_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
-/** Register IPC handlers for managing MCP servers, tool pins, and audit logs. */
+/** Register IPC handlers for managing MCP servers, tool pins, live toggles, elicitation, and audit logs. */
 export function registerMcpHandlers(): void {
+  // Forward MCP elicitation/create requests to all open renderer windows
+  mcpClientManager.setElicitationBroadcaster((req) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('mcp:elicitation-request', req);
+      }
+    }
+  });
+
   ipcMain.handle('mcp:list-servers', async () => {
     return mcpClientManager.listStatuses();
   });
@@ -23,6 +32,8 @@ export function registerMcpHandlers(): void {
     }
     try {
       const server = upsertMcpServer(cfg);
+      // Credentials or config changed — clear any prior 401 auth-halt state
+      mcpClientManager.resetAuthHalt(cfg.id);
       return {
         success: true,
         server,
@@ -100,6 +111,34 @@ export function registerMcpHandlers(): void {
       };
     }
   });
+
+  ipcMain.handle(
+    'mcp:set-tool-enabled',
+    async (_event, serverId: string, toolName: string, enabled: boolean) => {
+      if (typeof serverId !== 'string' || !serverId || typeof toolName !== 'string' || !toolName) {
+        return { success: false, error: 'Invalid serverId or toolName' };
+      }
+      try {
+        const status = mcpClientManager.setToolEnabled(serverId, toolName, !!enabled);
+        return { success: true, status };
+      } catch (err: unknown) {
+        return {
+          success: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'mcp:elicitation-response',
+    async (_event, requestId: string, response: McpElicitationResponse) => {
+      if (typeof requestId !== 'string' || !requestId) {
+        return { success: false, error: 'Invalid requestId' };
+      }
+      return mcpClientManager.resolveElicitation(requestId, response);
+    },
+  );
 
   ipcMain.handle('mcp:audit-log', async () => {
     return mcpClientManager.getAuditLog();

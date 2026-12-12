@@ -35,6 +35,10 @@ DESTRUCTIVE_TOOLS.add('computer_use');
 // Dynamic debugging and live /proc/<pid>/mem inspection execute/attach to processes and require approval in risky mode.
 DESTRUCTIVE_TOOLS.add('gdb_run');
 DESTRUCTIVE_TOOLS.add('heap_analyze');
+// Managed background processes spawn/signal host processes and require approval in risky mode.
+DESTRUCTIVE_TOOLS.add('process_start');
+DESTRUCTIVE_TOOLS.add('process_input');
+DESTRUCTIVE_TOOLS.add('process_stop');
 // Pushing a side branch and opening a GitHub PR requires explicit approval in risky mode.
 DESTRUCTIVE_TOOLS.add('land_side_branch_pr');
 
@@ -281,10 +285,28 @@ export class PermissionStore {
       return new Set([...DESTRUCTIVE_TOOLS]);
     }
     const result = new Set(this.data.riskyTools);
-    // Newly introduced dynamic authority tools (e.g. gdb_run, heap_analyze) are not
-    // treated as waived by a saved custom riskyTools list created before they existed.
+    // Newly introduced dynamic authority tools (RE, managed processes, /land, IDE engines)
+    // are not treated as waived by a saved custom riskyTools list created before they existed.
     const acknowledged = new Set(this.data.acknowledgedRiskyDefaults ?? []);
-    for (const tool of ['gdb_run', 'heap_analyze', 'land_side_branch_pr']) {
+    const newlyIntroducedDefaults = [
+      'gdb_run',
+      'heap_analyze',
+      'process_start',
+      'process_input',
+      'process_stop',
+      'land_side_branch_pr',
+      'autoresearch_start',
+      'autoresearch_stop',
+      'autoresearch_program_write',
+      'library_add_page',
+      'library_add_wikipedia',
+      'library_add_file',
+      'benchmark_run',
+      'benchmark_stop',
+      'benchmark_generate_tasks',
+      'mojodojo_evaluate',
+    ];
+    for (const tool of newlyIntroducedDefaults) {
       if (DESTRUCTIVE_TOOLS.has(tool) && !acknowledged.has(tool)) {
         result.add(tool);
       }

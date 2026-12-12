@@ -54,7 +54,7 @@ export {
 
 const AGENT_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'wiki_write', 'autoresearch_program_write', 'library_add_file', 'icm_install_tools']);
 const AGENT_EXECUTE_TOOLS = new Set([
-  'bash', 'shell_execute', 'delegate',
+  'bash', 'shell_execute', 'delegate', 'resume_subagent',
   'browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect',
   'email_list', 'email_read', 'email_send',
   'calendar_list', 'calendar_create', 'calendar_delete',
@@ -62,6 +62,11 @@ const AGENT_EXECUTE_TOOLS = new Set([
   'attack_path_generate', 'exploit_guidance_get', 'athena_ingest',
   'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate',
   'gdb_run', 'heap_analyze', 'icm_validate',
+  'process_start', 'process_output', 'process_input', 'process_stop', 'process_list',
+  'autoresearch_start', 'autoresearch_stop',
+  'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',
+  'library_add_page', 'library_add_wikipedia',
+  'mojodojo_evaluate',
 ]);
 const AGENT_GIT_TOOLS = new Set([
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push', 'land_side_branch_pr',
@@ -204,91 +209,9 @@ export class ToolRegistry {
    * Get tools filtered by agent permissions.
    * Delegates to `isToolAllowedForAgent` so tool filtering cannot diverge from execution checks.
    */
-  getForAgent(_agentId: string, permissions: AgentPermissions): ToolDefinition[] {
-    const shellTools = new Set(['bash', 'shell_execute', 'gdb_run', 'heap_analyze']);
-    const writeTools = new Set(['write_file', 'edit_file', 'wiki_write']);
-    const gitTools = new Set(['git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push']);
-    const readTools = new Set(['read_file', 'list_dir', 'search_code', 'glob']);
-    const binaryTools = new Set([
-      'binary_analyze', 'decompile',
-      'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
-    ]);
-    const searchTools = new Set(['search_code', 'glob', 'semantic_search']);
-    const browserTools = new Set(['browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect', 'youtube_transcript']);
-    const securityTools = new Set(['attack_path_generate', 'exploit_guidance_get', 'athena_ingest', 'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate']);
-    const delegateTools = new Set(['delegate']);
-    const systemTools = new Set(['task_complete', 'compile_brain']);
-    const emailTools = new Set(['email_list', 'email_read', 'email_send']);
-    const calendarTools = new Set(['calendar_list', 'calendar_create', 'calendar_delete']);
-    const monaTools = new Set(['mona_pattern_create', 'mona_pattern_offset', 'mona_badchars', 'mona_xor_encode']);
-    const graphifyTools = new Set(['graphify_query', 'graphify_path', 'graphify_explain']);
-
-    return this.list().filter((tool) => {
-      // Explicit deny takes precedence
-      if (permissions.deniedTools.length > 0 && permissions.deniedTools.includes(tool.id)) {
-        return false;
-      }
-
-      // If allowedTools is specified, tool must be in the list
-      if (permissions.allowedTools.length > 0 && !permissions.allowedTools.includes(tool.id)) {
-        return false;
-      }
-
-      // Capability-based filtering
-      if (!permissions.canExecute && shellTools.has(tool.id)) {
-        return false;
-      }
-      if (!permissions.canWrite && writeTools.has(tool.id)) {
-        return false;
-      }
-      if (!permissions.canGit && gitTools.has(tool.id)) {
-        return false;
-      }
-      if (!permissions.canRead && readTools.has(tool.id)) {
-        return false;
-      }
-      if (!permissions.canAnalyzeBinary && binaryTools.has(tool.id)) {
-        return false;
-      }
-      if (!permissions.canSearch && searchTools.has(tool.id)) {
-        return false;
-      }
-      // Browser tools require execute permission (they can navigate, screenshot, interact)
-      if (!permissions.canExecute && browserTools.has(tool.id)) {
-        return false;
-      }
-      // Security tools require execute permission (they invoke external AI services)
-      if (!permissions.canExecute && securityTools.has(tool.id)) {
-        return false;
-      }
-      // Delegate tool requires execute permission (spawns sub-agents)
-      if (!permissions.canExecute && delegateTools.has(tool.id)) {
-        return false;
-      }
-      // Email tools require execute permission (external service access)
-      if (!permissions.canExecute && emailTools.has(tool.id)) {
-        return false;
-      }
-      // Calendar tools require execute permission (external service access)
-      if (!permissions.canExecute && calendarTools.has(tool.id)) {
-        return false;
-      }
-      // Mona tools require execute permission (binary exploitation utilities)
-      if (!permissions.canExecute && monaTools.has(tool.id)) {
-        return false;
-      }
-      // Graphify tools require search permission (code graph analysis)
-      if (!permissions.canSearch && graphifyTools.has(tool.id)) {
-        return false;
-      }
-      // System tools (task_complete, compile_brain) — harmless control flow, no filter needed
-      // Semantic search requires search permission
-      if (!permissions.canSearch && tool.id === 'semantic_search') {
-        return false;
-      }
-
-      return true;
-    });
+  getForAgent(agentId: string, permissions: AgentPermissions): ToolDefinition[] {
+    const syntheticAgent = { id: agentId, permissions } as AgentDefinition;
+    return this.list().filter((tool) => isToolAllowedForAgent(syntheticAgent, tool.id).allowed);
   }
 
   /**

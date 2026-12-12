@@ -382,6 +382,10 @@ Sub-agents run with the parent run's approval setting: if approval is on, their 
 the same approval card and wait (the native AgentLoop gives an Approve/Deny card that auto-denies after
 60 s, and honours saved rules from Settings ▸ Permissions).
 
+### Resumable Sub-Agents (`resume_subagent`)
+
+Delegated sub-agent runs are persisted in `subagent-store.ts` (inspectable via `orchestrator:list-subagents`), and stale `running` entries after a restart are swept to `interrupted`. Orchestrators can resume a prior sub-agent with follow-up instructions using `resume_subagent(run_id, task)` rather than starting from scratch.
+
 ### Multi-Level Delegation
 
 Agents can delegate to other agents (except Junior):

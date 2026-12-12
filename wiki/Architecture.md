@@ -293,6 +293,10 @@ IPC handlers are modularized by domain under `src/main/ipc/` (`ai.ts`, `binary.t
 | `orchestrator:background-activities-*` | R↔M | List, stop, stop-all, and subscribe (`orchestrator:background-activities`) to live background tasks |
 | `orchestrator:set-background-preferences` | R→M | Authoritative writer for opt-in `passiveOptimizationEnabled` & `llmMemoryExtractionEnabled` |
 | `orchestrator:set-secret-redaction` | R→M | Toggle live secret redaction (`secretRedactionEnabled`) |
+| `orchestrator:set-fallback-providers` / `check-fallbacks` | R↔M | Configure ordered provider failover chain & inspect cooldown/health status |
+| `orchestrator:get-cache-clock` / `set-idle-compact` | R↔M | Prompt-cache warmth clock & opt-in idle cold-cache compaction delay |
+| `orchestrator:list-subagents` | R←M | List persisted/resumable sub-agent runs (`subagent-store.ts`) |
+| `mcp:elicitation-response` | R→M | Answer interactive MCP Elicitation input requests from self-healing MCP servers |
 | `file:read` / `file:write` | R↔M | File operations |
 | `shell:execute` | R→M | Command execution |
 | `ai:chat-ollama-stream` | R→M | Ollama streaming |

@@ -65,6 +65,9 @@ import { registerCompactionSession, unregisterCompactionSession } from '../tools
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
+import { providerFailover } from '../provider-failover';
+import { bumpContextGeneration, recordCacheEvent, scheduleIdleCompaction } from '../prompt-cache-clock';
+import { subagentStore } from '../subagent-store';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -705,6 +708,7 @@ export class PiAgentLoop {
           unattended: options.unattended,
           contextBudgetChars: Math.max(4000, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
           onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
+          onResumeSubAgent: (subagentId: string, followUp?: string) => this.resumeSubAgent(subagentId, followUp, signal),
         };
         const harnessCallbacks = buildHarnessToolCallbacks({
           sessionId: this.sessionManager.getSessionId(),
@@ -1440,6 +1444,13 @@ export class PiAgentLoop {
   // return the last 3 assistant messages. Mirrors AgentLoop.runSubAgent() so that
   // orchestrator agents (sisyphus, atlas) can use the delegate tool in Pi engine.
   async runSubAgent(subAgentId: AgentId, task: string, signal?: AbortSignal): Promise<string> {
+    const parentSessionId = this.sessionManager.getSessionId();
+    const record = subagentStore.createRun({
+      parentSessionId,
+      agentId: subAgentId,
+      task,
+      cwd: this.cwd,
+    });
     const subSession = SessionManager.inMemory();
     const parentCtx = this.sessionManager.buildSessionContext();
     const contextParts: string[] = [];
@@ -1454,9 +1465,10 @@ export class PiAgentLoop {
       subSession.appendMessage({ id: crypto.randomUUID().slice(0, 8), role: 'system', content: '<parent_context>\n' + contextBlock + '\n</parent_context>', agentId: subAgentId, timestamp: Date.now() });
     }
     const subSessionId = subSession.getSessionId();
-    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
+    const parentNested = isNestedEngineSession(parentSessionId);
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
     if (parentNested) enterNestedEngineSession(subSessionId);
+    let runErr: unknown = null;
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
       // A sub-agent must not bypass the user's approval setting: with approval on,
@@ -1472,13 +1484,90 @@ export class PiAgentLoop {
         approvalFollowsToggle: this.currentRunFollowsToggle,
         unattended: this.currentUnattended,
       });
+    } catch (err: unknown) {
+      runErr = err;
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
     }
     const subCtx = subSession.buildSessionContext();
+    const persistedMsgs = subCtx.messages.map((m) => ({
+      role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+      content: m.content ?? '',
+      timestamp: m.timestamp ?? Date.now(),
+    }));
+    if (runErr || signal?.aborted) {
+      const errMsg = runErr instanceof Error ? runErr.message : signal?.aborted ? 'Aborted by user' : String(runErr);
+      subagentStore.failRun(record.id, errMsg, Boolean(signal?.aborted), persistedMsgs);
+      if (runErr) throw runErr;
+      return `[Sub-agent ${record.id} interrupted — resume with resume_subagent("${record.id}")]`;
+    }
     const assistantMsgs = subCtx.messages.filter(m => m.role === 'assistant' && m.content?.trim()).slice(-3);
-    return assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Sub-agent produced no output]';
+    const summary = assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Sub-agent produced no output]';
+    subagentStore.completeRun(record.id, summary, persistedMsgs);
+    return `${summary}\n\n[subagent_id: ${record.id}]`;
+  }
+
+  async resumeSubAgent(subagentId: string, followUp?: string, signal?: AbortSignal): Promise<string> {
+    const record = subagentStore.getRun(subagentId);
+    if (!record) {
+      throw new Error(`Sub-agent session "${subagentId}" not found.`);
+    }
+    const subSession = SessionManager.inMemory();
+    for (const m of record.messages) {
+      subSession.appendMessage({
+        id: crypto.randomUUID().slice(0, 8),
+        role: m.role,
+        content: m.content,
+        agentId: record.agentId as AgentId,
+        timestamp: m.timestamp,
+      });
+    }
+    const resumePrompt =
+      followUp ||
+      'Continue from where you left off and complete the remaining work for the original task.';
+    subagentStore.updateMessages(record.id, record.messages, { status: 'running', error: undefined });
+
+    const subSessionId = subSession.getSessionId();
+    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
+    registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
+    if (parentNested) enterNestedEngineSession(subSessionId);
+    let runErr: unknown = null;
+    try {
+      const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: record.cwd || this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
+      const liveMode = currentApprovalMode(this.currentApprovalMode, this.currentRunFollowsToggle);
+      await subLoop.run({
+        requestId: crypto.randomUUID().slice(0, 8),
+        agentId: record.agentId as AgentId,
+        userMessage: resumePrompt,
+        signal,
+        autoApprove: liveMode === 'autoApproveAll',
+        approvalMode: liveMode,
+        approvalFollowsToggle: this.currentRunFollowsToggle,
+        unattended: this.currentUnattended,
+      });
+    } catch (err: unknown) {
+      runErr = err;
+    } finally {
+      if (parentNested) leaveNestedEngineSession(subSessionId);
+      unregisterCompactionSession(subSessionId, subSession);
+    }
+    const subCtx = subSession.buildSessionContext();
+    const persistedMsgs = subCtx.messages.map((m) => ({
+      role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+      content: m.content ?? '',
+      timestamp: m.timestamp ?? Date.now(),
+    }));
+    if (runErr || signal?.aborted) {
+      const errMsg = runErr instanceof Error ? runErr.message : signal?.aborted ? 'Aborted by user' : String(runErr);
+      subagentStore.failRun(record.id, errMsg, Boolean(signal?.aborted), persistedMsgs);
+      if (runErr) throw runErr;
+      return `[Sub-agent ${record.id} interrupted again]`;
+    }
+    const assistantMsgs = subCtx.messages.filter(m => m.role === 'assistant' && m.content?.trim()).slice(-3);
+    const summary = assistantMsgs.map(m => m.content).join('\n\n---\n\n') || '[Resumed sub-agent produced no output]';
+    subagentStore.completeRun(record.id, summary, persistedMsgs);
+    return `${summary}\n\n[subagent_id: ${record.id}]`;
   }
 
   private resolveAgentTools(agent: AgentDefinition): ToolDefinition[] {
@@ -1615,8 +1704,8 @@ export class PiAgentLoop {
 
     let streamStartMs = 0;
     let firstOutputMs: number | null = null;
-    const textRedactor = new StreamDeltaRedactor();
-    const thoughtRedactor = new StreamDeltaRedactor();
+    let textRedactor = new StreamDeltaRedactor();
+    let thoughtRedactor = new StreamDeltaRedactor();
     const flushStreamRedactors = (): void => {
       const flushedThought = thoughtRedactor.flush();
       if (flushedThought) {
@@ -1627,6 +1716,10 @@ export class PiAgentLoop {
         this.emit({ type: 'text', requestId, delta: flushedText });
       }
     };
+    let effectiveProviderId: ProviderId = provider.id;
+    let effectiveModel = model;
+    const sessionId = this.sessionManager.getSessionId();
+    bumpContextGeneration(sessionId);
     try {
       // Never start a model generation while an interactive approval modal is awaiting user input.
       // Checked after permit acquisition (at stream admission) so approvals opened while queued
@@ -1636,62 +1729,87 @@ export class PiAgentLoop {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
-      streamStartMs = Date.now();
-      for await (const chunk of provider.stream(requestObj)) {
-        if (signal?.aborted) {
-          streamingExecutor?.abort();
-          break;
-        }
+      await providerFailover.executeWithFailover({
+        primary: { provider: provider.id, model },
+        primaryProvider: provider,
+        registry: this.providerRegistry,
+        onFallback: (notice) => {
+          this.emit({
+            type: 'provider_fallback',
+            requestId,
+            ...notice,
+          });
+        },
+        run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
+          textRedactor = new StreamDeltaRedactor();
+          thoughtRedactor = new StreamDeltaRedactor();
+          responseText = '';
+          accumulatedThoughts = '';
+          toolCalls.length = 0;
+          usage = undefined;
+          doneReason = undefined;
+          firstOutputMs = null;
+          effectiveProviderId = activePid;
+          effectiveModel = activeMod;
+          streamStartMs = Date.now();
+          const attemptReq = activeMod === requestObj.model ? requestObj : { ...requestObj, model: activeMod };
+          for await (const chunk of activeProv.stream(attemptReq)) {
+            if (signal?.aborted) {
+              streamingExecutor?.abort();
+              break;
+            }
 
-        if (chunk.type === 'text') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          responseText += chunk.text;
-          const safeDelta = textRedactor.push(chunk.text);
-          if (safeDelta) {
-            this.emit({ type: 'text', requestId, delta: safeDelta });
-          }
-        } else if (chunk.type === 'thinking') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          accumulatedThoughts += chunk.text;
-          const safeThought = thoughtRedactor.push(chunk.text);
-          if (safeThought) {
-            this.emit({ type: 'thought_delta', requestId, delta: safeThought });
-          }
-        } else if (chunk.type === 'citations') {
-          this.emit({ type: 'citations', requestId, citations: chunk.citations });
-        } else if (chunk.type === 'tool_calls') {
-          flushStreamRedactors();
-          if (firstOutputMs === null) firstOutputMs = Date.now();
-          const newCalls = chunk.toolCalls.map(tc => ({
-            id: tc.id,
-            function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
-          }));
-          toolCalls.push(...newCalls);
-          if (streamingExecutor) {
-            for (const tc of newCalls) {
-              streamingExecutor.enqueue(tc);
+            if (chunk.type === 'text') {
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              responseText += chunk.text;
+              const safeDelta = textRedactor.push(chunk.text);
+              if (safeDelta) {
+                this.emit({ type: 'text', requestId, delta: safeDelta });
+              }
+            } else if (chunk.type === 'thinking') {
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              accumulatedThoughts += chunk.text;
+              const safeThought = thoughtRedactor.push(chunk.text);
+              if (safeThought) {
+                this.emit({ type: 'thought_delta', requestId, delta: safeThought });
+              }
+            } else if (chunk.type === 'citations') {
+              this.emit({ type: 'citations', requestId, citations: chunk.citations });
+            } else if (chunk.type === 'tool_calls') {
+              flushStreamRedactors();
+              if (firstOutputMs === null) firstOutputMs = Date.now();
+              const newCalls = chunk.toolCalls.map(tc => ({
+                id: tc.id,
+                function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
+              }));
+              toolCalls.push(...newCalls);
+              if (streamingExecutor) {
+                for (const tc of newCalls) {
+                  streamingExecutor.enqueue(tc);
+                }
+              }
+            } else if (chunk.type === 'done') {
+              flushStreamRedactors();
+              if (chunk.usage) {
+                usage = { ...chunk.usage };
+              }
+              // Capture doneReason for truncation detection.
+              // CRITICAL: do NOT return early here. LlamaCppProvider sets doneReason
+              // ('stop') on EVERY response, and an early return skips the text-based
+              // tool-call extraction below — which silently disabled ALL tool calling
+              // on the llamacpp provider (the model's XML tool calls were treated as
+              // plain text, so the loop nudged/stalled instead of executing tools).
+              if (chunk.doneReason) {
+                doneReason = chunk.doneReason;
+              }
+            } else if (chunk.type === 'error') {
+              flushStreamRedactors();
+              streamingExecutor?.abort();
+              throw new Error(chunk.error || 'Provider stream error');
             }
           }
-        } else if (chunk.type === 'done') {
-          flushStreamRedactors();
-          if (chunk.usage) {
-            usage = { ...chunk.usage };
-          }
-          // Capture doneReason for truncation detection.
-          // CRITICAL: do NOT return early here. LlamaCppProvider sets doneReason
-          // ('stop') on EVERY response, and an early return skips the text-based
-          // tool-call extraction below — which silently disabled ALL tool calling
-          // on the llamacpp provider (the model's XML tool calls were treated as
-          // plain text, so the loop nudged/stalled instead of executing tools).
-          if (chunk.doneReason) {
-            doneReason = chunk.doneReason;
-          }
-        } else if (chunk.type === 'error') {
-          flushStreamRedactors();
-          streamingExecutor?.abort();
-          throw new Error(chunk.error || 'Provider stream error');
-        }
-      }
+        },
+      });
     } catch (err) {
       streamingExecutor?.abort();
       throw err;
@@ -1704,13 +1822,40 @@ export class PiAgentLoop {
     }
 
     if (!signal?.aborted && streamStartMs > 0) {
+      const clock = recordCacheEvent(sessionId, {
+        providerId: effectiveProviderId,
+        model: effectiveModel,
+        cacheReadTokens: usage?.cacheReadTokens,
+        inputTokens: usage?.promptTokens,
+      });
+      this.emit({
+        type: 'cache_clock',
+        requestId,
+        sessionId: clock.sessionId,
+        status: clock.status,
+        providerId: clock.providerId,
+        model: clock.model,
+        expiresAt: clock.expiresAt,
+        remainingMs: clock.remainingMs,
+        cacheReadTokens: clock.cacheReadTokens,
+      });
+      const idleSec = this.providerRegistry.getSettings()?.idleCompactAfterSeconds ?? 0;
+      if (idleSec > 0) {
+        scheduleIdleCompaction(sessionId, idleSec, () => {
+          this.emit({
+            type: 'custom',
+            requestId,
+            data: { subType: 'idle_cache_cold_compact_ready', sessionId },
+          });
+        });
+      }
       const throughput = computeThroughputSample({
         usage,
         streamStartMs,
         firstOutputMs,
         streamEndMs: Date.now(),
         outputChars: responseText.length + accumulatedThoughts.length,
-        model,
+        model: effectiveModel,
       });
       if (throughput) {
         this.emit({
@@ -1761,6 +1906,7 @@ export class PiAgentLoop {
       // Remaining context (chars) so budget-aware tools (read_file) can fit output.
       contextBudgetChars: Math.max(0, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
       onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
+      onResumeSubAgent: (subagentId: string, followUp?: string) => this.resumeSubAgent(subagentId, followUp, signal),
     };
 
     const harnessCallbacks = buildHarnessToolCallbacks({

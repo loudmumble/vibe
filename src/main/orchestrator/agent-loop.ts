@@ -60,6 +60,8 @@ import { mightRequireInteractiveApproval } from './permissions';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from './iteration-limits';
 import { redactStreamEvent } from './secret-redactor';
+import { providerFailover } from './provider-failover';
+import { bumpContextGeneration, recordCacheEvent } from './prompt-cache-clock';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
 import { resolveEffectiveContextLimit } from './context-limit';
@@ -1989,89 +1991,131 @@ export class AgentLoop {
     }
 
     log.info(`[AgentLoop] Calling provider "${provider.id}" with model "${request.model}"...`);
-    const streamStartMs = Date.now();
+    let streamStartMs = Date.now();
     let firstOutputMs: number | null = null;
-    let chunkCount = 0;
-    for await (const chunk of provider.stream(request)) {
-      if (signal?.aborted) break;
-      chunkCount++;
-      if (chunkCount === 1) log.debug(`[AgentLoop] Received first chunk from "${provider.id}"`);
+    let effectiveProviderId: ProviderId = provider.id;
+    let effectiveModel = model;
+    const sessionId = this.sessionManager.getSessionId();
+    bumpContextGeneration(sessionId);
 
-      switch (chunk.type) {
-        case 'text':
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          accumulatedText += chunk.text;
-          if (!silent) {
-            this.emit({ type: 'text', requestId, accumulated: accumulatedText });
-            if (this.activeMuxPaneId) {
-              muxManager.socketClient.request('pane.send_text', { pane_id: this.activeMuxPaneId, text: chunk.text.replace(/\n/g, '\r\n') }).catch(() => {});
-            }
-            // Real-time task list parsing: emit task_update as soon as a complete
-            // <task_list> block or markdown checkboxes appear in the accumulated text.
-            const hasXmlTaskList = accumulatedText.includes('<task_list>');
-            const hasMdCheckbox = MD_CHECKBOX_REGEX.test(accumulatedText);
-            if (hasXmlTaskList || hasMdCheckbox) {
-              log.debug(`[TaskList:stream] Detected task pattern - xml:${hasXmlTaskList} md:${hasMdCheckbox}`);
-              const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
-              log.debug(`[TaskList:stream] Parsed ${parsedTasks.length} tasks`);
-              if (parsedTasks.length > 0) {
-                const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
-                log.debug(`[TaskList:stream] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
-                if (taskHash !== lastTaskHash) {
-                  lastTaskHash = taskHash;
-                  log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
-                  this.emit({ type: 'task_update', requestId, agentId: agent.id, model, tasks: parsedTasks });
-                  this._persistTasks(parsedTasks);
-                } else {
-                  log.debug(`[TaskList:stream] Skipped - hash unchanged`);
+    await providerFailover.executeWithFailover({
+      primary: { provider: provider.id, model },
+      primaryProvider: provider,
+      registry: this.providerRegistry,
+      onFallback: (notice) => {
+        if (!silent) this.emit({ type: 'provider_fallback', requestId, ...notice });
+      },
+      run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
+        accumulatedText = '';
+        accumulatedThoughts = '';
+        toolCalls.length = 0;
+        usage = undefined;
+        doneReason = '';
+        firstOutputMs = null;
+        effectiveProviderId = activePid;
+        effectiveModel = activeMod;
+        streamStartMs = Date.now();
+        let chunkCount = 0;
+        const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
+        for await (const chunk of activeProv.stream(attemptReq)) {
+          if (signal?.aborted) break;
+          chunkCount++;
+          if (chunkCount === 1) log.debug(`[AgentLoop] Received first chunk from "${activeProv.id}"`);
+
+          switch (chunk.type) {
+            case 'text':
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              accumulatedText += chunk.text;
+              if (!silent) {
+                this.emit({ type: 'text', requestId, accumulated: accumulatedText });
+                if (this.activeMuxPaneId) {
+                  muxManager.socketClient.request('pane.send_text', { pane_id: this.activeMuxPaneId, text: chunk.text.replace(/\n/g, '\r\n') }).catch(() => {});
+                }
+                // Real-time task list parsing: emit task_update as soon as a complete
+                // <task_list> block or markdown checkboxes appear in the accumulated text.
+                const hasXmlTaskList = accumulatedText.includes('<task_list>');
+                const hasMdCheckbox = MD_CHECKBOX_REGEX.test(accumulatedText);
+                if (hasXmlTaskList || hasMdCheckbox) {
+                  log.debug(`[TaskList:stream] Detected task pattern - xml:${hasXmlTaskList} md:${hasMdCheckbox}`);
+                  const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
+                  log.debug(`[TaskList:stream] Parsed ${parsedTasks.length} tasks`);
+                  if (parsedTasks.length > 0) {
+                    const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
+                    log.debug(`[TaskList:stream] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
+                    if (taskHash !== lastTaskHash) {
+                      lastTaskHash = taskHash;
+                      log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
+                      this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
+                      this._persistTasks(parsedTasks);
+                    } else {
+                      log.debug(`[TaskList:stream] Skipped - hash unchanged`);
+                    }
+                  }
                 }
               }
-            }
-          }
-          break;
+              break;
 
-        case 'tool_calls':
-          if (firstOutputMs === null) firstOutputMs = Date.now();
-          for (const tc of chunk.toolCalls) {
-            toolCalls.push({
-              id: tc.id || genId(),
-              function: {
-                name: tc.name,
-                arguments: tc.arguments,
-              },
-            });
-          }
-          break;
+            case 'tool_calls':
+              if (firstOutputMs === null) firstOutputMs = Date.now();
+              for (const tc of chunk.toolCalls) {
+                toolCalls.push({
+                  id: tc.id || genId(),
+                  function: {
+                    name: tc.name,
+                    arguments: tc.arguments,
+                  },
+                });
+              }
+              break;
 
-        case 'thinking':
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          if (!silent) {
-            accumulatedThoughts += chunk.text;
-            this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
-          }
-          break;
+            case 'thinking':
+              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+              if (!silent) {
+                accumulatedThoughts += chunk.text;
+                this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
+              }
+              break;
 
-        case 'done':
-          doneReason = chunk.doneReason;
-          // Capture usage stats from provider (all providers emit this)
-          if (chunk.usage) {
-            usage = { ...chunk.usage };
-          }
-          break;
+            case 'done':
+              doneReason = chunk.doneReason;
+              // Capture usage stats from provider (all providers emit this)
+              if (chunk.usage) {
+                usage = { ...chunk.usage };
+              }
+              break;
 
-        case 'error':
-          throw new Error(chunk.error);
-      }
-    }
+            case 'error':
+              throw new Error(chunk.error);
+          }
+        }
+      },
+    });
 
     if (!silent && !signal?.aborted) {
+      const clock = recordCacheEvent(sessionId, {
+        providerId: effectiveProviderId,
+        model: effectiveModel,
+        cacheReadTokens: usage?.cacheReadTokens,
+        inputTokens: usage?.promptTokens,
+      });
+      this.emit({
+        type: 'cache_clock',
+        requestId,
+        sessionId: clock.sessionId,
+        status: clock.status,
+        providerId: clock.providerId,
+        model: clock.model,
+        expiresAt: clock.expiresAt,
+        remainingMs: clock.remainingMs,
+        cacheReadTokens: clock.cacheReadTokens,
+      });
       const throughput = computeThroughputSample({
         usage,
         streamStartMs,
         firstOutputMs,
         streamEndMs: Date.now(),
         outputChars: accumulatedText.length + accumulatedThoughts.length,
-        model,
+        model: effectiveModel,
       });
       if (throughput) {
         this.emit({

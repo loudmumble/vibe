@@ -19,6 +19,8 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   trusted?: boolean;
   pinnedToolHashes?: Record<string, string>;
+  /** Tool names on this server disabled via live toggles without reconnecting. */
+  disabledTools?: string[];
 }
 
 const ENC_PREFIX = 'enc:';
@@ -130,6 +132,7 @@ export function upsertMcpServer(cfg: McpServerConfig): McpServerConfig {
   const merged: McpServerConfig = {
     ...cfg,
     pinnedToolHashes: cfg.pinnedToolHashes ?? existing?.pinnedToolHashes,
+    disabledTools: cfg.disabledTools ?? existing?.disabledTools,
   };
   if (idx >= 0) {
     servers[idx] = merged;
@@ -142,6 +145,7 @@ export function upsertMcpServer(cfg: McpServerConfig): McpServerConfig {
     headers: merged.headers ? { ...merged.headers } : undefined,
     env: merged.env ? { ...merged.env } : undefined,
     pinnedToolHashes: merged.pinnedToolHashes ? { ...merged.pinnedToolHashes } : undefined,
+    disabledTools: merged.disabledTools ? [...merged.disabledTools] : undefined,
   };
 }
 
@@ -166,4 +170,24 @@ export function setMcpToolPin(serverId: string, toolName: string, hash: string):
     },
   };
   writeRawServers(servers);
+}
+
+export function setMcpToolDisabled(serverId: string, toolName: string, disabled: boolean): McpServerConfig | null {
+  const servers = listMcpServers();
+  const idx = servers.findIndex((srv) => srv.id === serverId);
+  if (idx < 0) return null;
+  const current = servers[idx];
+  const nextSet = new Set<string>(current.disabledTools ?? []);
+  if (disabled) {
+    nextSet.add(toolName);
+  } else {
+    nextSet.delete(toolName);
+  }
+  const updated: McpServerConfig = {
+    ...current,
+    disabledTools: Array.from(nextSet),
+  };
+  servers[idx] = updated;
+  writeRawServers(servers);
+  return updated;
 }

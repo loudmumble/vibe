@@ -15,7 +15,7 @@ Vibe's built-in tools are registered at orchestrator init and routed through the
 | File Read | `read_file`, `list_dir`, `search_code`, `glob`, `semantic_search` | `canRead` |
 | File Write | `write_file`, `edit_file` | `canWrite` |
 | Code Intelligence | `get_diagnostics`, `find_references`, `go_to_definition` | `canRead` (read-only TS compiler) |
-| Shell | `bash` | `canExecute` |
+| Shell & Bg Processes | `bash`, `process_start`, `process_output`, `process_input`, `process_stop`, `process_list` | `canExecute` (`process_start`/`input`/`stop` in `DESTRUCTIVE_TOOLS`) |
 | Git | `git_status`, `git_diff`, `git_log`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push` | `canGit` |
 | Knowledge / Memory | `wiki_search`, `wiki_read`, `wiki_write`, `wiki_lint`, `compile_brain` | `canRead` (`canWrite` for `wiki_write`) |
 | Binary & Direct RE | `binary_analyze`, `decompile`, `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, `gdb_run`, Mona tools | `canAnalyzeBinary` (plus `canExecute` for `gdb_run`) |
@@ -25,7 +25,7 @@ Vibe's built-in tools are registered at orchestrator init and routed through the
 | Knowledge graph | `graphify_query`, `graphify_path`, `graphify_explain` | `canRead` |
 | Productivity | `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`, `calendar_delete` | Special |
 | Security | `attack_path_generate`, `exploit_guidance_get`, `athena_ingest`, `atlas_matrix_get`, `probe_payload_select`, `evasion_mutate` | `canExecute` |
-| Agent / System | `delegate`, `task_complete`, `update_task_list`, `compact_context`, `tool_search` | Orchestrator / Harness |
+| Agent / System | `delegate`, `resume_subagent`, `task_complete`, `update_task_list`, `compact_context`, `tool_search` | Orchestrator / Harness |
 
 Tools marked **(runner)** below run as the `vibe-agent` service account when it is installed — see [Tool runner](#tool-runner-service-account--ephemeral-sandbox).
 

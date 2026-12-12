@@ -323,7 +323,7 @@ const WRITE_TOOLS = [
 ] as const;
 
 const EXEC_TOOLS = [
-  'bash',
+  'bash', 'process_start', 'process_output', 'process_input', 'process_stop', 'process_list',
 ] as const;
 
 const GIT_TOOLS = [
@@ -346,7 +346,7 @@ const SECURITY_TOOLS = [
 ] as const;
 
 const DELEGATE_TOOLS = [
-  'delegate',
+  'delegate', 'resume_subagent',
 ] as const;
 
 const SYSTEM_TOOLS = [

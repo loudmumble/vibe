@@ -185,12 +185,12 @@ The Agent is an autonomous AI loop with access to real tools. Across **Pi.dev**,
 | Tool Group | Description |
 |------------|-------------|
 | Read/write files | Read and write files via the path-jailed tool pipeline (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`) |
-| Run shell commands | Execute commands (`bash`, routed through `vibe-agent` / Ephemeral Sandbox) with shell write detection and unattended shipping guards |
+| Run shell & background processes | Execute commands (`bash`, OOM-scoped via `systemd-run --user --scope` when available, routed through `vibe-agent` / Ephemeral Sandbox) plus managed background process tools (`process_start`, `process_output`, `process_input`, `process_stop`, `process_list`) |
 | Search code | Grep across directories with file pattern filter (`search_code`, `semantic_search`), plus deferred `tool_search` |
 | Code Intelligence & Post-Edit Diagnostics | Read-only `get_diagnostics`, `find_references`, `go_to_definition`, plus automatic multi-language post-edit LSP/CLI diagnostics (`post-edit-diagnostics.ts`) showing only newly introduced errors |
 | Binary & Direct Reverse Engineering | `binary_analyze`, `decompile`, plus direct RE tools: `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, and sandboxed `gdb_run` |
 | IDE Engine Tools | Direct tools for **AutoResearch** (`autoresearch_*`), **MojoDojo** (`mojodojo_*`), **The Library** (`library_list`/`search`/`read`/`add_*`, read & raw-source ingest only), and **Benchmark** (`benchmark_*`). **Meta-Harness** is intentionally kept user-only via the UI |
-| Workflows & Bundled Skills | `run_fresh_review` (isolated `/review`), `write_handoff_doc` (`/handoff`), `land_side_branch_pr` (gated `/land`), `icm_install_tools`, `icm_validate`, and workspace-bound `read_skill_resource` |
+| Workflows, Delegation & Bundled Skills | `delegate`, `resume_subagent`, `run_fresh_review` (isolated `/review`), `write_handoff_doc` (`/handoff`), `land_side_branch_pr` (gated `/land`), `icm_install_tools`, `icm_validate`, and workspace-bound `read_skill_resource` |
 | Browser & Visual Automation | Headless Puppeteer (`browser_*`) and sandboxed visual `computer_use` (1280×800 viewport) |
 | Attack Path AI & Security | `attack_path_generate`, `exploit_guidance_get`, `athena_ingest`, `atlas_matrix_get`, `probe_payload_select`, `evasion_mutate` |
 
@@ -199,6 +199,10 @@ The Agent is an autonomous AI loop with access to real tools. Across **Pi.dev**,
 All three agent engines (`PiAgentLoop`, `MythosAgentLoop`, `LegacyAgentLoop`) share the unified `harness-middleware.ts` runtime:
 - **Iteration Step Budget (`0` = Unlimited, Default `500`)** — primary coding/orchestrator agents default to **500** steps (`iteration-limits.ts`). Enter `0` in the Orchestrator or TUI step-limit field to run with **unlimited** steps, or enter any positive integer ceiling. Leaving the override cleared follows the selected agent's default.
 - **StatusBar Model Read/Write `tok/s` Throughput** — the bottom StatusBar displays live prompt-processing (read) and token-generation (write) speeds in `tok/s` right next to the context meter.
+- **Inline `Esc`-`Esc` Prompt Rewind** — press `Esc` twice in the Orchestrator input to step backward/forward (`←`/`→`) through prior user prompts and press `Enter` (`Fork & Edit`) to fork the session at that turn with the prompt restored for editing.
+- **Resumable Sub-Agents & Self-Healing MCP** — delegated sub-agent runs persist in `subagent-store.ts` and can be continued via `resume_subagent`; MCP servers auto-reconnect on disconnect and render interactive **MCP Elicitation** cards when a server requests structured user input.
+- **Prompt-Cache Clock & Provider Failover** — tracks cache warmth (`orchestrator:get-cache-clock`), supports opt-in idle cold-cache compaction (`orchestrator:set-idle-compact`), and automatically fails over across configured `fallbackProviders` on 429/auth/transient errors.
+- **VibeMux OSC `7501` / `7577` Telemetry** — Vibe CLI emits `OSC 7501` (agent state badges) and `OSC 7577` (resumable session metadata) parsed natively by `vibe-mux`.
 - **Plan Mode (Read-Only)** — toggle harness-enforced read-only exploration before allowing edits.
 - **Session Forking & Zero-Commit Checkpoints** — fork a session from any turn or snapshot/restore workspace state without creating git commits.
 - **Worktree A/B Arena** — run competing models/prompts side-by-side in isolated git worktrees and compare diffs.

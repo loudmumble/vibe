@@ -94,3 +94,56 @@ export const delegateTool: ToolDefinition = {
     }
   },
 };
+
+export const resumeSubagentTool: ToolDefinition = {
+  id: 'resume_subagent',
+  description:
+    'Resume a previously interrupted or completed sub-agent session from ~/.vibe/sessions/subagents/ by ID, preserving its prior conversation history and optionally giving a follow-up instruction.',
+  parameters: [
+    {
+      name: 'subagent_id',
+      type: 'string',
+      description: 'The sub-agent run ID to resume (e.g. "sub_a1b2c3d4e5")',
+      required: true,
+    },
+    {
+      name: 'follow_up',
+      type: 'string',
+      description: 'Optional follow-up instruction (defaults to continuing the interrupted task)',
+      required: false,
+    },
+  ],
+  execute: async (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ): Promise<ToolResult> => {
+    const subagentId = String(args.subagent_id ?? '').trim();
+    const followUp = typeof args.follow_up === 'string' && args.follow_up.trim()
+      ? args.follow_up.trim()
+      : undefined;
+
+    if (!subagentId) {
+      return { success: false, output: 'Missing required parameter: subagent_id.' };
+    }
+    if (!ctx.onResumeSubAgent) {
+      return {
+        success: false,
+        output: 'Sub-agent resumption is not available in this execution context.',
+      };
+    }
+
+    try {
+      const result = await ctx.onResumeSubAgent(subagentId, followUp);
+      return {
+        success: true,
+        output: result || '[Resumed sub-agent completed with no output]',
+      };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        output: `Failed to resume sub-agent "${subagentId}": ${message}`,
+      };
+    }
+  },
+};
