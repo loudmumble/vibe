@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as os from 'os';
 import {
   DEFAULT_AGENT_MAX_ITERATIONS,
+  normalizeIterationLimitInput,
   resolveIterationLimit,
   formatIterationLimit,
 } from './iteration-limits';
@@ -27,6 +28,15 @@ describe('iteration-limits', () => {
     expect(res).toEqual({ displayMax: 0, budget: Infinity, isUnlimited: true });
     expect(formatIterationLimit(res.displayMax)).toBe('∞');
     expect(formatIterationLimit(res.budget)).toBe('∞');
+  });
+
+  it('never turns positive fractional limits (< 1) into unlimited', () => {
+    expect(normalizeIterationLimitInput(0.5)).toBe(1);
+    expect(normalizeIterationLimitInput(0.01)).toBe(1);
+    expect(normalizeIterationLimitInput(2.9)).toBe(2);
+    expect(normalizeIterationLimitInput(0)).toBe(0);
+    expect(normalizeIterationLimitInput(-1)).toBeUndefined();
+    expect(resolveIterationLimit(0.5, 500)).toEqual({ displayMax: 1, budget: 1, isUnlimited: false });
   });
 
   it('falls back to agent default when override is undefined, null, negative, or NaN', () => {
@@ -83,11 +93,24 @@ describe('custom persona maxIterations validation', () => {
     vi.resetModules();
   });
 
-  it('accepts 0 (unlimited) and values above 100', async () => {
-    const { addCustomPersona } = await import('./custom-personas');
+  it('accepts 0 (unlimited) and values above 100 and stores unlimited personas downgrade-safely', async () => {
+    const { addCustomPersona, listCustomPersonas } = await import('./custom-personas');
     expect(addCustomPersona(basePersona('custom-unlim-0', 0)).success).toBe(true);
     expect(addCustomPersona(basePersona('custom-unlim-500', 500)).success).toBe(true);
     expect(addCustomPersona(basePersona('custom-unlim-25k', 25000)).success).toBe(true);
+
+    // On disk, unlimited persona stores a positive fallback maxIterations + unlimitedIterations: true
+    // so an older binary downgrading doesn't execute a 0-iteration loop.
+    const rawOnDisk = JSON.parse(
+      fs.readFileSync(path.join(tmpHome, '.vibe', 'custom-personas.json'), 'utf-8'),
+    ) as Array<{ id: string; maxIterations: number; unlimitedIterations?: boolean }>;
+    const onDiskUnlim = rawOnDisk.find((p) => p.id === 'custom-unlim-0');
+    expect(onDiskUnlim?.maxIterations).toBe(500);
+    expect(onDiskUnlim?.unlimitedIterations).toBe(true);
+
+    // Reloading on this version restores maxIterations: 0 seamlessly.
+    const reloaded = listCustomPersonas().find((p) => p.id === 'custom-unlim-0');
+    expect(reloaded?.maxIterations).toBe(0);
   });
 
   it('rejects negative or non-integer values', async () => {

@@ -379,6 +379,8 @@ agentId: effectiveAgent,
 
           {/* Max Iterations */}
           {(() => {
+            const defaultMaxIter = agents.find((a) => a.id === effectiveAgent)?.maxIterations ?? 500;
+            const defaultLabel = defaultMaxIter === 0 ? '∞' : String(defaultMaxIter);
             const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
             const isUnlimited = effectiveMaxIter === 0;
             return (
@@ -392,16 +394,19 @@ agentId: effectiveAgent,
                 <div className="flex items-center gap-1.5">
                   <NumberInput
                     min={0}
-                    defaultValue={500}
+                    defaultValue={defaultMaxIter}
                     value={effectiveMaxIter}
-                    onChange={v => setMaxIterOverride(v)}
+                    onChange={v => {
+                      if (v === effectiveMaxIter) return;
+                      setMaxIterOverride(v);
+                    }}
                     title="Max agent iterations (0 = unlimited)"
                     className={inputCls}
                   />
                   <button
                     type="button"
                     onClick={() => setMaxIterOverride(isUnlimited ? null : 0)}
-                    title={isUnlimited ? 'Reset to agent default (500)' : 'Set to 0 (unlimited steps)'}
+                    title={isUnlimited ? `Reset to agent default (${defaultLabel})` : 'Set to 0 (unlimited steps)'}
                     className={`px-2 py-1 rounded border text-[10px] font-mono flex-shrink-0 transition-colors ${
                       isUnlimited
                         ? 'bg-mauve/20 text-mauve border-mauve/50'
@@ -412,7 +417,7 @@ agentId: effectiveAgent,
                   </button>
                 </div>
                 <div className="text-overlay0 text-[9px] mt-0.5">
-                  0 = unlimited · default 500
+                  0 = unlimited · default {defaultLabel}
                 </div>
               </div>
             );

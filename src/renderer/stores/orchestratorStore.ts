@@ -2396,7 +2396,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   setMaxIterOverride: (n: number | null) => {
-    if (n === null || !Number.isFinite(n)) {
+    if (n === null || !Number.isFinite(n) || n < 0) {
       const active = get().agents.find((a) => a.id === get().activeAgent);
       set({
         maxIterOverride: null,
@@ -2404,7 +2404,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       });
       return;
     }
-    const normalized = Math.max(0, Math.floor(n));
+    const normalized = n === 0 ? 0 : Math.max(1, Math.floor(n));
     set({ maxIterOverride: normalized, maxIterations: normalized });
   },
 

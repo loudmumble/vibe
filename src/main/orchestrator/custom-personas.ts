@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as os from 'os';
 import log from 'electron-log';
 import type { AgentDefinition, AgentId, ToolId, AgentPermissions } from './types';
+import { DEFAULT_AGENT_MAX_ITERATIONS } from './iteration-limits';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -84,6 +85,11 @@ function ensureConfigDir(): void {
   }
 }
 
+interface StoredPersonaRecord extends CustomPersonaConfig {
+  /** Persisted alongside a finite fallback maxIterations so older binaries don't run 0-step loops on downgrade. */
+  unlimitedIterations?: boolean;
+}
+
 function readPersonasFile(): CustomPersonaConfig[] {
   try {
     if (!fs.existsSync(PERSONAS_FILE)) {
@@ -107,7 +113,13 @@ function readPersonasFile(): CustomPersonaConfig[] {
     if (valid.length < parsed.length) {
       log.warn(`[CustomPersonas] Filtered out ${parsed.length - valid.length} invalid persona entries`);
     }
-    return valid as unknown as CustomPersonaConfig[];
+    return (valid as unknown as StoredPersonaRecord[]).map((item) => {
+      const { unlimitedIterations, ...rest } = item;
+      if (unlimitedIterations === true) {
+        return { ...rest, maxIterations: 0 };
+      }
+      return rest;
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     log.error('[CustomPersonas] Failed to read personas file:', msg);
@@ -117,7 +129,12 @@ function readPersonasFile(): CustomPersonaConfig[] {
 
 function writePersonasFile(personas: CustomPersonaConfig[]): void {
   ensureConfigDir();
-  fs.writeFileSync(PERSONAS_FILE, JSON.stringify(personas, null, 2), 'utf-8');
+  const serialized: StoredPersonaRecord[] = personas.map((p) =>
+    p.maxIterations === 0
+      ? { ...p, maxIterations: DEFAULT_AGENT_MAX_ITERATIONS, unlimitedIterations: true }
+      : p,
+  );
+  fs.writeFileSync(PERSONAS_FILE, JSON.stringify(serialized, null, 2), 'utf-8');
 }
 
 // ─── Validation ──────────────────────────────────────────────────────────────

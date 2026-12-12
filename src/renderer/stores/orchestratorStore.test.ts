@@ -113,6 +113,16 @@ describe('orchestratorStore — parallel slot state & safety toggles', () => {
     expect(useOrchestratorStore.getState().maxIterOverride).toBe(25000);
     expect(useOrchestratorStore.getState().maxIterations).toBe(25000);
 
+    // Positive fractions below 1 must stay finite (>= 1), never flip to unlimited (0)
+    store.setMaxIterOverride(0.5);
+    expect(useOrchestratorStore.getState().maxIterOverride).toBe(1);
+    expect(useOrchestratorStore.getState().maxIterations).toBe(1);
+
+    // Negative values reset to agent default (null), never flip to unlimited (0)
+    store.setMaxIterOverride(-3);
+    expect(useOrchestratorStore.getState().maxIterOverride).toBeNull();
+    expect(useOrchestratorStore.getState().maxIterations).toBe(500);
+
     store.setMaxIterOverride(null);
     expect(useOrchestratorStore.getState().maxIterOverride).toBeNull();
     expect(useOrchestratorStore.getState().maxIterations).toBe(500);

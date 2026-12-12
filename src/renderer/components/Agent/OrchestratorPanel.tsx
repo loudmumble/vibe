@@ -363,6 +363,7 @@ const OrchestratorScopeDrawer: React.FC<{
 
         {/* Max Iterations */}
         {(() => {
+          const defaultLabel = defaultMaxIterations === 0 ? '∞' : String(defaultMaxIterations);
           const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
           const isUnlimited = effectiveMaxIter === 0;
           return (
@@ -378,14 +379,17 @@ const OrchestratorScopeDrawer: React.FC<{
                   min={0}
                   defaultValue={defaultMaxIterations}
                   value={effectiveMaxIter}
-                  onChange={v => setMaxIterOverride(v)}
+                  onChange={v => {
+                    if (v === effectiveMaxIter) return;
+                    setMaxIterOverride(v);
+                  }}
                   title="Max agent iterations (0 = unlimited)"
                   className={inputCls}
                 />
                 <button
                   type="button"
                   onClick={() => setMaxIterOverride(isUnlimited ? null : 0)}
-                  title={isUnlimited ? `Reset to agent default (${defaultMaxIterations})` : 'Set to 0 (unlimited steps)'}
+                  title={isUnlimited ? `Reset to agent default (${defaultLabel})` : 'Set to 0 (unlimited steps)'}
                   className={`px-2 py-1 rounded border text-[10px] font-mono flex-shrink-0 transition-colors ${
                     isUnlimited
                       ? 'bg-mauve/20 text-mauve border-mauve/50'
@@ -396,7 +400,7 @@ const OrchestratorScopeDrawer: React.FC<{
                 </button>
               </div>
               <div className="text-overlay0 text-[9px] mt-0.5">
-                0 = unlimited · default {defaultMaxIterations}
+                0 = unlimited · default {defaultLabel}
               </div>
             </div>
           );
@@ -1223,7 +1227,7 @@ useEffect(() => {
     setPersonaColor('#cba6f7');
     setPersonaTemperature(0.7);
     setPersonaTopP(0.9);
-    setPersonaMaxIterations(200);
+    setPersonaMaxIterations(500);
     setPersonaThinkingBudget(0);
     setPersonaDefaultModel('');
     setPersonaFormError('');
@@ -2985,7 +2989,10 @@ useEffect(() => {
                       min={0}
                       defaultValue={defaultMaxIter}
                       value={effectiveMaxIter}
-                      onChange={v => setMaxIterOverride(v)}
+                      onChange={v => {
+                        if (v === effectiveMaxIter) return;
+                        setMaxIterOverride(v);
+                      }}
                       title="Max agent iterations (0 = unlimited)"
                       className="w-20 bg-surface0 border border-surface1 rounded px-1 py-0.5 text-text outline-none focus:border-mauve text-[10px] text-center"
                     />

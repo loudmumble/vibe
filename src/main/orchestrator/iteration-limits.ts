@@ -23,6 +23,22 @@ export interface ResolvedIterationLimit {
 }
 
 /**
+ * Normalize an external iteration-limit input:
+ *  - explicit `0` → `0` (unlimited)
+ *  - positive finite number → `Math.max(1, Math.floor(value))` (never floors positive fractions to 0)
+ *  - negative / non-finite / null / undefined → `undefined` (use fallback)
+ */
+export function normalizeIterationLimitInput(value: number | null | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  if (value === 0) {
+    return 0;
+  }
+  return Math.max(1, Math.floor(value));
+}
+
+/**
  * Resolve an optional iteration-limit override against a fallback agent default.
  * Optional `secondaryOverride` supports legacy `options.maxIterations` after `options.maxIterOverride`.
  */
@@ -31,16 +47,11 @@ export function resolveIterationLimit(
   fallbackMax: number,
   secondaryOverride?: number | null,
 ): ResolvedIterationLimit {
-  let chosen: number;
-  if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
-    chosen = Math.floor(override);
-  } else if (typeof secondaryOverride === 'number' && Number.isFinite(secondaryOverride) && secondaryOverride >= 0) {
-    chosen = Math.floor(secondaryOverride);
-  } else if (typeof fallbackMax === 'number' && Number.isFinite(fallbackMax) && fallbackMax >= 0) {
-    chosen = Math.floor(fallbackMax);
-  } else {
-    chosen = DEFAULT_AGENT_MAX_ITERATIONS;
-  }
+  const chosen =
+    normalizeIterationLimitInput(override) ??
+    normalizeIterationLimitInput(secondaryOverride) ??
+    normalizeIterationLimitInput(fallbackMax) ??
+    DEFAULT_AGENT_MAX_ITERATIONS;
 
   if (chosen === 0) {
     return { displayMax: 0, budget: Infinity, isUnlimited: true };
