@@ -79,6 +79,7 @@ class LspServer {
   private diagnosticsByUri = new Map<string, { version: number; diagnostics: LspDiagnosticItem[] }>();
   private diagWaiters = new Map<string, Array<{ targetVersion: number; acceptUnversioned: boolean; resolve: (diags: LspDiagnosticItem[] | null) => void }>>();
   private tempSyncUris = new Set<string>(); // URIs temporarily opened only for post-edit checks
+  private unversionedTaintedUris = new Set<string>(); // URIs with a prior timed-out unversioned temp open
   private serverEmitsVersions = false;
   private initialized = false;
   private disposed = false;
@@ -202,9 +203,13 @@ class LspServer {
         : [];
       const isOpen = this.opened.has(uri);
       const openVersion = this.opened.get(uri);
+      // Capture temp-open ownership BEFORE resolving waiters, because w.resolve()
+      // synchronously invokes didClose and deletes `uri` from `tempSyncUris`.
+      const isTempSyncUri = this.tempSyncUris.has(uri);
       const reportedVersion = typeof msg.params.version === 'number' ? msg.params.version : undefined;
       if (reportedVersion !== undefined) {
         this.serverEmitsVersions = true;
+        this.unversionedTaintedUris.delete(uri);
       }
 
       if (isOpen && reportedVersion !== undefined) {
@@ -226,9 +231,10 @@ class LspServer {
           if (remaining.length > 0) this.diagWaiters.set(uri, remaining);
           else this.diagWaiters.delete(uri);
         }
-      } else if (isOpen && reportedVersion === undefined && !this.serverEmitsVersions) {
+      } else if (isOpen && reportedVersion === undefined && !this.serverEmitsVersions && !this.unversionedTaintedUris.has(uri)) {
         // Revision-safe path for LSP servers that omit `params.version`:
-        // never fabricate or cache a version, and only satisfy fresh temp-open
+        // never fabricate or cache a version, never accept after a prior
+        // unversioned timeout on this URI, and only satisfy fresh temp-open
         // waiters whose document revision has not changed since open.
         const waiters = this.diagWaiters.get(uri);
         if (waiters && waiters.length > 0) {
@@ -247,7 +253,7 @@ class LspServer {
 
       // Do not broadcast diagnostics for temporary post-edit disk snapshots
       // onto the human editor's unversioned `lsp:diagnostics` marker channel.
-      if (!this.tempSyncUris.has(uri)) {
+      if (!isTempSyncUri) {
         const win = this.getWindow();
         if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
           win.webContents.send('lsp:diagnostics', { language: this.language, uri, diagnostics: msg.params.diagnostics });
@@ -341,7 +347,7 @@ class LspServer {
 
       const waiter = {
         targetVersion,
-        acceptUnversioned: !wasAlreadyOpen,
+        acceptUnversioned: !wasAlreadyOpen && !this.unversionedTaintedUris.has(uri),
         resolve: (diags: LspDiagnosticItem[] | null) => {
           if (settled) return;
           settled = true;
@@ -364,6 +370,12 @@ class LspServer {
         }
         const cached = this.diagnosticsByUri.get(uri);
         const result = this.opened.has(uri) && cached && cached.version === targetVersion ? cached.diagnostics : null;
+        if (!wasAlreadyOpen && !this.serverEmitsVersions && result === null) {
+          // A late unversioned publication from this timed-out temporary open
+          // could arrive during a subsequent reopen — taint this URI so later
+          // unversioned publications cannot be misattributed to a newer snapshot.
+          this.unversionedTaintedUris.add(uri);
+        }
         if (!wasAlreadyOpen && this.opened.get(uri) === targetVersion) {
           this.notify('textDocument/didClose', { textDocument: { uri } });
         }

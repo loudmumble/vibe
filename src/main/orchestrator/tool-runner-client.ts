@@ -19,6 +19,7 @@ import * as net from 'net';
 import log from 'electron-log';
 import type { ToolContext, ToolDefinition, ToolResult } from './types';
 import { isPathAllowed, pathDeniedMessage } from './tools/path-jail';
+import { checkHardenedShellFloor, checkUnattendedShippingGuard } from './unattended-guard';
 import type { PathAccess } from './permission-store';
 import {
   DEFAULT_TOOL_RUNNER_SOCKET,
@@ -198,8 +199,18 @@ export class ToolRunnerClient {
     return false;
   }
 
-  /** Run a tool in the service. The path jail is checked here, where the user's folder grants live. */
+  /** Run a tool in the service. The path jail and non-waivable guards are checked here before crossing the socket. */
   async execute(tool: ToolDefinition, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+    if (tool.id === 'bash' && typeof args.command === 'string') {
+      const floor = checkHardenedShellFloor(args.command);
+      if (floor.blocked) {
+        return { success: false, output: `${floor.reason}\nDo not retry the same command — it will be blocked again.` };
+      }
+    }
+    const unattendedVerdict = checkUnattendedShippingGuard(tool.id, args, ctx.unattended);
+    if (unattendedVerdict.blocked) {
+      return { success: false, output: unattendedVerdict.reason ?? 'Command blocked in unattended mode.' };
+    }
     const p = TOOL_PATHS[tool.id];
     if (p) {
       const raw = typeof args[p.arg] === 'string' && (args[p.arg] as string) ? (args[p.arg] as string) : '.';

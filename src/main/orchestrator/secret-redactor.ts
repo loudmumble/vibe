@@ -97,9 +97,7 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
   {
     name: 'env_secret_assignment_quoted',
     regex: /((?:^|(?<=[\s{,([;?&]))["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*)(?:"((?:\\.|[^"\\]){8,})"|'((?:\\.|[^'\\]){8,})')/gi,
-    replace: (m, prefix, dqVal, sqVal) => {
-      const rawVal = dqVal ?? sqVal ?? '';
-      if (rawVal.includes('[REDACTED]')) return m;
+    replace: (_m, prefix, dqVal) => {
       const q = dqVal !== undefined ? '"' : "'";
       return `${prefix}${q}***[REDACTED]${q}`;
     },
@@ -108,10 +106,7 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
   {
     name: 'env_secret_assignment',
     regex: /((?:^|(?<=[\s{,([;?&]))["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*)([^\s"'`,}]{8,})/gi,
-    replace: (m, prefix, val) => {
-      if (String(val).includes('[REDACTED]')) return m;
-      return `${prefix}***[REDACTED]`;
-    },
+    replace: (_m, prefix) => `${prefix}***[REDACTED]`,
   },
 ];
 
@@ -167,7 +162,7 @@ function escapeRegExp(literal: string): string {
 function maskOpaqueSecret(val: string): string {
   const trimmed = val.trim();
   if (!trimmed) return val;
-  if (trimmed.includes('[REDACTED]')) return val;
+  if (/^(?:.{4})?\*\*\*\[REDACTED\]$/.test(trimmed)) return val;
   const hint = trimmed.length >= MIN_HINT_SECRET_LENGTH ? trimmed.slice(0, 4) : '';
   return `${hint}***[REDACTED]`;
 }

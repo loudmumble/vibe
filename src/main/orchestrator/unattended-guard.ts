@@ -513,10 +513,11 @@ const PROTECTED_BRANCH_RE = /^(?:main|master|origin\/main|origin\/master|head)$/
 const SHELL_INTERPRETER_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
 const MAX_SUBST_DEPTH = 16;
 
-type SegmentChainOp = 'start' | '&&' | 'other';
+type SegmentChainOp = 'start' | 'seq' | '&&' | '||' | 'other';
 interface ShellSegment {
   tokens: string[];
   prevOp: SegmentChainOp;
+  inSubshell: boolean;
 }
 
 /**
@@ -537,6 +538,8 @@ function splitShellSegments(
   const segments: ShellSegment[] = [];
   let current: string[] = [];
   let currentPrevOp: SegmentChainOp = 'start';
+  let currentInSubshell = false;
+  let parenDepth = 0;
   let tok = '';
   let inSingle = false;
   let inDouble = false;
@@ -553,11 +556,13 @@ function splitShellSegments(
   const pushSeg = (nextOp: SegmentChainOp) => {
     pushTok();
     if (current.length > 0) {
-      segments.push({ tokens: current, prevOp: currentPrevOp });
+      segments.push({ tokens: current, prevOp: currentPrevOp, inSubshell: currentInSubshell });
       current = [];
       currentPrevOp = nextOp;
-    } else if (nextOp === 'other') {
-      currentPrevOp = 'other';
+      currentInSubshell = parenDepth > 0;
+    } else if (nextOp === 'other' || nextOp === '||' || nextOp === 'seq') {
+      currentPrevOp = nextOp;
+      currentInSubshell = parenDepth > 0;
     }
   };
 
@@ -590,18 +595,18 @@ function splitShellSegments(
           i++;
         }
       } else if (ch === '$' && normalized[i + 1] === '(') {
-        let parenDepth = 1;
+        let substDepth = 1;
         let j = i + 2;
-        while (j < normalized.length && parenDepth > 0) {
+        while (j < normalized.length && substDepth > 0) {
           if (normalized[j] === '\\' && j + 1 < normalized.length) { j += 2; continue; }
-          if (normalized[j] === '(') parenDepth++;
-          else if (normalized[j] === ')') parenDepth--;
+          if (normalized[j] === '(') substDepth++;
+          else if (normalized[j] === ')') substDepth--;
           j++;
         }
-        const inner = normalized.slice(i + 2, parenDepth === 0 ? j - 1 : j);
+        const inner = normalized.slice(i + 2, substDepth === 0 ? j - 1 : j);
         const sub = splitShellSegments(inner, depth + 1);
         for (const s of sub.segments) {
-          segments.push({ tokens: s.tokens, prevOp: 'other' });
+          segments.push({ tokens: s.tokens, prevOp: 'other', inSubshell: true });
         }
         if (sub.hasUnclosedQuote) hasUnclosedQuote = true;
         i = j - 1;
@@ -614,7 +619,7 @@ function splitShellSegments(
         const inner = normalized.slice(i + 1, j);
         const sub = splitShellSegments(inner, depth + 1);
         for (const s of sub.segments) {
-          segments.push({ tokens: s.tokens, prevOp: 'other' });
+          segments.push({ tokens: s.tokens, prevOp: 'other', inSubshell: true });
         }
         if (sub.hasUnclosedQuote) hasUnclosedQuote = true;
         i = j;
@@ -656,13 +661,35 @@ function splitShellSegments(
     if (ch === '"') { inDouble = true; continue; }
 
     if (ch === '$' && normalized[i + 1] === '(') {
+      parenDepth++;
       pushSeg('other');
+      currentInSubshell = true;
       i++;
       continue;
     }
-    if (ch === '\n' || ch === ';' || ch === '|' || ch === '(' || ch === ')' || ch === '`') {
+    if (ch === '(') {
+      parenDepth++;
       pushSeg('other');
-      if (ch === '|' && normalized[i + 1] === '|') i++;
+      currentInSubshell = true;
+      continue;
+    }
+    if (ch === ')') {
+      pushSeg('other');
+      if (parenDepth > 0) parenDepth--;
+      currentInSubshell = parenDepth > 0;
+      continue;
+    }
+    if (ch === '\n' || ch === ';') {
+      pushSeg('seq');
+      continue;
+    }
+    if (ch === '|' && normalized[i + 1] === '|') {
+      pushSeg('||');
+      i++;
+      continue;
+    }
+    if (ch === '|' || ch === '`') {
+      pushSeg('other');
       continue;
     }
     if (ch === '&' && normalized[i + 1] === '&') {
@@ -699,13 +726,20 @@ function splitShellSegments(
 /**
  * Parse a command segment's git subcommand + remaining args, locating the first
  * token whose basename is `git` (so leading shell syntax `{`, `then`, `do`,
- * `sudo -u root`, `env -i FOO=1`, `timeout 10`, `xargs`, etc. cannot hide `git`)
- * and skipping git global options & operands while noting whether any repository
- * or worktree selector (`-C`, `--git-dir`, `--work-tree`, `GIT_DIR=`, `GIT_WORK_TREE=`)
- * was supplied.
+ * `sudo -u root`, `env -i FOO=1`, `timeout 10`, `xargs`, etc. cannot hide `git`
+ * for deny rules) while also reporting `isDirectInvocation` (true ONLY when
+ * `git` is the actual executed command, after optional leading `VAR=val` /
+ * `command`, so non-executed `git` args like `echo git checkout -b feat/x` can
+ * never establish branch permission) and `hasRepoSelector`.
  */
-function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]; hasRepoSelector: boolean } | null {
+function parseGitSegment(tokens: string[]): {
+  subcommand: string;
+  args: string[];
+  hasRepoSelector: boolean;
+  isDirectInvocation: boolean;
+} | null {
   let idx = -1;
+  let gitTokenIdx = -1;
   let hasRepoSelector = false;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -715,11 +749,23 @@ function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]
     const cleaned = t.replace(/^\{+/, '');
     const bin = cleaned.split('/').pop()?.toLowerCase();
     if (bin === 'git') {
+      gitTokenIdx = i;
       idx = i + 1;
       break;
     }
   }
   if (idx < 0 || idx >= tokens.length) return null;
+
+  // Verify `git` is the actual executed command (only leading VAR=val or `command` allowed)
+  let isDirectInvocation = !tokens[gitTokenIdx].startsWith('{');
+  if (isDirectInvocation) {
+    for (let i = 0; i < gitTokenIdx; i++) {
+      const t = tokens[i];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === 'command') continue;
+      isDirectInvocation = false;
+      break;
+    }
+  }
 
   while (idx < tokens.length) {
     const t = tokens[idx];
@@ -752,6 +798,7 @@ function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]
     subcommand: tokens[idx].toLowerCase(),
     args: tokens.slice(idx + 1),
     hasRepoSelector,
+    isDirectInvocation,
   };
 }
 
@@ -849,7 +896,7 @@ const UNATTENDED_NON_GIT_SHIP_PATTERNS: ReadonlyArray<{ re: RegExp; label: strin
 
 function inspectUnattendedShellCommand(
   cmd: string,
-  state: { knownCurrentBranch: string | null },
+  state: { knownCurrentBranch: string | null; sawOrInCurrentChain: boolean },
   depth: number,
 ): GuardVerdict {
   if (depth > 4) {
@@ -870,14 +917,21 @@ function inspectUnattendedShellCommand(
 
   // 1. Inspect git segments & recursive string-taking wrappers.
   for (const seg of segments) {
-    // Only `&&` guarantees the preceding branch-creation command succeeded
-    // before the next segment runs; any other separator (`;`, `||`, `\n`, `&`,
-    // `|`, subshells) invalidates the known destination branch.
-    if (seg.prevOp !== '&&') {
+    // Control-flow proof: only an unambiguous `&&`-chain (with no `||` short-circuit
+    // that could skip checkout with exit status 0, and outside subshells) proves
+    // the preceding branch-creation command executed and succeeded.
+    if (seg.prevOp === 'start' || seg.prevOp === 'seq') {
       state.knownCurrentBranch = null;
+      state.sawOrInCurrentChain = false;
+    } else if (seg.prevOp === '||') {
+      state.knownCurrentBranch = null;
+      state.sawOrInCurrentChain = true;
+    } else if (seg.prevOp !== '&&') {
+      state.knownCurrentBranch = null;
+      state.sawOrInCurrentChain = true;
     }
 
-    if (changesDirectoryScope(seg.tokens)) {
+    if (seg.inSubshell || changesDirectoryScope(seg.tokens)) {
       state.knownCurrentBranch = null;
     }
 
@@ -896,16 +950,27 @@ function inspectUnattendedShellCommand(
         };
       }
       if (git.subcommand === 'checkout' || git.subcommand === 'switch') {
-        // Repo/worktree selectors (`-C`, `--git-dir`, `--work-tree`, `GIT_DIR=`)
-        // target a different repository scope, so treat the destination as unknown.
-        state.knownCurrentBranch = git.hasRepoSelector
-          ? null
-          : extractCheckedOutBranch(git.subcommand, git.args);
+        // Establish branch evidence ONLY when `git` is directly executed (not an
+        // argument to `echo` etc.), targets the current repository without repo
+        // selectors, runs outside a subshell, and cannot have been skipped by `||`.
+        const canEstablishBranch =
+          !seg.inSubshell &&
+          git.isDirectInvocation &&
+          !git.hasRepoSelector &&
+          !state.sawOrInCurrentChain &&
+          (seg.prevOp === 'start' || seg.prevOp === 'seq' || seg.prevOp === '&&');
+        state.knownCurrentBranch = canEstablishBranch
+          ? extractCheckedOutBranch(git.subcommand, git.args)
+          : null;
       } else if (git.subcommand === 'merge') {
         // Reject unattended merges unless this command explicitly created a
-        // non-protected destination branch in the same repository via `&&`.
+        // non-protected destination branch in the same repository via an
+        // unambiguous `&&` chain.
         const isPermittedDest =
+          !seg.inSubshell &&
           !git.hasRepoSelector &&
+          seg.prevOp === '&&' &&
+          !state.sawOrInCurrentChain &&
           state.knownCurrentBranch !== null &&
           !PROTECTED_BRANCH_RE.test(state.knownCurrentBranch);
         if (!isPermittedDest) {
@@ -922,7 +987,11 @@ function inspectUnattendedShellCommand(
     const wrapped = extractWrappedCommandStrings(seg.tokens);
     for (const innerCmd of wrapped) {
       if (innerCmd !== cmd) {
-        const innerVerdict = inspectUnattendedShellCommand(innerCmd, { knownCurrentBranch: null }, depth + 1);
+        const innerVerdict = inspectUnattendedShellCommand(
+          innerCmd,
+          { knownCurrentBranch: null, sawOrInCurrentChain: false },
+          depth + 1,
+        );
         if (innerVerdict.blocked) return innerVerdict;
       }
     }
@@ -963,7 +1032,7 @@ export function checkUnattendedShippingGuard(
   if (toolName === 'bash' || toolName === 'shell_execute') {
     const cmd = typeof args.command === 'string' ? args.command : '';
     if (!cmd) return { blocked: false };
-    return inspectUnattendedShellCommand(cmd, { knownCurrentBranch: null }, 0);
+    return inspectUnattendedShellCommand(cmd, { knownCurrentBranch: null, sawOrInCurrentChain: false }, 0);
   }
 
   return { blocked: false };

@@ -144,6 +144,11 @@ describe('unattended-guard', () => {
     expect(checkUnattendedShippingGuard('bash', { command: 'git -C /other checkout -b feat/x && git merge main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git -C /other merge main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && cd ../other && git merge main' }, true).blocked).toBe(true);
+    // Non-executed git tokens in another command's args and mixed ||/&& or subshell lists must block
+    expect(checkUnattendedShippingGuard('bash', { command: 'echo git checkout -b feat/x && git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'true || git checkout -b feat/x && git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x || true && git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: '(git checkout -b feat/x) && git merge main' }, true).blocked).toBe(true);
     // Explicitly creating a new non-protected branch via `&&` in the same repo before merging is permitted
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git merge main' }, true).blocked).toBe(false);
   });

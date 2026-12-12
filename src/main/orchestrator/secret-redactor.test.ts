@@ -75,7 +75,12 @@ describe('secret-redactor', () => {
     expect(redacted).toContain('"name": "demo"');
     expect(redacted).toContain('"max_tokens": "12345678"');
     expect(redacted).toContain('"eos_token": "<|endoftext|>"');
+    // Values containing [REDACTED] plus additional text must still be replaced completely
+    const mixed = '{"password": "real-secret-[REDACTED]-tail"}\nAPI_KEY=realSecret[REDACTED]';
+    const mixedRedacted = redactSecrets(mixed);
+    expect(mixedRedacted).toBe('{"password": "***[REDACTED]"}\nAPI_KEY=***[REDACTED]');
     // Idempotent on second pass
+    expect(redactSecrets(mixedRedacted)).toBe(mixedRedacted);
     expect(redactSecrets(redacted)).toBe(redacted);
   });
 

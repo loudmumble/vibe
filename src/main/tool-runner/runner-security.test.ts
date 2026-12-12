@@ -241,6 +241,20 @@ describe('Phase R1.1 — Tool Runner & Sandbox Security/Concurrency Hardening', 
       );
       expect(unattendedRes.success).toBe(false);
       expect(unattendedRes.output).toContain('Unattended run guardrail');
+
+      // Even without a live socket (or against an older mixed-version runner daemon),
+      // client.execute must still refuse unattended shipping commands locally.
+      const offlineClient = new ToolRunnerClient(
+        path.join(tmpBase, 'nonexistent.json'),
+        path.join(tmpBase, 'nonexistent.sock'),
+      );
+      const offlineUnattended = await offlineClient.execute(
+        bashTool,
+        { command: 'git push origin main' },
+        { ...makeCtx(projectDir), unattended: true },
+      );
+      expect(offlineUnattended.success).toBe(false);
+      expect(offlineUnattended.output).toContain('Unattended run guardrail');
     });
   });
 
