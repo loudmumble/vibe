@@ -49,10 +49,7 @@ describe('ICM Architect tools', () => {
 
   it('refuses direct host execution when Tool Runner is required and unavailable', async () => {
     vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('required');
-    vi.spyOn(toolRunnerClient, 'route').mockResolvedValue({
-      decision: 'refuse',
-      reason: 'Tool runner service is not running',
-    });
+    vi.spyOn(toolRunnerClient, 'route').mockResolvedValue('Tool runner service is not running');
 
     const res = await icmValidateTool.execute({ mode: 'links' }, makeCtx());
     expect(res.success).toBe(false);

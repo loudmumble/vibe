@@ -12,6 +12,7 @@
 
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import type { ProviderId } from './types';
 import type { ProviderRegistry } from './providers/registry';
 import type { AutoAuditorConfig } from './auditor-types';
 import { normalizeAutoAuditorConfig } from './auto-auditor';
@@ -355,7 +356,7 @@ export function resolveFreshReviewerModel(providerRegistry: ProviderRegistry): {
 
   const preferredModel = audCfg.auditorModel?.trim();
   const preferredProvider = audCfg.auditorProvider?.trim() || settings.defaultProvider;
-  if (preferredModel && preferredProvider && providerRegistry.getProvider(preferredProvider)) {
+  if (preferredModel && preferredProvider && providerRegistry.getProvider(preferredProvider as ProviderId)) {
     return { providerId: preferredProvider, model: preferredModel };
   }
 
@@ -432,7 +433,7 @@ export async function runFreshReview(
       signal: input.signal,
     });
   } else {
-    const provider = deps.providerRegistry.getProvider(providerId);
+    const provider = deps.providerRegistry.getProvider(providerId as ProviderId);
     if (!provider) {
       throw new Error(`Reviewer provider "${providerId}" is not available or disabled.`);
     }

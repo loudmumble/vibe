@@ -15,6 +15,8 @@ import { isPathWithinRoot, resolveBundledSkillsDir } from '../bundled-skills-loa
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
 import { permissionStore } from '../permission-store';
 import { toolRunnerClient } from '../tool-runner-client';
+import { writeFileTool } from './write';
+import { bashTool } from './bash';
 
 const ICM_SCRIPT_NAMES = ['links.py', 'viz.py', 'index.py', 'quotes.py'] as const;
 const MAX_EXEC_OUTPUT = 256 * 1024;
@@ -418,19 +420,19 @@ export const icmInstallToolsTool: ToolDefinition = {
     }
 
     const mode = permissionStore.getRunnerMode();
-    const route = await toolRunnerClient.route(mode);
-    if (route.decision === 'refuse') {
+    const route = await toolRunnerClient.route('write_file', mode);
+    if (typeof route === 'string') {
       return {
         success: false,
-        output: `Tool runner (${mode}) refused icm_install_tools: ${route.reason}`,
-        error: route.reason,
+        output: `Tool runner (${mode}) refused icm_install_tools: ${route}`,
+        error: route,
       };
     }
 
     const written: string[] = [];
     const skipped: string[] = [];
 
-    if (route.decision === 'runner') {
+    if (route === true) {
       for (const script of ICM_SCRIPT_NAMES) {
         const src = path.join(scriptsDir, script);
         const dest = path.join(toolsDir, script);
@@ -439,12 +441,12 @@ export const icmInstallToolsTool: ToolDefinition = {
           continue;
         }
         const content = fs.readFileSync(src, 'utf-8');
-        const res = await toolRunnerClient.run('write_file', { path: dest, content }, ctx);
-        if (res.error) {
+        const res = await toolRunnerClient.execute(writeFileTool, { path: dest, content }, ctx);
+        if (res.error || res.success === false) {
           return {
             success: false,
             output: `Failed installing ${script} via tool runner: ${res.output || res.error}`,
-            error: res.error,
+            error: res.error ?? res.output,
           };
         }
         written.push(script);
@@ -561,23 +563,23 @@ export const icmValidateTool: ToolDefinition = {
     const scriptArgs = op === 'graph' ? ['--graph', graphOutput, targetDir] : [targetDir];
 
     const runnerMode = permissionStore.getRunnerMode();
-    const route = await toolRunnerClient.route(runnerMode);
-    if (route.decision === 'refuse') {
+    const route = await toolRunnerClient.route('bash', runnerMode);
+    if (typeof route === 'string') {
       return {
         success: false,
-        output: `Tool runner (${runnerMode}) refused icm_validate: ${route.reason}`,
-        error: route.reason,
+        output: `Tool runner (${runnerMode}) refused icm_validate: ${route}`,
+        error: route,
       };
     }
 
-    if (route.decision === 'runner') {
+    if (route === true) {
       const cmdParts = [
         op === 'graph' ? `mkdir -p ${shellQuote(path.dirname(graphOutput))} &&` : '',
         'python3',
         shellQuote(scriptFile),
         ...scriptArgs.map(shellQuote),
       ].filter(Boolean);
-      return toolRunnerClient.run('bash', { command: cmdParts.join(' ') }, ctx);
+      return toolRunnerClient.execute(bashTool, { command: cmdParts.join(' ') }, ctx);
     }
 
     if (op === 'graph') {
