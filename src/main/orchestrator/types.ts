@@ -165,7 +165,9 @@ export type BuiltinToolId =
   | 'get_diagnostics'
   | 'find_references'
   | 'go_to_definition'
-  | 'read_skill_resource';
+  | 'read_skill_resource'
+  | 'icm_install_tools'
+  | 'icm_validate';
 
 export type ToolId = BuiltinToolId | (string & {});
 

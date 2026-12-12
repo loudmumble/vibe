@@ -434,6 +434,99 @@ The constitution gates all future plans — nothing can violate it without amend
     log.info('[PromptTemplateRegistry] Registered ' + specKitTemplates.length + ' Spec-Kit built-in templates');
   }
 
+  loadIcmTemplates(): void {
+    const icmTemplates: PromptTemplate[] = [
+      {
+        name: 'icm.build',
+        description: 'Design and scaffold a new ICM (Interpretable Context Methodology) workspace',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `You are executing the **ICM Architect — Build Mode** workflow. Goal: $ARGUMENTS
+
+1. Load the bundled \`icm-architect\` reference guides as needed via \`read_skill_resource(skill="icm-architect", path="...")\` (available: \`references/core.md\`, \`references/forms.md\`, \`references/system-map.md\`, \`references/bundle-from-sources.md\`, and templates under \`assets/templates/\`).
+2. Identify the best ICM form (Pipeline, Record library, Knowledge bundle, Context map, or System map) and confirm scope/questions before writing files if anything is ambiguous.
+3. Build the five-layer hierarchy cleanly:
+   - L0: small routing \`AGENTS.md\` (<60 lines)
+   - L1: root \`CONTEXT.md\`
+   - L2: numbered stage \`CONTEXT.md\` contracts (exact backticked Inputs split into working vs reference, Process, Outputs, and single Check)
+   - L3: \`_templates/\`, \`_shared/\`, \`references/\`, and \`_tools/\` (install stdlib scripts via \`icm_install_tools\`)
+   - L4: \`output/\`
+4. Run \`icm_validate(mode="links")\` and perform the Walk Test to confirm zero broken links.`,
+      },
+      {
+        name: 'icm.restructure',
+        description: 'Safely migrate an existing folder, repository, or vault into ICM structure (7-step protocol)',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `You are executing the **ICM Architect — Restructure Mode** workflow on: $ARGUMENTS
+
+Follow the 7-step safe migration protocol strictly (load \`references/core.md\` and \`references/forms.md\` via \`read_skill_resource(skill="icm-architect", ...)\` as needed):
+1. **Inventory**: inspect existing files, links, and folder roles without modifying anything yet.
+2. **Identify hidden form**: determine whether this workspace is a Pipeline, Record library, Knowledge bundle, Context map, System map, or hybrid.
+3. **Classify** every file/folder into: Catalog, Contract, Factory (references/templates/tools), Product (outputs/records), or Dead/Archive.
+4. **Find referrers**: locate all relative links, imports, CI scripts, and docs pointing to files that would move.
+5. **Propose & STOP for user approval**: present the complete move/rename map and wait for explicit user sign-off before moving or deleting anything.
+6. **Copy-verify-remove** (only after approval): check for case-fold collisions, verify copies before removing originals, and install \`_tools/\` via \`icm_install_tools\`.
+7. **Walk Test**: run \`icm_validate(mode="links")\` and verify L0 -> L1 -> L2 navigation.`,
+      },
+      {
+        name: 'icm.walk-test',
+        description: 'Run the ICM Walk Test: verify L0→L1→L2 routing, token scoping, and broken links',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `Run an **ICM Walk Test** on the workspace (target: $ARGUMENTS).
+
+1. Run \`icm_validate(mode="links")\` to check all markdown links, \`@AGENTS.md\` pointers, \`consumes:\`/\`produces:\` frontmatter, and \`## Inputs\` paths.
+2. Walk from L0 (\`AGENTS.md\`) -> L1 (root \`CONTEXT.md\`) -> each L2 stage \`CONTEXT.md\` and verify:
+   - \`AGENTS.md\` is concise (<60 lines) and strictly routes rather than storing content.
+   - Each stage \`CONTEXT.md\` declares exact backticked Inputs, Process, Outputs, and a concrete \`## Check\`.
+   - Factory assets (references/templates/tools) are cleanly separated from Product outputs.
+   - Every stage loads only what it needs (<8,000 tokens).
+3. Report a concise Pass/Fail scorecard with concrete fixes for any failing checks.`,
+      },
+      {
+        name: 'icm.check-links',
+        description: 'Validate all ICM relative links, @imports, consumes/produces, and Inputs paths',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `Run \`icm_validate(mode="links")\` on the target directory ($ARGUMENTS, or current workspace if blank) and report every broken link or missing reference input along with recommended fixes.`,
+      },
+      {
+        name: 'icm.viz',
+        description: 'Generate the ICM link graph (.vibe/icm-graph.jsonl) and summarize workspace topology',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `Run \`icm_validate(mode="graph")\` on the target directory ($ARGUMENTS, or current workspace if blank) to generate \`.vibe/icm-graph.jsonl\`. Summarize node/edge counts, orphan notes, and broken links, and tell the user they can open the offline interactive graph in the Workflows → ICM Architect panel.`,
+      },
+      {
+        name: 'icm.index',
+        description: 'Rebuild generated _index.md files across the ICM workspace using index.py',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `Run \`icm_validate(mode="index")\` on the target directory ($ARGUMENTS, or current workspace if blank) to regenerate \`_index.md\` catalog files from frontmatter and headings, then summarize what changed.`,
+      },
+      {
+        name: 'icm.check-quotes',
+        description: 'Verify verbatim quotes against sources/raw/ and enforce _meta/keep-out.txt',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `Run \`icm_validate(mode="quotes")\` on the target directory ($ARGUMENTS, or current workspace if blank) to verify every verbatim quote against \`sources/raw/\` and check \`_meta/keep-out.txt\` boundaries. Report any mismatches or violations.`,
+      },
+    ];
+
+    for (const t of icmTemplates) {
+      this.registerBuiltIn(t);
+    }
+    log.info('[PromptTemplateRegistry] Registered ' + icmTemplates.length + ' ICM Architect built-in templates');
+  }
+
   // ── Expansion ───────────────────────────────────────────────────────────
 
   /**

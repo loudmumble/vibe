@@ -38,6 +38,7 @@ import {
   reverseEngineeringTools,
 } from './reverse-engineering';
 import { readSkillResourceTool, setSkillResourceRegistryProvider } from './skill-resources';
+import { icmInstallToolsTool, icmValidateTool, icmTools } from './icm-tools';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -77,6 +78,9 @@ export {
   codeIntelligenceTools,
   readSkillResourceTool,
   setSkillResourceRegistryProvider,
+  icmInstallToolsTool,
+  icmValidateTool,
+  icmTools,
 };
 
 export const builtinTools: ToolDefinition[] = [
@@ -106,6 +110,7 @@ export const builtinTools: ToolDefinition[] = [
   toolSearchTool,
   ...codeIntelligenceTools,
   readSkillResourceTool,
+  ...icmTools,
   graphifyQueryTool,
   graphifyPathTool,
   graphifyExplainTool,

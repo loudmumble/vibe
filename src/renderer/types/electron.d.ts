@@ -719,6 +719,8 @@ export interface ElectronAPI {
   orchestratorSkills:              ()                                   => Promise<IpcResult>;
   orchestratorTemplates:           ()                                   => Promise<IpcResult>;
   orchestratorExpandTpl:           (name: string, args: string)         => Promise<IpcResult>;
+  orchestratorIcmStatus:           ()                                   => Promise<IpcResult>;
+  orchestratorIcmGraph:            ()                                   => Promise<IpcResult>;
   orchestratorModels:              ()                                   => Promise<IpcResult>;
   orchestratorRefreshModels:       ()                                   => Promise<IpcResult>;
   orchestratorSetCwd:              (cwd: string)                         => Promise<IpcResult>;

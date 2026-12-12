@@ -402,11 +402,17 @@ const WIKI_TOOLS = [
   'wiki_search', 'wiki_read', 'wiki_write', 'wiki_lint',
 ] as const;
 
+// ICM Architect: folder-structure-as-agent-architecture helper tools.
+const ICM_TOOLS = [
+  'icm_install_tools', 'icm_validate',
+] as const;
+
 const ALL_TOOLS = [
   ...new Set([
     ...READ_TOOLS, ...SEARCH_TOOLS, ...WRITE_TOOLS, ...EXEC_TOOLS,
     ...GIT_TOOLS, ...BINARY_TOOLS, ...MONA_TOOLS, ...BROWSER_TOOLS,
     ...SECURITY_TOOLS, ...DELEGATE_TOOLS, ...SYSTEM_TOOLS, ...WIKI_TOOLS,
+    ...ICM_TOOLS,
     ...GRAPHIFY_TOOLS, ...EMAIL_TOOLS, ...CALENDAR_TOOLS,
     ...MOJODOJO_TOOLS, ...AUTORESEARCH_TOOLS,
     ...LIBRARY_READ_TOOLS, ...LIBRARY_WRITE_TOOLS,

@@ -52,6 +52,7 @@ import type { OrchestratorEngine } from './types';
 import { TaskPersistence, type TaskItem } from './task-persistence';
 import { getAgent, listAgents } from './agents';
 import { createSecurityTools, setSkillResourceRegistryProvider } from './tools';
+import { inspectIcmWorkspace, buildAndLoadIcmGraph } from './tools/icm-tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
   createAutoResearchTools,
@@ -518,6 +519,7 @@ export async function initializeOrchestrator(
   const pt = new PromptTemplateRegistry();
   pt.loadDefaults(cwd);
   pt.loadSpecKitTemplates();
+  pt.loadIcmTemplates();
   templateRegistry = pt;
 
   // 2b. Initialize UndoManager, MemoryStore, and PassiveOptimizer before OrchestratorManager
@@ -1931,6 +1933,7 @@ function registerOrchestratorHandlers(): void {
       const pt = new PromptTemplateRegistry();
       pt.loadDefaults(resolvedCwd);
       pt.loadSpecKitTemplates();
+      pt.loadIcmTemplates();
       templateRegistry = pt;
 
       if (metaHarnessRunner) {
@@ -2609,6 +2612,24 @@ function registerOrchestratorHandlers(): void {
       return { success: true, content: expanded };
     },
   );
+
+  // ── orchestrator:icm-status / orchestrator:icm-graph ──────────────────
+  ipcMain.handle('orchestrator:icm-status', async () => {
+    const cwd = orchestratorCwd || workspaceManager.getCwd();
+    return {
+      success: true,
+      status: inspectIcmWorkspace(cwd),
+    };
+  });
+
+  ipcMain.handle('orchestrator:icm-graph', async () => {
+    const cwd = orchestratorCwd || workspaceManager.getCwd();
+    const res = await buildAndLoadIcmGraph(cwd);
+    if (!res.ok) {
+      return { success: false, error: res.error };
+    }
+    return { success: true, graph: res.graph };
+  });
 
   // ── orchestrator:models ────────────────────────────────────────────────
   ipcMain.handle('orchestrator:models', async () => {
