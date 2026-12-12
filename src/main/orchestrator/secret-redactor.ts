@@ -87,17 +87,31 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
     regex: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|ftp|sftp):\/\/[^:/\s@]+:)([^@\s]+)(@[^\s'"]+)/gi,
     replace: (_m, prefix, _pass, suffix) => `${prefix}***[REDACTED]${suffix}`,
   },
-  // Authorization: Bearer / Basic headers (plain HTTP or JSON-quoted)
+  // Authorization: Bearer / Basic / Token headers (plain HTTP or JSON-quoted, any credential length)
   {
     name: 'auth_header',
-    regex: /((?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]{16,})/gi,
+    regex: /((?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]+)/gi,
     replace: (_m, prefix) => `${prefix}***[REDACTED]`,
   },
-  // Explicit env / JSON secret assignments (MY_DB_PASSWD=..., "dbPassword": "...", "x-api-key": "...")
+  // Explicit quoted env / JSON secret assignments (handles spaces & escaped quotes inside value)
+  {
+    name: 'env_secret_assignment_quoted',
+    regex: /((?:^|(?<=[\s{,([;?&]))["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*)(?:"((?:\\.|[^"\\]){8,})"|'((?:\\.|[^'\\]){8,})')/gi,
+    replace: (m, prefix, dqVal, sqVal) => {
+      const rawVal = dqVal ?? sqVal ?? '';
+      if (rawVal.includes('[REDACTED]')) return m;
+      const q = dqVal !== undefined ? '"' : "'";
+      return `${prefix}${q}***[REDACTED]${q}`;
+    },
+  },
+  // Explicit unquoted env secret assignments (MY_DB_PASSWD=..., API_KEY=...)
   {
     name: 'env_secret_assignment',
-    regex: /((?:^|(?<=[\s{,([;?&]))["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)([^\s"'`,}]{8,})(["']?)/gi,
-    replace: (_m, prefix, _val, suffix) => `${prefix}***[REDACTED]${suffix}`,
+    regex: /((?:^|(?<=[\s{,([;?&]))["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*)([^\s"'`,}]{8,})/gi,
+    replace: (m, prefix, val) => {
+      if (String(val).includes('[REDACTED]')) return m;
+      return `${prefix}***[REDACTED]`;
+    },
   },
 ];
 

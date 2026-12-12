@@ -127,13 +127,24 @@ describe('unattended-guard', () => {
     expect(checkUnattendedShippingGuard('bash', { command: 'eval "git push origin main"' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'xargs -I{} sh -c "git push {}"' }, true).blocked).toBe(true);
 
-    // Merge destination checks: unknown, main, `-`, `--`, or plain existing branch must block
+    // ANSI-C encoded commands must be decoded and blocked
+    expect(checkUnattendedShippingGuard('bash', { command: "$'\\x67it' push origin main" }, true).blocked).toBe(true);
+    expect(checkHardenedShellFloor("$'\\162\\155' -rf /").blocked).toBe(true);
+    // Excessive nested command substitution fails closed
+    const deeplyNested = `${'"$('.repeat(20)}echo hi${')"'.repeat(20)}`;
+    expect(checkUnattendedShippingGuard('bash', { command: deeplyNested }, true).blocked).toBe(true);
+
+    // Merge destination checks: unknown, main, `-`, `--`, plain branch, `;`, `-C`, or `cd` must block
     expect(checkUnattendedShippingGuard('bash', { command: 'git merge feat/x' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout main && git merge feat/x' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout existing-branch && git merge main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -- feat/x && git merge main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git checkout - && git merge main' }, true).blocked).toBe(true);
-    // Explicitly creating a new non-protected branch before merging is permitted
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x ; git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git -C /other checkout -b feat/x && git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git -C /other merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && cd ../other && git merge main' }, true).blocked).toBe(true);
+    // Explicitly creating a new non-protected branch via `&&` in the same repo before merging is permitted
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git merge main' }, true).blocked).toBe(false);
   });
 });

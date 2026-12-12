@@ -139,6 +139,20 @@ export function formatLspDiagnostics(
   };
 }
 
+const MAX_DIAG_CACHE_ENTRIES = 512;
+
+function setDiagnosticKeys(key: string, keys: Set<string>): void {
+  if (lastDiagnosticKeys.has(key)) {
+    lastDiagnosticKeys.delete(key);
+  }
+  lastDiagnosticKeys.set(key, keys);
+  while (lastDiagnosticKeys.size > MAX_DIAG_CACHE_ENTRIES) {
+    const oldest = lastDiagnosticKeys.keys().next().value;
+    if (oldest === undefined) break;
+    lastDiagnosticKeys.delete(oldest);
+  }
+}
+
 /**
  * Run fast post-edit diagnostics on `filePath` and return a compact suffix to
  * append to `edit_file` / `write_file` output (or `null` when clean/unavailable).
@@ -155,36 +169,58 @@ export async function runPostEditDiagnostics(
   const lang = EXT_TO_LANG[ext];
   if (!lang || !fs.existsSync(abs)) return null;
 
+  const hasHostCliFallback = lang === 'python' || lang === 'typescript';
+  const hasWarmLsp = Boolean(lspManager.get(lang, abs));
+
+  // Apply isolation policy (Tool Runner routing & offline ephemeral sandbox)
+  // BEFORE submitting edited file contents to either a desktop LSP server or
+  // a host CLI checker. Skip runner routing when neither a warm LSP server nor
+  // a host CLI fallback applies, and fail closed if routing remains unknown.
+  const sandboxCfg = getSandboxConfig();
+  const sandboxBackend = resolveSandboxBackend(sandboxCfg.backend);
+  const sandboxIsolated =
+    (sandboxBackend === 'bwrap' || sandboxBackend === 'podman' || sandboxBackend === 'docker') &&
+    !sandboxCfg.allowNetworkInAgent;
+
+  let allowDesktopAnalyzer = !sandboxIsolated;
+  if (allowDesktopAnalyzer && (hasWarmLsp || hasHostCliFallback)) {
+    const runnerMode = permissionStore.getRunnerMode();
+    if (runnerMode === 'required') {
+      allowDesktopAnalyzer = false;
+    } else if (runnerMode !== 'off') {
+      const routeDeadlineMs = Math.min(timeoutMs, 500);
+      const routeResult = await new Promise<true | false | string | 'unknown'>((resolve) => {
+        const t = setTimeout(() => resolve('unknown'), routeDeadlineMs);
+        toolRunnerClient.route('edit_file', runnerMode).then(
+          (r) => { clearTimeout(t); resolve(r); },
+          () => { clearTimeout(t); resolve('unknown'); },
+        );
+      });
+      allowDesktopAnalyzer = routeResult === false;
+    }
+  }
+
   const cacheKey = `${options.sessionId ?? 'default'}::${abs}`;
   const prevKeys = lastDiagnosticKeys.get(cacheKey);
 
-  // 1. Prefer a warm, already-running LSP server (typically 15–50ms).
-  try {
-    const content = fs.readFileSync(abs, 'utf-8');
-    const lspDiags = await lspManager.syncAndCollectDiagnostics(lang, abs, content, timeoutMs);
-    if (lspDiags !== null) {
-      const { formatted, keys } = formatLspDiagnostics(lspDiags, abs, cwd, maxErrors, prevKeys);
-      lastDiagnosticKeys.set(cacheKey, keys);
-      return formatted;
+  // 1. Prefer a warm, already-running LSP server (typically 15–50ms), only when
+  // desktop-account analysis is permitted by Tool Runner & sandbox policy.
+  if (allowDesktopAnalyzer) {
+    try {
+      const content = fs.readFileSync(abs, 'utf-8');
+      const lspDiags = await lspManager.syncAndCollectDiagnostics(lang, abs, content, timeoutMs);
+      if (lspDiags !== null) {
+        const { formatted, keys } = formatLspDiagnostics(lspDiags, abs, cwd, maxErrors, prevKeys);
+        setDiagnosticKeys(cacheKey, keys);
+        return formatted;
+      }
+    } catch {
+      // Fall through to CLI / TS fallback
     }
-  } catch {
-    // Fall through to CLI / TS fallback
   }
 
-  // Respect Tool Runner routing (both Required mode and Auto mode when the
-  // vibe-agent service is installed/available) and offline ephemeral sandbox
-  // policies: never spawn host CLI checkers under the desktop Electron account
-  // when workspace edits are isolated to the service account or offline sandbox.
-  const runnerRoute = await toolRunnerClient.route('edit_file', permissionStore.getRunnerMode());
-  const sandboxCfg = getSandboxConfig();
-  const sandboxBackend = resolveSandboxBackend(sandboxCfg.backend);
-  const sandboxBlocksHostNet =
-    (sandboxBackend === 'bwrap' || sandboxBackend === 'podman' || sandboxBackend === 'docker') &&
-    !sandboxCfg.allowNetworkInAgent;
-  const allowHostCli = runnerRoute === false && !sandboxBlocksHostNet;
-
   // 2. Python fast CLI fallback: ty -> ruff
-  if (lang === 'python' && allowHostCli) {
+  if (lang === 'python' && allowDesktopAnalyzer) {
     const rel = path.relative(cwd, abs) || abs;
     if (await hasBinary('ty')) {
       const out = await runFastCli('ty', ['check', '--output-format', 'concise', abs], cwd, timeoutMs);
@@ -209,7 +245,7 @@ export async function runPostEditDiagnostics(
 
   // 3. TypeScript fast fallback: tsrs (when host CLI allowed) -> existing in-process TS language service
   if (lang === 'typescript') {
-    if (allowHostCli && await hasBinary('tsrs')) {
+    if (allowDesktopAnalyzer && await hasBinary('tsrs')) {
       const rel = path.relative(cwd, abs) || abs;
       const out = await runFastCli('tsrs', ['--noEmit', abs], cwd, timeoutMs);
       if (out && /error\s+TS\d+/i.test(out)) {

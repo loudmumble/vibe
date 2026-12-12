@@ -46,11 +46,15 @@ describe('secret-redactor', () => {
     expect(redacted).toContain('[REDACTED]');
   });
 
-  it('redacts JSON auth headers, prefixed passwords, camelCase keys, and hyphenated API keys while preserving max_tokens', () => {
+  it('redacts JSON auth headers, short Basic/Bearer credentials, and quoted secrets with spaces or escaped quotes while preserving max_tokens', () => {
     const sample = [
       '{"api_key": "opaque-secret-value-1234", "name": "demo"}',
       '{"Authorization": "Bearer abcdefghijklmnopqrstuvwxyz123456"}',
       '{"proxy-authorization": "Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk"}',
+      'Authorization: Basic dXNlcjpwYXNz',
+      'Authorization: Bearer short123',
+      '{"password": "my secret \\"quoted\\" passphrase"}',
+      "API_SECRET='multi word secret value'",
       'MY_APP_PASSWD=superSecretPass99',
       '{"dbPassword": "camelCaseSecret99"}',
       '{"x-api-key": "hyphenated-secret-key-42"}',
@@ -60,12 +64,19 @@ describe('secret-redactor', () => {
     expect(redacted).not.toContain('opaque-secret-value-1234');
     expect(redacted).not.toContain('abcdefghijklmnopqrstuvwxyz123456');
     expect(redacted).not.toContain('dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk');
+    expect(redacted).not.toContain('dXNlcjpwYXNz');
+    expect(redacted).not.toContain('short123');
+    expect(redacted).not.toContain('my secret');
+    expect(redacted).not.toContain('passphrase');
+    expect(redacted).not.toContain('multi word secret value');
     expect(redacted).not.toContain('superSecretPass99');
     expect(redacted).not.toContain('camelCaseSecret99');
     expect(redacted).not.toContain('hyphenated-secret-key-42');
     expect(redacted).toContain('"name": "demo"');
     expect(redacted).toContain('"max_tokens": "12345678"');
     expect(redacted).toContain('"eos_token": "<|endoftext|>"');
+    // Idempotent on second pass
+    expect(redactSecrets(redacted)).toBe(redacted);
   });
 
   it('does not leak 4-char prefix hints for short secrets (< 16 chars) in either path', () => {

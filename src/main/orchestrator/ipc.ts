@@ -95,6 +95,7 @@ import { AttackPathEngine } from './security/attack-path-engine';
 import { ExploitGuidanceEngine } from './security/exploit-guidance-engine';
 import { ATLASMasteryEngine } from './security/atlas-mastery-engine';
 import { cleanupSessionSpills } from './tools/output-spiller';
+import { clearPostEditDiagnosticCache } from './tools/post-edit-diagnostics';
 import { fileStateTracker } from './tools/file-state-tracker';
 import { clearHydratedToolsForSession } from './tools/tool-search';
 import { resetComputerUseLoopState } from './tools/computer-use';
@@ -2020,6 +2021,7 @@ function registerOrchestratorHandlers(): void {
       const outgoingSessionId = sm.getSessionId();
       if (outgoingSessionId) {
         cleanupSessionSpills(outgoingSessionId);
+        clearPostEditDiagnosticCache(outgoingSessionId);
         fileStateTracker.clearSession(outgoingSessionId);
         clearHydratedToolsForSession(outgoingSessionId);
       }

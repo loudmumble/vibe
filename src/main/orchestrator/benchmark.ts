@@ -16,6 +16,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlink
 import { join, basename } from 'path';
 import { homedir } from 'os';
 import log from 'electron-log';
+import { redactSecrets } from './secret-redactor';
 import type {
   BenchmarkCategory,
   BenchmarkTask,
@@ -1742,8 +1743,8 @@ export class BenchmarkRunner {
         const row = {
           messages: [
             { role: 'system', content: 'You are a helpful coding assistant. Answer precisely and concisely.' },
-            { role: 'user', content: taskResult.prompt ?? taskResult.taskId },
-            { role: 'assistant', content: taskResult.response },
+            { role: 'user', content: redactSecrets(taskResult.prompt ?? taskResult.taskId, { force: true }) },
+            { role: 'assistant', content: redactSecrets(taskResult.response, { force: true }) },
           ],
           metadata: {
             source: 'vibe-benchmark',

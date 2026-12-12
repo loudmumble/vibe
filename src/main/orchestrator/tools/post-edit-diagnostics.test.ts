@@ -126,24 +126,41 @@ describe('post-edit-diagnostics', () => {
       });
       vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
 
-      // 1. Required mode: zero execFile calls
-      vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValueOnce(null);
+      // 1. Required mode: neither desktop LSP nor host CLI runs
+      const lspSpy = vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValue(null);
       vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('required');
-      vi.spyOn(toolRunnerClient, 'route').mockResolvedValueOnce(true);
       const reqOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-req' });
       expect(reqOut).toBeNull();
+      expect(lspSpy).not.toHaveBeenCalled();
       expect(execFileMock).not.toHaveBeenCalled();
 
-      // 2. Auto mode with installed/available Tool Runner routing edits: zero execFile calls
-      vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValueOnce(null);
+      // 2. Auto mode with installed/available Tool Runner routing edits: neither desktop LSP nor host CLI runs
       vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('auto');
       vi.spyOn(toolRunnerClient, 'route').mockResolvedValueOnce(true);
       const autoRoutedOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-auto-routed' });
       expect(autoRoutedOut).toBeNull();
+      expect(lspSpy).not.toHaveBeenCalled();
       expect(execFileMock).not.toHaveBeenCalled();
 
-      // 3. Auto mode control case (Tool Runner not installed -> route === false): mock observes CLI check
-      vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValueOnce(null);
+      // 3. Auto mode with unknown routing (rejected/timeout): fails closed and skips desktop LSP & host CLI
+      vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('auto');
+      vi.spyOn(toolRunnerClient, 'route').mockRejectedValueOnce(new Error('ping stalled'));
+      const unknownRouteOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-auto-unknown' });
+      expect(unknownRouteOut).toBeNull();
+      expect(lspSpy).not.toHaveBeenCalled();
+      expect(execFileMock).not.toHaveBeenCalled();
+
+      // 4. Language without host CLI fallback or warm LSP (.go) skips runner routing entirely
+      const goFile = path.join(tmp, 'main.go');
+      fs.writeFileSync(goFile, 'package main\n', 'utf-8');
+      const routeSpy = vi.spyOn(toolRunnerClient, 'route');
+      routeSpy.mockClear();
+      vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('auto');
+      const goOut = await runPostEditDiagnostics(goFile, tmp, { sessionId: 'sess-go' });
+      expect(goOut).toBeNull();
+      expect(routeSpy).not.toHaveBeenCalled();
+
+      // 5. Auto mode control case (Tool Runner not installed -> route === false): mock observes CLI check
       vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('auto');
       vi.spyOn(toolRunnerClient, 'route').mockResolvedValueOnce(false);
       const autoLocalOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-auto-local' });

@@ -77,7 +77,9 @@ class LspServer {
   private lastVersionByUri = new Map<string, number>(); // uri → monotonic version surviving didClose
   private openedTextByUri = new Map<string, string>(); // uri → last synced text
   private diagnosticsByUri = new Map<string, { version: number; diagnostics: LspDiagnosticItem[] }>();
-  private diagWaiters = new Map<string, Array<{ targetVersion: number; resolve: (diags: LspDiagnosticItem[] | null) => void }>>();
+  private diagWaiters = new Map<string, Array<{ targetVersion: number; acceptUnversioned: boolean; resolve: (diags: LspDiagnosticItem[] | null) => void }>>();
+  private tempSyncUris = new Set<string>(); // URIs temporarily opened only for post-edit checks
+  private serverEmitsVersions = false;
   private initialized = false;
   private disposed = false;
 
@@ -158,6 +160,7 @@ class LspServer {
         this.opened.delete(uri);
         this.openedTextByUri.delete(uri);
         this.diagnosticsByUri.delete(uri);
+        this.tempSyncUris.delete(uri);
       }
     }
     this.write({ jsonrpc: '2.0', method, params });
@@ -193,14 +196,20 @@ class LspServer {
     }
     // Server → client notification.
     if (msg.method === 'textDocument/publishDiagnostics' && msg.params) {
+      const uri = msg.params.uri;
       const diags = Array.isArray(msg.params.diagnostics)
         ? (msg.params.diagnostics as LspDiagnosticItem[])
         : [];
-      const isOpen = this.opened.has(msg.params.uri);
+      const isOpen = this.opened.has(uri);
+      const openVersion = this.opened.get(uri);
       const reportedVersion = typeof msg.params.version === 'number' ? msg.params.version : undefined;
+      if (reportedVersion !== undefined) {
+        this.serverEmitsVersions = true;
+      }
+
       if (isOpen && reportedVersion !== undefined) {
-        this.diagnosticsByUri.set(msg.params.uri, { version: reportedVersion, diagnostics: diags });
-        const waiters = this.diagWaiters.get(msg.params.uri);
+        this.diagnosticsByUri.set(uri, { version: reportedVersion, diagnostics: diags });
+        const waiters = this.diagWaiters.get(uri);
         if (waiters && waiters.length > 0) {
           const remaining: typeof waiters = [];
           for (const w of waiters) {
@@ -214,13 +223,35 @@ class LspServer {
               remaining.push(w);
             }
           }
-          if (remaining.length > 0) this.diagWaiters.set(msg.params.uri, remaining);
-          else this.diagWaiters.delete(msg.params.uri);
+          if (remaining.length > 0) this.diagWaiters.set(uri, remaining);
+          else this.diagWaiters.delete(uri);
+        }
+      } else if (isOpen && reportedVersion === undefined && !this.serverEmitsVersions) {
+        // Revision-safe path for LSP servers that omit `params.version`:
+        // never fabricate or cache a version, and only satisfy fresh temp-open
+        // waiters whose document revision has not changed since open.
+        const waiters = this.diagWaiters.get(uri);
+        if (waiters && waiters.length > 0) {
+          const remaining: typeof waiters = [];
+          for (const w of waiters) {
+            if (w.acceptUnversioned && openVersion === w.targetVersion) {
+              w.resolve(diags);
+            } else {
+              remaining.push(w);
+            }
+          }
+          if (remaining.length > 0) this.diagWaiters.set(uri, remaining);
+          else this.diagWaiters.delete(uri);
         }
       }
-      const win = this.getWindow();
-      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('lsp:diagnostics', { language: this.language, uri: msg.params.uri, diagnostics: msg.params.diagnostics });
+
+      // Do not broadcast diagnostics for temporary post-edit disk snapshots
+      // onto the human editor's unversioned `lsp:diagnostics` marker channel.
+      if (!this.tempSyncUris.has(uri)) {
+        const win = this.getWindow();
+        if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send('lsp:diagnostics', { language: this.language, uri, diagnostics: msg.params.diagnostics });
+        }
       }
       return;
     }
@@ -241,7 +272,7 @@ class LspServer {
           synchronization: { didSave: true, dynamicRegistration: false },
           completion: { completionItem: { snippetSupport: true } },
           hover: { contentFormat: ['markdown', 'plaintext'] },
-          definition: {}, rename: { prepareSupport: false }, publishDiagnostics: {},
+          definition: {}, rename: { prepareSupport: false }, publishDiagnostics: { versionSupport: true },
         },
         workspace: { workspaceFolders: true, configuration: true },
       },
@@ -251,12 +282,17 @@ class LspServer {
     this.initialized = true;
   }
 
-  didOpenOrChange(uri: string, languageId: string, text: string): number {
+  didOpenOrChange(uri: string, languageId: string, text: string, isTempSync = false): number {
+    if (!isTempSync) {
+      // Editor took ownership of this URI
+      this.tempSyncUris.delete(uri);
+    }
     this.openedTextByUri.set(uri, text);
     const v = (this.lastVersionByUri.get(uri) ?? 0) + 1;
     this.lastVersionByUri.set(uri, v);
     if (!this.opened.has(uri)) {
       this.opened.set(uri, v);
+      if (isTempSync) this.tempSyncUris.add(uri);
       this.notify('textDocument/didOpen', { textDocument: { uri, languageId, version: v, text } });
       return v;
     } else {
@@ -292,7 +328,7 @@ class LspServer {
       let settled = false;
       const targetVersion = wasAlreadyOpen
         ? (this.opened.get(uri) ?? 1)
-        : this.didOpenOrChange(uri, languageId, text);
+        : this.didOpenOrChange(uri, languageId, text, true);
 
       // If the exact text was already open and we already have diagnostics for that revision, return them.
       if (wasAlreadyOpen) {
@@ -305,6 +341,7 @@ class LspServer {
 
       const waiter = {
         targetVersion,
+        acceptUnversioned: !wasAlreadyOpen,
         resolve: (diags: LspDiagnosticItem[] | null) => {
           if (settled) return;
           settled = true;
@@ -336,12 +373,7 @@ class LspServer {
       const list = this.diagWaiters.get(uri) ?? [];
       list.push(waiter);
       this.diagWaiters.set(uri, list);
-      if (wasAlreadyOpen) {
-        // Trigger re-check without mutating document text or version.
-        this.notify('textDocument/didSave', { textDocument: { uri }, text });
-      } else {
-        this.notify('textDocument/didSave', { textDocument: { uri }, text });
-      }
+      this.notify('textDocument/didSave', { textDocument: { uri }, text });
     });
   }
 

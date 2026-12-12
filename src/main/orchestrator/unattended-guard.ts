@@ -260,9 +260,96 @@ export function extractExecutableShellLines(command: string): string {
 }
 
 /**
- * Normalize quote-split and backslash-escaped shell tokens (e.g. `g"i"t`,
- * `g''i""t`, `'rm'`, `\rm`) into their effective command words while preserving
- * quoted arguments that contain whitespace or metacharacters.
+ * Decode the interior of a Bash ANSI-C quoted string (`$'...'`) per Bash rules
+ * (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, octal `\NNN`, `\a\b\e\E\f\n\r\t\v\\\'\"\?`, `\cX`).
+ */
+function decodeAnsiCString(body: string): string {
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch !== '\\' || i + 1 >= body.length) {
+      out += ch;
+      continue;
+    }
+    const next = body[i + 1];
+    switch (next) {
+      case 'a': out += '\x07'; i++; break;
+      case 'b': out += '\b'; i++; break;
+      case 'e':
+      case 'E': out += '\x1b'; i++; break;
+      case 'f': out += '\f'; i++; break;
+      case 'n': out += '\n'; i++; break;
+      case 'r': out += '\r'; i++; break;
+      case 't': out += '\t'; i++; break;
+      case 'v': out += '\v'; i++; break;
+      case '\\': out += '\\'; i++; break;
+      case "'": out += "'"; i++; break;
+      case '"': out += '"'; i++; break;
+      case '?': out += '?'; i++; break;
+      case 'x': {
+        const hex = body.slice(i + 2, i + 4).match(/^[0-9a-fA-F]{1,2}/)?.[0];
+        if (hex) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 1 + hex.length;
+        } else {
+          out += '\\x';
+          i++;
+        }
+        break;
+      }
+      case 'u': {
+        const hex = body.slice(i + 2, i + 6).match(/^[0-9a-fA-F]{1,4}/)?.[0];
+        if (hex) {
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i += 1 + hex.length;
+        } else {
+          out += '\\u';
+          i++;
+        }
+        break;
+      }
+      case 'U': {
+        const hex = body.slice(i + 2, i + 10).match(/^[0-9a-fA-F]{1,8}/)?.[0];
+        if (hex) {
+          const cp = parseInt(hex, 16);
+          out += cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+          i += 1 + hex.length;
+        } else {
+          out += '\\U';
+          i++;
+        }
+        break;
+      }
+      case 'c': {
+        if (i + 2 < body.length) {
+          out += String.fromCharCode(body.charCodeAt(i + 2) & 0x1f);
+          i += 2;
+        } else {
+          out += '\\c';
+          i++;
+        }
+        break;
+      }
+      default: {
+        if (next >= '0' && next <= '7') {
+          const oct = body.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)![0];
+          out += String.fromCharCode(parseInt(oct, 8) & 0xff);
+          i += oct.length;
+        } else {
+          out += '\\' + next;
+          i++;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalize quote-split, ANSI-C-escaped, and backslash-escaped shell tokens
+ * (e.g. `g"i"t`, `g''i""t`, `$'\x67it'`, `'rm'`, `\rm`) into their effective
+ * command words while preserving quoted arguments that contain whitespace or
+ * metacharacters.
  */
 function deobfuscateShellCommand(cmd: string): string {
   // Replace single non-whitespace shell words that contain syntactic quotes/escapes
@@ -310,23 +397,37 @@ function deobfuscateShellCommand(cmd: string): string {
             i++;
           }
         } else if (c === '$' && line[i + 1] === "'") {
-          // Preserve ANSI-C quoting intact for splitShellSegments
+          // Decode ANSI-C quoting `$'...'` so escapes like `$'\x67it'` normalize to `git`
           raw += "'";
           i += 2;
+          let ansiBody = '';
+          let closed = false;
           while (i < line.length) {
             const ac = line[i];
             raw += ac;
             if (ac === '\\' && i + 1 < line.length) {
+              ansiBody += ac + line[i + 1];
               raw += line[i + 1];
               i += 2;
             } else if (ac === "'") {
+              closed = true;
               i++;
               break;
             } else {
+              ansiBody += ac;
               i++;
             }
           }
-          hasWhitespaceInsideQuote = true;
+          if (!closed) {
+            // Preserve unclosed ANSI-C quote verbatim so splitShellSegments fails closed
+            hasWhitespaceInsideQuote = true;
+          } else {
+            const decoded = decodeAnsiCString(ansiBody);
+            if (/[\s;&|<>()'"]/.test(decoded)) {
+              hasWhitespaceInsideQuote = true;
+            }
+            unquoted += decoded;
+          }
         } else if (c === "'") {
           inSingle = true;
           i++;
@@ -343,7 +444,7 @@ function deobfuscateShellCommand(cmd: string): string {
           i++;
         }
       }
-      // Collapse syntactic quotes inside word-like tokens (e.g. g"i"t -> git, 'rm' -> rm)
+      // Collapse syntactic quotes inside word-like tokens (e.g. g"i"t -> git, $'\x67it' -> git)
       // while preserving quoted arguments that hold spaces/prose.
       if (!hasWhitespaceInsideQuote && !inSingle && !inDouble && unquoted.length > 0 && /^[A-Za-z0-9_./:=+-]+$/.test(unquoted)) {
         out += unquoted;
@@ -402,23 +503,45 @@ const GIT_GLOBAL_VALUE_FLAGS = new Set([
   '--list-cmds',
 ]);
 
+/** Git global flags or env overrides that redirect which repository/worktree git operates on. */
+const GIT_REPO_SELECTOR_FLAGS = new Set(['-C', '--git-dir', '--work-tree']);
+const GIT_REPO_SELECTOR_PREFIX_RE = /^(?:--git-dir=|--work-tree=|-C.)/;
+const GIT_REPO_SELECTOR_ENV_RE = /^(?:GIT_DIR|GIT_WORK_TREE)=/;
+const DIR_CHANGE_BINS = new Set(['cd', 'pushd', 'popd']);
+
 const PROTECTED_BRANCH_RE = /^(?:main|master|origin\/main|origin\/master|head)$/i;
 const SHELL_INTERPRETER_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
+const MAX_SUBST_DEPTH = 16;
+
+type SegmentChainOp = 'start' | '&&' | 'other';
+interface ShellSegment {
+  tokens: string[];
+  prevOp: SegmentChainOp;
+}
 
 /**
  * Split a normalized command into inspectable shell command segments, handling
  * backslash escapes & line continuations, ANSI-C `$'...'` quoting, word-start `#`
  * comments, `<`/`>` redirections, lone `&` backgrounding, `&&`/`||`/`;`/`|`,
- * `$(...)` and backtick substitutions, and reporting unclosed quotes so callers
- * can fail closed.
+ * `$(...)` and backtick substitutions (with finite recursion depth), and
+ * reporting unclosed quotes so callers can fail closed.
  */
-function splitShellSegments(normalized: string): { segments: string[][]; hasUnclosedQuote: boolean } {
-  const segments: string[][] = [];
+function splitShellSegments(
+  normalized: string,
+  depth = 0,
+): { segments: ShellSegment[]; hasUnclosedQuote: boolean } {
+  if (depth > MAX_SUBST_DEPTH) {
+    return { segments: [], hasUnclosedQuote: true };
+  }
+
+  const segments: ShellSegment[] = [];
   let current: string[] = [];
+  let currentPrevOp: SegmentChainOp = 'start';
   let tok = '';
   let inSingle = false;
   let inDouble = false;
   let inAnsiSingle = false;
+  let ansiBuf = '';
   let hasUnclosedQuote = false;
 
   const pushTok = () => {
@@ -427,11 +550,14 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
       tok = '';
     }
   };
-  const pushSeg = () => {
+  const pushSeg = (nextOp: SegmentChainOp) => {
     pushTok();
     if (current.length > 0) {
-      segments.push(current);
+      segments.push({ tokens: current, prevOp: currentPrevOp });
       current = [];
+      currentPrevOp = nextOp;
+    } else if (nextOp === 'other') {
+      currentPrevOp = 'other';
     }
   };
 
@@ -444,12 +570,14 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
     }
     if (inAnsiSingle) {
       if (ch === '\\' && i + 1 < normalized.length) {
-        tok += normalized[i + 1];
+        ansiBuf += ch + normalized[i + 1];
         i++;
       } else if (ch === "'") {
+        tok += decodeAnsiCString(ansiBuf);
+        ansiBuf = '';
         inAnsiSingle = false;
       } else {
-        tok += ch;
+        ansiBuf += ch;
       }
       continue;
     }
@@ -462,17 +590,19 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
           i++;
         }
       } else if (ch === '$' && normalized[i + 1] === '(') {
-        let depth = 1;
+        let parenDepth = 1;
         let j = i + 2;
-        while (j < normalized.length && depth > 0) {
+        while (j < normalized.length && parenDepth > 0) {
           if (normalized[j] === '\\' && j + 1 < normalized.length) { j += 2; continue; }
-          if (normalized[j] === '(') depth++;
-          else if (normalized[j] === ')') depth--;
+          if (normalized[j] === '(') parenDepth++;
+          else if (normalized[j] === ')') parenDepth--;
           j++;
         }
-        const inner = normalized.slice(i + 2, depth === 0 ? j - 1 : j);
-        const sub = splitShellSegments(inner);
-        segments.push(...sub.segments);
+        const inner = normalized.slice(i + 2, parenDepth === 0 ? j - 1 : j);
+        const sub = splitShellSegments(inner, depth + 1);
+        for (const s of sub.segments) {
+          segments.push({ tokens: s.tokens, prevOp: 'other' });
+        }
         if (sub.hasUnclosedQuote) hasUnclosedQuote = true;
         i = j - 1;
       } else if (ch === '`') {
@@ -482,8 +612,10 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
           else j++;
         }
         const inner = normalized.slice(i + 1, j);
-        const sub = splitShellSegments(inner);
-        segments.push(...sub.segments);
+        const sub = splitShellSegments(inner, depth + 1);
+        for (const s of sub.segments) {
+          segments.push({ tokens: s.tokens, prevOp: 'other' });
+        }
         if (sub.hasUnclosedQuote) hasUnclosedQuote = true;
         i = j;
       } else if (ch === '"') {
@@ -516,6 +648,7 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
     // ANSI-C quoting $'...'
     if (ch === '$' && normalized[i + 1] === "'") {
       inAnsiSingle = true;
+      ansiBuf = '';
       i++;
       continue;
     }
@@ -523,23 +656,23 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
     if (ch === '"') { inDouble = true; continue; }
 
     if (ch === '$' && normalized[i + 1] === '(') {
-      pushSeg();
+      pushSeg('other');
       i++;
       continue;
     }
     if (ch === '\n' || ch === ';' || ch === '|' || ch === '(' || ch === ')' || ch === '`') {
-      pushSeg();
+      pushSeg('other');
       if (ch === '|' && normalized[i + 1] === '|') i++;
       continue;
     }
     if (ch === '&' && normalized[i + 1] === '&') {
-      pushSeg();
+      pushSeg('&&');
       i++;
       continue;
     }
     if (ch === '&') {
       // Lone `&` (background operator) terminates the current command segment
-      pushSeg();
+      pushSeg('other');
       continue;
     }
     if (ch === '<' || ch === '>') {
@@ -556,7 +689,7 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
     }
     tok += ch;
   }
-  pushSeg();
+  pushSeg('other');
   if (inSingle || inDouble || inAnsiSingle) {
     hasUnclosedQuote = true;
   }
@@ -567,12 +700,19 @@ function splitShellSegments(normalized: string): { segments: string[][]; hasUncl
  * Parse a command segment's git subcommand + remaining args, locating the first
  * token whose basename is `git` (so leading shell syntax `{`, `then`, `do`,
  * `sudo -u root`, `env -i FOO=1`, `timeout 10`, `xargs`, etc. cannot hide `git`)
- * and skipping git global options & operands.
+ * and skipping git global options & operands while noting whether any repository
+ * or worktree selector (`-C`, `--git-dir`, `--work-tree`, `GIT_DIR=`, `GIT_WORK_TREE=`)
+ * was supplied.
  */
-function parseGitSegment(tokens: string[]): { subcommand: string; args: string[] } | null {
+function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]; hasRepoSelector: boolean } | null {
   let idx = -1;
+  let hasRepoSelector = false;
   for (let i = 0; i < tokens.length; i++) {
-    const cleaned = tokens[i].replace(/^\{+/, '');
+    const t = tokens[i];
+    if (GIT_REPO_SELECTOR_ENV_RE.test(t)) {
+      hasRepoSelector = true;
+    }
+    const cleaned = t.replace(/^\{+/, '');
     const bin = cleaned.split('/').pop()?.toLowerCase();
     if (bin === 'git') {
       idx = i + 1;
@@ -586,6 +726,16 @@ function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]
     if (t === '--') {
       idx++;
       break;
+    }
+    if (GIT_REPO_SELECTOR_FLAGS.has(t)) {
+      hasRepoSelector = true;
+      idx += 2;
+      continue;
+    }
+    if (GIT_REPO_SELECTOR_PREFIX_RE.test(t)) {
+      hasRepoSelector = true;
+      idx++;
+      continue;
     }
     if (GIT_GLOBAL_VALUE_FLAGS.has(t)) {
       idx += 2; // skip flag and its operand
@@ -601,7 +751,20 @@ function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]
   return {
     subcommand: tokens[idx].toLowerCase(),
     args: tokens.slice(idx + 1),
+    hasRepoSelector,
   };
+}
+
+/** True if a segment invokes a directory-changing builtin (`cd`, `pushd`, `popd`). */
+function changesDirectoryScope(tokens: string[]): boolean {
+  for (const t of tokens) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
+    const cleaned = t.replace(/^\{+/, '');
+    const bin = cleaned.split('/').pop()?.toLowerCase() ?? '';
+    if (bin === 'builtin' || bin === 'command' || bin === 'then' || bin === 'do' || bin === 'else') continue;
+    return DIR_CHANGE_BINS.has(bin);
+  }
+  return false;
 }
 
 /**
@@ -701,13 +864,24 @@ function inspectUnattendedShellCommand(
   if (hasUnclosedQuote) {
     return {
       blocked: true,
-      reason: 'Unattended run guardrail: command contains an unclosed shell quote and cannot be safely verified.',
+      reason: 'Unattended run guardrail: command contains an unclosed shell quote or excessive nesting and cannot be safely verified.',
     };
   }
 
   // 1. Inspect git segments & recursive string-taking wrappers.
   for (const seg of segments) {
-    const git = parseGitSegment(seg);
+    // Only `&&` guarantees the preceding branch-creation command succeeded
+    // before the next segment runs; any other separator (`;`, `||`, `\n`, `&`,
+    // `|`, subshells) invalidates the known destination branch.
+    if (seg.prevOp !== '&&') {
+      state.knownCurrentBranch = null;
+    }
+
+    if (changesDirectoryScope(seg.tokens)) {
+      state.knownCurrentBranch = null;
+    }
+
+    const git = parseGitSegment(seg.tokens);
     if (git) {
       if (git.subcommand === 'push') {
         return {
@@ -722,28 +896,33 @@ function inspectUnattendedShellCommand(
         };
       }
       if (git.subcommand === 'checkout' || git.subcommand === 'switch') {
-        // Always overwrite (including resetting to null when unknown)
-        state.knownCurrentBranch = extractCheckedOutBranch(git.subcommand, git.args);
+        // Repo/worktree selectors (`-C`, `--git-dir`, `--work-tree`, `GIT_DIR=`)
+        // target a different repository scope, so treat the destination as unknown.
+        state.knownCurrentBranch = git.hasRepoSelector
+          ? null
+          : extractCheckedOutBranch(git.subcommand, git.args);
       } else if (git.subcommand === 'merge') {
         // Reject unattended merges unless this command explicitly created a
-        // non-protected destination branch beforehand.
+        // non-protected destination branch in the same repository via `&&`.
         const isPermittedDest =
-          state.knownCurrentBranch !== null && !PROTECTED_BRANCH_RE.test(state.knownCurrentBranch);
+          !git.hasRepoSelector &&
+          state.knownCurrentBranch !== null &&
+          !PROTECTED_BRANCH_RE.test(state.knownCurrentBranch);
         if (!isPermittedDest) {
           return {
             blocked: true,
             reason:
-              'Unattended run guardrail: "git merge" is blocked during autonomous/background runs unless targeting an explicitly created non-protected branch.',
+              'Unattended run guardrail: "git merge" is blocked during autonomous/background runs unless targeting an explicitly created non-protected branch in the same repository.',
           };
         }
       }
     }
 
     // Recursively inspect wrapped command strings (`eval`, `xargs`, `sh -c`, etc.)
-    const wrapped = extractWrappedCommandStrings(seg);
+    const wrapped = extractWrappedCommandStrings(seg.tokens);
     for (const innerCmd of wrapped) {
       if (innerCmd !== cmd) {
-        const innerVerdict = inspectUnattendedShellCommand(innerCmd, state, depth + 1);
+        const innerVerdict = inspectUnattendedShellCommand(innerCmd, { knownCurrentBranch: null }, depth + 1);
         if (innerVerdict.blocked) return innerVerdict;
       }
     }

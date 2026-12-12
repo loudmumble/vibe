@@ -89,16 +89,24 @@ function describeConnectError(err: unknown, socketPath: string): string {
 }
 
 /** One request over one connection. `signal` aborting closes it, which cancels the call. */
-function request(socketPath: string, req: RunnerRequest, signal?: AbortSignal, connectTimeoutMs = 3000): Promise<RunnerResponse> {
+function request(
+  socketPath: string,
+  req: RunnerRequest,
+  signal?: AbortSignal,
+  connectTimeoutMs = 3000,
+  replyTimeoutMs?: number,
+): Promise<RunnerResponse> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('aborted')); return; }
     const socket = net.createConnection(socketPath);
     let buf = '';
     let settled = false;
+    let replyTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (fn: () => void): void => {
       if (settled) return;
       settled = true;
       clearTimeout(connectTimer);
+      if (replyTimer) clearTimeout(replyTimer);
       signal?.removeEventListener('abort', onAbort);
       fn();
     };
@@ -107,6 +115,12 @@ function request(socketPath: string, req: RunnerRequest, signal?: AbortSignal, c
       socket.destroy();
       finish(() => reject(new Error('timed out connecting to the tool runner')));
     }, connectTimeoutMs);
+    if (typeof replyTimeoutMs === 'number' && replyTimeoutMs > 0) {
+      replyTimer = setTimeout(() => {
+        socket.destroy();
+        finish(() => reject(new Error('timed out waiting for a reply from the tool runner')));
+      }, replyTimeoutMs);
+    }
     signal?.addEventListener('abort', onAbort, { once: true });
     socket.setEncoding('utf8');
     socket.on('connect', () => {
@@ -153,7 +167,7 @@ export class ToolRunnerClient {
     const installed = this.isInstalled();
     let status: ToolRunnerStatus;
     try {
-      const res = await request(socketPath, { type: 'ping' }, undefined, 1500);
+      const res = await request(socketPath, { type: 'ping' }, undefined, 1500, 1500);
       if (res.type !== 'pong') throw new Error('Unexpected reply to ping');
       const pong = res as RunnerPong;
       status = pong.protocol === TOOL_RUNNER_PROTOCOL
