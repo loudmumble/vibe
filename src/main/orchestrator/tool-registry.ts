@@ -285,11 +285,13 @@ export class ToolRegistry {
         normalizedId === 'library_add_file' ||
         normalizedId === 'benchmark_generate_tasks'
       ) {
-        const filePath = String(args.path ?? args.file_path ?? args.file ?? args.directory ?? args.sourceDir ?? '');
-        if (filePath) {
-          const blocked = this._isSensitivePath(filePath, ctx.cwd);
-          if (blocked) {
-            return { success: false, output: `Blocked read of sensitive path: ${blocked}` };
+        for (const key of ['path', 'file_path', 'file', 'directory', 'sourceDir'] as const) {
+          const val = args[key];
+          if (typeof val === 'string' && val.trim()) {
+            const blocked = this._isSensitivePath(val, ctx.cwd);
+            if (blocked) {
+              return { success: false, output: `Blocked read of sensitive path: ${blocked}` };
+            }
           }
         }
       }

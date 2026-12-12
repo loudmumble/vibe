@@ -64,6 +64,9 @@ export class MetaHarnessRunner {
   private pendingWorkspace: { cwd: string; skillRegistry: SkillRegistry; templateRegistry: PromptTemplateRegistry } | null = null;
 
   clearAll(): void {
+    if (this.isRunning()) {
+      throw new Error('Cannot clear Meta-Harness state while a run is active.');
+    }
     this.activeRun = null;
     this.appliedVariants.clear();
     try {

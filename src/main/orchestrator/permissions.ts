@@ -274,6 +274,14 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   });
   const { toolName, args, signal } = req;
   let writeFolderApproved = false;
+  let pendingOnceGrant: { target: string; access: PathAccess } | null = null;
+  const allowWithPendingGrant = (): AuthorizeResult => {
+    if (pendingOnceGrant) {
+      releases.push(permissionStore.grantOnce(pendingOnceGrant.target, pendingOnceGrant.access));
+      pendingOnceGrant = null;
+    }
+    return result(true, 'allowed');
+  };
 
   // Only updates the task drawer; nothing runs and nothing leaves the app.
   if (toolName === UPDATE_TASK_LIST_TOOL_ID) return result(true, 'allowed');
@@ -345,11 +353,13 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
       if (decision.scope === 'once') {
         // autoresearch_program_read/write validate both the workspace directory and workspace/program.md
         // while keeping the sensitive-path check on the final program.md target above.
+        // Defer registering the grant until all subsequent approval checks succeed so no grant
+        // is live while a follow-up tool approval card is pending (or if it is denied/aborted).
         const onceTarget =
           toolName === 'autoresearch_program_read' || toolName === 'autoresearch_program_write'
             ? path.dirname(absPath)
             : absPath;
-        releases.push(permissionStore.grantOnce(onceTarget, access));
+        pendingOnceGrant = { target: onceTarget, access };
       } else {
         keepRule(decision, options);
       }
@@ -359,11 +369,11 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
     }
   }
 
-  if (writeFolderApproved) return result(true, 'allowed');
+  if (writeFolderApproved) return allowWithPendingGrant();
 
   // ── 3. Tool approval ────────────────────────────────────────────────────
   const liveMode = currentApprovalMode(req.runMode, req.followsToggle);
-  if (liveMode === 'autoApproveAll') return result(true, 'allowed');
+  if (liveMode === 'autoApproveAll') return allowWithPendingGrant();
 
   const risky = permissionStore.getRiskyTools();
   const isUntrustedMcpTool =
@@ -372,13 +382,13 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   const agentRequires = req.agent?.permissions?.requireConfirmation?.some((t) => t === toolName) ?? false;
   const needsApproval = liveMode === 'allReqApproval' || permissionStore.getAskMode() === 'all' ||
     risky.has(toolName) || isUntrustedMcpTool || agentRequires;
-  if (!needsApproval) return result(true, 'allowed');
+  if (!needsApproval) return allowWithPendingGrant();
 
   const writePath = WRITE_FILE_TOOLS.has(toolName) ? absPath : undefined;
   const matched = permissionStore.findMatchingRule(toolName, args, writePath);
   if (matched) {
     log.info(`[Permissions] "${toolName}" allowed by rule: ${describeRule(matched)}`);
-    return result(true, 'allowed');
+    return allowWithPendingGrant();
   }
 
   const options = ruleOptionsFor(toolName, args, writePath);
@@ -390,5 +400,5 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
     return result(false, decision.outcome, deniedToolMessage(toolName, decision.outcome));
   }
   keepRule(decision, options);
-  return result(true, 'allowed');
+  return allowWithPendingGrant();
 }

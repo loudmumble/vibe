@@ -546,49 +546,77 @@ export interface AutoResearchToolBridge {
 export function createAutoResearchTools(bridge: AutoResearchToolBridge): ToolDefinition[] {
   let ownedRun: { runId: string; ownerSessionId: string } | null = null;
 
+  const canViewRunDiagnostics = (st: ReturnType<AutoResearchEngine['getState']>, ctx: ToolContext): boolean => {
+    if (ownedRun && ownedRun.ownerSessionId === ctx.sessionId) return true;
+    const ws = st.config?.workspacePath;
+    if (ws && isPathAllowed(ws, ctx, 'read')) return true;
+    return false;
+  };
+
   return [
     {
       id: 'autoresearch_status',
-      description: 'Inspect the current AutoResearch experiment loop state (runId, status, iteration, baseline/best metric, resultBranch, recent experiments).',
+      description: 'Inspect the current AutoResearch experiment loop state (runId, status, iteration; full diagnostics only for the owning session or authorized workspace).',
       parameters: [],
-      execute: async (): Promise<ToolResult> => {
+      execute: async (_args, ctx): Promise<ToolResult> => {
         const st = bridge.getEngine().getState();
-        const summary = {
-          runId: st.runId ?? ownedRun?.runId ?? null,
-          resultBranch: st.resultBranch ?? null,
-          status: st.status,
-          iteration: st.iteration,
-          maxIterations: st.config?.maxIterations ?? 0,
-          metricName: st.config?.metricName ?? null,
-          metricDirection: st.config?.metricDirection ?? null,
-          baselineMetric: st.baselineMetric,
-          bestMetric: st.bestMetric,
-          experimentCount: st.experiments.length,
-          recentExperiments: st.experiments.slice(-5).map((e) => ({
-            iteration: e.iteration,
-            kept: e.kept,
-            improved: e.improved,
-            metricBefore: e.metricBefore,
-            metricAfter: e.metricAfter,
-            proposal: e.agentProposal.slice(0, 160),
-            durationMs: e.durationMs,
-          })),
-          startedAt: st.startedAt,
-          stoppedAt: st.stoppedAt,
-          lastError: st.lastError,
-        };
+        const hasRun = st.status !== 'idle' || st.experiments.length > 0 || Boolean(st.config);
+        const includeDiagnostics = !hasRun || canViewRunDiagnostics(st, ctx);
+        const summary = includeDiagnostics
+          ? {
+              runId: st.runId ?? ownedRun?.runId ?? null,
+              resultBranch: st.resultBranch ?? null,
+              status: st.status,
+              iteration: st.iteration,
+              maxIterations: st.config?.maxIterations ?? 0,
+              metricName: st.config?.metricName ?? null,
+              metricDirection: st.config?.metricDirection ?? null,
+              baselineMetric: st.baselineMetric,
+              bestMetric: st.bestMetric,
+              experimentCount: st.experiments.length,
+              recentExperiments: st.experiments.slice(-5).map((e) => ({
+                iteration: e.iteration,
+                kept: e.kept,
+                improved: e.improved,
+                metricBefore: e.metricBefore,
+                metricAfter: e.metricAfter,
+                proposal: e.agentProposal.slice(0, 160),
+                durationMs: e.durationMs,
+              })),
+              startedAt: st.startedAt,
+              stoppedAt: st.stoppedAt,
+              lastError: st.lastError,
+            }
+          : {
+              runId: st.runId ?? ownedRun?.runId ?? null,
+              status: st.status,
+              iteration: st.iteration,
+              maxIterations: st.config?.maxIterations ?? 0,
+              experimentCount: st.experiments.length,
+              startedAt: st.startedAt,
+              stoppedAt: st.stoppedAt,
+              redacted: true,
+              note: 'Run diagnostics (proposals, metrics, errors) are hidden because this run belongs to another session/workspace.',
+            };
         return { success: true, output: JSON.stringify(summary, null, 2) };
       },
     },
     {
       id: 'autoresearch_history',
-      description: 'Read past AutoResearch experiment records from the current or most recent run.',
+      description: 'Read past AutoResearch experiment records from the current or most recent run (requires run ownership or workspace read access).',
       parameters: [
         { name: 'limit', type: 'number', description: 'Maximum experiments to return (default: 20, max: 100)', required: false, default: 20 },
       ],
-      execute: async (args): Promise<ToolResult> => {
+      execute: async (args, ctx): Promise<ToolResult> => {
+        const st = bridge.getEngine().getState();
         const limit = clampInt(args.limit, 20, 1, 100);
         const all = bridge.getEngine().readHistory();
+        if (all.length > 0 && !canViewRunDiagnostics(st, ctx)) {
+          return {
+            success: false,
+            output: 'Refused: AutoResearch experiment history belongs to another session or unauthorized workspace.',
+          };
+        }
         const slice = all.slice(-limit).map((e) => ({
           iteration: e.iteration,
           timestamp: e.timestamp,

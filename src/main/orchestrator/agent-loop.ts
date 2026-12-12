@@ -313,6 +313,8 @@ export class AgentLoop {
   private currentPlanMode = false;
   private currentApprovalMode: import('./providers/types').ApprovalMode = 'destructiveReqConfirm';
   private currentApprovalFollowsToggle = false;
+  /** Explicit thinkingBudget from options.agentOverride (keeps base-agent default disabled for ordinary runs). */
+  private currentOverrideThinkingBudget: number | undefined = undefined;
   /** Ralph-Loop iteration counter — reset at run start, incremented each continuation */
   private _ralphIteration: number = 1;
   /** Consecutive compaction failures — trips circuit breaker at MAX_COMPACTION_FAILURES */
@@ -385,6 +387,9 @@ export class AgentLoop {
     // Passive trace accumulator — records tool calls for background learning
     let traceAcc: TraceAccumulator | null = null;
     let traceDoneReason = 'unknown';
+
+    this.currentOverrideThinkingBudget = options.agentOverride?.thinkingBudget;
+    let elevatedMaxTokensState: { prev: number | undefined; elevatedTo: number } | null = null;
 
     let agent: AgentDefinition;
     try {
@@ -1102,22 +1107,27 @@ export class AgentLoop {
         if (doubled > currentMax && emptyResponseCount < 2) {
           emptyResponseCount++;
           log.warn('[AgentLoop] Thinking model exhausted output budget (done_reason=length, empty content). Retrying with num_predict=' + doubled);
-          // Set temporarily — restored after successful response (below) or
-          // in the finally block. Do NOT leave this permanently elevated.
+          // Record the pre-retry value once and restore it after a successful response.
+          if (!elevatedMaxTokensState) {
+            elevatedMaxTokensState = { prev: provSettings.maxTokensOverride, elevatedTo: doubled };
+          } else {
+            elevatedMaxTokensState.elevatedTo = doubled;
+          }
           provSettings.maxTokensOverride = doubled;
           this.emit({ type: 'error', requestId, error: 'Thinking model used all tokens for reasoning — retrying with higher output budget...' });
           continue;
         }
       }
 
-      // Restore maxTokensOverride if it was elevated by thinking-model retry.
-      // This prevents the doubled value from leaking into subsequent agent runs.
-      {
+      // Restore maxTokensOverride only if THIS run elevated it via the thinking-retry branch.
+      // Never clear a pre-existing user override by comparing against agent.maxTokens.
+      if (elevatedMaxTokensState) {
         const provSettings = this.providerRegistry.getSettings();
-        if (provSettings.maxTokensOverride && provSettings.maxTokensOverride > (agent.maxTokens ?? 8192)) {
-          log.info('[AgentLoop] Restoring maxTokensOverride from ' + provSettings.maxTokensOverride + ' to undefined (thinking retry cleanup)');
-          provSettings.maxTokensOverride = undefined;
+        if (provSettings.maxTokensOverride === elevatedMaxTokensState.elevatedTo) {
+          log.info('[AgentLoop] Restoring maxTokensOverride from ' + provSettings.maxTokensOverride + ' to ' + String(elevatedMaxTokensState.prev) + ' (thinking retry cleanup)');
+          provSettings.maxTokensOverride = elevatedMaxTokensState.prev;
         }
+        elevatedMaxTokensState = null;
       }
 
       // Reset empty response counter and nudge counter on success. Do NOT
@@ -1880,8 +1890,8 @@ export class AgentLoop {
       contextLength: resolvedContextLength,
     };
 
-    // Determine thinking budget: override > disabled (agent defaults ignored)
-    const thinkingOverride = settings.agentThinkingOverrides[agent.id];
+    // Determine thinking budget: per-run agentOverride > user override > disabled (base-agent default stays off for ordinary runs)
+    const thinkingOverride = this.currentOverrideThinkingBudget ?? settings.agentThinkingOverrides[agent.id];
     const effectiveThinkingBudget = thinkingOverride ?? 0;
     if (effectiveThinkingBudget > 0) {
       request.enableThinking = true;

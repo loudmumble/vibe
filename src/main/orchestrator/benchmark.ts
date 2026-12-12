@@ -1271,9 +1271,7 @@ export class BenchmarkRunner {
         }
       }
 
-      if (!signal.aborted) {
-        run.status = 'completed';
-      }
+      run.status = signal.aborted ? 'cancelled' : 'completed';
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[BenchmarkRunner] Run failed: ' + msg);

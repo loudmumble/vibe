@@ -633,8 +633,12 @@ describe('IDE engine orchestrator tools', () => {
       } as never;
 
       const prompts: Array<{ toolName: string; kind: string }> = [];
+      let grantActiveDuringToolPrompt = false;
       vi.spyOn(approvalGate, 'waitForApprovalDecision').mockImplementation(async (_win, _reqId, payload) => {
         prompts.push({ toolName: payload.toolName, kind: payload.kind ?? 'tool' });
+        if (payload.kind === 'tool') {
+          grantActiveDuringToolPrompt = isPathAllowed(workspaceB, { cwd: workspaceA }, 'write');
+        }
         // Approve the folder write grant, then deny the destructive tool launch
         return payload.kind === 'path'
           ? { outcome: 'approved', scope: 'once' }
@@ -655,6 +659,9 @@ describe('IDE engine orchestrator tools', () => {
       res.release();
       expect(prompts.map((p) => p.kind)).toEqual(['path', 'tool']);
       expect(res.allowed).toBe(false);
+      // Once-scope folder grant must NOT be active while follow-up tool approval is pending or denied
+      expect(grantActiveDuringToolPrompt).toBe(false);
+      expect(isPathAllowed(workspaceB, { cwd: workspaceA }, 'write')).toBe(false);
 
       // Once-scope approval for autoresearch_program_read grants workspaceB (so both workspaceB and workspaceB/program.md pass)
       fs.writeFileSync(path.join(workspaceB, 'program.md'), '# External Goal\n');
@@ -673,6 +680,38 @@ describe('IDE engine orchestrator tools', () => {
       expect(isPathAllowed(path.join(workspaceB, 'program.md'), { cwd: workspaceA }, 'read')).toBe(true);
       onceRead.release();
       expect(isPathAllowed(workspaceB, { cwd: workspaceA }, 'read')).toBe(false);
+
+      // AutoResearch status/history redact cross-workspace diagnostics from unauthorized sessions
+      const foreignEngine = {
+        getState: vi.fn().mockReturnValue({
+          runId: 'ar_foreign_1',
+          resultBranch: 'autoresearch/secret',
+          status: 'error',
+          config: { workspacePath: workspaceB, maxIterations: 5, metricName: 'loss', metricDirection: 'lower' },
+          baselineMetric: 1.0,
+          bestMetric: 0.8,
+          iteration: 1,
+          experiments: [{ iteration: 1, kept: true, improved: true, metricBefore: 1.0, metricAfter: 0.8, agentProposal: 'SECRET_PROPOSAL', durationMs: 10 }],
+          startedAt: 1,
+          stoppedAt: 2,
+          lastError: 'SECRET_ERROR_DETAIL',
+        }),
+        readHistory: vi.fn().mockReturnValue([
+          { iteration: 1, timestamp: 1, kept: true, improved: true, metricBefore: 1.0, metricAfter: 0.8, durationMs: 10, agentProposal: 'SECRET_PROPOSAL' },
+        ]),
+        start: vi.fn(),
+        stop: vi.fn(),
+      } as unknown as AutoResearchEngine;
+      const arTools = new Map(
+        createAutoResearchTools({ getEngine: () => foreignEngine, getDeps: () => null, getWindow: () => null }).map((t) => [t.id, t]),
+      );
+      const foreignStatus = await arTools.get('autoresearch_status')!.execute({}, makeCtx(workspaceA, 'unrelated-sess'));
+      expect(foreignStatus.success).toBe(true);
+      expect(foreignStatus.output).toContain('"redacted": true');
+      expect(foreignStatus.output).not.toContain('SECRET_PROPOSAL');
+      expect(foreignStatus.output).not.toContain('SECRET_ERROR_DETAIL');
+      const foreignHistory = await arTools.get('autoresearch_history')!.execute({}, makeCtx(workspaceA, 'unrelated-sess'));
+      expect(foreignHistory.success).toBe(false);
 
       // Private isolated worktree cannot be accessed by another session (even one with cwd === parent workspace)
       const privateWt = path.join(workspaceA, '.git', 'vibe-autoresearch', 'ar_priv_1');
@@ -721,7 +760,7 @@ describe('IDE engine orchestrator tools', () => {
     }
   });
 
-  it('MetaHarnessRunner pins workspace during active run, defers switch until idle, and VariantEvaluator does not mutate shared AgentDefinition', async () => {
+  it('MetaHarnessRunner pins workspace during active run, guards clearAll while running, and VariantEvaluator does not mutate shared AgentDefinition', async () => {
     const ws1 = path.join(tmpDir, 'proj1');
     const ws2 = path.join(tmpDir, 'proj2');
     const ws3 = path.join(tmpDir, 'proj3');
@@ -752,9 +791,10 @@ describe('IDE engine orchestrator tools', () => {
     expect((runner as unknown as { skillRegistry: SkillRegistry }).skillRegistry).toBe(sr2);
     expect((runner as unknown as { templateRegistry: PromptTemplateRegistry }).templateRegistry).toBe(pt2);
 
-    // Calling updateWorkspace while running throws; queueWorkspaceUpdate defers without mutating active workspace
+    // Calling updateWorkspace or clearAll while running throws; queueWorkspaceUpdate defers without mutating active workspace
     vi.spyOn(runner, 'isRunning').mockReturnValue(true);
     expect(() => runner.updateWorkspace(ws3, sr3, pt3)).toThrow('while a run is active');
+    expect(() => runner.clearAll()).toThrow('while a run is active');
     expect(runner.queueWorkspaceUpdate(ws3, sr3, pt3)).toBe(false);
     expect((runner as unknown as { cwd: string }).cwd).toBe(ws2);
     vi.restoreAllMocks();

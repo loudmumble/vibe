@@ -164,6 +164,23 @@ describe('ToolRegistry getForAgent', () => {
     expect(ids).not.toContain('autoresearch_program_write');
     expect(ids).not.toContain('library_add_file');
   });
+
+  it('blocks sensitive sourceDir on benchmark_generate_tasks even when benign path arg is also passed', async () => {
+    registry.register(makeTool('benchmark_generate_tasks'));
+    const res = await registry.execute(
+      'benchmark_generate_tasks',
+      { path: './safe', sourceDir: '~/.ssh' },
+      {
+        sessionId: 's1',
+        messageId: 'm1',
+        agentId: 'build',
+        abort: new AbortController().signal,
+        cwd: '/tmp/ws',
+      },
+    );
+    expect(res.success).toBe(false);
+    expect(res.output).toContain('Blocked read of sensitive path');
+  });
 });
 
 // ─── Safety: Path Jail ──────────────────────────────────────────────────────

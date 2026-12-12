@@ -1864,49 +1864,55 @@ function registerOrchestratorHandlers(): void {
     }
   });
 
-  const syncWorkspaceForCwd = async (targetCwd: string): Promise<{ success: boolean; cwd?: string; error?: string }> => {
-    const wsResult = await workspaceManager.setCwd(targetCwd);
-    if (!wsResult.success) {
-      return { success: false, error: wsResult.error || ('Directory does not exist: ' + targetCwd) };
-    }
-    const resolvedCwd = wsResult.cwd;
-    orchestratorCwd = resolvedCwd;
-    resetTicketSystem(resolvedCwd);
-
-    const graphifyService = await resetGraphifyService(resolvedCwd);
-    void graphifyService.initialize().then((status) => {
-      log.info(`[Graphify] CWD-change check: installed=${status.installed}, graphBuilt=${status.graphBuilt}, nodes=${status.nodeCount}, edges=${status.edgeCount}`);
-      if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
-        orchestratorWindow.webContents.send('orchestrator:graphify-startup-status', status);
+  let syncWorkspaceQueue: Promise<unknown> = Promise.resolve();
+  const syncWorkspaceForCwd = (targetCwd: string): Promise<{ success: boolean; cwd?: string; error?: string }> => {
+    const run = async (): Promise<{ success: boolean; cwd?: string; error?: string }> => {
+      const wsResult = await workspaceManager.setCwd(targetCwd);
+      if (!wsResult.success) {
+        return { success: false, error: wsResult.error || ('Directory does not exist: ' + targetCwd) };
       }
-    }).catch((err: unknown) => {
-      log.warn('[Graphify] CWD-change check failed:', err instanceof Error ? err.message : String(err));
-    });
+      const resolvedCwd = wsResult.cwd;
+      orchestratorCwd = resolvedCwd;
+      resetTicketSystem(resolvedCwd);
 
-    const sr = new SkillRegistry();
-    sr.loadDefaults(resolvedCwd);
-    skillRegistry = sr;
+      const graphifyService = await resetGraphifyService(resolvedCwd);
+      void graphifyService.initialize().then((status) => {
+        log.info(`[Graphify] CWD-change check: installed=${status.installed}, graphBuilt=${status.graphBuilt}, nodes=${status.nodeCount}, edges=${status.edgeCount}`);
+        if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+          orchestratorWindow.webContents.send('orchestrator:graphify-startup-status', status);
+        }
+      }).catch((err: unknown) => {
+        log.warn('[Graphify] CWD-change check failed:', err instanceof Error ? err.message : String(err));
+      });
 
-    const pt = new PromptTemplateRegistry();
-    pt.loadDefaults(resolvedCwd);
-    pt.loadSpecKitTemplates();
-    templateRegistry = pt;
+      const sr = new SkillRegistry();
+      sr.loadDefaults(resolvedCwd);
+      skillRegistry = sr;
 
-    if (metaHarnessRunner) {
-      if (metaHarnessRunner.isRunning()) {
-        metaHarnessRunner.queueWorkspaceUpdate(resolvedCwd, sr, pt);
-      } else {
-        metaHarnessRunner.updateWorkspace(resolvedCwd, sr, pt);
+      const pt = new PromptTemplateRegistry();
+      pt.loadDefaults(resolvedCwd);
+      pt.loadSpecKitTemplates();
+      templateRegistry = pt;
+
+      if (metaHarnessRunner) {
+        if (metaHarnessRunner.isRunning()) {
+          metaHarnessRunner.queueWorkspaceUpdate(resolvedCwd, sr, pt);
+        } else {
+          metaHarnessRunner.updateWorkspace(resolvedCwd, sr, pt);
+        }
       }
-    }
 
-    undoManager = new UndoManager();
-    memoryStore = new MemoryStore(resolvedCwd);
-    if (toolRegistry) {
-      const { createCompileBrainTool } = require('./tools/compile-brain');
-      toolRegistry.register(createCompileBrainTool(memoryStore));
-    }
-    return { success: true, cwd: resolvedCwd };
+      undoManager = new UndoManager();
+      memoryStore = new MemoryStore(resolvedCwd);
+      if (toolRegistry) {
+        const { createCompileBrainTool } = require('./tools/compile-brain');
+        toolRegistry.register(createCompileBrainTool(memoryStore));
+      }
+      return { success: true, cwd: resolvedCwd };
+    };
+    const next = syncWorkspaceQueue.then(run, run);
+    syncWorkspaceQueue = next.catch(() => {});
+    return next;
   };
 
   // ── orchestrator:load-session ──────────────────────────────────────────

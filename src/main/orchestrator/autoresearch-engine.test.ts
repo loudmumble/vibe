@@ -4,6 +4,9 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'fs
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { extractMetric, stripAnsi, runEval, normalizeRunnerEvalResult, AutoResearchEngine } from './autoresearch-engine';
+import { permissionStore } from './permission-store';
+import { toolRunnerClient } from './tool-runner-client';
+import * as executionBackend from '../sandbox/execution-backend';
 import { AgentLoop } from './agent-loop';
 
 describe('AutoResearchEngine helpers (D-55)', () => {
@@ -11,6 +14,8 @@ describe('AutoResearchEngine helpers (D-55)', () => {
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), 'vibe-ar-'));
+    vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('off');
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
   });
 
   afterEach(() => {
@@ -61,43 +66,69 @@ describe('AutoResearchEngine helpers (D-55)', () => {
     expect(timedOut.runnerError).toBeUndefined();
   });
 
-  it('AutoResearchEngine stops before proposal loop with error state when baseline metric cannot be parsed', async () => {
-    execFileSync('git', ['init'], { cwd: tmpDir, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir, stdio: 'ignore' });
-    writeFileSync(join(tmpDir, 'train.py'), 'print("no metric")\n');
-    execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
-    execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
+  it('runEval enforces bashTool command safeguards on local route when Tool Runner is off', async () => {
+    await expect(runEval('gh release list', tmpDir, 5_000)).rejects.toThrow(/blocked/i);
+  });
 
-    const proposalSpy = vi.spyOn(AgentLoop.prototype, 'run');
-    const engine = new AutoResearchEngine();
-    const phases: string[] = [];
-    let startedId = '';
+  it('AutoResearchEngine isolates logs under HOME, stops on baseline failure, and prevents concurrent startup overlap', async () => {
+    const repoDir = join(tmpDir, 'repo');
+    const fakeHome = join(tmpDir, 'home');
+    execFileSync('git', ['init', repoDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+    writeFileSync(join(repoDir, 'train.py'), 'print("no metric")\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
 
-    await engine.start(
-      {
-        workspacePath: tmpDir,
+    const origHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      // 1. Concurrent start() calls while first start awaits Tool Runner route must reject the second synchronously
+      let releaseRoute!: (v: false) => void;
+      vi.spyOn(toolRunnerClient, 'route').mockImplementationOnce(
+        () => new Promise<false>((resolve) => { releaseRoute = resolve; }),
+      );
+      const engine = new AutoResearchEngine();
+      const baseConfig = {
+        workspacePath: repoDir,
         targetFiles: ['train.py'],
         evalCommand: 'echo "no numeric output here"',
         metricName: 'val_loss',
-        metricDirection: 'lower',
+        metricDirection: 'lower' as const,
         programMd: '# Goal',
         maxIterations: 2,
         timeLimitPerEvalMs: 10_000,
         agentId: 'build',
-      },
-      {} as never,
-      (p) => phases.push(p.phase),
-      (id) => { startedId = id; },
-    );
+      };
+      const proposalSpy = vi.spyOn(AgentLoop.prototype, 'run');
+      const phases: string[] = [];
+      let startedId = '';
 
-    expect(startedId).toMatch(/^ar_/);
-    expect(proposalSpy).not.toHaveBeenCalled();
-    expect(engine.getState().status).toBe('error');
-    expect(engine.getState().lastError).toContain('Baseline evaluation failed');
-    expect(phases).toContain('error');
-    // Worktree is cleaned up after error
-    expect(existsSync(join(tmpDir, '.git', 'vibe-autoresearch', startedId))).toBe(false);
+      const firstRun = engine.start(
+        baseConfig,
+        {} as never,
+        (p) => phases.push(p.phase),
+        (id) => { startedId = id; },
+      );
+
+      // Second call overlaps while first is awaiting route(): must reject immediately
+      await expect(engine.start(baseConfig, {} as never, () => {})).rejects.toThrow('already running');
+
+      releaseRoute(false);
+      await firstRun;
+
+      expect(startedId).toMatch(/^ar_/);
+      expect(proposalSpy).not.toHaveBeenCalled();
+      expect(engine.getState().status).toBe('error');
+      expect(engine.getState().lastError).toContain('Baseline evaluation failed');
+      expect(phases).toContain('error');
+      // Logs were written inside fakeHome (not real HOME) and worktree was cleaned up
+      expect(existsSync(join(fakeHome, '.vibe', 'autoresearch'))).toBe(true);
+      expect(existsSync(join(repoDir, '.git', 'vibe-autoresearch', startedId))).toBe(false);
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+    }
   });
 
   it('spawns eval in its own process group and kills grandchild processes cleanly on abort', async () => {
