@@ -233,6 +233,14 @@ describe('Phase R1.1 — Tool Runner & Sandbox Security/Concurrency Hardening', 
       const res = await client.execute(bashTool, { command: 'pwd', cwd: 'sub' }, makeCtx(projectDir));
       expect(res.success).toBe(true);
       expect(res.output).toBe(fs.realpathSync(subDir));
+
+      const unattendedRes = await client.execute(
+        bashTool,
+        { command: 'git push origin main' },
+        { ...makeCtx(projectDir), unattended: true },
+      );
+      expect(unattendedRes.success).toBe(false);
+      expect(unattendedRes.output).toContain('Unattended run guardrail');
     });
   });
 

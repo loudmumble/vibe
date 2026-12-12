@@ -136,6 +136,7 @@ async function handle(req: RunnerRequest, socket: net.Socket, abort: AbortContro
     // sending; here the OS permissions are the limit.
     pathJailOverride: true,
     ...(typeof c.contextBudgetChars === 'number' ? { contextBudgetChars: c.contextBudgetChars } : {}),
+    ...(c.unattended === true ? { unattended: true } : {}),
     ...(Object.keys(reqEnv).length > 0 ? { env: reqEnv } : {}),
     abort: abort.signal,
   };

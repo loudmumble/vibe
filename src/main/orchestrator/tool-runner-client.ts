@@ -216,6 +216,7 @@ export class ToolRunnerClient {
           cwd: ctx.cwd,
           pathJailOverride: ctx.pathJailOverride,
           ...(typeof ctx.contextBudgetChars === 'number' ? { contextBudgetChars: ctx.contextBudgetChars } : {}),
+          ...(ctx.unattended === true ? { unattended: true } : {}),
         },
         ...(Object.keys(env).length ? { env } : {}),
       }, ctx.abort);

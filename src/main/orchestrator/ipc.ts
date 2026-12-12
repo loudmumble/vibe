@@ -2914,6 +2914,9 @@ function registerOrchestratorHandlers(): void {
         // Preserve live autoApprove toggle state — managed via orchestrator:set-auto-approve
         // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
         settings.autoApprove = autoApproveEnabled;
+        // Preserve live secretRedactionEnabled toggle state — managed via
+        // orchestrator:set-secret-redaction, so stale renderer snapshots cannot overwrite it.
+        settings.secretRedactionEnabled = existing.secretRedactionEnabled ?? isSecretRedactionEnabled();
 
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         pr.updateSettings(settings);

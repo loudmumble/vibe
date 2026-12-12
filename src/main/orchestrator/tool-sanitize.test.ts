@@ -24,12 +24,14 @@ describe('tool-sanitize', () => {
     expect(stripInvisibleUnicode(poisoned)).toBe('helloworldevilok\n\t日本語');
   });
 
-  it('preserves U+200C (ZWNJ) in Persian text and U+200D (ZWJ) in joined emoji sequences', () => {
+  it('preserves U+200C (ZWNJ), U+200D (ZWJ), and math operators U+2061-U+2064 while stripping isolates/tags', () => {
     const persian = 'می\u200Cروم';
     const familyEmoji = '👨\u200D👩\u200D👧\u200D👦';
+    const mathOps = 'f\u2061(x) 2\u2062x a\u2063b 1\u20642';
     expect(stripInvisibleUnicode(persian)).toBe(persian);
     expect(stripInvisibleUnicode(familyEmoji)).toBe(familyEmoji);
-    expect(stripInvisibleUnicode(`${persian}\u202E ${familyEmoji}\uDB40\uDC20`)).toBe(`${persian} ${familyEmoji}`);
+    expect(stripInvisibleUnicode(mathOps)).toBe(mathOps);
+    expect(stripInvisibleUnicode(`${persian}\u202E ${familyEmoji}\u2060\u2066\u2069\uDB40\uDC20`)).toBe(`${persian} ${familyEmoji}`);
   });
 
   it('rejects missing required parameters and unknown parameter names with valid-param list', () => {

@@ -15,7 +15,10 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { lspManager, type LspDiagnosticItem } from '../../lsp-manager';
+import { getSandboxConfig } from '../../sandbox/sandbox-config';
+import { resolveSandboxBackend } from '../../sandbox/execution-backend';
 import { permissionStore } from '../permission-store';
+import { toolRunnerClient } from '../tool-runner-client';
 import { runQuickFileDiagnostics } from './code-intelligence';
 
 export interface PostEditDiagnosticsOptions {
@@ -168,10 +171,17 @@ export async function runPostEditDiagnostics(
     // Fall through to CLI / TS fallback
   }
 
-  // Respect Tool Runner Required mode: do not spawn external CLI checkers under
-  // the desktop Electron account when workspace execution is restricted to the
-  // isolated runner service account (in-process TS diagnostics remain safe).
-  const allowHostCli = permissionStore.getRunnerMode() !== 'required';
+  // Respect Tool Runner routing (both Required mode and Auto mode when the
+  // vibe-agent service is installed/available) and offline ephemeral sandbox
+  // policies: never spawn host CLI checkers under the desktop Electron account
+  // when workspace edits are isolated to the service account or offline sandbox.
+  const runnerRoute = await toolRunnerClient.route('edit_file', permissionStore.getRunnerMode());
+  const sandboxCfg = getSandboxConfig();
+  const sandboxBackend = resolveSandboxBackend(sandboxCfg.backend);
+  const sandboxBlocksHostNet =
+    (sandboxBackend === 'bwrap' || sandboxBackend === 'podman' || sandboxBackend === 'docker') &&
+    !sandboxCfg.allowNetworkInAgent;
+  const allowHostCli = runnerRoute === false && !sandboxBlocksHostNet;
 
   // 2. Python fast CLI fallback: ty -> ruff
   if (lang === 'python' && allowHostCli) {
@@ -220,6 +230,7 @@ export async function runPostEditDiagnostics(
 export function clearPostEditDiagnosticCache(sessionId?: string): void {
   if (!sessionId) {
     lastDiagnosticKeys.clear();
+    binCache.clear();
     return;
   }
   const prefix = `${sessionId}::`;

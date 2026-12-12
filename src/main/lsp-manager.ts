@@ -73,7 +73,8 @@ class LspServer {
   private buffer = Buffer.alloc(0);
   private nextId = 1;
   private pending = new Map<number, Pending>();
-  private opened = new Map<string, number>(); // uri → version
+  private opened = new Map<string, number>(); // uri → current open version
+  private lastVersionByUri = new Map<string, number>(); // uri → monotonic version surviving didClose
   private openedTextByUri = new Map<string, string>(); // uri → last synced text
   private diagnosticsByUri = new Map<string, { version: number; diagnostics: LspDiagnosticItem[] }>();
   private diagWaiters = new Map<string, Array<{ targetVersion: number; resolve: (diags: LspDiagnosticItem[] | null) => void }>>();
@@ -195,21 +196,27 @@ class LspServer {
       const diags = Array.isArray(msg.params.diagnostics)
         ? (msg.params.diagnostics as LspDiagnosticItem[])
         : [];
-      const currentVersion = this.opened.get(msg.params.uri) ?? 0;
-      const reportedVersion = typeof msg.params.version === 'number' ? msg.params.version : currentVersion;
-      this.diagnosticsByUri.set(msg.params.uri, { version: reportedVersion, diagnostics: diags });
-      const waiters = this.diagWaiters.get(msg.params.uri);
-      if (waiters && waiters.length > 0) {
-        const remaining: typeof waiters = [];
-        for (const w of waiters) {
-          if (reportedVersion >= w.targetVersion) {
-            w.resolve(diags);
-          } else {
-            remaining.push(w);
+      const isOpen = this.opened.has(msg.params.uri);
+      const reportedVersion = typeof msg.params.version === 'number' ? msg.params.version : undefined;
+      if (isOpen && reportedVersion !== undefined) {
+        this.diagnosticsByUri.set(msg.params.uri, { version: reportedVersion, diagnostics: diags });
+        const waiters = this.diagWaiters.get(msg.params.uri);
+        if (waiters && waiters.length > 0) {
+          const remaining: typeof waiters = [];
+          for (const w of waiters) {
+            if (reportedVersion === w.targetVersion) {
+              w.resolve(diags);
+            } else if (reportedVersion > w.targetVersion) {
+              // Document moved on to a newer revision — do not attribute newer
+              // editor diagnostics to the older disk snapshot.
+              w.resolve(null);
+            } else {
+              remaining.push(w);
+            }
           }
+          if (remaining.length > 0) this.diagWaiters.set(msg.params.uri, remaining);
+          else this.diagWaiters.delete(msg.params.uri);
         }
-        if (remaining.length > 0) this.diagWaiters.set(msg.params.uri, remaining);
-        else this.diagWaiters.delete(msg.params.uri);
       }
       const win = this.getWindow();
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
@@ -246,12 +253,13 @@ class LspServer {
 
   didOpenOrChange(uri: string, languageId: string, text: string): number {
     this.openedTextByUri.set(uri, text);
+    const v = (this.lastVersionByUri.get(uri) ?? 0) + 1;
+    this.lastVersionByUri.set(uri, v);
     if (!this.opened.has(uri)) {
-      this.opened.set(uri, 1);
-      this.notify('textDocument/didOpen', { textDocument: { uri, languageId, version: 1, text } });
-      return 1;
+      this.opened.set(uri, v);
+      this.notify('textDocument/didOpen', { textDocument: { uri, languageId, version: v, text } });
+      return v;
     } else {
-      const v = (this.opened.get(uri) ?? 1) + 1;
       this.opened.set(uri, v);
       this.notify('textDocument/didChange', { textDocument: { uri, version: v }, contentChanges: [{ text }] });
       return v;
@@ -289,7 +297,7 @@ class LspServer {
       // If the exact text was already open and we already have diagnostics for that revision, return them.
       if (wasAlreadyOpen) {
         const cached = this.diagnosticsByUri.get(uri);
-        if (cached && cached.version === targetVersion) {
+        if (this.opened.has(uri) && cached && cached.version === targetVersion) {
           resolve(cached.diagnostics);
           return;
         }
@@ -318,7 +326,7 @@ class LspServer {
           else this.diagWaiters.delete(uri);
         }
         const cached = this.diagnosticsByUri.get(uri);
-        const result = cached && cached.version === targetVersion ? cached.diagnostics : null;
+        const result = this.opened.has(uri) && cached && cached.version === targetVersion ? cached.diagnostics : null;
         if (!wasAlreadyOpen && this.opened.get(uri) === targetVersion) {
           this.notify('textDocument/didClose', { textDocument: { uri } });
         }

@@ -46,12 +46,38 @@ describe('secret-redactor', () => {
     expect(redacted).toContain('[REDACTED]');
   });
 
-  it('redacts quoted JSON secret keys with opaque values', () => {
-    const json = '{"api_key": "opaque-secret-value-1234", "name": "demo"}';
-    const redacted = redactSecrets(json);
+  it('redacts JSON auth headers, prefixed passwords, camelCase keys, and hyphenated API keys while preserving max_tokens', () => {
+    const sample = [
+      '{"api_key": "opaque-secret-value-1234", "name": "demo"}',
+      '{"Authorization": "Bearer abcdefghijklmnopqrstuvwxyz123456"}',
+      '{"proxy-authorization": "Basic dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk"}',
+      'MY_APP_PASSWD=superSecretPass99',
+      '{"dbPassword": "camelCaseSecret99"}',
+      '{"x-api-key": "hyphenated-secret-key-42"}',
+      '{"max_tokens": "12345678", "eos_token": "<|endoftext|>"}',
+    ].join('\n');
+    const redacted = redactSecrets(sample);
     expect(redacted).not.toContain('opaque-secret-value-1234');
-    expect(redacted).toContain('[REDACTED]');
+    expect(redacted).not.toContain('abcdefghijklmnopqrstuvwxyz123456');
+    expect(redacted).not.toContain('dXNlcjpzdXBlcnNlY3JldHBhc3N3b3Jk');
+    expect(redacted).not.toContain('superSecretPass99');
+    expect(redacted).not.toContain('camelCaseSecret99');
+    expect(redacted).not.toContain('hyphenated-secret-key-42');
     expect(redacted).toContain('"name": "demo"');
+    expect(redacted).toContain('"max_tokens": "12345678"');
+    expect(redacted).toContain('"eos_token": "<|endoftext|>"');
+  });
+
+  it('does not leak 4-char prefix hints for short secrets (< 16 chars) in either path', () => {
+    const shortLiteral = 'shortSec1234'; // 12 chars (< 16)
+    setRuntimeSecretValues([shortLiteral]);
+    const litOut = redactSecrets(`val=${shortLiteral}`);
+    expect(litOut).toBe('val=***[REDACTED]');
+    expect(litOut).not.toContain('shor');
+
+    const objOut = redactSecretsInValue({ password: 'shortPass123' });
+    expect(objOut.password).toBe('***[REDACTED]');
+    expect(objOut.password).not.toContain('shor');
   });
 
   it('redacts dynamically registered runtime secret values', () => {
@@ -159,6 +185,29 @@ describe('secret-redactor', () => {
     expect(emitted).not.toContain('opaque-split-secret-42');
     expect(emitted).toContain('[REDACTED]');
     expect(emitted).toContain('Prefix text');
+  });
+
+  it('masks a registered secret spanning the forced cut inside a 1000-char whitespace-free string', () => {
+    const secret = 'UNBROKEN_SECRET_VALUE_9876543210_XYZ';
+    setRuntimeSecretValues([secret]);
+
+    // Place the secret right around the forced-cut boundary (~870 chars into a 1000-char run)
+    const before = 'A'.repeat(860);
+    const after = 'B'.repeat(1000 - before.length - secret.length);
+    const payload = `${before}${secret}${after}`;
+    expect(payload.length).toBe(1000);
+
+    const redactor = new StreamDeltaRedactor();
+    let emitted = '';
+    for (let i = 0; i < payload.length; i += 37) {
+      const piece = redactor.push(payload.slice(i, i + 37));
+      expect(piece).not.toContain(secret);
+      emitted += piece;
+    }
+    emitted += redactor.flush();
+
+    expect(emitted).not.toContain(secret);
+    expect(emitted).toContain('[REDACTED]');
   });
 
   it('redacts spilled tool output before writing to disk', () => {

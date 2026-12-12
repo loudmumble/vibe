@@ -2,9 +2,25 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+
+const { execFileMock } = vi.hoisted(() => ({
+  execFileMock: vi.fn(),
+}));
+
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    execFile: execFileMock,
+  };
+});
+
 import type { LspDiagnosticItem } from '../../lsp-manager';
 import { lspManager } from '../../lsp-manager';
+import * as sandboxConfig from '../../sandbox/sandbox-config';
+import * as executionBackend from '../../sandbox/execution-backend';
 import { permissionStore } from '../permission-store';
+import { toolRunnerClient } from '../tool-runner-client';
 import {
   clearPostEditDiagnosticCache,
   formatLspDiagnostics,
@@ -15,6 +31,7 @@ describe('post-edit-diagnostics', () => {
   beforeEach(() => {
     clearPostEditDiagnosticCache();
     vi.restoreAllMocks();
+    execFileMock.mockReset();
   });
 
   it('formats LSP errors and highlights newly introduced errors on subsequent edits', () => {
@@ -84,18 +101,60 @@ describe('post-edit-diagnostics', () => {
     }
   });
 
-  it('skips host CLI checkers when Tool Runner mode is required', async () => {
+  it('skips host CLI checkers under Tool Runner required or routed auto mode, and runs them in unrouted auto control case', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-post-edit-req-'));
     try {
       const file = path.join(tmp, 'bad.py');
       fs.writeFileSync(file, 'def broken(:\n  pass\n', 'utf-8');
 
+      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+        if ((cmd === 'which' || cmd === 'where') && args[0] === 'ty') {
+          cb(null, '/usr/bin/ty\n', '');
+          return;
+        }
+        if (cmd === 'ty') {
+          cb(null, 'bad.py:1:12: error: invalid syntax\n', '');
+          return;
+        }
+        cb(new Error('not found'), '', '');
+      });
+
+      vi.spyOn(sandboxConfig, 'getSandboxConfig').mockReturnValue({
+        backend: 'host',
+        allowNetworkInAgent: true,
+        containerImage: 'ubuntu:24.04',
+      });
+      vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
+
+      // 1. Required mode: zero execFile calls
       vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValueOnce(null);
       vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('required');
+      vi.spyOn(toolRunnerClient, 'route').mockResolvedValueOnce(true);
+      const reqOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-req' });
+      expect(reqOut).toBeNull();
+      expect(execFileMock).not.toHaveBeenCalled();
 
-      const out = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-req' });
-      // Must not execute host python/ruff/ty subprocesses when runnerMode is required
-      expect(out).toBeNull();
+      // 2. Auto mode with installed/available Tool Runner routing edits: zero execFile calls
+      vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValueOnce(null);
+      vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('auto');
+      vi.spyOn(toolRunnerClient, 'route').mockResolvedValueOnce(true);
+      const autoRoutedOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-auto-routed' });
+      expect(autoRoutedOut).toBeNull();
+      expect(execFileMock).not.toHaveBeenCalled();
+
+      // 3. Auto mode control case (Tool Runner not installed -> route === false): mock observes CLI check
+      vi.spyOn(lspManager, 'syncAndCollectDiagnostics').mockResolvedValueOnce(null);
+      vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('auto');
+      vi.spyOn(toolRunnerClient, 'route').mockResolvedValueOnce(false);
+      const autoLocalOut = await runPostEditDiagnostics(file, tmp, { sessionId: 'sess-auto-local' });
+      expect(autoLocalOut).toContain('Python (ty) issues');
+      expect(autoLocalOut).toContain('invalid syntax');
+      expect(execFileMock).toHaveBeenCalledWith(
+        'ty',
+        expect.arrayContaining(['check', file]),
+        expect.any(Object),
+        expect.any(Function),
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

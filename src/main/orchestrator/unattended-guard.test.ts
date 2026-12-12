@@ -59,17 +59,34 @@ describe('unattended-guard', () => {
     // Safe local git & test commands remain allowed unattended
     expect(checkUnattendedShippingGuard('bash', { command: 'git status && git diff' }, true).blocked).toBe(false);
     expect(checkUnattendedShippingGuard('bash', { command: 'git -C . status' }, true).blocked).toBe(false);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git status 2>&1' }, true).blocked).toBe(false);
+    expect(checkUnattendedShippingGuard('bash', { command: 'echo hello' }, true).blocked).toBe(false);
     expect(checkUnattendedShippingGuard('bash', { command: 'npm test' }, true).blocked).toBe(false);
   });
 
-  it('catches interpreter-fed heredocs, unquoted expanding heredocs, and quoted << strings', () => {
-    // Interpreter-fed heredoc must still be inspected/blocked
+  it('catches sudo/process-substitution heredocs, unquoted expanding heredocs, and quoted << strings', () => {
+    // Interpreter-fed and sudo-wrapped heredocs must remain inspected/blocked
     const interpHeredoc = [
       "bash <<'EOF'",
       'rm -rf /',
       'EOF',
     ].join('\n');
     expect(checkHardenedShellFloor(interpHeredoc).blocked).toBe(true);
+
+    const sudoHeredoc = [
+      "sudo -u root bash <<'EOF'",
+      'rm -rf /',
+      'EOF',
+    ].join('\n');
+    expect(checkHardenedShellFloor(sudoHeredoc).blocked).toBe(true);
+
+    // Process substitution sink must NOT hide heredoc body
+    const procSubHeredoc = [
+      "cat <<'EOF' > >(bash)",
+      'rm -rf /',
+      'EOF',
+    ].join('\n');
+    expect(checkHardenedShellFloor(procSubHeredoc).blocked).toBe(true);
 
     // Unquoted heredoc expands $(...) — must still be inspected
     const expandingHeredoc = [
@@ -87,16 +104,36 @@ describe('unattended-guard', () => {
     expect(checkUnattendedShippingGuard('bash', { command: quotedFalseHeredoc }, true).blocked).toBe(true);
   });
 
-  it('catches quote-split commands, git global flags, and unattended merges into unknown/protected branches', () => {
+  it('catches quote-split commands, redirections, lone &, escapes, ANSI-C quotes, comments, and unclosed quotes', () => {
     expect(checkUnattendedShippingGuard('bash', { command: 'g"i"t push origin main' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'g\'\'i""t tag v1.0.0' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git -C /tmp/repo push upstream feat' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git -c user.name=bot push' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'echo hi & git push origin main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git push>out.log' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git \\\n push origin main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'echo foo#bar && git push origin main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: "echo $'a\\'b' && git push origin main" }, true).blocked).toBe(true);
+    // Unclosed quote fails closed
+    expect(checkUnattendedShippingGuard('bash', { command: 'echo "unclosed && git push' }, true).blocked).toBe(true);
+    // Real shell comment at word start ignores commented push
+    expect(checkUnattendedShippingGuard('bash', { command: 'echo ok # git push origin main\ngit status' }, true).blocked).toBe(false);
+  });
 
-    // Merge destination checks: unknown current branch or main/master must block
+  it('catches shell syntax prefixes, wrappers, quoted wrapper commands, and ambiguous checkout merges', () => {
+    expect(checkUnattendedShippingGuard('bash', { command: '{ git push origin main; }' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'if true; then git push origin main; fi' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'sudo -u root git push origin main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'eval "git push origin main"' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'xargs -I{} sh -c "git push {}"' }, true).blocked).toBe(true);
+
+    // Merge destination checks: unknown, main, `-`, `--`, or plain existing branch must block
     expect(checkUnattendedShippingGuard('bash', { command: 'git merge feat/x' }, true).blocked).toBe(true);
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout main && git merge feat/x' }, true).blocked).toBe(true);
-    // Explicitly switching to a feature branch before merging is permitted
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout existing-branch && git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -- feat/x && git merge main' }, true).blocked).toBe(true);
+    expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git checkout - && git merge main' }, true).blocked).toBe(true);
+    // Explicitly creating a new non-protected branch before merging is permitted
     expect(checkUnattendedShippingGuard('bash', { command: 'git checkout -b feat/x && git merge main' }, true).blocked).toBe(false);
   });
 });

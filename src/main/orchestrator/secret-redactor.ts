@@ -87,19 +87,22 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
     regex: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|ftp|sftp):\/\/[^:/\s@]+:)([^@\s]+)(@[^\s'"]+)/gi,
     replace: (_m, prefix, _pass, suffix) => `${prefix}***[REDACTED]${suffix}`,
   },
-  // Authorization: Bearer / Basic headers
+  // Authorization: Bearer / Basic headers (plain HTTP or JSON-quoted)
   {
     name: 'auth_header',
-    regex: /((?:authorization|proxy-authorization)\s*[:=]\s*(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]{16,})/gi,
+    regex: /((?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]{16,})/gi,
     replace: (_m, prefix) => `${prefix}***[REDACTED]`,
   },
-  // Explicit env / JSON secret assignments (AWS_SECRET_ACCESS_KEY=..., "api_key": "...")
+  // Explicit env / JSON secret assignments (MY_DB_PASSWD=..., "dbPassword": "...", "x-api-key": "...")
   {
     name: 'env_secret_assignment',
-    regex: /(\b(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|DATABASE_PASSWORD|PGPASSWORD|STRIPE_SECRET_KEY|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|AUTH_TOKEN|SECRET_KEY|PASSWORD|SECRET)["']?\s*[:=]\s*["']?)([^\s"'`,}]{8,})(["']?)/gi,
+    regex: /((?:^|(?<=[\s{,([;?&]))["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)([^\s"'`,}]{8,})(["']?)/gi,
     replace: (_m, prefix, _val, suffix) => `${prefix}***[REDACTED]${suffix}`,
   },
 ];
+
+/** Minimum secret length required before showing a 4-character prefix hint. */
+const MIN_HINT_SECRET_LENGTH = 16;
 
 /** Sensitive object property names whose string values should be masked in previews. */
 const SENSITIVE_OBJECT_KEY_RE =
@@ -151,7 +154,7 @@ function maskOpaqueSecret(val: string): string {
   const trimmed = val.trim();
   if (!trimmed) return val;
   if (trimmed.includes('[REDACTED]')) return val;
-  const hint = trimmed.length >= 8 ? trimmed.slice(0, 4) : '';
+  const hint = trimmed.length >= MIN_HINT_SECRET_LENGTH ? trimmed.slice(0, 4) : '';
   return `${hint}***[REDACTED]`;
 }
 
@@ -178,7 +181,7 @@ export function redactSecrets(text: string, options: RedactOptions = {}): string
     const sorted = [...literals].sort((a, b) => b.length - a.length);
     for (const secret of sorted) {
       if (out.includes(secret)) {
-        const hint = secret.length >= 6 ? secret.slice(0, 4) : '';
+        const hint = secret.length >= MIN_HINT_SECRET_LENGTH ? secret.slice(0, 4) : '';
         out = out.replace(new RegExp(escapeRegExp(secret), 'g'), `${hint}***[REDACTED]`);
       }
     }
@@ -383,10 +386,19 @@ export class StreamDeltaRedactor {
       }
     }
     // If no safe boundary exists (e.g. giant unbroken token > 512 chars),
-    // wait until it exceeds 512 + hold before forcing a flush.
+    // redact the complete buffer BEFORE cutting so a secret spanning the cut
+    // boundary is never emitted unmasked, then retain the final `hold` chars.
     if (splitIdx === 0) {
       if (this.buffer.length > hold + 512) {
-        splitIdx = maxCut;
+        const redactedAll = redactSecrets(this.buffer);
+        if (redactedAll.length <= hold) {
+          this.buffer = redactedAll;
+          return '';
+        }
+        const cut = redactedAll.length - hold;
+        const head = redactedAll.slice(0, cut);
+        this.buffer = redactedAll.slice(cut);
+        return head;
       } else {
         return '';
       }

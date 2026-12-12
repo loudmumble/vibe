@@ -1695,8 +1695,11 @@ export class PiAgentLoop {
       streamingExecutor?.abort();
       throw err;
     } finally {
-      flushStreamRedactors();
-      gpuPermit.release();
+      try {
+        flushStreamRedactors();
+      } finally {
+        gpuPermit.release();
+      }
     }
 
     if (!signal?.aborted && streamStartMs > 0) {

@@ -15,7 +15,7 @@ import type { ToolDefinition } from './tool-registry';
  * bidi marks/overrides/isolates, BOM, soft hyphen, and Unicode tag ranges.
  */
 const INVISIBLE_UNICODE_RE =
-  /[\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD\u034F\u061C\u180E]|\uDB40[\uDC00-\uDC7F]/g;
+  /[\u200B\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u00AD\u034F\u061C\u180E]|\uDB40[\uDC00-\uDC7F]/g;
 
 /**
  * Strip invisible, zero-width, bidi-override, and Unicode tag characters from

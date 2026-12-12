@@ -15,8 +15,122 @@ export interface GuardVerdict {
   reason?: string;
 }
 
-const INTERPRETER_HEAD_RE =
-  /(?:^|[;&|()]\s*)(?:(?:env|sudo|command|exec)\s+(?:-[^\s]+\s+)*)*(?:[A-Za-z0-9_./-]*\/)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|node|nodejs|perl|ruby|php|pwsh|eval|source|\.)(?:\s|$)/i;
+/**
+ * Allowlist check: returns true ONLY when a quoted-delimiter heredoc header line
+ * is a simple literal file-output sink (`cat <<'EOF' > file`, `cat > file <<'EOF'`,
+ * `tee [-a] file <<'EOF'`) with no pipes, subshells, process substitutions, command
+ * chaining, or shell expansions. Everything else (e.g. `sudo bash <<'EOF'`,
+ * `cat <<'EOF' > >(bash)`, `cat <<'EOF' | sh`) keeps its heredoc body visible to
+ * the shell safety guards.
+ */
+function isLiteralFileSinkHeredocHeader(line: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < line.length) { i++; continue; }
+      // Reject expansions inside double quotes on the header line
+      if (ch === '$' || ch === '`') return false;
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < line.length) { i++; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '#') break;
+    // Reject pipes, command chains, backgrounding, subshells, process substitution, expansions
+    if (ch === '|' || ch === ';' || ch === '&' || ch === '(' || ch === ')' || ch === '`' || ch === '$') {
+      return false;
+    }
+  }
+  if (inSingle || inDouble) return false;
+
+  // Strip the heredoc operator + delimiter (`<<[-]? <delim>`) and inspect remaining command & redirections
+  const stripped = line.replace(/<<-?\s*(?:'[^']*'|"[^"]*"|\\.|[^\s;&|<>()])+/g, ' ').trim();
+  if (!stripped) return false;
+
+  // Tokenize respecting single/double quotes and `>` / `>>` redirections
+  const tokens: string[] = [];
+  let tok = '';
+  let hasFileRedirect = false;
+  let expectingRedirectTarget = false;
+  let redirectTarget = '';
+  inSingle = false;
+  inDouble = false;
+  const flush = () => {
+    if (!tok) return;
+    if (expectingRedirectTarget) {
+      redirectTarget = tok;
+      hasFileRedirect = true;
+      expectingRedirectTarget = false;
+    } else {
+      tokens.push(tok);
+    }
+    tok = '';
+  };
+
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else tok += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < stripped.length) { tok += stripped[i + 1]; i++; }
+      else if (ch === '"') inDouble = false;
+      else tok += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < stripped.length) { tok += stripped[i + 1]; i++; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '#') break;
+    if (ch === '>') {
+      // Allow optional fd digit `1>`
+      if (tok === '1') tok = '';
+      flush();
+      if (stripped[i + 1] === '>') i++;
+      expectingRedirectTarget = true;
+      continue;
+    }
+    if (ch === '<') {
+      // Unexpected extra input redirection on a literal sink header
+      return false;
+    }
+    if (ch === ' ' || ch === '\t') {
+      flush();
+      continue;
+    }
+    tok += ch;
+  }
+  flush();
+  if (expectingRedirectTarget) return false;
+  if (tokens.length === 0) return false;
+
+  const cmd = tokens[0].split('/').pop()?.toLowerCase();
+  if (cmd === 'cat') {
+    // `cat <<'EOF' > file.txt` — must have a literal file redirect and no extra args
+    return tokens.length === 1 && hasFileRedirect && redirectTarget.length > 0;
+  }
+  if (cmd === 'tee') {
+    // `tee [-a] file.txt <<'EOF'` — only `-a`/`--append` flags + at least one file arg
+    const fileArgs: string[] = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const a = tokens[i];
+      if (a === '-a' || a === '--append' || a === '--') continue;
+      if (a.startsWith('-')) return false;
+      fileArgs.push(a);
+    }
+    return fileArgs.length > 0;
+  }
+  return false;
+}
 
 /**
  * Scan a shell line outside single/double quotes for a real heredoc operator
@@ -104,11 +218,11 @@ function findUnquotedHeredoc(line: string): {
 
 /**
  * Normalize shell commands for safety inspection:
- *  - Strips heredoc bodies ONLY when the heredoc is a literal, quoted-delimiter
- *    data heredoc (e.g. `cat <<'EOF' > notes.txt`) not fed to an interpreter.
- *  - Preserves heredoc bodies when fed to an interpreter (`bash <<'EOF'`,
- *    `python3 <<'EOF'`) or when unquoted (`<<EOF`, where `$(...)` expands), as
- *    well as any commands on the header line or after the closing delimiter.
+ *  - Strips heredoc bodies ONLY when the heredoc has a quoted delimiter AND
+ *    feeds a literal file-output sink (`cat <<'EOF' > notes.txt`, `tee notes.txt <<'EOF'`).
+ *  - Keeps heredoc bodies visible to guards for all other cases (interpreters,
+ *    sudo/wrapper-invoked shells, process substitutions, pipelines, unquoted
+ *    expanding heredocs), as well as commands after the closing delimiter.
  */
 export function extractExecutableShellLines(command: string): string {
   const lines = command.split(/\r?\n/);
@@ -136,9 +250,8 @@ export function extractExecutableShellLines(command: string): string {
     if (hd) {
       activeDelimiter = hd.delimiter;
       stripTabs = hd.stripTabs;
-      const feedsInterpreter = INTERPRETER_HEAD_RE.test(line);
-      // Only suppress body inspection for quoted-delimiter non-interpreter heredocs.
-      keepBody = feedsInterpreter || !hd.quotedDelimiter;
+      const isLiteralSink = hd.quotedDelimiter && isLiteralFileSinkHeredocHeader(line);
+      keepBody = !isLiteralSink;
     }
     kept.push(line);
   }
@@ -196,6 +309,24 @@ function deobfuscateShellCommand(cmd: string): string {
             unquoted += c;
             i++;
           }
+        } else if (c === '$' && line[i + 1] === "'") {
+          // Preserve ANSI-C quoting intact for splitShellSegments
+          raw += "'";
+          i += 2;
+          while (i < line.length) {
+            const ac = line[i];
+            raw += ac;
+            if (ac === '\\' && i + 1 < line.length) {
+              raw += line[i + 1];
+              i += 2;
+            } else if (ac === "'") {
+              i++;
+              break;
+            } else {
+              i++;
+            }
+          }
+          hasWhitespaceInsideQuote = true;
         } else if (c === "'") {
           inSingle = true;
           i++;
@@ -242,7 +373,7 @@ const HARDENED_DESTRUCTIVE_PATTERNS: ReadonlyArray<{ re: RegExp; label: string }
 
 /**
  * Inspect executable shell lines (including commands placed AFTER heredocs,
- * inside interpreter-fed/expanding heredocs, or obfuscated with quotes/backslashes)
+ * inside non-sink/expanding heredocs, or obfuscated with quotes/backslashes)
  * for hardline destructive or fetch-and-exec patterns.
  */
 export function checkHardenedShellFloor(command: string): GuardVerdict {
@@ -272,14 +403,23 @@ const GIT_GLOBAL_VALUE_FLAGS = new Set([
 ]);
 
 const PROTECTED_BRANCH_RE = /^(?:main|master|origin\/main|origin\/master|head)$/i;
+const SHELL_INTERPRETER_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
 
-/** Split a normalized command into inspectable shell command segments, including `$(...)` and backtick substitutions. */
-function splitShellSegments(normalized: string): string[][] {
+/**
+ * Split a normalized command into inspectable shell command segments, handling
+ * backslash escapes & line continuations, ANSI-C `$'...'` quoting, word-start `#`
+ * comments, `<`/`>` redirections, lone `&` backgrounding, `&&`/`||`/`;`/`|`,
+ * `$(...)` and backtick substitutions, and reporting unclosed quotes so callers
+ * can fail closed.
+ */
+function splitShellSegments(normalized: string): { segments: string[][]; hasUnclosedQuote: boolean } {
   const segments: string[][] = [];
   let current: string[] = [];
   let tok = '';
   let inSingle = false;
   let inDouble = false;
+  let inAnsiSingle = false;
+  let hasUnclosedQuote = false;
 
   const pushTok = () => {
     if (tok.length > 0) {
@@ -302,10 +442,25 @@ function splitShellSegments(normalized: string): string[][] {
       else tok += ch;
       continue;
     }
-    if (inDouble) {
+    if (inAnsiSingle) {
       if (ch === '\\' && i + 1 < normalized.length) {
         tok += normalized[i + 1];
         i++;
+      } else if (ch === "'") {
+        inAnsiSingle = false;
+      } else {
+        tok += ch;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < normalized.length) {
+        if (normalized[i + 1] === '\n') {
+          i++; // backslash-newline continuation inside double quotes
+        } else {
+          tok += normalized[i + 1];
+          i++;
+        }
       } else if (ch === '$' && normalized[i + 1] === '(') {
         let depth = 1;
         let j = i + 2;
@@ -316,7 +471,9 @@ function splitShellSegments(normalized: string): string[][] {
           j++;
         }
         const inner = normalized.slice(i + 2, depth === 0 ? j - 1 : j);
-        segments.push(...splitShellSegments(inner));
+        const sub = splitShellSegments(inner);
+        segments.push(...sub.segments);
+        if (sub.hasUnclosedQuote) hasUnclosedQuote = true;
         i = j - 1;
       } else if (ch === '`') {
         let j = i + 1;
@@ -325,7 +482,9 @@ function splitShellSegments(normalized: string): string[][] {
           else j++;
         }
         const inner = normalized.slice(i + 1, j);
-        segments.push(...splitShellSegments(inner));
+        const sub = splitShellSegments(inner);
+        segments.push(...sub.segments);
+        if (sub.hasUnclosedQuote) hasUnclosedQuote = true;
         i = j;
       } else if (ch === '"') {
         inDouble = false;
@@ -334,8 +493,35 @@ function splitShellSegments(normalized: string): string[][] {
       }
       continue;
     }
+
+    // Outside quotes: handle backslash escapes and line continuations first
+    if (ch === '\\') {
+      if (i + 1 < normalized.length) {
+        if (normalized[i + 1] === '\n') {
+          i++; // line continuation — join lines seamlessly
+        } else {
+          tok += normalized[i + 1];
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // Shell comment ONLY when `#` begins a new word
+    if (ch === '#' && tok.length === 0) {
+      while (i + 1 < normalized.length && normalized[i + 1] !== '\n') i++;
+      continue;
+    }
+
+    // ANSI-C quoting $'...'
+    if (ch === '$' && normalized[i + 1] === "'") {
+      inAnsiSingle = true;
+      i++;
+      continue;
+    }
     if (ch === "'") { inSingle = true; continue; }
     if (ch === '"') { inDouble = true; continue; }
+
     if (ch === '$' && normalized[i + 1] === '(') {
       pushSeg();
       i++;
@@ -351,6 +537,19 @@ function splitShellSegments(normalized: string): string[][] {
       i++;
       continue;
     }
+    if (ch === '&') {
+      // Lone `&` (background operator) terminates the current command segment
+      pushSeg();
+      continue;
+    }
+    if (ch === '<' || ch === '>') {
+      // Redirections are token boundaries; consume `>&` / `<&` so fd duplications
+      // like `git status 2>&1` keep `git status` in the same segment without
+      // triggering a lone-`&` split.
+      pushTok();
+      if (normalized[i + 1] === '&' || normalized[i + 1] === ch) i++;
+      continue;
+    }
     if (ch === ' ' || ch === '\t') {
       pushTok();
       continue;
@@ -358,23 +557,29 @@ function splitShellSegments(normalized: string): string[][] {
     tok += ch;
   }
   pushSeg();
-  return segments;
+  if (inSingle || inDouble || inAnsiSingle) {
+    hasUnclosedQuote = true;
+  }
+  return { segments, hasUnclosedQuote };
 }
 
-/** Parse a command segment's git subcommand + remaining args, skipping git global options & operands. */
+/**
+ * Parse a command segment's git subcommand + remaining args, locating the first
+ * token whose basename is `git` (so leading shell syntax `{`, `then`, `do`,
+ * `sudo -u root`, `env -i FOO=1`, `timeout 10`, `xargs`, etc. cannot hide `git`)
+ * and skipping git global options & operands.
+ */
 function parseGitSegment(tokens: string[]): { subcommand: string; args: string[] } | null {
-  let idx = 0;
-  // Skip leading env assignments or wrappers like env/sudo/command
-  while (idx < tokens.length) {
-    const t = tokens[idx];
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { idx++; continue; }
-    if (t === 'env' || t === 'sudo' || t === 'command') { idx++; continue; }
-    break;
+  let idx = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const cleaned = tokens[i].replace(/^\{+/, '');
+    const bin = cleaned.split('/').pop()?.toLowerCase();
+    if (bin === 'git') {
+      idx = i + 1;
+      break;
+    }
   }
-  if (idx >= tokens.length) return null;
-  const bin = tokens[idx].split('/').pop()?.toLowerCase();
-  if (bin !== 'git') return null;
-  idx++;
+  if (idx < 0 || idx >= tokens.length) return null;
 
   while (idx < tokens.length) {
     const t = tokens[idx];
@@ -399,16 +604,74 @@ function parseGitSegment(tokens: string[]): { subcommand: string; args: string[]
   };
 }
 
-/** Determine the branch switched to by `git checkout` / `git switch`, if any. */
+/**
+ * Extract embedded command strings passed to string-taking wrappers (`eval`,
+ * `xargs`, `sh -c` / `bash -lc`, etc.) for recursive inspection.
+ */
+function extractWrappedCommandStrings(tokens: string[]): string[] {
+  const embedded: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const cleaned = tokens[i].replace(/^\{+/, '');
+    const bin = cleaned.split('/').pop()?.toLowerCase() ?? '';
+    if (bin === 'eval') {
+      const rest = tokens.slice(i + 1).join(' ').trim();
+      if (rest) embedded.push(rest);
+      break;
+    }
+    if (SHELL_INTERPRETER_BINS.has(bin)) {
+      for (let j = i + 1; j < tokens.length; j++) {
+        const a = tokens[j];
+        if (a === '--') break;
+        if (a === '-c' || /^-[A-Za-z]*c[A-Za-z]*$/.test(a)) {
+          const script = tokens[j + 1];
+          if (script) embedded.push(script);
+          break;
+        }
+        if (!a.startsWith('-')) break;
+      }
+    }
+    if (bin === 'xargs') {
+      // Skip xargs flags (and operands for common value flags) to inspect the
+      // invoked command string when xargs runs a quoted command or shell wrapper.
+      let j = i + 1;
+      const xargsValFlags = new Set(['-I', '-L', '-n', '-P', '-s', '-d', '-E', '-a', '--max-args', '--max-procs', '--replace', '--delimiter']);
+      while (j < tokens.length) {
+        const a = tokens[j];
+        if (a === '--') { j++; break; }
+        if (xargsValFlags.has(a)) { j += 2; continue; }
+        if (a.startsWith('-')) { j++; continue; }
+        break;
+      }
+      const rest = tokens.slice(j);
+      if (rest.length > 0) {
+        embedded.push(rest.join(' '));
+      }
+      break;
+    }
+  }
+  return embedded;
+}
+
+/**
+ * Determine the destination branch established by `git checkout` / `git switch`:
+ *  - Stops parsing at `--`.
+ *  - Accepts non-protected destinations ONLY for branch-creation options (`-b`, `-B`, `-c`, `-C`).
+ *  - Accepts plain positional arguments ONLY when they match `PROTECTED_BRANCH_RE`.
+ *  - Treats `-` (previous branch) and any other ambiguous target as unknown (`null`).
+ */
 function extractCheckedOutBranch(subcommand: string, args: string[]): string | null {
   if (subcommand !== 'checkout' && subcommand !== 'switch') return null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === '--') break;
     if (a === '-b' || a === '-B' || a === '-c' || a === '-C') {
-      return args[i + 1] ?? null;
+      const target = args[i + 1];
+      if (!target || target === '-' || target.startsWith('-')) return null;
+      return target;
     }
+    if (a === '-') return null;
     if (a.startsWith('-')) continue;
-    return a;
+    return PROTECTED_BRANCH_RE.test(a) ? a : null;
   }
   return null;
 }
@@ -420,6 +683,84 @@ const UNATTENDED_NON_GIT_SHIP_PATTERNS: ReadonlyArray<{ re: RegExp; label: strin
   { re: /(^|[\s;&|()])twine\s+upload\b/i, label: 'twine upload' },
   { re: /(^|[\s;&|()])gh\s+(?:pr\s+(?:merge|create)|release\s+create|api\b)/i, label: 'GitHub CLI write/release' },
 ];
+
+function inspectUnattendedShellCommand(
+  cmd: string,
+  state: { knownCurrentBranch: string | null },
+  depth: number,
+): GuardVerdict {
+  if (depth > 4) {
+    return {
+      blocked: true,
+      reason: 'Unattended run guardrail: nested shell wrapper depth exceeded safety limit.',
+    };
+  }
+
+  const executable = deobfuscateShellCommand(extractExecutableShellLines(cmd));
+  const { segments, hasUnclosedQuote } = splitShellSegments(executable);
+  if (hasUnclosedQuote) {
+    return {
+      blocked: true,
+      reason: 'Unattended run guardrail: command contains an unclosed shell quote and cannot be safely verified.',
+    };
+  }
+
+  // 1. Inspect git segments & recursive string-taking wrappers.
+  for (const seg of segments) {
+    const git = parseGitSegment(seg);
+    if (git) {
+      if (git.subcommand === 'push') {
+        return {
+          blocked: true,
+          reason: 'Unattended run guardrail: "git push" is blocked during autonomous/background runs (even with auto-approve enabled).',
+        };
+      }
+      if (git.subcommand === 'tag') {
+        return {
+          blocked: true,
+          reason: 'Unattended run guardrail: "git tag" is blocked during autonomous/background runs (even with auto-approve enabled).',
+        };
+      }
+      if (git.subcommand === 'checkout' || git.subcommand === 'switch') {
+        // Always overwrite (including resetting to null when unknown)
+        state.knownCurrentBranch = extractCheckedOutBranch(git.subcommand, git.args);
+      } else if (git.subcommand === 'merge') {
+        // Reject unattended merges unless this command explicitly created a
+        // non-protected destination branch beforehand.
+        const isPermittedDest =
+          state.knownCurrentBranch !== null && !PROTECTED_BRANCH_RE.test(state.knownCurrentBranch);
+        if (!isPermittedDest) {
+          return {
+            blocked: true,
+            reason:
+              'Unattended run guardrail: "git merge" is blocked during autonomous/background runs unless targeting an explicitly created non-protected branch.',
+          };
+        }
+      }
+    }
+
+    // Recursively inspect wrapped command strings (`eval`, `xargs`, `sh -c`, etc.)
+    const wrapped = extractWrappedCommandStrings(seg);
+    for (const innerCmd of wrapped) {
+      if (innerCmd !== cmd) {
+        const innerVerdict = inspectUnattendedShellCommand(innerCmd, state, depth + 1);
+        if (innerVerdict.blocked) return innerVerdict;
+      }
+    }
+  }
+
+  // 2. Inspect non-git package publish & GitHub CLI shipping commands.
+  for (const { re, label } of UNATTENDED_NON_GIT_SHIP_PATTERNS) {
+    if (re.test(executable)) {
+      return {
+        blocked: true,
+        reason: `Unattended run guardrail: "${label}" is blocked during autonomous/background runs (even with auto-approve enabled).`,
+      };
+    }
+  }
+
+  return { blocked: false };
+}
 
 /**
  * Check whether a tool call attempts to ship code, publish packages, or push to
@@ -443,56 +784,7 @@ export function checkUnattendedShippingGuard(
   if (toolName === 'bash' || toolName === 'shell_execute') {
     const cmd = typeof args.command === 'string' ? args.command : '';
     if (!cmd) return { blocked: false };
-    const executable = deobfuscateShellCommand(extractExecutableShellLines(cmd));
-
-    // 1. Inspect git segments with full global-option parsing and destination-branch tracking.
-    const segments = splitShellSegments(executable);
-    let knownCurrentBranch: string | null = null;
-    for (const seg of segments) {
-      const git = parseGitSegment(seg);
-      if (!git) continue;
-      if (git.subcommand === 'push') {
-        return {
-          blocked: true,
-          reason: 'Unattended run guardrail: "git push" is blocked during autonomous/background runs (even with auto-approve enabled).',
-        };
-      }
-      if (git.subcommand === 'tag') {
-        return {
-          blocked: true,
-          reason: 'Unattended run guardrail: "git tag" is blocked during autonomous/background runs (even with auto-approve enabled).',
-        };
-      }
-      const switched = extractCheckedOutBranch(git.subcommand, git.args);
-      if (switched !== null) {
-        knownCurrentBranch = switched;
-        continue;
-      }
-      if (git.subcommand === 'merge') {
-        // Reject unattended merges unless this command explicitly established a
-        // non-protected destination branch beforehand (never allow merging while
-        // on main/master or an unknown destination branch).
-        const isPermittedDest =
-          knownCurrentBranch !== null && !PROTECTED_BRANCH_RE.test(knownCurrentBranch);
-        if (!isPermittedDest) {
-          return {
-            blocked: true,
-            reason:
-              'Unattended run guardrail: "git merge" is blocked during autonomous/background runs unless targeting an explicitly checked-out non-protected branch.',
-          };
-        }
-      }
-    }
-
-    // 2. Inspect non-git package publish & GitHub CLI shipping commands.
-    for (const { re, label } of UNATTENDED_NON_GIT_SHIP_PATTERNS) {
-      if (re.test(executable)) {
-        return {
-          blocked: true,
-          reason: `Unattended run guardrail: "${label}" is blocked during autonomous/background runs (even with auto-approve enabled).`,
-        };
-      }
-    }
+    return inspectUnattendedShellCommand(cmd, { knownCurrentBranch: null }, 0);
   }
 
   return { blocked: false };
