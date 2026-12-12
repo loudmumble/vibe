@@ -58,6 +58,10 @@ const TOOL_PATHS: Readonly<Record<string, { arg: string; access: PathAccess; kin
   search_code: { arg: 'directory', access: 'read', kind: 'directory' },
   binary_analyze: { arg: 'path', access: 'read', kind: 'path' },
   decompile: { arg: 'path', access: 'read', kind: 'path' },
+  callgraph_analyze: { arg: 'path', access: 'read', kind: 'path' },
+  hex_inspect: { arg: 'path', access: 'read', kind: 'path' },
+  rop_gadgets: { arg: 'path', access: 'read', kind: 'path' },
+  gdb_run: { arg: 'path', access: 'read', kind: 'path' },
 };
 
 interface RunnerConfigFile { socket?: string; user?: string }
