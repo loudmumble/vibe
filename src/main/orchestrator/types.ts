@@ -164,7 +164,13 @@ export type BuiltinToolId =
   | 'tool_search'
   | 'get_diagnostics'
   | 'find_references'
-  | 'go_to_definition';
+  | 'go_to_definition'
+  | 'read_skill_resource'
+  | 'icm_install_tools'
+  | 'icm_validate'
+  | 'run_fresh_review'
+  | 'write_handoff_doc'
+  | 'land_side_branch_pr';
 
 export type ToolId = BuiltinToolId | (string & {});
 
@@ -451,10 +457,16 @@ export interface LoadExtensionsResult {
 
 // ─── Skill Types ────────────────────────────────────────────────────────────
 
+export type SkillCategory = 'builtin' | 'speckit' | 'icm' | 'design' | 'review' | 'git' | 'custom';
+
 export interface SkillFrontmatter {
   name?: string;
   description?: string;
   'disable-model-invocation'?: boolean;
+  category?: SkillCategory;
+  'composer-button'?: boolean;
+  hotkey?: string;
+  aliases?: string[];
 }
 
 export interface Skill {
@@ -462,9 +474,17 @@ export interface Skill {
   description: string;
   filePath: string;
   baseDir: string;
+  /** Canonical realpath of baseDir recorded at discovery time for containment checks. */
+  realBaseDir?: string;
   source: 'user' | 'project' | 'path' | 'builtin';
   disableModelInvocation: boolean;
   content: string;
+  category?: SkillCategory;
+  composerButton?: boolean;
+  hotkey?: string;
+  aliases?: string[];
+  /** Relative paths of companion resource files inside baseDir (e.g. references/*.md, assets/templates/*) */
+  resources?: string[];
 }
 
 export interface SkillDiagnostic {
@@ -484,8 +504,12 @@ export interface PromptTemplate {
   name: string;
   description: string;
   content: string;
-  source: 'user' | 'project';
+  source: 'user' | 'project' | 'builtin';
   filePath: string;
+  category?: SkillCategory;
+  composerButton?: boolean;
+  hotkey?: string;
+  aliases?: string[];
 }
 
 export type PromptTemplateArgs = string[];

@@ -75,12 +75,15 @@ function getDirectoryChain(repoRoot: string, targetDir: string): string[] {
 }
 
 /**
- * Collect candidate rule file paths within a single directory in deterministic order:
+ * Collect primary rule file paths within a single directory in deterministic order:
  *   1. AGENTS.md
  *   2. CLAUDE.md
  *   3. .vibe/rules/*.md (sorted lexicographically)
+ *
+ * `CONTEXT.md` (ICM L1/L2 contract & domain glossary) is collected separately so
+ * existing rule files always reserve character budget first.
  */
-function getCandidateFilesInDir(dir: string): string[] {
+function getPrimaryRuleFilesInDir(dir: string): string[] {
   const candidates: string[] = [
     path.join(dir, 'AGENTS.md'),
     path.join(dir, 'CLAUDE.md'),
@@ -104,6 +107,19 @@ function getCandidateFilesInDir(dir: string): string[] {
   return candidates;
 }
 
+function truncateToBudget(text: string, maxChars: number): string {
+  if (maxChars <= 0 || text.length <= maxChars) return text;
+  if (maxChars <= UNTRUSTED_WORKSPACE_RULES_BANNER.length) {
+    // Never truncate away the untrusted workspace security banner itself.
+    return UNTRUSTED_WORKSPACE_RULES_BANNER;
+  }
+  if (UNTRUSTED_WORKSPACE_RULES_BANNER.length + TRUNCATION_SUFFIX.length >= maxChars) {
+    return text.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '');
+  }
+  const sliceLimit = maxChars - TRUNCATION_SUFFIX.length;
+  return text.slice(0, sliceLimit).replace(/[\uD800-\uDBFF]$/, '') + TRUNCATION_SUFFIX;
+}
+
 /**
  * Discover and load hierarchical project rules from the git repository root
  * down to `cwd`.
@@ -112,6 +128,9 @@ function getCandidateFilesInDir(dir: string): string[] {
  * - Resolves symlinks via `realpathSync` and rejects any file that escapes `repoRoot`.
  * - Deduplicates files by canonical realpath.
  * - Prepends `UNTRUSTED_WORKSPACE_RULES_BANNER` whenever any rule file is loaded.
+ * - Reserves budget for `AGENTS.md`, `CLAUDE.md`, and `.vibe/rules/*.md` across
+ *   all directories before appending `CONTEXT.md` sections so a large root
+ *   `CONTEXT.md` can never crowd out existing workspace rules.
  */
 export function loadProjectRules(
   cwd: string,
@@ -142,67 +161,119 @@ export function loadProjectRules(
 
   const dirs = getDirectoryChain(realRepoRoot, realCwd);
   const seenRealPaths = new Set<string>();
-  const loadedFiles: string[] = [];
-  const sections: string[] = [];
+  const primaryEntries: Array<{ file: string; section: string }> = [];
+  const contextEntries: Array<{ file: string; section: string }> = [];
 
+  const readCandidate = (candidate: string): { file: string; section: string } | null => {
+    let realFile: string;
+    try {
+      if (!fs.existsSync(candidate)) return null;
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) return null;
+      realFile = fs.realpathSync(candidate);
+    } catch {
+      return null;
+    }
+
+    // Reject symlinks escaping the repository root
+    if (!isWithinRoot(realFile, realRepoRoot)) {
+      return null;
+    }
+
+    // Deduplicate by canonical realpath
+    if (seenRealPaths.has(realFile)) {
+      return null;
+    }
+
+    let content: string;
+    try {
+      content = fs.readFileSync(realFile, 'utf-8').trim();
+    } catch {
+      return null;
+    }
+
+    if (!content) {
+      return null;
+    }
+
+    seenRealPaths.add(realFile);
+    const displayPath = path.relative(realRepoRoot, candidate) || path.basename(candidate);
+    return { file: candidate, section: `### ${displayPath}\n${content}` };
+  };
+
+  // Pass 1: collect all primary rule files across the full directory chain first so
+  // a symlinked root CONTEXT.md alias can never claim a deeper AGENTS.md in seenRealPaths.
   for (const dir of dirs) {
-    const candidates = getCandidateFilesInDir(dir);
-    for (const candidate of candidates) {
-      let realFile: string;
-      try {
-        if (!fs.existsSync(candidate)) continue;
-        const stat = fs.statSync(candidate);
-        if (!stat.isFile()) continue;
-        realFile = fs.realpathSync(candidate);
-      } catch {
-        continue;
-      }
-
-      // Reject symlinks escaping the repository root
-      if (!isWithinRoot(realFile, realRepoRoot)) {
-        continue;
-      }
-
-      // Deduplicate by canonical realpath
-      if (seenRealPaths.has(realFile)) {
-        continue;
-      }
-
-      let content: string;
-      try {
-        content = fs.readFileSync(realFile, 'utf-8').trim();
-      } catch {
-        continue;
-      }
-
-      if (!content) {
-        continue;
-      }
-
-      seenRealPaths.add(realFile);
-      loadedFiles.push(candidate);
-
-      const displayPath = path.relative(realRepoRoot, candidate) || path.basename(candidate);
-      sections.push(`### ${displayPath}\n${content}`);
+    for (const candidate of getPrimaryRuleFilesInDir(dir)) {
+      const loaded = readCandidate(candidate);
+      if (loaded) primaryEntries.push(loaded);
     }
   }
 
-  if (sections.length === 0) {
+  // Pass 2: collect CONTEXT.md files using the same deduplication set.
+  for (const dir of dirs) {
+    const ctxLoaded = readCandidate(path.join(dir, 'CONTEXT.md'));
+    if (ctxLoaded) contextEntries.push(ctxLoaded);
+  }
+
+  if (primaryEntries.length === 0 && contextEntries.length === 0) {
     return { combined: '', files: [] };
   }
 
-  let combined = [UNTRUSTED_WORKSPACE_RULES_BANNER, ...sections].join('\n\n');
+  const loadedFiles: string[] = [];
+  const includedSections: string[] = [];
+
+  // 1. Always reserve budget for existing non-CONTEXT.md rule files first
+  for (const entry of primaryEntries) {
+    loadedFiles.push(entry.file);
+    includedSections.push(entry.section);
+  }
+
+  let combined =
+    includedSections.length > 0
+      ? [UNTRUSTED_WORKSPACE_RULES_BANNER, ...includedSections].join('\n\n')
+      : UNTRUSTED_WORKSPACE_RULES_BANNER;
+
+  if (maxChars > 0 && includedSections.length > 0 && combined.length >= maxChars) {
+    // Primary rules already consume the entire budget; omit CONTEXT.md rather than crowding out rules
+    return {
+      combined: truncateToBudget(combined, maxChars),
+      files: loadedFiles,
+    };
+  }
+
+  // 2. Append CONTEXT.md sections with any remaining budget
+  if (contextEntries.length > 0) {
+    const withContextSections = [...includedSections];
+    for (const entry of contextEntries) {
+      const candidateCombined = [UNTRUSTED_WORKSPACE_RULES_BANNER, ...withContextSections, entry.section].join('\n\n');
+      if (maxChars <= 0 || candidateCombined.length <= maxChars) {
+        withContextSections.push(entry.section);
+        loadedFiles.push(entry.file);
+      } else {
+        // Fit a truncated slice of this CONTEXT.md if there is meaningful room left
+        const currentLen =
+          withContextSections.length > 0
+            ? [UNTRUSTED_WORKSPACE_RULES_BANNER, ...withContextSections].join('\n\n').length
+            : UNTRUSTED_WORKSPACE_RULES_BANNER.length;
+        const remaining = maxChars - currentLen - 2; // account for '\n\n'
+        if (remaining > TRUNCATION_SUFFIX.length + 32) {
+          withContextSections.push(entry.section);
+          loadedFiles.push(entry.file);
+          combined = truncateToBudget(
+            [UNTRUSTED_WORKSPACE_RULES_BANNER, ...withContextSections].join('\n\n'),
+            maxChars,
+          );
+          return { combined, files: loadedFiles };
+        }
+        break;
+      }
+    }
+    combined = [UNTRUSTED_WORKSPACE_RULES_BANNER, ...withContextSections].join('\n\n');
+  }
 
   if (maxChars > 0 && combined.length > maxChars) {
-    if (maxChars <= UNTRUSTED_WORKSPACE_RULES_BANNER.length) {
-      // Never truncate away the untrusted workspace security banner itself.
-      combined = UNTRUSTED_WORKSPACE_RULES_BANNER;
-    } else if (UNTRUSTED_WORKSPACE_RULES_BANNER.length + TRUNCATION_SUFFIX.length >= maxChars) {
-      combined = combined.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '');
-    } else {
-      const sliceLimit = maxChars - TRUNCATION_SUFFIX.length;
-      combined = combined.slice(0, sliceLimit).replace(/[\uD800-\uDBFF]$/, '') + TRUNCATION_SUFFIX;
-    }
+    combined = truncateToBudget(combined, maxChars);
   }
 
   return { combined, files: loadedFiles };
