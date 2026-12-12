@@ -15,9 +15,11 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`./install.sh` auto-detects your distro and does the full install non-interactively: dependencies,
-build, the [agent service account](#agent-service-account) (asks for `sudo`), packaging. Ollama is
-skipped unless you pass `--with-ollama`.
+`./install.sh` auto-detects your distro and does the full install non-interactively: system dependencies,
+Node.js 20–22 LTS verification (auto-downgrading incompatible Node 24+ runtimes where native addons fail
+to compile), Zig toolchain check, `vibe-mux` native Rust TUI build (powered by Vibe's in-house Rust VT
+engine), TypeScript/Vite/runner build, the [agent service account](#agent-service-account) (asks for `sudo`),
+and AppImage/`.deb` packaging. Ollama is skipped unless you pass `--with-ollama`.
 
 **Entry points:**
 
@@ -47,28 +49,29 @@ npm run package     # Build AppImage + .deb
 ### Minimum
 | Component | Requirement |
 |-----------|------------|
-| OS | Ubuntu 20.04+, Arch Linux, Fedora 36+, Debian 11+ |
+| OS | Ubuntu 20.04+, Arch Linux, Fedora 36+, Debian 11+, Kali Rolling |
 | CPU | x86-64, 4+ cores |
 | RAM | 8 GB |
 | Storage | 2 GB free (node_modules + Electron runtime) |
-| Node.js | 20.x LTS or 22.x LTS |
-| npm | 10.x (bundled with Node.js 20+) |
+| Node.js | 20.x LTS or 22.x LTS (**do not use v24+** — native addons like `node-pty` and `better-sqlite3` target the LTS ABI) |
+| npm | 10.x (bundled with Node.js 20–22 LTS) |
 | Display | X11 or Wayland (Electron requirement) |
 
-### Recommended (for full binary analysis features)
+### Recommended (for full binary analysis & workflow features)
 | Component | Recommendation |
 |-----------|---------------|
 | OS | Arch Linux or Ubuntu 22.04+ |
 | RAM | 16 GB+ |
-| GPU | Any (optional; used only if you run local AI models via Ollama) |
-| `objdump` | GNU Binutils (for disassembly fallback) |
+| GPU | Any (optional; used only if you run local AI models via Ollama / llama.cpp) |
+| `objdump` | GNU Binutils (for disassembly fallback & `callgraph_analyze`) |
 | `readelf` | GNU Binutils |
 | `strings` | GNU Binutils |
 | `file` | file-roller package |
 | Ghidra | 11.x (optional; enables full decompilation) |
-| Python 3 + pwntools | For cyclic pattern and GDB integration |
-| GDB / PWNDBG | For the interactive debugger panel |
-| Ollama | For local AI inference |
+| Python 3 + pwntools | For cyclic pattern, GDB integration, and ICM Architect validation/graph scripts |
+| GDB / PWNDBG | For the interactive debugger panel & `gdb_run` tool |
+| `bwrap` / Podman / Docker | For Ephemeral Sandbox isolation of `bash`, `gdb_run`, hooks, and verification gates |
+| Ollama / llama.cpp | For local AI inference |
 
 ---
 
@@ -81,8 +84,8 @@ sudo pacman -S nodejs-lts-jod npm
 
 ### Ubuntu / Debian
 ```bash
-# Use NodeSource for Node 20 LTS
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# Use NodeSource for Node 22 LTS (or 20 LTS)
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
 ```
 
@@ -132,7 +135,7 @@ cd vibe
 npm install
 ```
 
-> **Note**: `npm install` will compile `node-pty` and `better-sqlite3` from source. This takes 1–3 minutes depending on your CPU. If compilation fails, ensure `python3`, `make`, and `g++` are installed (Step 2).
+> **Note**: `npm install` will compile `node-pty` and `better-sqlite3` from source. This takes 1–3 minutes depending on your CPU. If compilation fails, ensure `python3`, `make`, and `g++` are installed (Step 2) and that you are running Node.js 20 or 22 LTS.
 
 ### If `node-pty` fails to build
 
@@ -172,6 +175,12 @@ This compiles:
 - Main process: `tsc -p tsconfig.main.json` → `dist/main/`
 - CLI: `tsc -p tsconfig.cli.json` → `dist/cli/`
 - Agent tool runner: `node scripts/build-tool-runner.mjs` → `dist/tool-runner/vibe-tool-runner.js` (+ `setup-tool-runner.sh`); also `npm run build:runner`
+
+To build the optional **VibeMux** native Rust TUI (with its in-house Rust VT engine, requiring no `libghostty-vt` dependency):
+
+```bash
+cargo build --release --manifest-path src/mux/Cargo.toml
+```
 
 After building, run the production build:
 
@@ -213,11 +222,12 @@ source tree (see below).
 
 ## Agent service account
 
-Vibe runs the agent's shell, file and git tools (`bash`, `read_file`, `write_file`, `edit_file`,
-`list_dir`, `glob`, `search_code`, `git_*`, `binary_analyze`, `decompile`) as a separate system user,
-`vibe-agent`, through the **vibe-tool-runner** systemd service. The operating system then limits them
-to folders you share with the `vibe` group and `/tmp`. Vibe's own approvals and checks still apply
-first. Requires Linux with systemd.
+Vibe runs the agent's shell, file, git, and binary tools (`bash`, `read_file`, `write_file`, `edit_file`,
+`list_dir`, `glob`, `search_code`, `git_*`, `binary_analyze`, `decompile`, and runner-enforced RE/ICM
+operations) as a separate system user, `vibe-agent`, through the **vibe-tool-runner** systemd service.
+The operating system then limits them to folders you share with the `vibe` group and `/tmp`. Vibe's own
+approvals, path jail, and unattended-guard checks still apply (with unattended mode propagated over the
+runner protocol). Requires Linux with systemd.
 
 `install.sh` sets this up (step *Agent service account*). To do it by hand, or after installing from a
 package:

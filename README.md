@@ -19,11 +19,11 @@ Originally inspired by opencode and massively grown over time, absorbed numerous
 | Guide | Description |
 |-------|-------------|
 | [Getting Started](wiki/Getting-Started.md) | Installation and first launch |
-| [Agent System](wiki/Agent-System.md) | 22 AI agents and orchestration |
-| [Tool System](wiki/Tool-System.md) | 54 tools and security model |
-| [Prompt Engineering](wiki/Prompt-Engineering.md) | Prompt optimization system |
+| [Agent System](wiki/Agent-System.md) | 22 AI agents, workflows, and orchestration |
+| [Tool System](wiki/Tool-System.md) | 85+ tools, RE/IDE/workflow tools, and security model |
+| [Prompt Engineering](wiki/Prompt-Engineering.md) | Prompt optimization system and slash commands |
 | [Learning Platform](wiki/Learning-Platform.md) | Tutor, CTF challenges, gamification |
-| [Configuration](wiki/Configuration.md) | Settings and customization |
+| [Configuration](wiki/Configuration.md) | Settings, background permissions, and customization |
 | [Architecture](wiki/Architecture.md) | Technical architecture |
 
 ---
@@ -36,7 +36,7 @@ cd vibe
 ./install.sh
 ```
 
-`install.sh` detects your distro (Arch, Kali, Ubuntu, Debian, Fedora), installs dependencies, builds TypeScript + Vite frontend and the agent tool runner, creates the `vibe-agent` service account that agent tools run as, packages an AppImage and .deb, and optionally sets up Ollama. A bare `./install.sh` does the full install; flags only customize it.
+`install.sh` detects your distro (Arch, Kali, Ubuntu, Debian, Fedora), installs dependencies (including Node.js 20–22 LTS ceiling enforcement and optional Zig toolchain setup), builds TypeScript + Vite frontend, VibeMux (with its in-house Rust VT engine), and the agent tool runner, creates the `vibe-agent` service account that agent tools run as, packages an AppImage and .deb, and optionally sets up Ollama. A bare `./install.sh` does the full install; flags only customize it.
 
 ```bash
 ./install.sh                      # Full install (default, non-interactive)
@@ -51,7 +51,7 @@ each project folder with the agent: `vibe-agent-grant /path/to/project`. Install
 AppImage instead? Run `make install-service` from the source tree. Details:
 [Configuration › Tool runner](wiki/Configuration.md#tool-runner-service-account).
 
-Requires Node.js 20+. For the ClaudeCode tab: `npm install -g @anthropic-ai/claude-code`
+Requires Node.js 20–22 LTS (native addons such as `node-pty` and `better-sqlite3` target the LTS ABI). For the ClaudeCode tab: `npm install -g @anthropic-ai/claude-code`
 
 **Optional editor tooling** (the editor degrades gracefully without these):
 - Real LSP: `typescript-language-server`, `pyright` (npm); `vscode-langservers-extracted` for HTML/CSS/SCSS/Less (npm); `gopls`, `rust-analyzer`, `clangd`, `jdtls` for Java (system) — enable under Settings → Editor → *Enable Language Servers*
@@ -89,16 +89,20 @@ Three engine tiers with persistent memory, tool approval gates, and real-time co
 
 **Key orchestrator & harness features:**
 - **Unified Cross-Engine Harness Middleware** (`harness-middleware.ts`) — shared across `PiAgentLoop`, `MythosAgentLoop`, and `LegacyAgentLoop`: deterministic lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`), deferred `tool_search`, `StreamingToolExecutor` early read-only parallel execution, cache-aware compaction with atomic tool-pair grouping, per-session `mtime` staleness guard, >30 KB output spilling to `/tmp/vibe-outputs`, hierarchical project rules (`CLAUDE.md`, `AGENTS.md`, `.vibe/rules/*.md`), harness-enforced read-only **Plan Mode**, and session forking
-- **TypeScript Compiler Diagnostics & Symbol Intelligence** — read-only `get_diagnostics`, `find_references`, and `go_to_definition` tools plus automatic post-edit `[Auto-Diagnostics]` feedback
+- **Runtime Safety & Post-Edit Diagnostics** — multi-language post-edit LSP/CLI diagnostics (`post-edit-diagnostics.ts`, reporting only newly introduced errors), streaming-safe **live secret redaction** (`secret-redactor.ts` across streams, tool args/outputs, approval previews, and training exports), Unicode prompt-injection **tool-output sanitization** (`tool-sanitize.ts`, preserving legitimate ZWNJ/ZWJ text), and **unattended shipping guardrails** (`unattended-guard.ts`) blocking unattended pushes, publishes, and protected-branch mutations
+- **Consistent Cross-Engine UI, Throughput & Step Limits** — unified gold tool-call blocks and green completed results across Pi.dev, OpenMythos, and Legacy; live model read/write **`tok/s` throughput meter** in the bottom StatusBar next to the context meter; iteration budget default raised to **500** with **`0` = unlimited** steps
+- **Background Agent Visibility & Opt-In Controls** (`BackgroundActivityMonitor`) — live footer indicator showing every active background agent/LLM task (`meta-harness`, `passive-optimizer`, `memory-extraction`, `autoresearch`, `benchmark`, `parallel-session`) with elapsed time, model/phase detail, per-task **Stop** / **Retry**, and **Stop All** (entries stay visible in `stopping…` until owners confirm termination or `stop_failed` if cancellation throws). Both **Auto Meta-Harness Optimization** and **LLM Memory Extraction** are strictly **opt-in (off by default)**
+- **Direct Reverse-Engineering & IDE Engine Tools** — agents can invoke `callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, and sandboxed `gdb_run`, plus direct tools for **AutoResearch** (`autoresearch_*`), **MojoDojo** (`mojodojo_*`), **The Library** (`library_list`/`search`/`read`/`add_*`), and **Benchmark** (`benchmark_*`). Meta-Harness remains strictly user-controlled via the UI (not exposed to autonomous agent tool calls)
+- **TypeScript Compiler Diagnostics & Symbol Intelligence** — read-only `get_diagnostics`, `find_references`, and `go_to_definition` tools plus automatic post-edit diagnostics
 - **Sandboxed Visual `computer_use`** — strictly 1280×800 headless Puppeteer viewport, gated by `DESTRUCTIVE_TOOLS`, SSRF checks, and an explicit Settings toggle
 - **Worktree A/B Arena, Zero-Commit Checkpoints & Remote SSH** — side-by-side git worktree comparisons, instant zero-commit rollback checkpoints, and Remote SSH workspaces
 - **Ralph Loop / Ultrawork / Gstack** — auto-continue, maximum intensity mode, and review checklists for quality gates
 - **Dual Model & Parallel Multi-Session Orchestration** — run up to 4 concurrent coding sessions with per-slot project directories/badges, recycled slot numbering (`Slot 1..4`), and optional detached git worktree isolation (`SessionSlotManager`, `ParallelSessionsBar`), plus a VRAM-safe `LocalInferenceScheduler` (100% concurrent cloud inference, same-model continuous batching for Ollama/`llama-server` when single-GPU parallel is enabled, and FIFO serialization of local LLM calls while overlapping tool execution when disabled or switching models); verified via `npm run eval:parallel`
-- **Project-Bound Sessions & File Browser Sync** — opening a project folder in the File Browser automatically binds/links the active chat session (`<workspace_context>` injected into prompts with git branch & top-level entries), sessions are grouped by project in the Session Switcher, and switching sessions syncs the File Browser back to that project
+- **Project-Bound Sessions & File Browser Sync** — linked-folder toggle integrated directly into the File Explorer single-row toolbar (`Link Folder | ← | ↑ | New File | Open Directory`); opening a project folder binds the active chat session (`<workspace_context>` injected into prompts with git branch & top-level entries), sessions are grouped by project in the Session Switcher, and switching sessions syncs the File Browser back to that project
 - **Context Monitor, 3-Way Compaction Mode & Persistent Memory** — real-time token usage bar with a persistent **Harness / Hybrid / Model** Compaction Mode toggle (deterministic observation masking only, hybrid Layer 1 + Layer 2 LLM fallback, or model self-compaction via the `compact_context` tool with a ≥90% overflow safety guard), plus facts/preferences/instructions injected across sessions
-- **Unified Compact Composer Toolbar** — `Attach PDF / Media`, `Checkpoints`, `Worktree A/B Arena`, `Web Search`, `Plan Mode`, `Fork`, `Auto-Audit`, and `Audit Diff` aligned on a single horizontal row
-- **VibeMux** — terminal multiplexer with agent pane spawning and TUI orchestrator controls
-- **Approval cards & Settings ▸ Permissions** — Allow once / for this run / always (saved rules) / Deny; folder-access and possible-data-leak cards; live Auto-approve toggle; customizable risky-tool list and rule revocation
+- **Unified Compact Composer Toolbar & Slash-Command Palette** — `Attach PDF / Media`, `Checkpoints`, `Worktree A/B Arena`, `Web Search`, `Plan Mode`, `Fork`, `Auto-Audit`, and `Audit Diff` aligned on a single horizontal row, plus live `/` autocomplete for all built-in templates and bundled workflow skills
+- **VibeMux** — Rust/Ratatui terminal multiplexer powered by an in-house Rust VT engine (replacing `libghostty-vt`), with agent pane spawning and TUI orchestrator controls
+- **Approval cards & Settings ▸ Permissions** — strict turn-pausing approval barrier across all engines (Allow once / for this run / always / Deny; bare root `/` path blocks; folder-access and possible-data-leak cards; live Auto-approve toggle; customizable risky-tool list and rule revocation)
 - **Defense-in-Depth Trust Boundaries** — `ConfigTrustGuard` (`0600`/`0700` user-owned config checks, symlink containment), whole-`~/.vibe` hard-block in `tool-registry.ts`, `vibe-agent` service account + Ephemeral Sandbox (`bwrap` / Podman / Docker) for `bash`, `tutor:run-tests`, hooks, and verification gates, and SHA-256 quarantine for MCP servers (`mcp-defense.ts`) and workspace `.vibe/hooks.json` (`hooks-engine.ts`) under non-invertible precedence (`System > Hard-Blocked > User ~/.vibe/* > Workspace`)
 
 ### AI Chat & Multi-Provider Support
@@ -131,17 +135,21 @@ A full IDE editing experience on top of Monaco:
 
 ### Persistent Memory
 
-- **OpenBrain** — local persistent memory (facts/preferences/sessions) with vector recall + dedup, injected into prompts; exposes a standalone **MCP server** (`npm run mcp:memory`) so external tools (Claude Desktop, Cursor) share the same memory
+- **OpenBrain** — local persistent memory (facts/preferences/sessions) with vector recall + dedup, injected into prompts; exposes a standalone **MCP server** (`npm run mcp:memory`) so external tools (Claude Desktop, Cursor) share the same memory. Fast local heuristic extraction runs automatically; optional **LLM Memory Extraction** is off by default and, when enabled, analyzes only unquoted user prose and persists only verbatim quotes verified against the user's message (never standing `instruction` entries)
 - **Karpathy LLM-wiki** — an agent-owned, self-maintaining synthesis wiki (`wiki_search`/`wiki_read`/`wiki_write`/`wiki_lint`) — read back instead of re-deriving
 - **Graphify** — independent codebase knowledge-graph visualization with incremental change-tracking
 
-### Spec-Driven Development (SpecKit)
+### Unified Workflows Panel (SpecKit, ICM Architect & Engineering Workflows)
 
-Six-step workflow: Constitution → Specify → Clarify → Plan → Tasks → Implement. Each step injects structured prompts into the orchestrator. Import spec workflows as ticket tasks.
+A single tabbed **Workflows** panel (replacing the standalone SpecKit panel) backed by a unified slash-command palette (`/`) and 12 bundled skills (`resources/skills/`):
+
+- **SpecKit** — six-step spec-driven workflow (`/speckit.constitution` → `/speckit.specify` → `/speckit.clarify` → `/speckit.plan` → `/speckit.tasks` → `/speckit.implement`) with ticket task import
+- **ICM Architect** (`icm-architect`) — structured knowledge/context workspace scaffolding, validation (`icm_install_tools`, `icm_validate`, `/icm.build`, `/icm.check-links`, `/icm.check-quotes`, `/icm.viz`), and an interactive **ICM Graph Viewer** modal (`IcmGraphModal.tsx`)
+- **Engineering Workflows** (inspired by AgentsInTheCloud) — `/vplan`, `/grilling`, `/grill-with-docs`, `/domain-modeling`, `/codebase-design`, `/improve-codebase-architecture`, `/feedback-triage`, `/handoff` (`write_handoff_doc`), `/show-me`, `/upstream-pr`, `/wait-what`, `/simplify`, `/rebase`, `/releasenotes`, isolated fresh-agent **`/review`** (`run_fresh_review`), and side-branch PR landing **`/land`** (`land_side_branch_pr`, keeping `main`/`master` blocked, scanning full outgoing commit history + merge commits for secrets, and requiring explicit interactive approval displaying all push URLs)
 
 ### Benchmark System
 
-Model comparison across 6 categories (Code Gen, Bug Fix, Tool Use, Instruction Following, Code Explanation, Security Reasoning) with radar charts, speed/value views, and export to JSONL/MojoDojo (MojoDojo expected public release end of Q2 '26).
+Model comparison across 6 categories (Code Gen, Bug Fix, Tool Use, Instruction Following, Code Explanation, Security Reasoning) with radar charts, speed/value views, and export to JSONL/MojoDojo (with forced secret redaction on exported rows).
 
 ### Ticket Tracker Task System
 
@@ -149,7 +157,7 @@ Full CRUD ticket system with labels, priorities, sessions, and stats — integra
 
 ### Binary Workbench & Exploitation Toolkit
 
-- **Binary Workbench** — unified `targetStore` binary context synced across Decompiler (Ghidra headless / objdump fallback), AI Narration, Hex Viewer, Call Graph, Heap Visualizer, Memory Viewer, and **sandboxed GDB**
+- **Binary Workbench** — unified `targetStore` binary context synced across Decompiler (Ghidra headless / objdump fallback), AI Narration, Hex Viewer, Call Graph, Heap Visualizer, Memory Viewer, and **sandboxed GDB**, plus direct orchestrator RE tools (`callgraph_analyze`, `hex_inspect`, `rop_gadgets`, `heap_analyze`, `gdb_run`)
 - **Exploitation Toolkit** — Exploit Generator, ROP Chain Builder, Format String Helper, Shellcode Launcher, Cyclic Pattern Generator
 
 ### Tutor & Gamification
@@ -158,7 +166,7 @@ Full CRUD ticket system with labels, priorities, sessions, and stats — integra
 
 ### Meta-Harness Self-Improvement (IRIS)
 
-Outer optimization loop: evaluate baseline → propose mutations → generate variants → evaluate → select → iterate. 7 mutation types, full trace capture, convergence detection. Auto-improvement over time, automatically runs after collecting data over 10+ sessions, or user-initiated ad-hoc execution.
+Outer optimization loop: evaluate baseline → propose mutations → generate variants → evaluate → select → iterate. 7 mutation types, full trace capture, convergence detection. User-initiated ad-hoc runs via the Meta-Harness panel; automatic passive runs after 10+ traces are **opt-in (off by default)** via the footer Background Activity Monitor, and Meta-Harness is intentionally not exposed as an agent-callable tool.
 
 ---
 
@@ -168,8 +176,8 @@ A reference shelf that belongs to you, not to the agent. Open the **Library** ta
 Research group) to keep pages, Wikipedia articles and your own documents as *sources*, and
 to write *entries* that quote them.
 
-- **Only you write here.** Every word of an entry is typed by you or quoted by you from
-  a source. No model drafts, edits or suggests an entry, and there is no button to ask one.
+- **Only you write and approve entries.** Every word of an entry is typed by you or quoted by you from
+  a source. No model drafts, edits, approves, or deletes entries.
 - **Every quote is checked against its source.** An entry shows, for each quote, which
   source it is from, what kind of source that is (your own documents rank first, then
   official documentation, then reference works such as Wikipedia, then other pages), when
@@ -177,9 +185,7 @@ to write *entries* that quote them.
   source is.
 - **Nothing is fetched until you ask**, and a page is fetched once. "Check it again"
   fetches it once more and keeps any new wording beside the old.
-- **Nothing reaches an agent unless you copy it there.** "Copy for the agent" puts an
-  approved entry and its sources on the clipboard. No agent tool can read or write the
-  Library, and nothing from it is added to a prompt on its own.
+- **Controlled agent reference access.** "Copy for the agent" puts an approved entry and its sources on the clipboard; orchestrator agents also have read-only search/read tools (`library_list`, `library_search`, `library_read`) and raw-source ingestion tools (`library_add_page`, `library_add_wikipedia`, `library_add_file`, subject to path jail and approval). Agents can never approve, edit, or delete entries, and nothing from the Library is injected into prompts automatically.
 - **Changes made outside the Library show.** Entries are sealed with a key kept by your
   computer's keyring; an entry, source or history line edited on disk is flagged and will
   not be handed on. Where there is no keyring the panel says so: the seal then guards
@@ -240,7 +246,7 @@ vibe/
 │   │   ├── memory-mcp-server.ts     # Standalone OpenBrain MCP server (open protocol)
 │   │   ├── tool-runner/             # vibe-tool-runner service (runs agent tools as vibe-agent)
 │   │   └── orchestrator/            # Agent system
-│   │       ├── ipc/                 # Modularized orchestrator IPC (auditor-ipc, permissions-hooks-ipc)
+│   │       ├── ipc/                 # Modularized orchestrator IPC (auditor-ipc, permissions-hooks-ipc, parallel-sessions-ipc)
 │   │       ├── agent-loop.ts        # LegacyAgentLoop (delegate sub-agent runner)
 │   │       ├── pi/pi-agent-loop.ts  # Pi engine (default; cache-aware compaction)
 │   │       ├── mythos/              # Mythos engine (Prelude→Recurrence→Coda)
@@ -248,27 +254,35 @@ vibe/
 │   │       ├── harness-middleware.ts # Cross-engine middleware (hooks, tool_search, mtime guard, spilling, Plan Mode)
 │   │       ├── hooks-engine.ts      # PreToolUse/PostToolUse/PreCompact hooks + SHA-256 quarantine
 │   │       ├── streaming-tool-executor.ts # Early read-only parallel tool execution
+│   │       ├── background-activity.ts # Live background agent/LLM registry (stopping/stop_failed + Stop/Retry)
+│   │       ├── secret-redactor.ts   # Streaming-safe live secret redaction (streams, tool args/outputs, exports)
+│   │       ├── tool-sanitize.ts     # Unicode prompt-injection tool-output sanitizer
+│   │       ├── unattended-guard.ts  # Unattended shipping / protected-branch command guard
+│   │       ├── iteration-limits.ts  # Step budget resolver (0 = unlimited, default 500)
+│   │       ├── throughput.ts        # Live model read/write tokens/sec telemetry
+│   │       ├── slash-expander.ts    # Unified /command & bundled skill expander + fresh-review-runner.ts
 │   │       ├── auto-auditor.ts      # Cross-model Code Auditor + verify-gate.ts
 │   │       ├── sandbox.ts           # Ephemeral Sandbox (bwrap / Podman / Docker)
 │   │       ├── permissions.ts       # Tool-call authorization (data-leak screen, folders, approval)
 │   │       ├── permission-store.ts  # Saved rules + approval settings (~/.vibe/permissions.json)
-│   │       ├── tool-runner-client.ts # Routes shell/file/git tools to the service account
+│   │       ├── tool-runner-client.ts # Routes shell/file/git/binary tools to the service account
 │   │       ├── session-manager.ts   # Session state, compaction, forking
 │   │       ├── model-manager.ts     # Multi-provider model assignment + pricing-table.ts / batch-runner.ts
 │   │       ├── arena-manager.ts     # Worktree A/B Arena + checkpoint-manager.ts
-│   │       ├── memory-store.ts      # OpenBrain — persistent memory (vector recall, semantic dedup)
+│   │       ├── memory-store.ts      # OpenBrain — persistent memory + memory-extractor.ts (opt-in user-only verbatim provenance)
 │   │       ├── synthetic-wiki.ts    # Karpathy LLM-wiki (agent-owned synthesis layer)
 │   │       ├── graphify-service.ts  # Codebase knowledge-graph (Graphify CLI)
 │   │       ├── benchmark.ts         # Model benchmarking suite
 │   │       ├── ticket-system.ts     # Ticket tracker engine
+│   │       ├── tools/               # Built-in, post-edit diagnostics, RE, IDE engine, ICM & workflow tools
 │   │       └── providers/           # Ollama, llama.cpp, Anthropic, OpenAI (+ /v1/responses), Google, OpenRouter
 │   └── renderer/                    # React frontend
 │       ├── App.tsx                  # Root layout, panel routing
-│       ├── components/              # 30+ feature panels
+│       ├── components/              # 30+ feature panels (incl. WorkflowsPanel, IcmGraphModal, BackgroundActivityMonitor, SlashCommandPalette)
 │       ├── stores/                  # Zustand state (orchestrator, AI, game, editor, targetStore)
 │       └── data/                    # CTF challenges, course data, tracks
-├── src/mux/                         # VibeMux Rust TUI (Ratatui)
-└── resources/                       # Static assets
+├── src/mux/                         # VibeMux Rust TUI (Ratatui + in-house Rust VT engine)
+└── resources/                       # Static assets & bundled workflow skills (resources/skills/)
 ```
 
 ---
@@ -285,7 +299,7 @@ vibe/
 | State | Zustand 4.5 |
 | Styling | Tailwind CSS 3 (Catppuccin Mocha) |
 | AI | Direct HTTP (streaming) to Ollama, llama.cpp, Anthropic, OpenAI, Google, OpenRouter — no vendor SDKs in the request path |
-| Multiplexer | VibeMux (Rust/Ratatui) |
+| Multiplexer | VibeMux (Rust/Ratatui + in-house Rust VT engine) |
 
 ---
 
@@ -325,6 +339,8 @@ environment variable → `http://localhost:11434`. See [`wiki/Configuration.md`]
 
 - **Settings ▸ Permissions** — approval mode, risky-tool list, saved rules and the tool-runner mode;
   stored in `~/.vibe/permissions.json`. See [`wiki/Configuration.md`](wiki/Configuration.md#permissions-settings--permissions).
+- **Background LLM permissions** — `Auto Meta-Harness Optimization` and `LLM Memory Extraction` are
+  off by default and toggled via the footer **Background Activity Monitor** (`BG: idle` / active badge).
 - **llama.cpp** — endpoint and API key under Settings → Provider; Vibe reads `n_ctx`, tool support and
   vision support from the server's `/props`. See [`wiki/llama-server-Optimization.md`](wiki/llama-server-Optimization.md#flags-vibe-relies-on).
 - **Tool runner** — `vibe-agent` account, `vibe` group, `vibe-agent-grant`, `make install-service` /
@@ -340,9 +356,11 @@ Vibe wouldn't exist without the open-source projects and research that inspired 
 - **[Pi.dev](https://pi.dev) / [earendil-works/pi](https://github.com/earendil-works/pi)** — Agent loop pattern, 2-layer context compaction, Pi engine implementation
 - **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — CLI bridge integration, session management, CPEV optimizer patterns
 - **[Qwen Code](https://github.com/QwenLM/qwen-code)** — CLI bridge integration and engine architecture
-- **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** — CLI bridge integration and model tier routing
+- **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** — CLI bridge integration, model tier routing, and runtime safety patterns (post-edit diagnostics, secret redaction, output sanitization, unattended guardrails)
+- **[icm-architect](https://github.com/RinDig/icm-architect)** — Context-map knowledge architecture skill, validation scripts, and graph visualization
+- **[AgentsInTheCloud](https://github.com/lucasmeijer/AgentsInTheCloud)** — Engineering workflow skills (`/vplan`, `/grilling`, `/domain-modeling`, `/handoff`, fresh-agent `/review`, `/land`)
 - **[IRIS Lab (Stanford)](https://arxiv.org/abs/2603.28052)** — Meta-harness self-improvement paper (automated harness optimization via variant evaluation)
-- **[vibe-mux](https://github.com/ogulcancelik/vibe-mux)** — Rust/Ratatui agent terminal-workspace manager, vendored as VibeMux (workspaces, panes, detach/reattach, agent status). Interoperates with terminals including [Ghostty](https://github.com/ghostty-org/ghostty)
+- **[vibe-mux](https://github.com/ogulcancelik/vibe-mux)** — Rust/Ratatui agent terminal-workspace manager, vendored as VibeMux (workspaces, panes, detach/reattach, agent status) and updated with an in-house Rust VT engine
 - **[Catppuccin](https://github.com/catppuccin/catppuccin)** — Mocha theme used throughout the UI
 
 ---
