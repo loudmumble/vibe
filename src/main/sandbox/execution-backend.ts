@@ -211,7 +211,7 @@ function isSensitiveEnvKey(key: string): boolean {
   return false;
 }
 
-function buildScrubbedEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+export function buildScrubbedEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   const merged: NodeJS.ProcessEnv = { ...process.env, ...(extraEnv ?? {}) };
   const scrubbed: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(merged)) {
@@ -458,7 +458,8 @@ export function buildSandboxCommand(
       }
     }
 
-    containerArgs.push('-w', resolvedCwd, image, executable, ...args);
+    const containerWorkdir = options.profile === 'exploit-lab' ? '/tmp' : resolvedCwd;
+    containerArgs.push('-w', containerWorkdir, image, executable, ...args);
 
     return {
       executable: backend,
