@@ -172,8 +172,8 @@ function validatePersona(
     errors.push('topP must be a number between 0 and 1');
   }
 
-  if (typeof config.maxIterations !== 'number' || config.maxIterations < 1 || config.maxIterations > 100) {
-    errors.push('maxIterations must be between 1 and 100');
+  if (typeof config.maxIterations !== 'number' || !Number.isInteger(config.maxIterations) || config.maxIterations < 0) {
+    errors.push('maxIterations must be a non-negative integer (0 = unlimited)');
   }
 
   return errors;

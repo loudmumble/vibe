@@ -91,7 +91,7 @@ const ThinkingIndicator: React.FC<ThinkingIndicatorProps> = ({
         {/* Iteration counter */}
         {showIter && (
           <span className="ti-iter">
-            {iterCount}/{maxIter}
+            {iterCount}/{maxIter === 0 ? '∞' : maxIter}
           </span>
         )}
 

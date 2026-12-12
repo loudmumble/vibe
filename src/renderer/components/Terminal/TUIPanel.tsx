@@ -75,6 +75,7 @@ const TUIPanel: React.FC<TUIPanelProps> = ({ initialCwd }) => {
     contextLimit,
     maxIterations,
     maxIterOverride,
+    setMaxIterOverride,
     useFullSystemPrompt,
     setUseFullSystemPrompt,
   } = useOrchestratorStore();
@@ -120,9 +121,8 @@ const TUIPanel: React.FC<TUIPanelProps> = ({ initialCwd }) => {
     setIsProcessing(true);
 
     try {
-      const maxIter = useOrchestratorStore.getState().maxIterOverride > 0
-        ? useOrchestratorStore.getState().maxIterOverride
-        : undefined;
+      const override = useOrchestratorStore.getState().maxIterOverride;
+      const maxIter = override !== null ? override : undefined;
       const result = await window.electronAPI.orchestratorPrompt(
         input.trim(),
         effectiveAgent,
@@ -168,9 +168,8 @@ agentId: effectiveAgent,
   const spawnSubagent = useCallback(async () => {
     if (!subagentTask.trim()) return;
     try {
-      const maxIter = useOrchestratorStore.getState().maxIterOverride > 0
-        ? useOrchestratorStore.getState().maxIterOverride
-        : undefined;
+      const override = useOrchestratorStore.getState().maxIterOverride;
+      const maxIter = override !== null ? override : undefined;
       await window.electronAPI.orchestratorPrompt(
         subagentTask.trim(),
         effectiveAgent,
@@ -379,25 +378,45 @@ agentId: effectiveAgent,
           </div>
 
           {/* Max Iterations */}
-          <div>
-            <label className={labelCls}>
-              Max iterations <span className="text-mauve font-mono">{maxIterOverride || maxIterations}</span>
-            </label>
-            <input
-              type="range" min="1" max="10000" step="1"
-              value={maxIterOverride || maxIterations}
-              onChange={e => {
-                const v = parseInt(e.target.value, 10);
-                if (!isNaN(v)) {
-                  useOrchestratorStore.setState({ maxIterOverride: v });
-                }
-              }}
-              className="w-full accent-mauve"
-            />
-            <div className="flex justify-between text-overlay0 text-[9px]">
-              <span>1</span><span>10,000</span>
-            </div>
-          </div>
+          {(() => {
+            const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
+            const isUnlimited = effectiveMaxIter === 0;
+            return (
+              <div>
+                <label className={labelCls}>
+                  Max iterations{' '}
+                  <span className="text-mauve font-mono">
+                    {isUnlimited ? '∞ (unlimited)' : effectiveMaxIter}
+                  </span>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <NumberInput
+                    min={0}
+                    defaultValue={500}
+                    value={effectiveMaxIter}
+                    onChange={v => setMaxIterOverride(v)}
+                    title="Max agent iterations (0 = unlimited)"
+                    className={inputCls}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setMaxIterOverride(isUnlimited ? null : 0)}
+                    title={isUnlimited ? 'Reset to agent default (500)' : 'Set to 0 (unlimited steps)'}
+                    className={`px-2 py-1 rounded border text-[10px] font-mono flex-shrink-0 transition-colors ${
+                      isUnlimited
+                        ? 'bg-mauve/20 text-mauve border-mauve/50'
+                        : 'bg-surface0 text-subtext0 border-surface1 hover:border-surface2 hover:text-text'
+                    }`}
+                  >
+                    ∞
+                  </button>
+                </div>
+                <div className="text-overlay0 text-[9px] mt-0.5">
+                  0 = unlimited · default 500
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Context Monitor */}
           <div>

@@ -58,6 +58,7 @@ import { currentApprovalMode, waitForNoPendingApprovals } from './approval-gate'
 import { computeThroughputSample } from './throughput';
 import { mightRequireInteractiveApproval } from './permissions';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
+import { resolveIterationLimit, formatIterationLimit } from './iteration-limits';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
 import { resolveEffectiveContextLimit } from './context-limit';
@@ -670,7 +671,9 @@ export class AgentLoop {
     }
 
     // --- Main iteration loop (wrapped with undo finalization) ---
-    const maxIterations = options.maxIterOverride ?? agent.maxIterations;
+    const iterLimit = resolveIterationLimit(options.maxIterOverride, agent.maxIterations);
+    const maxIterations = iterLimit.budget;
+    const displayMaxIterations = iterLimit.displayMax;
     // Two-tier phase routing state
     let lastIterToolNames: string[] = [];
     let lastIterToolHadErrors = false;
@@ -697,7 +700,7 @@ export class AgentLoop {
         type: 'iteration',
         requestId,
         current: iteration + 1,
-        max: maxIterations,
+        max: displayMaxIterations,
         contextUsage: this.sessionManager.getTokenUsage(),
         contextLimit,
       });
@@ -1669,9 +1672,13 @@ export class AgentLoop {
 
       // ── TEXT-ONLY, NO EXPLICIT SIGNAL → CONTINUE BY DEFAULT ──────────────────
       {
-        const ralphMax = options.ralphMaxIterations ?? 25;
+        const ralphLimit = options.ralphMaxIterations !== undefined
+          ? resolveIterationLimit(options.ralphMaxIterations, 25)
+          : { displayMax: 25, budget: 25, isUnlimited: false };
+        const ralphMax = ralphLimit.budget;
+        const ralphMaxLabel = formatIterationLimit(ralphLimit.displayMax);
         if (options.ralphLoop && this._ralphIteration >= ralphMax) {
-          log.warn('[AgentLoop] Ralph-Loop max iterations (' + ralphMax + ') reached — stopping');
+          log.warn('[AgentLoop] Ralph-Loop max iterations (' + ralphMaxLabel + ') reached — stopping');
           this.emit({ type: 'done', requestId, doneReason: 'max_iterations', contextUsage: this.sessionManager.getTokenUsage(), contextLimit });
           if (this.activeMuxPaneId) {
             muxManager.socketClient.request('pane.report_agent', { pane_id: this.activeMuxPaneId, source: 'vibe', agent: 'AgentLoop', state: 'idle' }).catch(() => {});
@@ -1683,7 +1690,7 @@ export class AgentLoop {
           ? '\n\nCurrent task list (for reference — keep working through it):\n' +
             tasks.map(t => '- [' + (t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ') + '] ' + t.content).join('\n')
           : '';
-        const ralphPrefix = options.ralphLoop ? '[Ralph-Loop ' + this._ralphIteration + '/' + ralphMax + '] ' : '';
+        const ralphPrefix = options.ralphLoop ? '[Ralph-Loop ' + this._ralphIteration + '/' + ralphMaxLabel + '] ' : '';
         const emptyNote = responseText.trim().length === 0 ? 'Your last response was empty. ' : '';
         if (options.ralphLoop) this._ralphIteration += 1;
         this.sessionManager.appendMessage({
@@ -1694,7 +1701,7 @@ export class AgentLoop {
           timestamp: Date.now(),
         });
         if (options.ralphLoop) {
-          this.emit({ type: 'text', requestId, accumulated: '\n\n---\n🔄 Ralph-Loop: iteration ' + this._ralphIteration + '/' + ralphMax + ' — continuing...\n---\n\n' });
+          this.emit({ type: 'text', requestId, accumulated: '\n\n---\n🔄 Ralph-Loop: iteration ' + this._ralphIteration + '/' + ralphMaxLabel + ' — continuing...\n---\n\n' });
         }
         continue;
       }

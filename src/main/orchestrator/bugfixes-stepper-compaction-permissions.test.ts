@@ -395,10 +395,10 @@ describe('Bug 3: False permission prompts & approval blocking', () => {
   });
 });
 
-describe('Step default 200 & cross-endpoint compaction', () => {
-  it('sets default maxIterations to 200 for primary interactive agents while keeping internal agents at 1', () => {
+describe('Step default 500 & cross-endpoint compaction', () => {
+  it('sets default maxIterations to 500 for primary interactive agents while keeping internal agents at 1', () => {
     for (const id of ['build', 'sisyphus', 'atlas', 'coder', 'security', 'plan', 'tutor', 'manus', 'claude-code', 'qwen-code'] as const) {
-      expect(getAgent(id).maxIterations).toBe(200);
+      expect(getAgent(id).maxIterations).toBe(500);
     }
     expect(getAgent('compaction').maxIterations).toBe(1);
     expect(getAgent('title').maxIterations).toBe(1);

@@ -296,8 +296,15 @@ export interface ProviderSettings {
   /** @deprecated Use approvalMode instead. Retained for backwards-compatibility on settings load. */
   autoApprove?: boolean;
 
-  /** Custom max iterations override (0 = use agent default). */
+  /** Custom max iterations override (0 = unlimited, undefined = use agent default). */
   maxIterOverride?: number;
+
+  /**
+   * Schema version for maxIterOverride semantics:
+   *  - absent / 1 (legacy): 0 meant "use agent default"
+   *  - 2 (current): 0 means "unlimited", undefined means "use agent default"
+   */
+  maxIterOverrideVersion?: number;
 
   /** Hard per-session USD spend cap (0 or undefined = unlimited) (D-13). */
   maxSessionSpendUsd?: number;

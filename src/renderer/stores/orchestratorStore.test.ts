@@ -100,6 +100,24 @@ describe('orchestratorStore — parallel slot state & safety toggles', () => {
     expect(state.autoApprove).toBe(true);
   });
 
+  it('defaults maxIterations to 500 and supports 0=unlimited, >10000 values, and reset to null', () => {
+    const store = useOrchestratorStore.getState();
+    expect(store.maxIterations).toBe(500);
+    expect(store.maxIterOverride).toBeNull();
+
+    store.setMaxIterOverride(0);
+    expect(useOrchestratorStore.getState().maxIterOverride).toBe(0);
+    expect(useOrchestratorStore.getState().maxIterations).toBe(0);
+
+    store.setMaxIterOverride(25000);
+    expect(useOrchestratorStore.getState().maxIterOverride).toBe(25000);
+    expect(useOrchestratorStore.getState().maxIterations).toBe(25000);
+
+    store.setMaxIterOverride(null);
+    expect(useOrchestratorStore.getState().maxIterOverride).toBeNull();
+    expect(useOrchestratorStore.getState().maxIterations).toBe(500);
+  });
+
   it('resets parallel slot state and toggles back to defaults on reset()', () => {
     const store = useOrchestratorStore.getState();
     store.setSelectedParallelSlotId('slot-99');

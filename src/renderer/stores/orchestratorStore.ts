@@ -391,8 +391,8 @@ export interface OrchestratorState {
   contextLimit: number;
   /** Whether to automatically verify output using browser */
   browserVerify: boolean;
-  /** Per-run max iterations override (0 = use agent default). Set from UI input. */
-  maxIterOverride: number;
+  /** Per-run max iterations override (null = use agent default, 0 = unlimited). Set from UI input. */
+  maxIterOverride: number | null;
   /** When true, all tool-approval gates are bypassed for the current run. */
   autoApprove: boolean;
   /** When true, file tools can access paths outside working directory (security risk). */
@@ -525,7 +525,7 @@ export interface OrchestratorState {
   toggleToolCallCollapse: (toolCallId: string) => void;
   dismissToolCall: (toolCallId: string) => void;
   setBrowserVerify: (enabled: boolean) => void;
-  setMaxIterOverride: (n: number) => void;
+  setMaxIterOverride: (n: number | null) => void;
   setAutoApprove: (enabled: boolean) => void;
   setPathJailOverride: (enabled: boolean) => Promise<boolean>;
   setShowToolSteps: (enabled: boolean) => void;
@@ -640,7 +640,7 @@ const initialState = {
   toolCalls: [] as ToolCallDisplay[],
   isRunning: false,
   currentIteration: 0,
-  maxIterations: 200,
+  maxIterations: 500,
   currentRequestId: null as string | null,
   streamingText: '',
   streamingThoughts: '',
@@ -701,7 +701,7 @@ const initialState = {
   contextUsage: 0,
   contextLimit: 32000,
   browserVerify: false,
-  maxIterOverride: 0,
+  maxIterOverride: null as number | null,
   autoApprove: false, // Safe default: require confirmation for destructive tools
   pathJailOverride: false,
   showToolSteps: false,
@@ -852,7 +852,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         activeSessionId: s.activeSession,
         isRunning: s.isRunning,
         currentIteration: s.currentIteration,
-        maxIterations: get().maxIterOverride > 0 ? get().maxIterOverride : s.maxIterations,
+        maxIterations: get().maxIterOverride !== null ? get().maxIterOverride! : s.maxIterations,
         availableModels: (s.availableModels ?? []).map((m) => ({
           ...m,
           isAvailable: true,
@@ -1132,7 +1132,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
 
     try {
       const timeoutMs = get().agentTimeoutOverrides[activeAgent] ?? undefined;
-      const maxIterOverride = get().maxIterOverride > 0 ? get().maxIterOverride : undefined;
+      const override = get().maxIterOverride;
+      const maxIterOverride = override !== null ? override : undefined;
 
       // Read active system prompt from aiStore and pass to orchestrator
       let systemPromptOverride: string | undefined;
@@ -1319,7 +1320,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   switchAgent: (agentId: AgentId) => {
-    set({ activeAgent: agentId });
+    const { agents, maxIterOverride } = get();
+    const nextAgent = agents.find((a) => a.id === agentId);
+    set({
+      activeAgent: agentId,
+      ...(maxIterOverride === null && nextAgent ? { maxIterations: nextAgent.maxIterations } : {}),
+    });
     window.electronAPI.orchestratorSwitchAgent(agentId).catch((err: unknown) => {
       log.error('Failed to switch agent:', err);
     });
@@ -2389,8 +2395,17 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     window.electronAPI.orchestratorSetBrowserVerify(enabled).catch(() => {});
   },
 
-  setMaxIterOverride: (n: number) => {
-    set({ maxIterOverride: Math.min(10000, Math.max(0, n)) });
+  setMaxIterOverride: (n: number | null) => {
+    if (n === null || !Number.isFinite(n)) {
+      const active = get().agents.find((a) => a.id === get().activeAgent);
+      set({
+        maxIterOverride: null,
+        maxIterations: active?.maxIterations ?? 500,
+      });
+      return;
+    }
+    const normalized = Math.max(0, Math.floor(n));
+    set({ maxIterOverride: normalized, maxIterations: normalized });
   },
 
   setAutoApprove: (enabled: boolean) => {

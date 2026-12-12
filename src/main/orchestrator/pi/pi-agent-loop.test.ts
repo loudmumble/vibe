@@ -1095,5 +1095,47 @@ describe('PiAgentLoop', () => {
       expect(allUserMsgs.some((c) => c.includes('STOP REPEATING:'))).toBe(false);
       expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
     });
+
+    it('runs past agent maxIterations when maxIterOverride is 0 (unlimited) and emits max: 0', async () => {
+      // 'explore' has a small built-in default (maxIterations: 10). With maxIterOverride: 0,
+      // the loop must continue past 10 iterations and finish cleanly on <promise>DONE</promise>.
+      const turns: ProviderStreamChunk[][] = [];
+      for (let i = 1; i <= 12; i++) {
+        turns.push([
+          { type: 'tool_calls', toolCalls: [{ id: `tc-${i}`, name: 'read_file', arguments: { path: `src/f${i}.ts` } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ]);
+      }
+      turns.push([
+        { type: 'text', text: 'All 12 files inspected. <promise>DONE</promise>' },
+        { type: 'done', doneReason: 'stop' },
+      ]);
+
+      const { provider } = makeMockProvider(turns);
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'read_file',
+            description: 'Read a file',
+            parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+            execute: async (args) => ({ success: true, output: `content of ${String(args.path)}` }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-unlimited-0',
+        agentId: 'explore',
+        userMessage: 'Inspect all 12 files.',
+        maxIterOverride: 0,
+        approvalMode: 'autoApproveAll',
+      });
+
+      const iterEvents = events.filter((e) => e.type === 'iteration');
+      expect(iterEvents.length).toBe(13);
+      expect(iterEvents.every((e) => e.type === 'iteration' && e.max === 0)).toBe(true);
+      expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
+    });
   });
 });
