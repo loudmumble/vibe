@@ -438,7 +438,7 @@ export class MythosAgentLoop {
       }
 
       // RC4-5: Persistent memory extraction hook (async)
-      if (this.memoryStore && codaText.length > 0) {
+      if (this.memoryStore && codaText.length > 0 && !signal?.aborted) {
         extractMemoriesLLMAsync(
           userMessage,
           codaText,
@@ -446,7 +446,8 @@ export class MythosAgentLoop {
           this.providerRegistry,
           this.modelManager,
           agentId,
-          this.sessionManager.getSessionId()
+          this.sessionManager.getSessionId(),
+          signal,
         ).catch(err => log.error('[Mythos] Memory extraction error:', err));
       }
 

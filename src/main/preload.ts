@@ -337,6 +337,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorSetAutoApprove: (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-auto-approve', enabled),
   orchestratorSetPathJailOverride: (enabled: boolean)          => ipcRenderer.invoke('orchestrator:set-path-jail-override', enabled),
   orchestratorSetSecretRedaction: (enabled: boolean)           => ipcRenderer.invoke('orchestrator:set-secret-redaction', enabled),
+  orchestratorBackgroundActivities: ()                         => ipcRenderer.invoke('orchestrator:background-activities-list'),
+  orchestratorStopBackgroundActivity: (id: string)             => ipcRenderer.invoke('orchestrator:background-activity-stop', id),
+  orchestratorStopAllBackgroundActivities: ()                  => ipcRenderer.invoke('orchestrator:background-activity-stop-all'),
+  orchestratorSetBackgroundPreferences: (prefs: { passiveOptimizationEnabled?: boolean; llmMemoryExtractionEnabled?: boolean }) =>
+    ipcRenderer.invoke('orchestrator:set-background-preferences', prefs),
+  onOrchestratorBackgroundActivities: (cb: (activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number }>) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number }>) => cb(activities);
+    ipcRenderer.on('orchestrator:background-activities', handler);
+    return () => ipcRenderer.removeListener('orchestrator:background-activities', handler);
+  },
   orchestratorSetUltrawork:   (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-ultrawork', enabled),
   orchestratorSetGstack:      (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-gstack', enabled),
   orchestratorSetUseFullPrompt: (enabled: boolean)             => ipcRenderer.invoke('orchestrator:set-use-full-prompt', enabled),

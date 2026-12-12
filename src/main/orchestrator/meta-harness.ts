@@ -20,6 +20,7 @@ import { ModelManager } from './model-manager';
 import { ProviderRegistry } from './providers/registry';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry } from './prompt-templates';
+import { backgroundActivityRegistry } from './background-activity';
 import type {
   HarnessVariant,
   HarnessMutation,
@@ -198,6 +199,14 @@ export class MetaHarnessRunner {
       scoreHistory: [],
     };
     this.activeRun = run;
+
+    const unregisterBg = backgroundActivityRegistry.register({
+      id: `meta-harness:${runId}`,
+      kind: 'meta-harness',
+      label: `Meta-Harness (${config.targetAgentId})`,
+      detail: `0/${config.maxIterations} iterations · ${config.taskSuiteId}`,
+      cancel: () => this.abort(),
+    });
 
     log.info(LOG_TAG + ' Starting run ' + runId + ' for agent ' + config.targetAgentId);
 
@@ -441,6 +450,7 @@ export class MetaHarnessRunner {
       run.error = msg;
       return this.finalizeRun(run, 'error');
     } finally {
+      unregisterBg();
       if (this.pendingWorkspace && !this.isRunning()) {
         const next = this.pendingWorkspace;
         this.pendingWorkspace = null;
