@@ -21,6 +21,7 @@ import { ipcMain } from 'electron';
 import type { BrowserWindow, IpcMainEvent } from 'electron';
 import log from 'electron-log';
 import type { ApprovalMode } from './providers/types';
+import { redactSecretsInValue } from './secret-redactor';
 
 // ─── Live "Auto-approve tools" toggle ───────────────────────────────────────
 //
@@ -188,7 +189,7 @@ export function waitForApprovalDecision(
       subType: 'approval_request',
       approvalId,
       toolName: prompt.toolName,
-      args: prompt.args,
+      args: redactSecretsInValue(prompt.args),
       ...(prompt.reason ? { reason: prompt.reason } : {}),
       kind: prompt.kind ?? 'tool',
       ...(prompt.path ? { path: prompt.path, access: prompt.access ?? 'read' } : {}),

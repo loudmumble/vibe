@@ -27,7 +27,10 @@ import { authorizeToolCall, mightRequireInteractiveApproval, notRunError, type A
 import type { UndoManager } from './undo-manager';
 import { fileStateTracker } from './tools/file-state-tracker';
 import { maybeSpillToolOutput } from './tools/output-spiller';
-import { runQuickFileDiagnostics } from './tools/code-intelligence';
+import { runPostEditDiagnostics } from './tools/post-edit-diagnostics';
+import { stripInvisibleUnicode, suggestSimilarToolNames, validateToolArgs } from './tool-sanitize';
+import { redactSecrets } from './secret-redactor';
+import { checkUnattendedShippingGuard } from './unattended-guard';
 
 function expandHomePath(p: string): string {
   if (p === '~') return os.homedir();
@@ -305,10 +308,12 @@ export async function executeSingleToolCall(
   }
   const parsedArgs = parsed.args;
 
-  // 3. Look up tool definition.
+  // 3. Look up tool definition (refuse mistyped tool names with closest suggestions).
   const toolDef = toolRegistry.get(normalizedId);
   if (!toolDef) {
-    const errOut = `Error: Tool "${rawToolName}" not found`;
+    const suggestions = suggestSimilarToolNames(rawToolName, toolRegistry.list().map((t) => t.id));
+    const hint = suggestions.length > 0 ? `. Did you mean: ${suggestions.join(', ')}?` : '';
+    const errOut = `Error: Tool "${rawToolName}" not found${hint}`;
     return {
       toolCallId: toolCall.id,
       normalizedId,
@@ -321,24 +326,25 @@ export async function executeSingleToolCall(
     };
   }
 
-  // 4. Validate zero-argument calls: reject empty args ONLY if the tool has >= 1 required param.
-  if (Object.keys(parsedArgs).length === 0) {
-    const required = toolDef.parameters.filter(p => p.required).map(p => p.name);
-    if (required.length > 0) {
-      const reason = `Missing required parameters: ${required.join(', ')}`;
-      const errOut = `Error: ${reason}. You called \`${rawToolName}\` with empty or missing arguments.`;
-      log.warn(`${logPrefix} Tool call rejected: ${rawToolName} — ${reason}`);
-      return {
-        toolCallId: toolCall.id,
-        normalizedId,
-        parsedArgs,
-        result: { success: false, output: errOut, error: 'MissingArgs', terminate: false },
-        denied: false,
-        aborted: false,
-        durationMs: 0,
-        startedAt: now,
-      };
-    }
+  // 4. Validate required parameters and reject unknown/misspelled parameter names.
+  const validation = validateToolArgs(toolDef, parsedArgs, rawToolName);
+  if (!validation.valid) {
+    const isMissingOnly = (validation.missingRequired?.length ?? 0) > 0 && (validation.unknownKeys?.length ?? 0) === 0;
+    const errCode = isMissingOnly ? 'MissingArgs' : 'InvalidArgs';
+    const errOut = isMissingOnly
+      ? `Error: Missing required parameters: ${validation.missingRequired!.join(', ')}. ${validation.error ?? ''}`.trim()
+      : (validation.error ?? `Invalid arguments for \`${rawToolName}\`.`);
+    log.warn(`${logPrefix} Tool call rejected: ${rawToolName} — ${errOut}`);
+    return {
+      toolCallId: toolCall.id,
+      normalizedId,
+      parsedArgs,
+      result: { success: false, output: errOut, error: errCode, terminate: false },
+      denied: false,
+      aborted: false,
+      durationMs: 0,
+      startedAt: now,
+    };
   }
 
   // 5. Run PreToolUse hooks BEFORE authorization so any hook-rewritten arguments
@@ -374,6 +380,24 @@ export async function executeSingleToolCall(
     if (preOutcome?.allow === true) {
       hookAllowsApproval = true;
     }
+  }
+
+  // 5b. Unattended-turn "cannot ship code" hard guardrail (runs AFTER PreToolUse
+  // modifiedInput and CANNOT be waived by autoApproveAll or hooks).
+  const unattendedVerdict = checkUnattendedShippingGuard(normalizedId, effectiveArgs, toolCtx.unattended);
+  if (unattendedVerdict.blocked) {
+    const errOut = unattendedVerdict.reason ?? `Tool "${normalizedId}" is blocked in unattended mode.`;
+    log.warn(`${logPrefix} Unattended guardrail blocked ${normalizedId}: ${errOut}`);
+    return {
+      toolCallId: toolCall.id,
+      normalizedId,
+      parsedArgs: effectiveArgs,
+      result: { success: false, output: errOut, error: 'UnattendedGuardBlocked', terminate: false },
+      denied: true,
+      aborted: false,
+      durationMs: 0,
+      startedAt: now,
+    };
   }
 
   if (signal?.aborted) {
@@ -482,7 +506,11 @@ export async function executeSingleToolCall(
 
     let autoDiagSuffix = '';
     if (resolvedTargetPath && (rawResult.success ?? true) && MUTATING_FILE_TOOLS.has(normalizedId)) {
-      const diag = runQuickFileDiagnostics(resolvedTargetPath, toolCtx.cwd, 5);
+      const diag = await runPostEditDiagnostics(resolvedTargetPath, toolCtx.cwd, {
+        sessionId: toolCtx.sessionId,
+        maxErrors: 8,
+        timeoutMs: 450,
+      });
       if (diag) autoDiagSuffix = diag;
     }
 
@@ -499,7 +527,8 @@ export async function executeSingleToolCall(
     const rawOutput = contextSuffix
       ? (baseOutput ? `${baseOutput}\n\n${contextSuffix}` : contextSuffix)
       : baseOutput;
-    const spilled = maybeSpillToolOutput(rawOutput, {
+    const cleanedOutput = redactSecrets(stripInvisibleUnicode(rawOutput));
+    const spilled = maybeSpillToolOutput(cleanedOutput, {
       sessionId: toolCtx.sessionId,
       callId: toolCall.id,
       toolName: normalizedId,

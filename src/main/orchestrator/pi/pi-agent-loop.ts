@@ -64,6 +64,7 @@ import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
 import { registerCompactionSession, unregisterCompactionSession } from '../tools/compact-context';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
+import { redactStreamEvent } from '../secret-redactor';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -267,6 +268,7 @@ export class PiAgentLoop {
     // Delegated sub-agents follow the same setting (see runSubAgent).
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
+    this.currentUnattended = options.unattended ?? false;
 
     const agent = getAgent(agentId);
     const iterLimit = resolveIterationLimit(options.maxIterOverride, agent.maxIterations);
@@ -699,6 +701,7 @@ export class PiAgentLoop {
           abort: signal ?? new AbortController().signal,
           cwd: this.cwd,
           pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
+          unattended: options.unattended,
           contextBudgetChars: Math.max(4000, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
           onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
         };
@@ -1424,11 +1427,12 @@ export class PiAgentLoop {
   }
 
   private emit(event: OrchestratorStreamEvent): void {
+    const safeEvent = redactStreamEvent(event);
     if (this.onEvent) {
-      this.onEvent(event);
+      this.onEvent(safeEvent);
       return;
     }
-    this.window?.webContents?.send('orchestrator:stream', event);
+    this.window?.webContents?.send('orchestrator:stream', safeEvent);
   }
 
   // Sub-agent delegation: spawn an AgentLoop in an isolated in-memory session and
@@ -1465,6 +1469,7 @@ export class PiAgentLoop {
         autoApprove: liveMode === 'autoApproveAll',
         approvalMode: liveMode,
         approvalFollowsToggle: this.currentRunFollowsToggle,
+        unattended: this.currentUnattended,
       });
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
@@ -1833,6 +1838,7 @@ export class PiAgentLoop {
   private currentApprovalMode: ApprovalMode = 'autoApproveAll';
   /** The run's mode came from the chat toggle, so the toggle is re-read live. */
   private currentRunFollowsToggle = false;
+  private currentUnattended = false;
 
   private async runPostTurnAutoAudit(params: {
     requestId: string;

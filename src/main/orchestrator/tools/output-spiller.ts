@@ -12,6 +12,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { redactSecrets } from '../secret-redactor';
 
 export const DEFAULT_SPILL_THRESHOLD_CHARS = 30_000;
 const HEAD_PREVIEW_CHARS = 4_000;
@@ -45,10 +46,11 @@ export function getSpillBaseDir(override?: string): string {
 }
 
 export function maybeSpillToolOutput(output: string, options: SpillOptions = {}): SpillResult {
+  const sanitized = redactSecrets(output);
   const threshold = options.thresholdChars ?? DEFAULT_SPILL_THRESHOLD_CHARS;
-  const originalChars = output.length;
+  const originalChars = sanitized.length;
   if (originalChars <= threshold) {
-    return { spilled: false, output, originalChars };
+    return { spilled: false, output: sanitized, originalChars };
   }
 
   const sessionSeg = sanitizeSegment(options.sessionId, 'default');
@@ -61,25 +63,25 @@ export function maybeSpillToolOutput(output: string, options: SpillOptions = {})
     fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
     const baseStat = fs.lstatSync(baseDir);
     if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-      return { spilled: false, output, originalChars };
+      return { spilled: false, output: sanitized, originalChars };
     }
     fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
     const sessionStat = fs.lstatSync(sessionDir);
     if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) {
-      return { spilled: false, output, originalChars };
+      return { spilled: false, output: sanitized, originalChars };
     }
     if (fs.existsSync(spillPath) && fs.lstatSync(spillPath).isSymbolicLink()) {
-      return { spilled: false, output, originalChars };
+      return { spilled: false, output: sanitized, originalChars };
     }
-    fs.writeFileSync(spillPath, output, { encoding: 'utf-8', mode: 0o600 });
+    fs.writeFileSync(spillPath, sanitized, { encoding: 'utf-8', mode: 0o600 });
   } catch {
     // If temp disk write fails, fall back gracefully without crashing the tool call.
-    return { spilled: false, output, originalChars };
+    return { spilled: false, output: sanitized, originalChars };
   }
 
-  const totalLines = output.split('\n').length;
-  const head = output.slice(0, HEAD_PREVIEW_CHARS);
-  const tail = output.slice(-TAIL_PREVIEW_CHARS);
+  const totalLines = sanitized.split('\n').length;
+  const head = sanitized.slice(0, HEAD_PREVIEW_CHARS);
+  const tail = sanitized.slice(-TAIL_PREVIEW_CHARS);
   const omittedChars = Math.max(0, originalChars - HEAD_PREVIEW_CHARS - TAIL_PREVIEW_CHARS);
   const toolLabel = options.toolName ? `\`${options.toolName}\` ` : '';
 

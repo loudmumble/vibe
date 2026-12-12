@@ -59,6 +59,7 @@ import { computeThroughputSample } from './throughput';
 import { mightRequireInteractiveApproval } from './permissions';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from './iteration-limits';
+import { redactStreamEvent } from './secret-redactor';
 import { MemoryStore } from './memory-store';
 import { getDiscoveredToolsPromptBlock } from './cli-tool-discovery';
 import { resolveEffectiveContextLimit } from './context-limit';
@@ -1348,6 +1349,7 @@ export class AgentLoop {
         const toolCtx: ToolContext = {
           cwd: this.cwd,
           pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
+          unattended: options.unattended,
           // Remaining context (chars) so budget-aware tools (read_file) can fit output.
           contextBudgetChars: Math.max(0, Math.floor((iterContextLimit - this.sessionManager.getTokenUsage()) * CHARS_PER_TOKEN)),
           agentId,
@@ -3129,10 +3131,11 @@ export class AgentLoop {
 
   private emit(event: OrchestratorStreamEvent): void {
     try {
+      const redacted = redactStreamEvent(event);
       const payload =
-        this.parallelSlotId && !('slotId' in event)
-          ? ({ ...event, slotId: this.parallelSlotId } as unknown as OrchestratorStreamEvent)
-          : event;
+        this.parallelSlotId && !('slotId' in redacted)
+          ? ({ ...redacted, slotId: this.parallelSlotId } as unknown as OrchestratorStreamEvent)
+          : redacted;
       if (this.emitCallback) {
         this.emitCallback(payload);
         return;

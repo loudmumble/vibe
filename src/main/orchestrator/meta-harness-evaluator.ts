@@ -232,6 +232,7 @@ export class VariantEvaluator {
           systemPromptOverride: variant.systemPrompt,
           approvalMode: config.approvalMode ?? 'destructiveReqConfirm',
           approvalFollowsToggle: config.approvalFollowsToggle ?? false,
+          unattended: true,
           agentOverride: {
             temperature: variant.temperature,
             topP: variant.topP,

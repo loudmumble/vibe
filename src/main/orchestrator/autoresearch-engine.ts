@@ -612,6 +612,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
             approvalMode: normalizedConfig.approvalMode ?? 'destructiveReqConfirm',
             approvalFollowsToggle: normalizedConfig.approvalFollowsToggle ?? false,
             maxIterOverride: 15,
+            unattended: true,
           });
           const ctx = proposalSession.buildSessionContext();
           const last = [...ctx.messages].reverse().find(m => m.role === 'assistant');

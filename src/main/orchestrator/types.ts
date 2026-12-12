@@ -197,6 +197,8 @@ export interface ToolContext {
   approvalMode?: import('./providers/types').ApprovalMode;
   /** Whether the initiating run follows the live Auto-approve toggle. */
   approvalFollowsToggle?: boolean;
+  /** True for autonomous/unattended runs (AutoResearch, BatchRunner, Meta-Harness): blocks shipping code. */
+  unattended?: boolean;
 }
 
 export interface ToolResult {
@@ -606,6 +608,10 @@ export interface EngineRunOptions {
   // ── Cross-Model Autonomous Code Auditor ────────────────────────────
   /** Run a distinct-model read-only audit + remediation pass after the turn */
   autoAudit?: boolean;
+
+  // ── Unattended / Autonomous Turn Guardrail ─────────────────────────
+  /** True for autonomous runs (AutoResearch, BatchRunner, Meta-Harness): blocks shipping code. */
+  unattended?: boolean;
 }
 
 // ─── Orchestrator State (for renderer) ──────────────────────────────────────
@@ -657,6 +663,8 @@ export interface OrchestratorState {
   tierProvider2?: string;
   autoApprove?: boolean;
   pathJailOverride?: boolean;
+  /** Pervasive secret redaction (default true; can be toggled off for local security/RE sessions). */
+  secretRedactionEnabled?: boolean;
   /** Tool approval mode — supersedes autoApprove */
   approvalMode?: import('./providers/types').ApprovalMode;
   maxIterOverride?: number;

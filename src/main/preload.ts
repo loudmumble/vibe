@@ -336,6 +336,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorSetBrowserVerify: (enabled: boolean)             => ipcRenderer.invoke('orchestrator:set-browser-verify', enabled),
   orchestratorSetAutoApprove: (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-auto-approve', enabled),
   orchestratorSetPathJailOverride: (enabled: boolean)          => ipcRenderer.invoke('orchestrator:set-path-jail-override', enabled),
+  orchestratorSetSecretRedaction: (enabled: boolean)           => ipcRenderer.invoke('orchestrator:set-secret-redaction', enabled),
   orchestratorSetUltrawork:   (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-ultrawork', enabled),
   orchestratorSetGstack:      (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-gstack', enabled),
   orchestratorSetUseFullPrompt: (enabled: boolean)             => ipcRenderer.invoke('orchestrator:set-use-full-prompt', enabled),

@@ -20,6 +20,7 @@ import type {
   KvCacheType,
 } from './types';
 import { ALL_PROVIDER_IDS, DEFAULT_OLLAMA_URL } from './types';
+import { setRuntimeSecretValues, setSecretRedactionEnabled } from '../secret-redactor';
 import { OllamaProvider } from './ollama';
 import { AnthropicProvider } from './anthropic';
 import { OpenAIProvider } from './openai';
@@ -80,6 +81,7 @@ export function createDefaultProviderSettings(): ProviderSettings {
     mythosLoopCount: 5,
     autoApprove: false,
     pathJailOverride: false,
+    secretRedactionEnabled: true,
     maxIterOverride: undefined,
     maxIterOverrideVersion: 2,
   };
@@ -98,6 +100,20 @@ export class ProviderRegistry {
     this.settings = settings ?? createDefaultProviderSettings();
     this.initializeProviders();
     this.applyGPUPoolSettings(this.settings);
+    this.syncSecretRedactor(this.settings);
+  }
+
+  private syncSecretRedactor(settings: ProviderSettings): void {
+    setSecretRedactionEnabled(settings.secretRedactionEnabled !== false);
+    const secrets: string[] = [];
+    if (settings.providers) {
+      for (const conf of Object.values(settings.providers)) {
+        if (!conf) continue;
+        if (typeof conf.apiKey === 'string' && conf.apiKey.trim()) secrets.push(conf.apiKey.trim());
+        if (conf.google?.geminiApiKey) secrets.push(conf.google.geminiApiKey);
+      }
+    }
+    setRuntimeSecretValues(secrets);
   }
 
   private initializeProviders(): void {
@@ -131,6 +147,7 @@ export class ProviderRegistry {
       provider.configure(config);
       this.cachedModels.delete(providerId);
     }
+    this.syncSecretRedactor(this.settings);
   }
 
   updateSettings(settings: ProviderSettings): void {
@@ -145,6 +162,7 @@ export class ProviderRegistry {
       }
     }
     this.applyGPUPoolSettings(settings);
+    this.syncSecretRedactor(settings);
   }
 
   dispose(): void {

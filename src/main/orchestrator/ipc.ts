@@ -70,6 +70,7 @@ import {
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
+import { redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
 import { BenchmarkRunner } from './benchmark';
 import { MetaHarnessRunner } from './meta-harness';
 import { PassiveOptimizer } from './passive-optimizer';
@@ -1366,6 +1367,7 @@ function registerOrchestratorHandlers(): void {
       tierProvider2: settings.tierProvider2 ?? '',
       autoApprove: autoApproveEnabled,
       pathJailOverride: settings.pathJailOverride ?? false,
+      secretRedactionEnabled: settings.secretRedactionEnabled !== false,
       maxIterOverride: settings.maxIterOverride,
       agentTimeoutOverrides: settings.agentTimeoutOverrides ?? {},
       temperatureOverride: settings.temperatureOverride,
@@ -1608,6 +1610,19 @@ function registerOrchestratorHandlers(): void {
     }
     log.info('[orchestrator:set-path-jail-override] ' + (pathJailOverrideEnabled ? 'enabled' : 'disabled'));
     return { success: true };
+  });
+
+  // ── orchestrator:set-secret-redaction ──────────────────────────────────────
+  ipcMain.handle('orchestrator:set-secret-redaction', async (_event, enabled: boolean) => {
+    const next = !!enabled;
+    setSecretRedactionEnabled(next);
+    if (providerRegistry) {
+      const settings = providerRegistry.getSettings();
+      settings.secretRedactionEnabled = next;
+      saveProviderSettings(settings);
+    }
+    log.info('[orchestrator:set-secret-redaction] ' + (next ? 'enabled' : 'disabled'));
+    return { success: true, secretRedactionEnabled: next };
   });
 
   // ── orchestrator:set-ultrawork ──────────────────────────────────────────
@@ -3500,7 +3515,10 @@ function registerOrchestratorHandlers(): void {
       const messages: Array<{ role: string; content: string }> = [];
       for (const entry of entries) {
         if (entry.type === 'message') {
-          messages.push({ role: entry.message.role, content: entry.message.content });
+          messages.push({
+            role: entry.message.role,
+            content: redactSecrets(entry.message.content ?? '', { force: true }),
+          });
         }
       }
       if (messages.length === 0) return { success: false, error: 'No active session' };

@@ -293,6 +293,13 @@ export interface ProviderSettings {
    */
   pathJailOverride?: boolean;
 
+  /**
+   * Pervasive secret redaction across tool outputs, spill files, reasoning traces,
+   * approval previews, and exports. Default: true. Can be toggled off for local
+   * security/RE workflows where raw token/key inspection is intentional.
+   */
+  secretRedactionEnabled?: boolean;
+
   /** @deprecated Use approvalMode instead. Retained for backwards-compatibility on settings load. */
   autoApprove?: boolean;
 
@@ -876,8 +883,16 @@ function normalizeSchemaProperty(prop: JsonSchemaProperty): JsonSchemaProperty {
 /** A tool definition whose schema every JSON-Schema-validating backend accepts. */
 export function normalizeToolDef(def: UnifiedToolDef): UnifiedToolDef {
   const properties = def.parameters?.properties ?? {};
+  const desc =
+    typeof def.description === 'string' && def.description.length > 240
+      ? (() => {
+          const collapsed = def.description.replace(/\s+/g, ' ').trim();
+          return collapsed.length <= 600 ? collapsed : collapsed.slice(0, 599).trimEnd() + '…';
+        })()
+      : def.description;
   return {
     ...def,
+    description: desc,
     parameters: {
       type: 'object',
       properties: Object.fromEntries(Object.entries(properties).map(([k, v]) => [k, normalizeSchemaProperty(v)])),

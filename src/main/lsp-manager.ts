@@ -57,12 +57,25 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+export interface LspDiagnosticItem {
+  range?: {
+    start?: { line?: number; character?: number };
+    end?: { line?: number; character?: number };
+  };
+  severity?: number;
+  code?: string | number;
+  source?: string;
+  message: string;
+}
+
 class LspServer {
   private proc: ChildProcess;
   private buffer = Buffer.alloc(0);
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private opened = new Map<string, number>(); // uri → version
+  private diagnosticsByUri = new Map<string, LspDiagnosticItem[]>();
+  private diagWaiters = new Map<string, Array<(diags: LspDiagnosticItem[]) => void>>();
   private initialized = false;
   private disposed = false;
 
@@ -85,6 +98,7 @@ class LspServer {
         p.reject(new Error('lsp server exited'));
       }
       this.pending.clear();
+      this.flushDiagWaiters();
       this.onExit?.();
     });
     this.proc.on('error', (e) => {
@@ -96,8 +110,17 @@ class LspServer {
         p.reject(e);
       }
       this.pending.clear();
+      this.flushDiagWaiters();
       this.onExit?.();
     });
+  }
+
+  private flushDiagWaiters(): void {
+    for (const [uri, waiters] of this.diagWaiters.entries()) {
+      const existing = this.diagnosticsByUri.get(uri) ?? [];
+      for (const resolve of waiters) resolve(existing);
+    }
+    this.diagWaiters.clear();
   }
 
   get isAlive(): boolean {
@@ -159,6 +182,15 @@ class LspServer {
     }
     // Server → client notification.
     if (msg.method === 'textDocument/publishDiagnostics' && msg.params) {
+      const diags = Array.isArray(msg.params.diagnostics)
+        ? (msg.params.diagnostics as LspDiagnosticItem[])
+        : [];
+      this.diagnosticsByUri.set(msg.params.uri, diags);
+      const waiters = this.diagWaiters.get(msg.params.uri);
+      if (waiters && waiters.length > 0) {
+        this.diagWaiters.delete(msg.params.uri);
+        for (const resolve of waiters) resolve(diags);
+      }
       const win = this.getWindow();
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
         win.webContents.send('lsp:diagnostics', { language: this.language, uri: msg.params.uri, diagnostics: msg.params.diagnostics });
@@ -203,6 +235,43 @@ class LspServer {
     }
   }
 
+  /**
+   * Sync updated document text to a warm LSP server and await the next
+   * `publishDiagnostics` notification within `timeoutMs` (returns cached
+   * diagnostics if the timer expires).
+   */
+  syncAndWaitDiagnostics(uri: string, languageId: string, text: string, timeoutMs = 400): Promise<LspDiagnosticItem[]> {
+    if (!this.isAlive || !this.initialized) {
+      return Promise.resolve([]);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const onDiag = (diags: LspDiagnosticItem[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(diags);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const list = this.diagWaiters.get(uri);
+        if (list) {
+          const next = list.filter((fn) => fn !== onDiag);
+          if (next.length > 0) this.diagWaiters.set(uri, next);
+          else this.diagWaiters.delete(uri);
+        }
+        resolve(this.diagnosticsByUri.get(uri) ?? []);
+      }, timeoutMs);
+
+      const list = this.diagWaiters.get(uri) ?? [];
+      list.push(onDiag);
+      this.diagWaiters.set(uri, list);
+      this.didOpenOrChange(uri, languageId, text);
+      this.notify('textDocument/didSave', { textDocument: { uri }, text });
+    });
+  }
+
   dispose(): void {
     this.disposed = true;
     for (const p of this.pending.values()) {
@@ -210,6 +279,7 @@ class LspServer {
       p.reject(new Error('lsp server disposed'));
     }
     this.pending.clear();
+    this.flushDiagWaiters();
     processRegistry.unregister(this.proc);
     try { this.notify('exit', null); this.proc.kill(); } catch { /* already gone */ }
   }
@@ -277,6 +347,21 @@ export class LspManager {
       return undefined;
     }
     return srv;
+  }
+
+  /**
+   * Collect diagnostics from an already-warm LSP server for `language` and `absPath`.
+   * Returns `null` if no warm server is currently running (never triggers a slow cold boot).
+   */
+  async syncAndCollectDiagnostics(
+    language: string,
+    absPath: string,
+    content: string,
+    timeoutMs = 400,
+  ): Promise<LspDiagnosticItem[] | null> {
+    const srv = this.get(language, absPath);
+    if (!srv) return null;
+    return srv.syncAndWaitDiagnostics(fileUri(absPath), language, content, timeoutMs);
   }
 
   disposeAll(): void {

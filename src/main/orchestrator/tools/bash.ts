@@ -1,11 +1,15 @@
 import log from 'electron-log';
 import { spawn, execFileSync } from 'child_process';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { processRegistry } from '../../process-registry';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { getTMuxManager } from '../../tmux-manager';
 import { getSandboxConfig } from '../../sandbox/sandbox-config';
 import { buildSandboxCommand, resolveSandboxBackend } from '../../sandbox/execution-backend';
+import { checkHardenedShellFloor, checkUnattendedShippingGuard } from '../unattended-guard';
 
 // ── GitHub credential containment helpers (shared by spawn + tmux paths) ──────
 // The credential is the gate: an agent must be unable to obtain OR use a GitHub
@@ -114,6 +118,22 @@ export const bashTool: ToolDefinition = {
       };
     }
 
+    const floorVerdict = checkHardenedShellFloor(command);
+    if (floorVerdict.blocked) {
+      return {
+        success: false,
+        output: `${floorVerdict.reason}\nDo not retry the same command — it will be blocked again.`,
+      };
+    }
+
+    const unattendedVerdict = checkUnattendedShippingGuard('bash', args, ctx.unattended);
+    if (unattendedVerdict.blocked) {
+      return {
+        success: false,
+        output: unattendedVerdict.reason ?? 'Command blocked in unattended mode.',
+      };
+    }
+
     const rawCwd = args.cwd as string | undefined;
     const cwd = rawCwd
       ? (path.isAbsolute(rawCwd) ? rawCwd : path.resolve(ctx.cwd, rawCwd))
@@ -207,6 +227,31 @@ export const bashTool: ToolDefinition = {
     const safeEnv: NodeJS.ProcessEnv = { ...process.env, ...(ctx?.env ?? {}) };
     for (const k of githubCredVarNames(safeEnv)) delete safeEnv[k];
 
+    // Ephemeral SUDO_ASKPASS helper: when VIBE_SUDO_PASSWORD is provided in env
+    // (or ctx.env) and the command invokes sudo, materialize a 0o700 one-shot
+    // askpass script in os.tmpdir() and strip VIBE_SUDO_PASSWORD from the child's
+    // environment so the command itself cannot inspect it.
+    let askpassScriptPath: string | null = null;
+    const rawSudoPassword = safeEnv.VIBE_SUDO_PASSWORD;
+    delete safeEnv.VIBE_SUDO_PASSWORD;
+    if (
+      !useSandbox &&
+      process.platform !== 'win32' &&
+      rawSudoPassword &&
+      /\bsudo\b/.test(command) &&
+      !safeEnv.SUDO_ASKPASS
+    ) {
+      try {
+        const tmpFile = path.join(os.tmpdir(), `vibe-askpass-${process.pid}-${crypto.randomBytes(6).toString('hex')}.sh`);
+        const escaped = rawSudoPassword.replace(/'/g, `'\\''`);
+        fs.writeFileSync(tmpFile, `#!/bin/sh\nprintf '%s\\n' '${escaped}'\n`, { mode: 0o700 });
+        askpassScriptPath = tmpFile;
+        safeEnv.SUDO_ASKPASS = tmpFile;
+      } catch (err) {
+        log.warn(`[BashTool] Failed to create SUDO_ASKPASS helper: ${err}`);
+      }
+    }
+
     const built = useSandbox
       ? buildSandboxCommand('/bin/bash', ['-c', command], {
           profile: 'agent-workspace',
@@ -222,6 +267,7 @@ export const bashTool: ToolDefinition = {
     const spawnArgs = built ? built.args : ['-c', command];
     const spawnEnv: NodeJS.ProcessEnv = built ? { ...built.env } : safeEnv;
     for (const k of githubCredVarNames(spawnEnv)) delete spawnEnv[k];
+    delete spawnEnv.VIBE_SUDO_PASSWORD;
 
     return await new Promise<ToolResult>((resolve) => {
       // Own process group (Unix): Stop and timeouts must end everything the
@@ -267,6 +313,10 @@ export const bashTool: ToolDefinition = {
         clearTimeout(timer);
         processRegistry.unregister(child);
         ctx.abort?.removeEventListener('abort', onAbort);
+        if (askpassScriptPath) {
+          try { fs.unlinkSync(askpassScriptPath); } catch { /* best-effort cleanup */ }
+          askpassScriptPath = null;
+        }
         resolve(result);
       };
 

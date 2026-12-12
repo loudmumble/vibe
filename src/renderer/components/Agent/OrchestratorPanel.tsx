@@ -820,6 +820,8 @@ useEffect(() => {
     setAutoApprove,
     pathJailOverride,
     setPathJailOverride,
+    secretRedactionEnabled,
+    setSecretRedactionEnabled,
     tasks,
     debugMode,
     setDebugMode,
@@ -2978,6 +2980,20 @@ useEffect(() => {
                   className="accent-red"
                 />
                 <span className="text-red">⚠️</span> Path Jail Override
+              </label>
+              <label
+                className="flex items-center gap-1.5 text-[10px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                title="Mask API keys, tokens, and private keys in tool output, spill files, and stream events (recommended ON; toggle off only for local security/RE sessions — exports remain redacted)."
+              >
+                <input
+                  type="checkbox"
+                  checked={secretRedactionEnabled}
+                  onChange={async e => {
+                    await setSecretRedactionEnabled(e.target.checked);
+                  }}
+                  className="accent-green"
+                />
+                Redact secrets
               </label>
               {(() => {
                 const defaultMaxIter = agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500;
