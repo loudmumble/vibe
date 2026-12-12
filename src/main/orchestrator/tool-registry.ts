@@ -71,6 +71,7 @@ const AGENT_BINARY_TOOLS = new Set([
   'binary_analyze', 'decompile',
   'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',
 ]);
+const AGENT_SEARCH_TOOLS = new Set(['search_code', 'glob', 'semantic_search', 'graphify_query', 'graphify_path', 'graphify_explain']);
 
 /**
  * Enforce an agent's tool allowlist, blockedTools, deniedTools, and capability flags

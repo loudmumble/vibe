@@ -80,7 +80,8 @@ export function createDefaultProviderSettings(): ProviderSettings {
     mythosLoopCount: 5,
     autoApprove: false,
     pathJailOverride: false,
-    maxIterOverride: 0,
+    maxIterOverride: undefined,
+    maxIterOverrideVersion: 2,
   };
 }
 

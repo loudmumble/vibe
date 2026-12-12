@@ -53,6 +53,7 @@ import {
   setToolSearchCatalogProvider,
 } from '../tools/tool-search';
 import { checkpointManager } from '../checkpoint-manager';
+import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { resolveEffectiveContextLimit } from '../context-limit';
 import { toolParameterSchema } from '../providers/types';
 import { offersTaskListTool, TASK_LIST_TOOL_PROMPT, taskListTextFromToolCalls, UPDATE_TASK_LIST_TOOL_ID } from '../tools/task-list';
@@ -180,20 +181,25 @@ export class LegacyAgentLoop {
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
 
-    // Resolve maxIterations — options override wins over agent definition
+    // Resolve maxIterations — options override wins over agent definition (0 = unlimited)
     const agent = getAgent(agentId);
-    const maxIterations =
-      options.maxIterOverride && options.maxIterOverride > 0
-        ? options.maxIterOverride
-        : options.maxIterations && options.maxIterations > 0
-          ? options.maxIterations
-          : agent.maxIterations;
+    const iterLimit = resolveIterationLimit(
+      options.maxIterOverride,
+      agent.maxIterations,
+      options.maxIterations,
+    );
+    const maxIterations = iterLimit.budget;
+    const displayMaxIterations = iterLimit.displayMax;
 
     // Ralph-Loop uses the agent's maxIterations as its continuation budget.
     // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
-    const ralphMaxIterations = options.ralphMaxIterations ?? maxIterations;
+    const ralphLimit = options.ralphMaxIterations !== undefined
+      ? resolveIterationLimit(options.ralphMaxIterations, displayMaxIterations)
+      : iterLimit;
+    const ralphMaxIterations = ralphLimit.budget;
+    const ralphMaxLabel = formatIterationLimit(ralphLimit.displayMax);
 
-    log.info(`[Pi] Starting run ${requestId} for agent ${agentId} (maxIter=${maxIterations}, approval=${approvalMode})`);
+    log.info(`[Pi] Starting run ${requestId} for agent ${agentId} (maxIter=${formatIterationLimit(displayMaxIterations)}, approval=${approvalMode})`);
 
     const sessionId = this.sessionManager.getSessionId();
     registerCompactionSession(sessionId, this.sessionManager, (ev) => this.emit(ev));
@@ -303,6 +309,8 @@ export class LegacyAgentLoop {
     }
 
     let iteration = 0;
+    let consecutiveEmptyResponses = 0;
+    const MAX_CONSECUTIVE_EMPTY_RESPONSES = 3;
 
     while (iteration < maxIterations) {
       if (signal?.aborted) {
@@ -355,7 +363,7 @@ export class LegacyAgentLoop {
         type: 'iteration',
         requestId,
         current: iteration + 1,
-        max: maxIterations,
+        max: displayMaxIterations,
         contextUsage: this.sessionManager.getTokenUsage(),
         contextLimit,
       });
@@ -470,11 +478,12 @@ export class LegacyAgentLoop {
       if (signal?.aborted) { this.emit({ type: 'done', requestId, doneReason: 'aborted' }); return; }
 
       if (responseText.trim().length === 0 && toolCalls.length === 0) {
-        if (iteration < maxIterations - 1) {
+        consecutiveEmptyResponses++;
+        if (consecutiveEmptyResponses <= MAX_CONSECUTIVE_EMPTY_RESPONSES && iteration < maxIterations - 1) {
           // Empty response mid-run usually means context overflow truncated the output.
           // Compact aggressively and inject a corrective recovery message so the model
           // can resume rather than silently dropping the whole run.
-          log.warn('[Legacy] Empty response — compacting context and injecting corrective message');
+          log.warn(`[Legacy] Empty response (${consecutiveEmptyResponses}/${MAX_CONSECUTIVE_EMPTY_RESPONSES}) — compacting context and injecting corrective message`);
           await compactor.maybeCompact(requestId, contextLimit, signal ?? new AbortController().signal, agentId, undefined, 0.25);
           if (signal?.aborted) { this.emit({ type: 'done', requestId, doneReason: 'aborted' }); return; }
           this.sessionManager.appendMessage({
@@ -485,9 +494,15 @@ export class LegacyAgentLoop {
           iteration++;
           continue;
         }
-        log.warn('[Legacy] Empty response at final iteration — stopping');
+        if (consecutiveEmptyResponses > MAX_CONSECUTIVE_EMPTY_RESPONSES) {
+          log.warn(`[Legacy] Stopped after ${consecutiveEmptyResponses} consecutive empty responses`);
+          this.emit({ type: 'error', requestId, error: `Stopped after ${consecutiveEmptyResponses} consecutive empty responses from the model.` });
+        } else {
+          log.warn('[Legacy] Empty response at final iteration — stopping');
+        }
         break;
       }
+      consecutiveEmptyResponses = 0;
 
       // Final task list check after streaming completes. An update_task_list
       // call is the model's explicit report and takes precedence over the text.
@@ -697,7 +712,7 @@ export class LegacyAgentLoop {
       }
 
       if (ralphLoop && ralphIteration >= ralphMaxIterations) {
-        log.warn(`[Legacy] Ralph-Loop max iterations (${ralphMaxIterations}) reached — stopping`);
+        log.warn(`[Legacy] Ralph-Loop max iterations (${ralphMaxLabel}) reached — stopping`);
         break;
       }
       if (ralphLoop) ralphIteration++;
@@ -705,7 +720,7 @@ export class LegacyAgentLoop {
         ? '\n\nCurrent task list (for reference — keep working through it):\n' +
           continueTasks.map(t => '- [' + (t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ') + '] ' + t.content).join('\n')
         : '';
-      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxIterations}] ` : '';
+      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxLabel}] ` : '';
       const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
       this.sessionManager.appendMessage({
         id: this.genId(),
@@ -715,7 +730,7 @@ export class LegacyAgentLoop {
         timestamp: Date.now(),
       });
       if (ralphLoop) {
-        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxIterations} — continuing...\n---\n\n` });
+        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxLabel} — continuing...\n---\n\n` });
       }
       iteration++;
       continue;
@@ -739,13 +754,15 @@ export class LegacyAgentLoop {
         logPrefix: '[Legacy]',
         runAuthorTurn: async (remediationPrompt) => {
           const prevTextLen = this.sessionManager.buildSessionContext().messages.length;
+          const remediationCap = Math.min(8, maxIterations);
           await this.run({
             ...options,
             requestId: `${requestId}-rem-${Date.now()}`,
             userMessage: remediationPrompt,
             autoAudit: false,
             ralphLoop: false,
-            maxIterations: Math.min(8, maxIterations),
+            maxIterOverride: remediationCap,
+            maxIterations: remediationCap,
           });
           const msgs = this.sessionManager.buildSessionContext().messages.slice(prevTextLen);
           const lastAsst = [...msgs].reverse().find((m) => m.role === 'assistant');

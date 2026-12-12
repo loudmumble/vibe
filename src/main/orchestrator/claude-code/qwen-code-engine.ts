@@ -25,6 +25,7 @@ import { QwenCodeBridge, QC_READ_TOOLS, QC_WRITE_TOOLS, QC_EXEC_TOOLS, type Qwen
 import { readQwenCodeConfig, qwenModel } from '../../qwencode-settings';
 import { cliToolsFor, cliApproval } from './cli-tools';
 import { getAgent } from '../agents';
+import { resolveIterationLimit } from '../iteration-limits';
 import { ContextCompactor } from '../compaction';
 import type { SessionManager } from '../session-manager';
 import type { ModelManager } from '../model-manager';
@@ -79,11 +80,12 @@ export class QwenCodeEngine {
     this._lastContextUsage = undefined;
 
     const agent = getAgent(agentId);
-    const maxSessionTurns = options.maxIterOverride && options.maxIterOverride > 0
-      ? options.maxIterOverride
-      : options.maxIterations && options.maxIterations > 0
-        ? options.maxIterations
-        : agent.maxIterations;
+    const { displayMax, isUnlimited } = resolveIterationLimit(
+      options.maxIterOverride,
+      agent.maxIterations,
+      options.maxIterations,
+    );
+    const maxSessionTurns = isUnlimited ? undefined : displayMax;
     const permissionMode = options.approvalMode === 'autoApproveAll' ? 'yolo'
       : 'default';
 

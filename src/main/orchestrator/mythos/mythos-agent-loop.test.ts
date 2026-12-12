@@ -269,7 +269,7 @@ describe('MythosAgentLoop', () => {
     });
   });
 
-  it('defaults effectiveMaxIter to 200 and runs proactive compaction before emitting iteration telemetry', async () => {
+  it('defaults effectiveMaxIter to 500 and runs proactive compaction before emitting iteration telemetry', async () => {
     const { provider } = makeMockProvider([
       [{ type: 'text', text: 'Prelude plan.' }, { type: 'done', doneReason: 'stop' }],
       [{ type: 'text', text: 'Complete. <promise>DONE</promise>' }, { type: 'done', doneReason: 'stop' }],
@@ -294,7 +294,7 @@ describe('MythosAgentLoop', () => {
     expect(usageBefore).toBeGreaterThan(10000);
 
     await loop.run({
-      requestId: 'mythos-compact-200',
+      requestId: 'mythos-compact-500',
       agentId: 'build',
       userMessage: 'Continue work',
       n_loops: 0,
@@ -302,7 +302,7 @@ describe('MythosAgentLoop', () => {
 
     const iterEvent = emitted.find((e) => e.type === 'iteration');
     expect(iterEvent).toBeDefined();
-    expect((iterEvent as { max?: number }).max).toBe(200);
+    expect((iterEvent as { max?: number }).max).toBe(500);
     // Compaction must have run before iteration telemetry was emitted
     const compactIdx = emitted.findIndex((e) => e.type === 'compaction');
     const iterIdx = emitted.findIndex((e) => e.type === 'iteration');

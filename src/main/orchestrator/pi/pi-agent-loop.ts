@@ -63,6 +63,7 @@ import type {
 import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
 import { registerCompactionSession, unregisterCompactionSession } from '../tools/compact-context';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
+import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -268,15 +269,19 @@ export class PiAgentLoop {
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
 
     const agent = getAgent(agentId);
-    const maxIterations = options.maxIterOverride && options.maxIterOverride > 0
-      ? options.maxIterOverride
-      : agent.maxIterations;
+    const iterLimit = resolveIterationLimit(options.maxIterOverride, agent.maxIterations);
+    const maxIterations = iterLimit.budget;
+    const displayMaxIterations = iterLimit.displayMax;
 
     // Ralph-Loop uses the agent's maxIterations as its continuation budget.
     // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
-    const ralphMaxIterations = options.ralphMaxIterations ?? maxIterations;
+    const ralphLimit = options.ralphMaxIterations !== undefined
+      ? resolveIterationLimit(options.ralphMaxIterations, displayMaxIterations)
+      : iterLimit;
+    const ralphMaxIterations = ralphLimit.budget;
+    const ralphMaxLabel = formatIterationLimit(ralphLimit.displayMax);
 
-    log.info(`[PiAgent] Starting run ${requestId} for agent ${agentId} (maxIter=${maxIterations})`);
+    log.info(`[PiAgent] Starting run ${requestId} for agent ${agentId} (maxIter=${formatIterationLimit(displayMaxIterations)})`);
 
     const sessionId = this.sessionManager.getSessionId();
     registerCompactionSession(sessionId, this.sessionManager, (ev) => this.emit(ev));
@@ -503,7 +508,7 @@ export class PiAgentLoop {
         type: 'iteration',
         requestId,
         current: iteration,
-        max: maxIterations,
+        max: displayMaxIterations,
         contextUsage: currentUsage,
         contextLimit,
       });
@@ -1308,7 +1313,7 @@ export class PiAgentLoop {
       if (ralphLoop) {
         ralphIteration++;
         if (ralphIteration > ralphMaxIterations) {
-          log.warn(`[PiAgent] Ralph-Loop max iterations (${ralphMaxIterations}) reached`);
+          log.warn(`[PiAgent] Ralph-Loop max iterations (${ralphMaxLabel}) reached`);
           break;
         }
       }
@@ -1321,7 +1326,7 @@ export class PiAgentLoop {
             return `- [${mark}] ${t.content}`;
           }).join('\n')
         : '';
-      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxIterations}] ` : '';
+      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxLabel}] ` : '';
       const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
       this.sessionManager.appendMessage({
         id: crypto.randomUUID(),
@@ -1331,7 +1336,7 @@ export class PiAgentLoop {
         timestamp: Date.now(),
       });
       if (ralphLoop) {
-        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxIterations} — continuing...\n---\n\n` });
+        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxLabel} — continuing...\n---\n\n` });
       }
       hasMoreToolCalls = true;
 

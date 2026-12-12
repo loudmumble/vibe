@@ -199,6 +199,12 @@ export function loadProviderSettings(): ProviderSettingsFile {
       if (!parsed.agentThinkingOverrides) {
         parsed.agentThinkingOverrides = {};
       }
+      if ((parsed.maxIterOverrideVersion ?? 1) < 2) {
+        if (parsed.maxIterOverride === 0) {
+          parsed.maxIterOverride = undefined;
+        }
+        parsed.maxIterOverrideVersion = 2;
+      }
       parsed.autoAuditorConfig = normalizeAutoAuditorConfig(parsed.autoAuditorConfig);
       return openProviderSecrets(parsed);
     }
@@ -220,6 +226,7 @@ export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
       mkdirSync(dir, { recursive: true });
     }
     const sealed = sealProviderSecrets(settings);
+    sealed.maxIterOverrideVersion = 2;
     if (sealed.autoAuditorConfig !== undefined) {
       sealed.autoAuditorConfig = normalizeAutoAuditorConfig(sealed.autoAuditorConfig);
     }

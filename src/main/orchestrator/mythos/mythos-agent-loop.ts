@@ -47,6 +47,7 @@ import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt } from '../agents';
+import { DEFAULT_AGENT_MAX_ITERATIONS, resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
 import { resolveEffectiveContextLimit } from '../context-limit';
@@ -233,16 +234,30 @@ export class MythosAgentLoop {
     const minGlobalIterations = options.mythosLoopCount
       ? (options.n_loops ?? options.mythosLoopCount) + 6  // recurrence depth + buffer
       : (options.n_loops ?? n_loops) + 6;
-    // Honor explicit maxIterOverride / maxIterations; otherwise use agent.maxIterations (default 200)
-    // with a floor of minGlobalIterations so recurrence passes always have sufficient budget.
-    const effectiveMaxIter = options.maxIterOverride && options.maxIterOverride > 0
-      ? options.maxIterOverride
-      : options.maxIterations && options.maxIterations > 0
-        ? options.maxIterations
-        : Math.max(minGlobalIterations, agent.maxIterations ?? 200);
+    // Honor explicit maxIterOverride / maxIterations (including 0 = unlimited);
+    // otherwise use agent.maxIterations (default 500) with a floor of minGlobalIterations
+    // so recurrence passes always have sufficient budget.
+    const hasExplicitLimit =
+      (typeof options.maxIterOverride === 'number' && Number.isFinite(options.maxIterOverride) && options.maxIterOverride >= 0) ||
+      (typeof options.maxIterations === 'number' && Number.isFinite(options.maxIterations) && options.maxIterations >= 0);
+    const rawLimit = resolveIterationLimit(
+      options.maxIterOverride,
+      agent.maxIterations ?? DEFAULT_AGENT_MAX_ITERATIONS,
+      options.maxIterations,
+    );
+    const effectiveMaxIter = !hasExplicitLimit && !rawLimit.isUnlimited
+      ? Math.max(minGlobalIterations, rawLimit.budget)
+      : rawLimit.budget;
+    const displayMaxIterations = rawLimit.isUnlimited
+      ? 0
+      : effectiveMaxIter;
     // Ralph-Loop uses the agent's maxIterations as its continuation budget.
     // No separate hardcoded cap — the agent's own iteration limit controls Ralph-Loop.
-    const ralphMaxIterations = options.ralphMaxIterations ?? effectiveMaxIter;
+    const ralphLimit = options.ralphMaxIterations !== undefined
+      ? resolveIterationLimit(options.ralphMaxIterations, displayMaxIterations)
+      : { displayMax: displayMaxIterations, budget: effectiveMaxIter, isUnlimited: rawLimit.isUnlimited };
+    const ralphMaxIterations = ralphLimit.budget;
+    const ralphMaxLabel = formatIterationLimit(ralphLimit.displayMax);
     let lastUsage: TokenUsage | undefined;
     const settings = this.providerRegistry.getSettings();
     let modelInfo = this.modelManager.getModel(modelName);
@@ -334,7 +349,7 @@ export class MythosAgentLoop {
         type: 'iteration',
         requestId,
         current: currentIteration + 1,
-        max: effectiveMaxIter,
+        max: displayMaxIterations,
         contextUsage: this.sessionManager.getTokenUsage(),
         contextLimit,
       });
@@ -572,7 +587,7 @@ export class MythosAgentLoop {
       }
 
       if (ralphLoop && ralphIteration >= ralphMaxIterations) {
-        log.warn(`[OpenMythos] Ralph-Loop max iterations (${ralphMaxIterations}) reached — stopping`);
+        log.warn(`[OpenMythos] Ralph-Loop max iterations (${ralphMaxLabel}) reached — stopping`);
         break;
       }
       if (ralphLoop) ralphIteration++;
@@ -580,7 +595,7 @@ export class MythosAgentLoop {
         ? '\n\nCurrent task list (for reference — keep working through it):\n' +
           continueTasks.map(t => '- [' + (t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ') + '] ' + t.content).join('\n')
         : '';
-      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxIterations}] ` : '';
+      const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxLabel}] ` : '';
       const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
       this.sessionManager.appendMessage({
         id: crypto.randomUUID(),
@@ -590,7 +605,7 @@ export class MythosAgentLoop {
         timestamp: Date.now(),
       });
       if (ralphLoop) {
-        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxIterations} — continuing...\n---\n\n` });
+        this.emit({ type: 'text', requestId, accumulated: `\n\n---\n🔄 Ralph-Loop: iteration ${ralphIteration}/${ralphMaxLabel} — continuing...\n---\n\n` });
       }
       currentIteration++;
       continue;

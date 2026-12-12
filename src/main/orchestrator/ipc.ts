@@ -69,6 +69,7 @@ import {
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
+import { normalizeIterationLimitInput } from './iteration-limits';
 import { BenchmarkRunner } from './benchmark';
 import { MetaHarnessRunner } from './meta-harness';
 import { PassiveOptimizer } from './passive-optimizer';
@@ -1107,7 +1108,7 @@ function registerOrchestratorHandlers(): void {
           requestId,
           signal: activeRequestAbort.signal,
           timeoutMs: timeoutMs ?? undefined,
-          maxIterOverride: maxIterOverride && maxIterOverride > 0 ? maxIterOverride : undefined,
+          maxIterOverride: normalizeIterationLimitInput(maxIterOverride),
           systemPromptOverride: systemPromptOverride || undefined,
           forceFullPrompt: useFullSystemPrompt ?? false,
           ralphLoop: ralphLoopEnabled,
@@ -1227,7 +1228,9 @@ function registerOrchestratorHandlers(): void {
           agentId: agentId as AgentId,
           userMessage: message,
           signal: abort.signal,
-          maxIterOverride: options?.maxIterations && options.maxIterations > 0 ? options.maxIterations : 8,
+          maxIterOverride: typeof options?.maxIterations === 'number' && Number.isFinite(options.maxIterations) && options.maxIterations > 0
+            ? Math.max(1, Math.floor(options.maxIterations))
+            : 8,
           systemPromptOverride: options?.systemPromptOverride || undefined,
           ralphLoop: false,
         });
@@ -1363,7 +1366,7 @@ function registerOrchestratorHandlers(): void {
       tierProvider2: settings.tierProvider2 ?? '',
       autoApprove: autoApproveEnabled,
       pathJailOverride: settings.pathJailOverride ?? false,
-      maxIterOverride: settings.maxIterOverride ?? 0,
+      maxIterOverride: settings.maxIterOverride,
       agentTimeoutOverrides: settings.agentTimeoutOverrides ?? {},
       temperatureOverride: settings.temperatureOverride,
       maxTokensOverride: settings.maxTokensOverride,

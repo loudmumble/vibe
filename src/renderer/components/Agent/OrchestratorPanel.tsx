@@ -154,9 +154,10 @@ const OrchestratorScopeDrawer: React.FC<{
   useFullSystemPrompt: boolean; setUseFullSystemPrompt: (v: boolean) => void;
   mythosLoopCount: number; setMythosLoopCount: (v: number) => void;
   autoGitCommit: boolean; setAutoGitCommit: (v: boolean) => void;
-  customMaxIter: number | ''; setCustomMaxIter: (v: number | '') => void;
-  setMaxIterOverride: (n: number) => void;
+  maxIterOverride: number | null;
+  setMaxIterOverride: (n: number | null) => void;
   maxIterations: number;
+  defaultMaxIterations: number;
   dualModelEnabled: boolean; setDualModelEnabled: (v: boolean) => Promise<boolean>;
   singleGpuParallelEnabled: boolean; setSingleGpuParallelEnabled: (v: boolean) => Promise<boolean>;
   ollamaMaxLoadedModels: number; setOllamaMaxLoadedModels: (v: number) => Promise<boolean>;
@@ -168,9 +169,10 @@ const OrchestratorScopeDrawer: React.FC<{
   useFullSystemPrompt, setUseFullSystemPrompt,
   mythosLoopCount, setMythosLoopCount,
   autoGitCommit, setAutoGitCommit: setAGC,
-  customMaxIter, setCustomMaxIter: setCMI,
+  maxIterOverride,
   setMaxIterOverride,
   maxIterations,
+  defaultMaxIterations,
   dualModelEnabled, setDualModelEnabled,
   singleGpuParallelEnabled, setSingleGpuParallelEnabled,
   ollamaMaxLoadedModels, setOllamaMaxLoadedModels,
@@ -360,24 +362,49 @@ const OrchestratorScopeDrawer: React.FC<{
         </div>
 
         {/* Max Iterations */}
-        <div>
-          <label className={labelCls}>Max iterations <span className="text-mauve font-mono">{customMaxIter || maxIterations}</span></label>
-          <input
-            type="range" min="1" max="10000" step="1"
-            value={customMaxIter === '' ? maxIterations : customMaxIter}
-            onChange={e => {
-              const v = parseInt(e.target.value, 10);
-              if (!isNaN(v)) {
-                setCMI(v);
-                setMaxIterOverride(v);
-              }
-            }}
-            className="w-full accent-mauve"
-          />
-          <div className="flex justify-between text-overlay0 text-[9px]">
-            <span>1</span><span>10,000</span>
-          </div>
-        </div>
+        {(() => {
+          const defaultLabel = defaultMaxIterations === 0 ? '∞' : String(defaultMaxIterations);
+          const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
+          const isUnlimited = effectiveMaxIter === 0;
+          return (
+            <div>
+              <label className={labelCls}>
+                Max iterations{' '}
+                <span className="text-mauve font-mono">
+                  {isUnlimited ? '∞ (unlimited)' : effectiveMaxIter}
+                </span>
+              </label>
+              <div className="flex items-center gap-1.5">
+                <NumberInput
+                  min={0}
+                  defaultValue={defaultMaxIterations}
+                  value={effectiveMaxIter}
+                  onChange={v => {
+                    if (v === effectiveMaxIter) return;
+                    setMaxIterOverride(v);
+                  }}
+                  title="Max agent iterations (0 = unlimited)"
+                  className={inputCls}
+                />
+                <button
+                  type="button"
+                  onClick={() => setMaxIterOverride(isUnlimited ? null : 0)}
+                  title={isUnlimited ? `Reset to agent default (${defaultLabel})` : 'Set to 0 (unlimited steps)'}
+                  className={`px-2 py-1 rounded border text-[10px] font-mono flex-shrink-0 transition-colors ${
+                    isUnlimited
+                      ? 'bg-mauve/20 text-mauve border-mauve/50'
+                      : 'bg-surface0 text-subtext0 border-surface1 hover:border-surface2 hover:text-text'
+                  }`}
+                >
+                  ∞
+                </button>
+              </div>
+              <div className="text-overlay0 text-[9px] mt-0.5">
+                0 = unlimited · default {defaultLabel}
+              </div>
+            </div>
+          );
+        })()}
 
 {/* ── Context Monitor ─────────────────────────────────────── */}
         <div>
@@ -543,7 +570,7 @@ export const OrchestratorPanel: React.FC<{
   const [personaColor,          setPersonaColor]          = useState('#cba6f7');
   const [personaTemperature,    setPersonaTemperature]    = useState(0.7);
   const [personaTopP,           setPersonaTopP]           = useState(0.9);
-  const [personaMaxIterations,  setPersonaMaxIterations]  = useState(200);
+  const [personaMaxIterations,  setPersonaMaxIterations]  = useState(500);
   const [personaThinkingBudget, setPersonaThinkingBudget] = useState(0);
   const [personaDefaultModel,   setPersonaDefaultModel]   = useState('');
   const [personaFormError,      setPersonaFormError]      = useState('');
@@ -556,7 +583,6 @@ export const OrchestratorPanel: React.FC<{
   const [thoughtsCollapsed,     setThoughtsCollapsed]     = useState(false);
   const [showTaskList,          setShowTaskList]          = useState(false);
   const [autoGitCommit,         setAutoGitCommit]         = useState(false);
-  const [customMaxIter,         setCustomMaxIter]         = useState<number | ''>(0);
   const pendingMessages            = useOrchestratorStore(s => s.pendingMessages);
   const restoredInputDraft         = useOrchestratorStore(s => s.restoredInputDraft);
   const enqueuePendingMessage      = useOrchestratorStore(s => s.enqueuePendingMessage);
@@ -788,6 +814,7 @@ useEffect(() => {
     setTimeoutOverride,
     browserVerify,
     setBrowserVerify,
+    maxIterOverride,
     setMaxIterOverride,
     autoApprove,
     setAutoApprove,
@@ -1200,7 +1227,7 @@ useEffect(() => {
     setPersonaColor('#cba6f7');
     setPersonaTemperature(0.7);
     setPersonaTopP(0.9);
-    setPersonaMaxIterations(200);
+    setPersonaMaxIterations(500);
     setPersonaThinkingBudget(0);
     setPersonaDefaultModel('');
     setPersonaFormError('');
@@ -1577,7 +1604,7 @@ useEffect(() => {
         <div className="flex items-center gap-3 px-3 py-1.5 bg-red/10 border-b border-red/20 flex-shrink-0">
           <div className="flex items-center gap-1.5 text-xs text-red font-medium">
             <span className="w-2 h-2 bg-red rounded-full animate-pulse" />
-            <span>Running — iteration {currentIteration} / {maxIterations}</span>
+            <span>Running — iteration {currentIteration} / {maxIterations === 0 ? '∞' : maxIterations}</span>
           </div>
           <div className="flex-1" />
           <button
@@ -1772,12 +1799,13 @@ useEffect(() => {
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       <div>
-                        <div className="text-[10px] text-subtext0 mb-0.5">Max Iterations</div>
+                        <div className="text-[10px] text-subtext0 mb-0.5">Max Iterations (0 = ∞)</div>
                         <NumberInput
-                          min={1}
-                          max={10000}
+                          min={0}
+                          defaultValue={500}
                           value={personaMaxIterations}
                           onChange={setPersonaMaxIterations}
+                          title="Max iterations (0 = unlimited)"
                           className="input text-xs py-0.5 w-full"
                         />
                       </div>
@@ -2666,7 +2694,7 @@ useEffect(() => {
             {(orchIsRunning || streamingText.length > 0) && (
               <div className="flex items-center gap-2 mb-1.5">
                 <span className="text-xs text-subtext0">
-                  Iteration {currentIteration} / {maxIterations}
+                  Iteration {currentIteration} / {maxIterations === 0 ? '∞' : maxIterations}
                 </span>
               </div>
             )}
@@ -2951,19 +2979,29 @@ useEffect(() => {
                 />
                 <span className="text-red">⚠️</span> Path Jail Override
               </label>
-              <div className="flex items-center gap-1.5 text-[10px] text-subtext0 ml-auto">
-                <span>Max iterations:</span>
-                <NumberInput
-                  min={1}
-                  max={10000}
-                  defaultValue={maxIterations}
-                  value={typeof customMaxIter === 'number' && customMaxIter !== 0 ? customMaxIter : maxIterations}
-                  onChange={v => { setCustomMaxIter(v); setMaxIterOverride(v); }}
-                  title="Max agent iterations"
-                  className="w-20 bg-surface0 border border-surface1 rounded px-1 py-0.5 text-text outline-none focus:border-mauve text-[10px] text-center"
-                />
-                <span className="text-surface2">/10,000</span>
-              </div>
+              {(() => {
+                const defaultMaxIter = agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500;
+                const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
+                return (
+                  <div className="flex items-center gap-1.5 text-[10px] text-subtext0 ml-auto">
+                    <span>Max iterations:</span>
+                    <NumberInput
+                      min={0}
+                      defaultValue={defaultMaxIter}
+                      value={effectiveMaxIter}
+                      onChange={v => {
+                        if (v === effectiveMaxIter) return;
+                        setMaxIterOverride(v);
+                      }}
+                      title="Max agent iterations (0 = unlimited)"
+                      className="w-20 bg-surface0 border border-surface1 rounded px-1 py-0.5 text-text outline-none focus:border-mauve text-[10px] text-center"
+                    />
+                    <span className="text-surface2" title="Set to 0 for unlimited steps">
+                      {effectiveMaxIter === 0 ? '∞ unlimited' : '(0 = ∞)'}
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -3022,9 +3060,10 @@ useEffect(() => {
               useFullSystemPrompt={useFullSystemPrompt} setUseFullSystemPrompt={setUseFullSystemPrompt}
               mythosLoopCount={mythosLoopCount} setMythosLoopCount={setMythosLoopCount}
               autoGitCommit={autoGitCommit} setAutoGitCommit={setAutoGitCommit}
-              customMaxIter={customMaxIter} setCustomMaxIter={setCustomMaxIter}
+              maxIterOverride={maxIterOverride}
               setMaxIterOverride={setMaxIterOverride}
               maxIterations={maxIterations}
+              defaultMaxIterations={agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500}
               dualModelEnabled={dualModelEnabled} setDualModelEnabled={setDualModelEnabled}
               singleGpuParallelEnabled={singleGpuParallelEnabled} setSingleGpuParallelEnabled={setSingleGpuParallelEnabled}
               ollamaMaxLoadedModels={ollamaMaxLoadedModels} setOllamaMaxLoadedModels={setOllamaMaxLoadedModels}
