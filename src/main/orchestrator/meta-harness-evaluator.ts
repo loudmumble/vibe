@@ -19,6 +19,7 @@ import type {
 import { TraceCollector } from './meta-harness-trace';
 import { scoreResponse, BENCHMARK_TASKS } from './benchmark';
 import { AgentLoop } from './agent-loop';
+import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { ToolRegistry } from './tool-registry';
 import { SessionManager } from './session-manager';
 import { ModelManager } from './model-manager';
@@ -231,16 +232,22 @@ export class VariantEvaluator {
         content: task.prompt,
       });
 
-      await evalLoop.run({
-        requestId,
-        agentId: variant.agentId,
-        userMessage: task.prompt,
-        signal: taskAbort.signal,
-        timeoutMs: config.evaluationTimeoutMs,
-        maxIterOverride: variant.maxIterations,
-        systemPromptOverride: variant.systemPrompt,
-        autoApprove: true,
-      });
+      const nestedSessionId = session.getSessionId();
+      enterNestedEngineSession(nestedSessionId);
+      try {
+        await evalLoop.run({
+          requestId,
+          agentId: variant.agentId,
+          userMessage: task.prompt,
+          signal: taskAbort.signal,
+          timeoutMs: config.evaluationTimeoutMs,
+          maxIterOverride: variant.maxIterations,
+          systemPromptOverride: variant.systemPrompt,
+          autoApprove: true,
+        });
+      } finally {
+        leaveNestedEngineSession(nestedSessionId);
+      }
 
       // Extract response from the session
       const ctx = session.buildSessionContext();

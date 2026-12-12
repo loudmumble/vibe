@@ -64,6 +64,21 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'get_diagnostics',
   'find_references',
   'go_to_definition',
+  'mojodojo_kb_search',
+  'mojodojo_kb_stats',
+  'mojodojo_list_models',
+  'mojodojo_specialize_check',
+  'autoresearch_status',
+  'autoresearch_history',
+  'autoresearch_program_read',
+  'library_list',
+  'library_search',
+  'library_read',
+  'metaharness_status',
+  'metaharness_history',
+  'metaharness_variants',
+  'benchmark_status',
+  'benchmark_history',
 ]);
 
 /** Returns true if a normalized tool ID is safe to run in parallel with other parallel-safe tools. */

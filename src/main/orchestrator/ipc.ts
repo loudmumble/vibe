@@ -53,6 +53,15 @@ import { getAgent, listAgents } from './agents';
 import { createSecurityTools } from './tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
+  createAutoResearchTools,
+  createBenchmarkTools,
+  createLibraryTools,
+  createMetaHarnessTools,
+  createMojoDojoExtraTools,
+} from './tools/ide-engines';
+import { getAutoResearchEngine } from './autoresearch-engine';
+import { getLibraryInstance } from '../library-ipc';
+import {
   listCustomPersonas,
   addCustomPersona,
   updateCustomPersona,
@@ -629,6 +638,43 @@ export async function initializeOrchestrator(
   benchmarkRunner = new BenchmarkRunner(pr, mm, window);
   metaHarnessRunner = new MetaHarnessRunner(window, toolRegistry!, modelManager!, providerRegistry, skillRegistry!, templateRegistry!, cwd);
 
+  // 5a. Register IDE engine orchestrator tools (AutoResearch, Library, Meta-Harness, Benchmarks)
+  try {
+    const ideEngineTools = [
+      ...createAutoResearchTools({
+        getEngine: () => getAutoResearchEngine(),
+        getDeps: () =>
+          orchestratorWindow && toolRegistry && modelManager && providerRegistry && skillRegistry && templateRegistry
+            ? {
+                window: orchestratorWindow,
+                toolRegistry,
+                modelManager,
+                providerRegistry,
+                skillRegistry,
+                templateRegistry,
+              }
+            : null,
+        getWindow: () => orchestratorWindow,
+      }),
+      ...createLibraryTools(() => getLibraryInstance()),
+      ...createMetaHarnessTools(() => metaHarnessRunner),
+      ...createBenchmarkTools({
+        getRunner: () => benchmarkRunner,
+        getDefaultModel: () => {
+          const settings = providerRegistry?.getSettings();
+          if (!settings?.defaultProvider || !settings?.defaultModel) return null;
+          return { provider: settings.defaultProvider, model: settings.defaultModel };
+        },
+      }),
+    ];
+    for (const tool of ideEngineTools) {
+      tr.register(tool);
+    }
+    log.info('[orchestrator] IDE engine tools registered: ' + ideEngineTools.length);
+  } catch (ideErr: unknown) {
+    log.warn('[orchestrator] Failed to register IDE engine tools:', ideErr instanceof Error ? ideErr.message : String(ideErr));
+  }
+
   // 5b. Wire Passive Optimizer callback (instance already created before OrchestratorManager)
   passiveOptimizer.onOptimizationNeeded(async (agentId) => {
     if (!metaHarnessRunner) return;
@@ -802,6 +848,7 @@ export async function initializeOrchestrator(
       }
     },
   });
+  mojoDojoTools.push(...createMojoDojoExtraTools(() => mojoDojoClient));
 
   let mojoDojoToolsOffered = false;
   const offerMojoDojoTools = (connected: boolean): void => {

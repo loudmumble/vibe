@@ -69,12 +69,25 @@ const FILE_TOOL_PATH_ARG: Readonly<Record<string, string | readonly string[]>> =
   git_fetch: 'cwd',
   git_pull: 'cwd',
   git_push: 'cwd',
+  autoresearch_program_read: 'workspacePath',
+  autoresearch_program_write: 'workspacePath',
+  autoresearch_start: 'workspacePath',
+  library_add_file: 'path',
+  benchmark_generate_tasks: 'sourceDir',
 };
 
 /** Tools whose path argument names a folder to work in (grant the folder itself). */
 const DIRECTORY_TOOLS: ReadonlySet<string> = new Set([
   'list_dir', 'glob', 'search_code', 'bash',
   'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
+  'autoresearch_program_read', 'autoresearch_program_write', 'autoresearch_start', 'benchmark_generate_tasks',
+]);
+
+/** Tools whose folder-access check requires write permission (without letting a folder rule waive risky-tool approval). */
+const WRITE_PATH_TOOLS: ReadonlySet<string> = new Set([
+  ...WRITE_FILE_TOOLS,
+  'autoresearch_program_write',
+  'autoresearch_start',
 ]);
 
 const mcpDefense = new MCPDefense();
@@ -209,7 +222,7 @@ export function mightRequireInteractiveApproval(req: {
   const rawPath = extractRawPathArg(toolName, args);
   if (rawPath && !/[\r\n]/.test(rawPath)) {
     const absPath = path.resolve(req.cwd, expandHome(rawPath));
-    const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
+    const access: PathAccess = WRITE_PATH_TOOLS.has(toolName) ? 'write' : 'read';
     const blocked = req.sensitivePathReason?.(absPath) ?? null;
     if (!blocked && !isFilesystemRoot(absPath) && !isPathAllowed(absPath, { cwd: req.cwd, pathJailOverride: req.pathJailOverride }, access)) {
       return true;
@@ -277,7 +290,7 @@ export async function authorizeToolCall(req: AuthorizeRequest): Promise<Authoriz
   }
   const absPath = rawPath ? path.resolve(req.cwd, expandHome(rawPath)) : undefined;
   if (absPath) {
-    const access: PathAccess = WRITE_FILE_TOOLS.has(toolName) ? 'write' : 'read';
+    const access: PathAccess = WRITE_PATH_TOOLS.has(toolName) ? 'write' : 'read';
     const blocked = req.sensitivePathReason?.(absPath) ?? null;
     if (blocked) {
       return result(false, 'blocked',

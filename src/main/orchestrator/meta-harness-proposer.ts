@@ -7,6 +7,7 @@ import * as crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import log from 'electron-log';
 import { AgentLoop } from './agent-loop';
+import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { ToolRegistry } from './tool-registry';
 import { SessionManager } from './session-manager';
 import { ModelManager } from './model-manager';
@@ -85,6 +86,7 @@ export class ProposerEngine {
 
     try {
       const session = SessionManager.inMemory();
+      const nestedSessionId = session.getSessionId();
       const subLoop = new AgentLoop({
         window: this.window,
         toolRegistry: this.toolRegistry,
@@ -98,14 +100,19 @@ export class ProposerEngine {
         emitCallback: () => {},
       });
 
-      await subLoop.run({
-        requestId: crypto.randomUUID().slice(0, 12),
-        agentId: 'daedalus',
-        userMessage: promptText,
-        signal,
-        autoApprove: true,
-        maxIterOverride: 5,
-      });
+      enterNestedEngineSession(nestedSessionId);
+      try {
+        await subLoop.run({
+          requestId: crypto.randomUUID().slice(0, 12),
+          agentId: 'daedalus',
+          userMessage: promptText,
+          signal,
+          autoApprove: true,
+          maxIterOverride: 5,
+        });
+      } finally {
+        leaveNestedEngineSession(nestedSessionId);
+      }
 
       if (signal?.aborted) {
         return { diagnosis: 'Aborted during proposing.', hypotheses: [], candidates: [] };

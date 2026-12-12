@@ -14,6 +14,7 @@ import { ProviderRegistry } from './providers/registry';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry } from './prompt-templates';
 import { SessionManager } from './session-manager';
+import { enterNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import type { AgentId } from './types';
 import {
   DEFAULT_PROGRAM_MD,
@@ -346,6 +347,7 @@ Apply the change directly using write_file or edit_file.
 Then output a single sentence describing what you changed and why, then stop.`;
 
         const proposalSession = SessionManager.inMemory();
+        const nestedSessionId = proposalSession.getSessionId();
         const proposalLoop = new AgentLoop({
           window: deps.window,
           toolRegistry: deps.toolRegistry,
@@ -359,6 +361,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
         });
 
         let agentProposal = '(no proposal)';
+        enterNestedEngineSession(nestedSessionId);
         try {
           await proposalLoop.run({
             requestId: crypto.randomUUID().slice(0, 12),
@@ -373,6 +376,8 @@ Then output a single sentence describing what you changed and why, then stop.`;
           if (last?.content) agentProposal = last.content.slice(0, 500);
         } catch (err: unknown) {
           agentProposal = `Agent error: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          leaveNestedEngineSession(nestedSessionId);
         }
 
         if (signal.aborted) {

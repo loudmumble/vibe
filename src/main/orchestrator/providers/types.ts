@@ -167,7 +167,13 @@ export type ApprovalMode = 'autoApproveAll' | 'destructiveReqConfirm' | 'allReqA
 
 export type CompactionMode = 'deterministic' | 'hybrid' | 'model';
 
-export const DESTRUCTIVE_TOOLS = new Set(['bash', 'write_file', 'edit_file', 'git_commit', 'git_stage', 'email_send', 'calendar_create', 'calendar_delete']);
+export const DESTRUCTIVE_TOOLS = new Set([
+  'bash', 'write_file', 'edit_file', 'git_commit', 'git_stage', 'email_send', 'calendar_create', 'calendar_delete',
+  'autoresearch_start', 'autoresearch_program_write',
+  'library_add_page', 'library_add_wikipedia', 'library_add_file',
+  'metaharness_start', 'benchmark_run', 'benchmark_generate_tasks',
+  'mojodojo_evaluate',
+]);
 
 // ─── All-Provider Settings (persisted in config) ────────────────────────────
 

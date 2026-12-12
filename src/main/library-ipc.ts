@@ -48,6 +48,11 @@ function theLibrary(): Library {
   return library;
 }
 
+/** Shared lazy Library accessor for orchestrator read/search and raw source ingestion tools. */
+export function getLibraryInstance(): Library {
+  return theLibrary();
+}
+
 const refused = (e: unknown): { ok: false; error: string } => ({ ok: false, error: e instanceof Error ? e.message : String(e) });
 
 /**

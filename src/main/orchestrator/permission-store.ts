@@ -50,6 +50,8 @@ interface PermissionsFile {
   askMode: AskMode;
   /** Omitted = the default list (DESTRUCTIVE_TOOLS). */
   riskyTools?: string[];
+  /** Default risky tools present when `riskyTools` was saved; newly introduced defaults not listed here still require approval until explicitly waived. */
+  acknowledgedRiskyDefaults?: string[];
   /** Omitted = 'auto'. */
   runnerMode?: RunnerMode;
   /** Omitted = true (still gated by DESTRUCTIVE_TOOLS approval cards). */
@@ -211,6 +213,9 @@ export class PermissionStore {
         version: 1,
         askMode: raw.askMode === 'all' ? 'all' : 'risky',
         riskyTools: Array.isArray(raw.riskyTools) ? raw.riskyTools.filter((t): t is string => typeof t === 'string') : undefined,
+        acknowledgedRiskyDefaults: Array.isArray(raw.acknowledgedRiskyDefaults)
+          ? raw.acknowledgedRiskyDefaults.filter((t): t is string => typeof t === 'string')
+          : undefined,
         runnerMode: raw.runnerMode === 'required' || raw.runnerMode === 'off' ? raw.runnerMode : undefined,
         computerUseEnabled: typeof raw.computerUseEnabled === 'boolean' ? raw.computerUseEnabled : undefined,
         approvedWorkspaceHookHashes,
@@ -267,7 +272,28 @@ export class PermissionStore {
   /** The tools that need approval in 'risky' mode. */
   getRiskyTools(): Set<string> {
     this.ensureLoaded();
-    return new Set(this.data.riskyTools ?? [...DESTRUCTIVE_TOOLS]);
+    if (!this.data.riskyTools) {
+      return new Set([...DESTRUCTIVE_TOOLS]);
+    }
+    const result = new Set(this.data.riskyTools);
+    const acknowledged = new Set(this.data.acknowledgedRiskyDefaults ?? []);
+    const newlyIntroducedDefaults = [
+      'autoresearch_start',
+      'autoresearch_program_write',
+      'library_add_page',
+      'library_add_wikipedia',
+      'library_add_file',
+      'metaharness_start',
+      'benchmark_run',
+      'benchmark_generate_tasks',
+      'mojodojo_evaluate',
+    ];
+    for (const tool of newlyIntroducedDefaults) {
+      if (DESTRUCTIVE_TOOLS.has(tool) && !acknowledged.has(tool)) {
+        result.add(tool);
+      }
+    }
+    return result;
   }
 
   isCustomRiskyList(): boolean {
@@ -278,7 +304,13 @@ export class PermissionStore {
   /** Replace the risky list; null restores the default. */
   setRiskyTools(tools: string[] | null): void {
     this.ensureLoaded();
-    this.data.riskyTools = tools === null ? undefined : [...new Set(tools.filter((t) => typeof t === 'string' && t))];
+    if (tools === null) {
+      this.data.riskyTools = undefined;
+      this.data.acknowledgedRiskyDefaults = undefined;
+    } else {
+      this.data.riskyTools = [...new Set(tools.filter((t) => typeof t === 'string' && t))];
+      this.data.acknowledgedRiskyDefaults = [...DESTRUCTIVE_TOOLS];
+    }
     this.save();
   }
 
