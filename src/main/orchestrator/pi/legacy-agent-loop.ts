@@ -54,6 +54,7 @@ import {
 } from '../tools/tool-search';
 import { checkpointManager } from '../checkpoint-manager';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
+import { redactStreamEvent } from '../secret-redactor';
 import { resolveEffectiveContextLimit } from '../context-limit';
 import { toolParameterSchema } from '../providers/types';
 import { offersTaskListTool, TASK_LIST_TOOL_PROMPT, taskListTextFromToolCalls, UPDATE_TASK_LIST_TOOL_ID } from '../tools/task-list';
@@ -180,6 +181,7 @@ export class LegacyAgentLoop {
             : 'destructiveReqConfirm'));
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
+    this.currentUnattended = options.unattended ?? false;
 
     // Resolve maxIterations — options override wins over agent definition (0 = unlimited)
     const agent = getAgent(agentId);
@@ -1068,6 +1070,7 @@ export class LegacyAgentLoop {
       pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
       // Remaining context (chars) so budget-aware tools (read_file) can fit output.
       contextBudgetChars: Math.max(0, Math.floor((this.currentContextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
+      unattended: this.currentUnattended,
       onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
     };
 
@@ -1193,6 +1196,8 @@ export class LegacyAgentLoop {
   private currentApprovalMode: ApprovalMode = 'destructiveReqConfirm';
   /** The run's mode came from the chat toggle, so the toggle is re-read live. */
   private currentRunFollowsToggle = false;
+  /** Whether the run in progress is unattended (blocks shipping actions). */
+  private currentUnattended = false;
 
   // ─── Task persistence ────────────────────────────────────────────────────────
 
@@ -1233,6 +1238,7 @@ export class LegacyAgentLoop {
         autoApprove: liveMode === 'autoApproveAll',
         approvalMode: liveMode,
         approvalFollowsToggle: this.currentRunFollowsToggle,
+        unattended: this.currentUnattended,
       });
     } finally {
       unregisterCompactionSession(subSessionId, subSession);
@@ -1249,13 +1255,14 @@ export class LegacyAgentLoop {
   }
 
   private emit(event: OrchestratorStreamEvent): void {
+    const safeEvent = redactStreamEvent(event);
     if (this.onEvent) {
-      this.onEvent(event);
+      this.onEvent(safeEvent);
       return;
     }
     try {
       if (!this.window.isDestroyed()) {
-        this.window.webContents.send('orchestrator:stream', event);
+        this.window.webContents.send('orchestrator:stream', safeEvent);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

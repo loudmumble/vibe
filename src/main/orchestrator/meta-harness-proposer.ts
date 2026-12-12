@@ -120,6 +120,7 @@ export class ProposerEngine {
           approvalMode: approvalPolicy?.approvalMode ?? 'destructiveReqConfirm',
           approvalFollowsToggle: approvalPolicy?.approvalFollowsToggle ?? false,
           maxIterOverride: 5,
+          unattended: true,
         });
       } finally {
         leaveNestedEngineSession(nestedSessionId);

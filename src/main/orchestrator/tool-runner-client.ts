@@ -19,6 +19,7 @@ import * as net from 'net';
 import log from 'electron-log';
 import type { ToolContext, ToolDefinition, ToolResult } from './types';
 import { isPathAllowed, pathDeniedMessage } from './tools/path-jail';
+import { checkHardenedShellFloor, checkUnattendedShippingGuard } from './unattended-guard';
 import type { PathAccess } from './permission-store';
 import {
   DEFAULT_TOOL_RUNNER_SOCKET,
@@ -89,16 +90,24 @@ function describeConnectError(err: unknown, socketPath: string): string {
 }
 
 /** One request over one connection. `signal` aborting closes it, which cancels the call. */
-function request(socketPath: string, req: RunnerRequest, signal?: AbortSignal, connectTimeoutMs = 3000): Promise<RunnerResponse> {
+function request(
+  socketPath: string,
+  req: RunnerRequest,
+  signal?: AbortSignal,
+  connectTimeoutMs = 3000,
+  replyTimeoutMs?: number,
+): Promise<RunnerResponse> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('aborted')); return; }
     const socket = net.createConnection(socketPath);
     let buf = '';
     let settled = false;
+    let replyTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (fn: () => void): void => {
       if (settled) return;
       settled = true;
       clearTimeout(connectTimer);
+      if (replyTimer) clearTimeout(replyTimer);
       signal?.removeEventListener('abort', onAbort);
       fn();
     };
@@ -107,6 +116,12 @@ function request(socketPath: string, req: RunnerRequest, signal?: AbortSignal, c
       socket.destroy();
       finish(() => reject(new Error('timed out connecting to the tool runner')));
     }, connectTimeoutMs);
+    if (typeof replyTimeoutMs === 'number' && replyTimeoutMs > 0) {
+      replyTimer = setTimeout(() => {
+        socket.destroy();
+        finish(() => reject(new Error('timed out waiting for a reply from the tool runner')));
+      }, replyTimeoutMs);
+    }
     signal?.addEventListener('abort', onAbort, { once: true });
     socket.setEncoding('utf8');
     socket.on('connect', () => {
@@ -153,7 +168,7 @@ export class ToolRunnerClient {
     const installed = this.isInstalled();
     let status: ToolRunnerStatus;
     try {
-      const res = await request(socketPath, { type: 'ping' }, undefined, 1500);
+      const res = await request(socketPath, { type: 'ping' }, undefined, 1500, 1500);
       if (res.type !== 'pong') throw new Error('Unexpected reply to ping');
       const pong = res as RunnerPong;
       status = pong.protocol === TOOL_RUNNER_PROTOCOL
@@ -184,8 +199,18 @@ export class ToolRunnerClient {
     return false;
   }
 
-  /** Run a tool in the service. The path jail is checked here, where the user's folder grants live. */
+  /** Run a tool in the service. The path jail and non-waivable guards are checked here before crossing the socket. */
   async execute(tool: ToolDefinition, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+    if (tool.id === 'bash' && typeof args.command === 'string') {
+      const floor = checkHardenedShellFloor(args.command);
+      if (floor.blocked) {
+        return { success: false, output: `${floor.reason}\nDo not retry the same command — it will be blocked again.` };
+      }
+    }
+    const unattendedVerdict = checkUnattendedShippingGuard(tool.id, args, ctx.unattended);
+    if (unattendedVerdict.blocked) {
+      return { success: false, output: unattendedVerdict.reason ?? 'Command blocked in unattended mode.' };
+    }
     const p = TOOL_PATHS[tool.id];
     if (p) {
       const raw = typeof args[p.arg] === 'string' && (args[p.arg] as string) ? (args[p.arg] as string) : '.';
@@ -216,6 +241,7 @@ export class ToolRunnerClient {
           cwd: ctx.cwd,
           pathJailOverride: ctx.pathJailOverride,
           ...(typeof ctx.contextBudgetChars === 'number' ? { contextBudgetChars: ctx.contextBudgetChars } : {}),
+          ...(ctx.unattended === true ? { unattended: true } : {}),
         },
         ...(Object.keys(env).length ? { env } : {}),
       }, ctx.abort);

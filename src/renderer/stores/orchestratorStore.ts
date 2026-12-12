@@ -397,6 +397,8 @@ export interface OrchestratorState {
   autoApprove: boolean;
   /** When true, file tools can access paths outside working directory (security risk). */
   pathJailOverride: boolean;
+  /** When true (default), secrets are redacted from tool output, spill files, and stream events. */
+  secretRedactionEnabled: boolean;
   showToolSteps: boolean;
 
   // ── Scope Drawer Settings (persisted via IPC) ──────────────────────────
@@ -528,6 +530,7 @@ export interface OrchestratorState {
   setMaxIterOverride: (n: number | null) => void;
   setAutoApprove: (enabled: boolean) => void;
   setPathJailOverride: (enabled: boolean) => Promise<boolean>;
+  setSecretRedactionEnabled: (enabled: boolean) => Promise<boolean>;
   setShowToolSteps: (enabled: boolean) => void;
 
   // Debug mode actions
@@ -704,6 +707,7 @@ const initialState = {
   maxIterOverride: null as number | null,
   autoApprove: false, // Safe default: require confirmation for destructive tools
   pathJailOverride: false,
+  secretRedactionEnabled: true,
   showToolSteps: false,
   // Scope drawer settings
   dualModelEnabled: false,
@@ -901,6 +905,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         // Load autoApprove from persisted provider_settings.json
         autoApprove: s.autoApprove ?? false,
         pathJailOverride: s.pathJailOverride ?? false,
+        secretRedactionEnabled: s.secretRedactionEnabled ?? true,
       });
 
       // Load persisted disabled agents from localStorage
@@ -2423,6 +2428,20 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       return false;
     } catch (err: unknown) {
       log.error('Failed to set path jail override:', err);
+      return false;
+    }
+  },
+
+  setSecretRedactionEnabled: async (enabled: boolean) => {
+    try {
+      const result = await window.electronAPI.orchestratorSetSecretRedaction(enabled);
+      if (result.success) {
+        set({ secretRedactionEnabled: enabled });
+        return true;
+      }
+      return false;
+    } catch (err: unknown) {
+      log.error('Failed to set secret redaction:', err);
       return false;
     }
   },

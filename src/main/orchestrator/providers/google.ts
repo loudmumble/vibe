@@ -14,6 +14,7 @@
 
 import { describeError } from './error-detail';
 import { SignatureMemory, fetchGeminiModels, googleErrorText } from './google-models';
+import { addRuntimeSecretValues } from '../secret-redactor';
 import * as crypto from 'crypto';
 import log from 'electron-log';
 import type {
@@ -129,6 +130,11 @@ export class GoogleProvider implements AIProvider {
       this.accounts = gCfg.accounts ?? [];
       this.endpointStyle = gCfg.endpointStyle ?? 'antigravity';
       this.endpointOverride = gCfg.endpointOverride ?? '';
+      const secrets: Array<string | undefined> = [this.geminiApiKey];
+      for (const acct of this.accounts) {
+        secrets.push(acct.refreshToken, acct.accessToken);
+      }
+      addRuntimeSecretValues(secrets);
     }
   }
 
@@ -440,6 +446,7 @@ export class GoogleProvider implements AIProvider {
     // Remove existing account with same email
     this.accounts = this.accounts.filter((a) => a.email !== account.email);
     this.accounts.push(account);
+    addRuntimeSecretValues([account.refreshToken, account.accessToken]);
   }
 
   /** Remove an account */
@@ -519,6 +526,7 @@ export class GoogleProvider implements AIProvider {
     const data = (await res.json()) as { access_token: string; expires_in: number };
     account.accessToken = data.access_token;
     account.tokenExpiresAt = Date.now() + (data.expires_in * 1000);
+    addRuntimeSecretValues([data.access_token]);
   }
 
   private async fetchProjectId(accessToken: string): Promise<string> {

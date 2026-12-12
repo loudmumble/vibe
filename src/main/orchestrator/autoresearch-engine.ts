@@ -282,6 +282,7 @@ export async function runEval(
     agentId: 'build' as AgentId,
     abort: signal ?? new AbortController().signal,
     cwd,
+    unattended: true,
   };
   const res = route === true
     ? await toolRunnerClient.execute(bashTool, { command, cwd, timeout: timeLimitMs }, evalCtx)
@@ -612,6 +613,7 @@ Then output a single sentence describing what you changed and why, then stop.`;
             approvalMode: normalizedConfig.approvalMode ?? 'destructiveReqConfirm',
             approvalFollowsToggle: normalizedConfig.approvalFollowsToggle ?? false,
             maxIterOverride: 15,
+            unattended: true,
           });
           const ctx = proposalSession.buildSessionContext();
           const last = [...ctx.messages].reverse().find(m => m.role === 'assistant');

@@ -70,6 +70,7 @@ import {
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
+import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
 import { BenchmarkRunner } from './benchmark';
 import { MetaHarnessRunner } from './meta-harness';
 import { PassiveOptimizer } from './passive-optimizer';
@@ -94,6 +95,7 @@ import { AttackPathEngine } from './security/attack-path-engine';
 import { ExploitGuidanceEngine } from './security/exploit-guidance-engine';
 import { ATLASMasteryEngine } from './security/atlas-mastery-engine';
 import { cleanupSessionSpills } from './tools/output-spiller';
+import { clearPostEditDiagnosticCache } from './tools/post-edit-diagnostics';
 import { fileStateTracker } from './tools/file-state-tracker';
 import { clearHydratedToolsForSession } from './tools/tool-search';
 import { resetComputerUseLoopState } from './tools/computer-use';
@@ -1366,6 +1368,7 @@ function registerOrchestratorHandlers(): void {
       tierProvider2: settings.tierProvider2 ?? '',
       autoApprove: autoApproveEnabled,
       pathJailOverride: settings.pathJailOverride ?? false,
+      secretRedactionEnabled: settings.secretRedactionEnabled !== false,
       maxIterOverride: settings.maxIterOverride,
       agentTimeoutOverrides: settings.agentTimeoutOverrides ?? {},
       temperatureOverride: settings.temperatureOverride,
@@ -1608,6 +1611,31 @@ function registerOrchestratorHandlers(): void {
     }
     log.info('[orchestrator:set-path-jail-override] ' + (pathJailOverrideEnabled ? 'enabled' : 'disabled'));
     return { success: true };
+  });
+
+  // ── orchestrator:set-secret-redaction ──────────────────────────────────────
+  ipcMain.handle('orchestrator:set-secret-redaction', async (_event, enabled: boolean) => {
+    const next = !!enabled;
+    const prevRuntime = isSecretRedactionEnabled();
+    if (providerRegistry) {
+      const settings = providerRegistry.getSettings();
+      const prevSetting = settings.secretRedactionEnabled;
+      settings.secretRedactionEnabled = next;
+      const saved = saveProviderSettings(settings);
+      if (!saved) {
+        settings.secretRedactionEnabled = prevSetting;
+        setSecretRedactionEnabled(prevRuntime);
+        log.error('[orchestrator:set-secret-redaction] Failed to persist setting; rolled back');
+        return {
+          success: false,
+          error: 'Failed to save secret redaction setting to disk',
+          secretRedactionEnabled: prevRuntime,
+        };
+      }
+    }
+    setSecretRedactionEnabled(next);
+    log.info('[orchestrator:set-secret-redaction] ' + (next ? 'enabled' : 'disabled'));
+    return { success: true, secretRedactionEnabled: next };
   });
 
   // ── orchestrator:set-ultrawork ──────────────────────────────────────────
@@ -1993,6 +2021,7 @@ function registerOrchestratorHandlers(): void {
       const outgoingSessionId = sm.getSessionId();
       if (outgoingSessionId) {
         cleanupSessionSpills(outgoingSessionId);
+        clearPostEditDiagnosticCache(outgoingSessionId);
         fileStateTracker.clearSession(outgoingSessionId);
         clearHydratedToolsForSession(outgoingSessionId);
       }
@@ -2887,6 +2916,9 @@ function registerOrchestratorHandlers(): void {
         // Preserve live autoApprove toggle state — managed via orchestrator:set-auto-approve
         // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
         settings.autoApprove = autoApproveEnabled;
+        // Preserve live secretRedactionEnabled toggle state — managed via
+        // orchestrator:set-secret-redaction, so stale renderer snapshots cannot overwrite it.
+        settings.secretRedactionEnabled = existing.secretRedactionEnabled ?? isSecretRedactionEnabled();
 
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         pr.updateSettings(settings);
@@ -3500,7 +3532,10 @@ function registerOrchestratorHandlers(): void {
       const messages: Array<{ role: string; content: string }> = [];
       for (const entry of entries) {
         if (entry.type === 'message') {
-          messages.push({ role: entry.message.role, content: entry.message.content });
+          messages.push({
+            role: entry.message.role,
+            content: redactSecrets(entry.message.content ?? '', { force: true }),
+          });
         }
       }
       if (messages.length === 0) return { success: false, error: 'No active session' };

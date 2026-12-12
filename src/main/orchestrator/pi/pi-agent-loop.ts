@@ -64,6 +64,7 @@ import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
 import { registerCompactionSession, unregisterCompactionSession } from '../tools/compact-context';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
+import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -267,6 +268,7 @@ export class PiAgentLoop {
     // Delegated sub-agents follow the same setting (see runSubAgent).
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
+    this.currentUnattended = options.unattended ?? false;
 
     const agent = getAgent(agentId);
     const iterLimit = resolveIterationLimit(options.maxIterOverride, agent.maxIterations);
@@ -699,6 +701,7 @@ export class PiAgentLoop {
           abort: signal ?? new AbortController().signal,
           cwd: this.cwd,
           pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
+          unattended: options.unattended,
           contextBudgetChars: Math.max(4000, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
           onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
         };
@@ -1424,11 +1427,12 @@ export class PiAgentLoop {
   }
 
   private emit(event: OrchestratorStreamEvent): void {
+    const safeEvent = redactStreamEvent(event);
     if (this.onEvent) {
-      this.onEvent(event);
+      this.onEvent(safeEvent);
       return;
     }
-    this.window?.webContents?.send('orchestrator:stream', event);
+    this.window?.webContents?.send('orchestrator:stream', safeEvent);
   }
 
   // Sub-agent delegation: spawn an AgentLoop in an isolated in-memory session and
@@ -1465,6 +1469,7 @@ export class PiAgentLoop {
         autoApprove: liveMode === 'autoApproveAll',
         approvalMode: liveMode,
         approvalFollowsToggle: this.currentRunFollowsToggle,
+        unattended: this.currentUnattended,
       });
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
@@ -1609,6 +1614,18 @@ export class PiAgentLoop {
 
     let streamStartMs = 0;
     let firstOutputMs: number | null = null;
+    const textRedactor = new StreamDeltaRedactor();
+    const thoughtRedactor = new StreamDeltaRedactor();
+    const flushStreamRedactors = (): void => {
+      const flushedThought = thoughtRedactor.flush();
+      if (flushedThought) {
+        this.emit({ type: 'thought_delta', requestId, delta: flushedThought });
+      }
+      const flushedText = textRedactor.flush();
+      if (flushedText) {
+        this.emit({ type: 'text', requestId, delta: flushedText });
+      }
+    };
     try {
       // Never start a model generation while an interactive approval modal is awaiting user input.
       // Checked after permit acquisition (at stream admission) so approvals opened while queued
@@ -1628,14 +1645,21 @@ export class PiAgentLoop {
         if (chunk.type === 'text') {
           if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           responseText += chunk.text;
-          this.emit({ type: 'text', requestId, delta: chunk.text });
+          const safeDelta = textRedactor.push(chunk.text);
+          if (safeDelta) {
+            this.emit({ type: 'text', requestId, delta: safeDelta });
+          }
         } else if (chunk.type === 'thinking') {
           if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
           accumulatedThoughts += chunk.text;
-          this.emit({ type: 'thought_delta', requestId, delta: chunk.text });
+          const safeThought = thoughtRedactor.push(chunk.text);
+          if (safeThought) {
+            this.emit({ type: 'thought_delta', requestId, delta: safeThought });
+          }
         } else if (chunk.type === 'citations') {
           this.emit({ type: 'citations', requestId, citations: chunk.citations });
         } else if (chunk.type === 'tool_calls') {
+          flushStreamRedactors();
           if (firstOutputMs === null) firstOutputMs = Date.now();
           const newCalls = chunk.toolCalls.map(tc => ({
             id: tc.id,
@@ -1648,6 +1672,7 @@ export class PiAgentLoop {
             }
           }
         } else if (chunk.type === 'done') {
+          flushStreamRedactors();
           if (chunk.usage) {
             usage = { ...chunk.usage };
           }
@@ -1661,6 +1686,7 @@ export class PiAgentLoop {
             doneReason = chunk.doneReason;
           }
         } else if (chunk.type === 'error') {
+          flushStreamRedactors();
           streamingExecutor?.abort();
           throw new Error(chunk.error || 'Provider stream error');
         }
@@ -1669,7 +1695,11 @@ export class PiAgentLoop {
       streamingExecutor?.abort();
       throw err;
     } finally {
-      gpuPermit.release();
+      try {
+        flushStreamRedactors();
+      } finally {
+        gpuPermit.release();
+      }
     }
 
     if (!signal?.aborted && streamStartMs > 0) {
@@ -1726,6 +1756,7 @@ export class PiAgentLoop {
       abort: signal ?? new AbortController().signal,
       cwd: this.cwd,
       pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
+      unattended: this.currentUnattended,
       // Remaining context (chars) so budget-aware tools (read_file) can fit output.
       contextBudgetChars: Math.max(0, Math.floor((contextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
       onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
@@ -1833,6 +1864,7 @@ export class PiAgentLoop {
   private currentApprovalMode: ApprovalMode = 'autoApproveAll';
   /** The run's mode came from the chat toggle, so the toggle is re-read live. */
   private currentRunFollowsToggle = false;
+  private currentUnattended = false;
 
   private async runPostTurnAutoAudit(params: {
     requestId: string;

@@ -6,6 +6,7 @@ import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { getTMuxManager } from '../../tmux-manager';
 import { getSandboxConfig } from '../../sandbox/sandbox-config';
 import { buildSandboxCommand, resolveSandboxBackend } from '../../sandbox/execution-backend';
+import { checkHardenedShellFloor, checkUnattendedShippingGuard } from '../unattended-guard';
 
 // ── GitHub credential containment helpers (shared by spawn + tmux paths) ──────
 // The credential is the gate: an agent must be unable to obtain OR use a GitHub
@@ -114,6 +115,22 @@ export const bashTool: ToolDefinition = {
       };
     }
 
+    const floorVerdict = checkHardenedShellFloor(command);
+    if (floorVerdict.blocked) {
+      return {
+        success: false,
+        output: `${floorVerdict.reason}\nDo not retry the same command — it will be blocked again.`,
+      };
+    }
+
+    const unattendedVerdict = checkUnattendedShippingGuard('bash', args, ctx.unattended);
+    if (unattendedVerdict.blocked) {
+      return {
+        success: false,
+        output: unattendedVerdict.reason ?? 'Command blocked in unattended mode.',
+      };
+    }
+
     const rawCwd = args.cwd as string | undefined;
     const cwd = rawCwd
       ? (path.isAbsolute(rawCwd) ? rawCwd : path.resolve(ctx.cwd, rawCwd))
@@ -145,6 +162,7 @@ export const bashTool: ToolDefinition = {
           // and also unset any GitHub cred vars in the session shell before running.
           const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...(ctx?.env ?? {}) };
           const credNames = githubCredVarNames(mergedEnv);
+          if ('VIBE_SUDO_PASSWORD' in mergedEnv) credNames.push('VIBE_SUDO_PASSWORD');
           for (const k of credNames) delete mergedEnv[k];
           const tmuxEnv: Record<string, string> = {};
           for (const [k, v] of Object.entries(mergedEnv)) {
@@ -199,13 +217,11 @@ export const bashTool: ToolDefinition = {
     // work running after Stop.
     const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*[mGKHFJABCDST]/g, '');
 
-    // Scrub GitHub credentials from the child env — by known name OR token-shaped
-    // value, so a custom-named var (e.g. VIBE_TOKEN holding ghp_…) is removed too.
-    // The agent therefore can't even READ a usable token from its env. GitLab creds
-    // are untouched. (The tmux-isolated path applies the same scrub via an `unset`
-    // prefix above; the command-level GitHub block covers both paths regardless.)
+    // Scrub GitHub credentials and VIBE_SUDO_PASSWORD from the child env — never
+    // expose raw sudo passwords or child-readable askpass scripts to arbitrary shell children.
     const safeEnv: NodeJS.ProcessEnv = { ...process.env, ...(ctx?.env ?? {}) };
     for (const k of githubCredVarNames(safeEnv)) delete safeEnv[k];
+    delete safeEnv.VIBE_SUDO_PASSWORD;
 
     const built = useSandbox
       ? buildSandboxCommand('/bin/bash', ['-c', command], {
@@ -222,6 +238,7 @@ export const bashTool: ToolDefinition = {
     const spawnArgs = built ? built.args : ['-c', command];
     const spawnEnv: NodeJS.ProcessEnv = built ? { ...built.env } : safeEnv;
     for (const k of githubCredVarNames(spawnEnv)) delete spawnEnv[k];
+    delete spawnEnv.VIBE_SUDO_PASSWORD;
 
     return await new Promise<ToolResult>((resolve) => {
       // Own process group (Unix): Stop and timeouts must end everything the

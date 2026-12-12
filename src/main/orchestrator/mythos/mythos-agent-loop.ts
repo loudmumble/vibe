@@ -48,6 +48,7 @@ import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt } from '../agents';
 import { DEFAULT_AGENT_MAX_ITERATIONS, resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
+import { redactStreamEvent } from '../secret-redactor';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
 import { resolveEffectiveContextLimit } from '../context-limit';
@@ -184,6 +185,7 @@ export class MythosAgentLoop {
               : 'destructiveReqConfirm'));
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
+    this.currentUnattended = options.unattended ?? false;
 
     log.info(`[OpenMythos] Starting Recurrent-Depth run ${requestId} (n_loops=${n_loops})`);
 
@@ -1116,6 +1118,7 @@ export class MythosAgentLoop {
       pathJailOverride: this.providerRegistry.getSettings().pathJailOverride ?? false,
       // Remaining context (chars) so budget-aware tools (read_file) can fit output.
       contextBudgetChars: Math.max(0, Math.floor((this.currentContextLimit - this.sessionManager.getTokenUsage()) * 2.5)),
+      unattended: this.currentUnattended,
       onDelegate: (subAgentId: string, task: string) => this.runSubAgent(subAgentId as AgentId, task, signal),
     };
 
@@ -1223,15 +1226,18 @@ export class MythosAgentLoop {
   private currentApprovalMode: ApprovalMode = 'destructiveReqConfirm';
   /** The run's mode came from the chat toggle, so the toggle is re-read live. */
   private currentRunFollowsToggle = false;
+  /** Whether the run in progress is unattended (blocks shipping actions). */
+  private currentUnattended = false;
 
   private emit(event: OrchestratorStreamEvent): void {
+    const safeEvent = redactStreamEvent(event);
     if (this.onEvent) {
-      this.onEvent(event);
+      this.onEvent(safeEvent);
       return;
     }
     try {
       if (!this.window.isDestroyed()) {
-        this.window.webContents.send('orchestrator:stream', event);
+        this.window.webContents.send('orchestrator:stream', safeEvent);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1271,6 +1277,7 @@ export class MythosAgentLoop {
         autoApprove: liveMode === 'autoApproveAll',
         approvalMode: liveMode,
         approvalFollowsToggle: this.currentRunFollowsToggle,
+        unattended: this.currentUnattended,
       });
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);

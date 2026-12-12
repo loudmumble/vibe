@@ -735,6 +735,7 @@ export interface ElectronAPI {
   orchestratorSetBrowserVerify:    (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetAutoApprove:      (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetPathJailOverride: (enabled: boolean)                    => Promise<IpcResult>;
+  orchestratorSetSecretRedaction: (enabled: boolean)                     => Promise<IpcResult>;
   orchestratorSetUltrawork:        (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetGstack:           (enabled: boolean)                    => Promise<IpcResult>;
   orchestratorSetUseFullPrompt:    (enabled: boolean)                    => Promise<IpcResult>;
@@ -1219,6 +1220,7 @@ export interface OrchestratorStateResponse {
     kvCacheType?: string;
     autoApprove?: boolean;
     pathJailOverride?: boolean;
+    secretRedactionEnabled?: boolean;
     maxIterOverride?: number;
     agentTimeoutOverrides?: Record<string, number>;
     temperatureOverride?: number;

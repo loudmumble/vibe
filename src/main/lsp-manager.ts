@@ -57,12 +57,30 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+export interface LspDiagnosticItem {
+  range?: {
+    start?: { line?: number; character?: number };
+    end?: { line?: number; character?: number };
+  };
+  severity?: number;
+  code?: string | number;
+  source?: string;
+  message: string;
+}
+
 class LspServer {
   private proc: ChildProcess;
   private buffer = Buffer.alloc(0);
   private nextId = 1;
   private pending = new Map<number, Pending>();
-  private opened = new Map<string, number>(); // uri → version
+  private opened = new Map<string, number>(); // uri → current open version
+  private lastVersionByUri = new Map<string, number>(); // uri → monotonic version surviving didClose
+  private openedTextByUri = new Map<string, string>(); // uri → last synced text
+  private diagnosticsByUri = new Map<string, { version: number; diagnostics: LspDiagnosticItem[] }>();
+  private diagWaiters = new Map<string, Array<{ targetVersion: number; acceptUnversioned: boolean; resolve: (diags: LspDiagnosticItem[] | null) => void }>>();
+  private tempSyncUris = new Set<string>(); // URIs temporarily opened only for post-edit checks
+  private unversionedTaintedUris = new Set<string>(); // URIs with a prior timed-out unversioned temp open
+  private serverEmitsVersions = false;
   private initialized = false;
   private disposed = false;
 
@@ -85,6 +103,7 @@ class LspServer {
         p.reject(new Error('lsp server exited'));
       }
       this.pending.clear();
+      this.flushDiagWaiters();
       this.onExit?.();
     });
     this.proc.on('error', (e) => {
@@ -96,8 +115,16 @@ class LspServer {
         p.reject(e);
       }
       this.pending.clear();
+      this.flushDiagWaiters();
       this.onExit?.();
     });
+  }
+
+  private flushDiagWaiters(): void {
+    for (const waiters of this.diagWaiters.values()) {
+      for (const w of waiters) w.resolve(null);
+    }
+    this.diagWaiters.clear();
   }
 
   get isAlive(): boolean {
@@ -127,7 +154,18 @@ class LspServer {
     });
   }
 
-  notify(method: string, params: unknown): void { this.write({ jsonrpc: '2.0', method, params }); }
+  notify(method: string, params: unknown): void {
+    if (method === 'textDocument/didClose' && params && typeof params === 'object') {
+      const uri = (params as { textDocument?: { uri?: string } }).textDocument?.uri;
+      if (uri) {
+        this.opened.delete(uri);
+        this.openedTextByUri.delete(uri);
+        this.diagnosticsByUri.delete(uri);
+        this.tempSyncUris.delete(uri);
+      }
+    }
+    this.write({ jsonrpc: '2.0', method, params });
+  }
 
   private onData(d: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, d]);
@@ -145,7 +183,7 @@ class LspServer {
     }
   }
 
-  private handle(msg: { id?: number; method?: string; result?: unknown; error?: unknown; params?: { uri: string; diagnostics: unknown[] } }): void {
+  private handle(msg: { id?: number; method?: string; result?: unknown; error?: unknown; params?: { uri: string; version?: number; diagnostics: unknown[] } }): void {
     // Response to one of our requests.
     if (msg.id !== undefined && msg.method === undefined) {
       const p = this.pending.get(msg.id);
@@ -159,9 +197,67 @@ class LspServer {
     }
     // Server → client notification.
     if (msg.method === 'textDocument/publishDiagnostics' && msg.params) {
-      const win = this.getWindow();
-      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('lsp:diagnostics', { language: this.language, uri: msg.params.uri, diagnostics: msg.params.diagnostics });
+      const uri = msg.params.uri;
+      const diags = Array.isArray(msg.params.diagnostics)
+        ? (msg.params.diagnostics as LspDiagnosticItem[])
+        : [];
+      const isOpen = this.opened.has(uri);
+      const openVersion = this.opened.get(uri);
+      // Capture temp-open ownership BEFORE resolving waiters, because w.resolve()
+      // synchronously invokes didClose and deletes `uri` from `tempSyncUris`.
+      const isTempSyncUri = this.tempSyncUris.has(uri);
+      const reportedVersion = typeof msg.params.version === 'number' ? msg.params.version : undefined;
+      if (reportedVersion !== undefined) {
+        this.serverEmitsVersions = true;
+        this.unversionedTaintedUris.delete(uri);
+      }
+
+      if (isOpen && reportedVersion !== undefined) {
+        this.diagnosticsByUri.set(uri, { version: reportedVersion, diagnostics: diags });
+        const waiters = this.diagWaiters.get(uri);
+        if (waiters && waiters.length > 0) {
+          const remaining: typeof waiters = [];
+          for (const w of waiters) {
+            if (reportedVersion === w.targetVersion) {
+              w.resolve(diags);
+            } else if (reportedVersion > w.targetVersion) {
+              // Document moved on to a newer revision — do not attribute newer
+              // editor diagnostics to the older disk snapshot.
+              w.resolve(null);
+            } else {
+              remaining.push(w);
+            }
+          }
+          if (remaining.length > 0) this.diagWaiters.set(uri, remaining);
+          else this.diagWaiters.delete(uri);
+        }
+      } else if (isOpen && reportedVersion === undefined && !this.serverEmitsVersions && !this.unversionedTaintedUris.has(uri)) {
+        // Revision-safe path for LSP servers that omit `params.version`:
+        // never fabricate or cache a version, never accept after a prior
+        // unversioned timeout on this URI, and only satisfy fresh temp-open
+        // waiters whose document revision has not changed since open.
+        const waiters = this.diagWaiters.get(uri);
+        if (waiters && waiters.length > 0) {
+          const remaining: typeof waiters = [];
+          for (const w of waiters) {
+            if (w.acceptUnversioned && openVersion === w.targetVersion) {
+              w.resolve(diags);
+            } else {
+              remaining.push(w);
+            }
+          }
+          if (remaining.length > 0) this.diagWaiters.set(uri, remaining);
+          else this.diagWaiters.delete(uri);
+        }
+      }
+
+      // Do not broadcast diagnostics for temporary post-edit disk snapshots
+      // onto the human editor's unversioned `lsp:diagnostics` marker channel.
+      if (!isTempSyncUri) {
+        const win = this.getWindow();
+        if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send('lsp:diagnostics', { language: this.language, uri, diagnostics: msg.params.diagnostics });
+        }
       }
       return;
     }
@@ -182,7 +278,7 @@ class LspServer {
           synchronization: { didSave: true, dynamicRegistration: false },
           completion: { completionItem: { snippetSupport: true } },
           hover: { contentFormat: ['markdown', 'plaintext'] },
-          definition: {}, rename: { prepareSupport: false }, publishDiagnostics: {},
+          definition: {}, rename: { prepareSupport: false }, publishDiagnostics: { versionSupport: true },
         },
         workspace: { workspaceFolders: true, configuration: true },
       },
@@ -192,15 +288,105 @@ class LspServer {
     this.initialized = true;
   }
 
-  didOpenOrChange(uri: string, languageId: string, text: string): void {
+  didOpenOrChange(uri: string, languageId: string, text: string, isTempSync = false): number {
+    if (!isTempSync) {
+      // Editor took ownership of this URI
+      this.tempSyncUris.delete(uri);
+    }
+    this.openedTextByUri.set(uri, text);
+    const v = (this.lastVersionByUri.get(uri) ?? 0) + 1;
+    this.lastVersionByUri.set(uri, v);
     if (!this.opened.has(uri)) {
-      this.opened.set(uri, 1);
-      this.notify('textDocument/didOpen', { textDocument: { uri, languageId, version: 1, text } });
+      this.opened.set(uri, v);
+      if (isTempSync) this.tempSyncUris.add(uri);
+      this.notify('textDocument/didOpen', { textDocument: { uri, languageId, version: v, text } });
+      return v;
     } else {
-      const v = (this.opened.get(uri) ?? 1) + 1;
       this.opened.set(uri, v);
       this.notify('textDocument/didChange', { textDocument: { uri, version: v }, contentChanges: [{ text }] });
+      return v;
     }
+  }
+
+  /**
+   * Sync updated document text to a warm LSP server and await the next
+   * `publishDiagnostics` notification matching the synced document revision.
+   *
+   * Preserves editor buffer ownership: if the editor already owns an open buffer
+   * for `uri` whose text differs from the disk snapshot, returns `null` rather
+   * than overwriting the editor's unsaved view in the shared LSP server.
+   * Also returns `null` on timeout when no diagnostics for the current revision
+   * are available (preserving `[]` strictly for confirmed clean results).
+   */
+  syncAndWaitDiagnostics(uri: string, languageId: string, text: string, timeoutMs = 400): Promise<LspDiagnosticItem[] | null> {
+    if (!this.isAlive || !this.initialized) {
+      return Promise.resolve(null);
+    }
+
+    // Do not clobber an open editor buffer that has unsaved changes differing from disk.
+    const existingText = this.openedTextByUri.get(uri);
+    const wasAlreadyOpen = this.opened.has(uri);
+    if (wasAlreadyOpen && existingText !== undefined && existingText !== text) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const targetVersion = wasAlreadyOpen
+        ? (this.opened.get(uri) ?? 1)
+        : this.didOpenOrChange(uri, languageId, text, true);
+
+      // If the exact text was already open and we already have diagnostics for that revision, return them.
+      if (wasAlreadyOpen) {
+        const cached = this.diagnosticsByUri.get(uri);
+        if (this.opened.has(uri) && cached && cached.version === targetVersion) {
+          resolve(cached.diagnostics);
+          return;
+        }
+      }
+
+      const waiter = {
+        targetVersion,
+        acceptUnversioned: !wasAlreadyOpen && !this.unversionedTaintedUris.has(uri),
+        resolve: (diags: LspDiagnosticItem[] | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (!wasAlreadyOpen && this.opened.get(uri) === targetVersion) {
+            this.notify('textDocument/didClose', { textDocument: { uri } });
+          }
+          resolve(diags);
+        },
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const list = this.diagWaiters.get(uri);
+        if (list) {
+          const next = list.filter((entry) => entry !== waiter);
+          if (next.length > 0) this.diagWaiters.set(uri, next);
+          else this.diagWaiters.delete(uri);
+        }
+        const cached = this.diagnosticsByUri.get(uri);
+        const result = this.opened.has(uri) && cached && cached.version === targetVersion ? cached.diagnostics : null;
+        if (!wasAlreadyOpen && !this.serverEmitsVersions && result === null) {
+          // A late unversioned publication from this timed-out temporary open
+          // could arrive during a subsequent reopen — taint this URI so later
+          // unversioned publications cannot be misattributed to a newer snapshot.
+          this.unversionedTaintedUris.add(uri);
+        }
+        if (!wasAlreadyOpen && this.opened.get(uri) === targetVersion) {
+          this.notify('textDocument/didClose', { textDocument: { uri } });
+        }
+        resolve(result);
+      }, timeoutMs);
+
+      const list = this.diagWaiters.get(uri) ?? [];
+      list.push(waiter);
+      this.diagWaiters.set(uri, list);
+      this.notify('textDocument/didSave', { textDocument: { uri }, text });
+    });
   }
 
   dispose(): void {
@@ -210,6 +396,7 @@ class LspServer {
       p.reject(new Error('lsp server disposed'));
     }
     this.pending.clear();
+    this.flushDiagWaiters();
     processRegistry.unregister(this.proc);
     try { this.notify('exit', null); this.proc.kill(); } catch { /* already gone */ }
   }
@@ -277,6 +464,21 @@ export class LspManager {
       return undefined;
     }
     return srv;
+  }
+
+  /**
+   * Collect diagnostics from an already-warm LSP server for `language` and `absPath`.
+   * Returns `null` if no warm server is currently running (never triggers a slow cold boot).
+   */
+  async syncAndCollectDiagnostics(
+    language: string,
+    absPath: string,
+    content: string,
+    timeoutMs = 400,
+  ): Promise<LspDiagnosticItem[] | null> {
+    const srv = this.get(language, absPath);
+    if (!srv) return null;
+    return srv.syncAndWaitDiagnostics(fileUri(absPath), language, content, timeoutMs);
   }
 
   disposeAll(): void {

@@ -42,6 +42,7 @@ export interface RunnerToolContext {
   cwd: string;
   pathJailOverride?: boolean;
   contextBudgetChars?: number;
+  unattended?: boolean;
 }
 
 export interface RunnerPingRequest { type: 'ping' }
