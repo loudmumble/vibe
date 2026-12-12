@@ -505,5 +505,84 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       (window.electronAPI as any).orchestratorState = prevState;
     }
   });
+
+  it('tracks live tool calls from tool_calls and both flat and nested tool_call_start events, pruning completed calls after sync', async () => {
+    const store = useOrchestratorStore.getState();
+    useOrchestratorStore.setState({ currentRequestId: 'req-tools-1', isRunning: true });
+
+    // 1. CLI engines (claude_code, qwen_code, hermes_agent) emit `tool_calls`
+    store.handleStreamEvent({
+      type: 'tool_calls',
+      requestId: 'req-tools-1',
+      toolCalls: [{ id: 'cli-tc-1', function: { name: 'bash', arguments: { command: 'ls -la' } } }],
+    });
+    expect(useOrchestratorStore.getState().toolCalls).toHaveLength(1);
+    expect(useOrchestratorStore.getState().toolCalls[0]).toMatchObject({
+      id: 'cli-tc-1',
+      toolId: 'bash',
+      input: { command: 'ls -la' },
+      state: 'running',
+    });
+
+    // 2. Flat tool_call_start (backward compat with engines omitting nested toolCall)
+    store.handleStreamEvent({
+      type: 'tool_call_start',
+      requestId: 'req-tools-1',
+      toolCallId: 'flat-tc-2',
+      toolId: 'read_file',
+      input: { path: 'README.md' },
+    });
+    expect(useOrchestratorStore.getState().toolCalls).toHaveLength(2);
+    expect(useOrchestratorStore.getState().toolCalls[1]).toMatchObject({
+      id: 'flat-tc-2',
+      toolId: 'read_file',
+      input: { path: 'README.md' },
+      state: 'running',
+    });
+
+    // 3. Nested tool_call_start matching an existing id updates in place without duplicating
+    store.handleStreamEvent({
+      type: 'tool_call_start',
+      requestId: 'req-tools-1',
+      toolCallId: 'cli-tc-1',
+      toolId: 'bash',
+      toolCall: { id: 'cli-tc-1', toolId: 'bash', input: { command: 'ls -la' }, state: 'running', startedAt: Date.now() },
+    });
+    expect(useOrchestratorStore.getState().toolCalls).toHaveLength(2);
+
+    // 4. Complete cli-tc-1, then sync backend session context containing cli-tc-1 -> completed card pruned, running card retained
+    store.handleStreamEvent({
+      type: 'tool_call_end',
+      requestId: 'req-tools-1',
+      toolCallId: 'cli-tc-1',
+      result: { output: 'total 4\n' },
+    });
+    expect(useOrchestratorStore.getState().toolCalls[0].state).toBe('completed');
+
+    const prevCtx = (window.electronAPI as any).orchestratorSessionCtx;
+    (window.electronAPI as any).orchestratorSessionCtx = vi.fn().mockResolvedValue({
+      success: true,
+      context: {
+        messages: [
+          {
+            id: 'a1',
+            role: 'assistant',
+            content: '',
+            toolCalls: [{ id: 'cli-tc-1', function: { name: 'bash', arguments: { command: 'ls -la' } } }],
+            timestamp: Date.now(),
+          },
+          { id: 't1', role: 'tool', toolName: 'bash', content: 'total 4\n', timestamp: Date.now() },
+        ],
+      },
+    });
+    try {
+      await useOrchestratorStore.getState().loadSessionContext();
+      const remaining = useOrchestratorStore.getState().toolCalls;
+      expect(remaining.map((tc) => tc.id)).toEqual(['flat-tc-2']);
+    } finally {
+      (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
+    }
+  });
 });
+
 
