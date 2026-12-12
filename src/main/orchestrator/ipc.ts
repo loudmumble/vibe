@@ -51,7 +51,13 @@ import { userMessageQueue } from './user-message-queue';
 import type { OrchestratorEngine } from './types';
 import { TaskPersistence, type TaskItem } from './task-persistence';
 import { getAgent, listAgents } from './agents';
-import { createSecurityTools, setSkillResourceRegistryProvider } from './tools';
+import {
+  createSecurityTools,
+  setSkillResourceRegistryProvider,
+  setFreshReviewProviderRegistry,
+  beginLandAuthorization,
+  endLandAuthorization,
+} from './tools';
 import { inspectIcmWorkspace, buildAndLoadIcmGraph } from './tools/icm-tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
@@ -515,11 +521,13 @@ export async function initializeOrchestrator(
   sr.loadDefaults(cwd);
   skillRegistry = sr;
   setSkillResourceRegistryProvider(() => skillRegistry);
+  setFreshReviewProviderRegistry(() => providerRegistry);
 
   const pt = new PromptTemplateRegistry();
   pt.loadDefaults(cwd);
   pt.loadSpecKitTemplates();
   pt.loadIcmTemplates();
+  pt.loadWorkflowTemplates();
   templateRegistry = pt;
 
   // 2b. Initialize UndoManager, MemoryStore, and PassiveOptimizer before OrchestratorManager
@@ -1057,6 +1065,7 @@ function registerOrchestratorHandlers(): void {
       // after the run, which would make the next orchestrator:state report maxIterations=25.
       let mainRunAgent: AgentId = activeAgent;
       let runCountedForPermissions = false;
+      let landAuthorizedSignal: AbortSignal | null = null;
 
       try {
         isRunning = true;
@@ -1107,6 +1116,10 @@ function registerOrchestratorHandlers(): void {
         const effectiveUserMessage = slashResult.matched ? slashResult.expanded : message;
         if (slashResult.matched) {
           log.info(`[orchestrator:prompt] Expanded /${slashResult.name} (${slashResult.kind})`);
+          if (slashResult.name === 'land') {
+            beginLandAuthorization(activeRequestAbort.signal);
+            landAuthorizedSignal = activeRequestAbort.signal;
+          }
         }
 
         const runOptions: EngineRunOptions = {
@@ -1160,6 +1173,10 @@ function registerOrchestratorHandlers(): void {
         // instead of the parent's (50), making the scope drawer show the wrong value.
         activeAgent = mainRunAgent;
         const wasAborted = activeRequestAbort?.signal.aborted ?? false;
+        if (landAuthorizedSignal) {
+          endLandAuthorization(landAuthorizedSignal);
+          landAuthorizedSignal = null;
+        }
         if (runCountedForPermissions) permissionStore.endRun();
         isRunning = false;
         activeRequestAbort = null;
@@ -1934,6 +1951,7 @@ function registerOrchestratorHandlers(): void {
       pt.loadDefaults(resolvedCwd);
       pt.loadSpecKitTemplates();
       pt.loadIcmTemplates();
+      pt.loadWorkflowTemplates();
       templateRegistry = pt;
 
       if (metaHarnessRunner) {

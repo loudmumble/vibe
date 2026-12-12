@@ -64,9 +64,9 @@ const AGENT_EXECUTE_TOOLS = new Set([
   'gdb_run', 'heap_analyze', 'icm_validate',
 ]);
 const AGENT_GIT_TOOLS = new Set([
-  'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push',
+  'git_status', 'git_diff', 'git_log', 'git_stage', 'git_commit', 'git_fetch', 'git_pull', 'git_push', 'land_side_branch_pr',
 ]);
-const AGENT_READ_TOOLS = new Set(['read_file', 'list_dir', 'search_code', 'glob', 'read_skill_resource']);
+const AGENT_READ_TOOLS = new Set(['read_file', 'list_dir', 'search_code', 'glob', 'read_skill_resource', 'run_fresh_review']);
 const AGENT_BINARY_TOOLS = new Set([
   'binary_analyze', 'decompile',
   'callgraph_analyze', 'hex_inspect', 'rop_gadgets', 'heap_analyze', 'gdb_run',

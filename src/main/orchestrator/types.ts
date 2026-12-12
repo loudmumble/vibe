@@ -167,7 +167,10 @@ export type BuiltinToolId =
   | 'go_to_definition'
   | 'read_skill_resource'
   | 'icm_install_tools'
-  | 'icm_validate';
+  | 'icm_validate'
+  | 'run_fresh_review'
+  | 'write_handoff_doc'
+  | 'land_side_branch_pr';
 
 export type ToolId = BuiltinToolId | (string & {});
 

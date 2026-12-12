@@ -83,6 +83,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'benchmark_status',
   'benchmark_history',
   'read_skill_resource',
+  'run_fresh_review',
 ]);
 
 /** Returns true if a normalized tool ID is safe to run in parallel with other parallel-safe tools. */

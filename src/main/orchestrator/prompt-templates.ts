@@ -527,6 +527,101 @@ Follow the 7-step safe migration protocol strictly (load \`references/core.md\` 
     log.info('[PromptTemplateRegistry] Registered ' + icmTemplates.length + ' ICM Architect built-in templates');
   }
 
+  loadWorkflowTemplates(): void {
+    const workflowTemplates: PromptTemplate[] = [
+      {
+        name: 'review',
+        description: 'Get your changes reviewed by a fresh zero-history agent, then address findings commit-by-commit',
+        category: 'review',
+        composerButton: true,
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Get the changes reviewed by a fresh, zero-history reviewer using Vibe's \`run_fresh_review\` tool, then address what it finds.
+
+Changes to review: $ARGUMENTS
+(If blank: commits not yet on upstream / \`origin/main\` plus uncommitted working-tree changes.)
+
+1. First commit any relevant work-in-progress so commits are clean and trackable.
+2. Call \`run_fresh_review\` (passing \`scope\` if specified). The reviewer has zero conversation history and returns structured JSON: \`blocker\`, \`major\`, \`minor\`, \`serializedState\`, \`upgradeRisk\`, and \`fixChecks\`.
+3. Decide every finding — minors included — either fix it or push back with concrete evidence:
+   - Attempt a minimal reproduction (unit test or concrete steps) for blockers and majors.
+   - Make **one atomic commit per fix**, titled \`Review <severity>: <what was fixed>\` (where \`<severity>\` is \`blocker\`, \`major\`, or \`minor\`). Explain the bug and fix in the commit message. Keep useful regression tests; remove throwaway repro scaffolding in that same commit.
+   - For each pushback, tell the user the finding in one line and why you are not fixing it.
+   - Always pass along what the reviewer reported in \`serializedState\` and \`upgradeRisk\`.
+4. If you applied fixes, run another round with \`run_fresh_review\` passing \`pushbacks\` and \`fixes_json\` (the fix commits + findings they address) to verify \`fixChecks\` come back \`resolved\`. Treat \`partial\` or \`unresolved\` checks as open findings. Pause and ask the user if a fix requires changing the plan or an architectural trade-off.`,
+      },
+      {
+        name: 'simplify',
+        description: 'Post-implementation cleanup: remove dead code, share helpers, undo shortcuts & leftovers',
+        category: 'review',
+        composerButton: true,
+        hotkey: 'Alt+S',
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Review your complete body of work ($ARGUMENTS).
+
+1. Identify missed opportunities for simplicity and apply them carefully.
+2. Code that made sense halfway through may no longer be needed — remove dead code and leftovers from earlier attempts.
+3. Reuse existing helpers where appropriate instead of duplicating logic.
+4. Find any shortcuts taken under time pressure and replace them with clean, idiomatic code.
+5. Re-run relevant tests and typechecks after simplifying to verify zero regressions.`,
+      },
+      {
+        name: 'land',
+        description: 'Commit cleanly, verify tests, and optionally push & open a PR on a side branch (never main/master)',
+        category: 'git',
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Execute the **/land** workflow cleanly ($ARGUMENTS).
+
+1. Inspect \`git status\`, \`git diff --stat\`, and the current branch name (\`git branch --show-current\`).
+2. Run relevant build / typecheck / tests and confirm everything is green.
+3. Stage and commit any uncommitted work with clear, atomic commit messages.
+4. **Strict Vibe GitHub Containment & Side-Branch PR Policy**:
+   - **NEVER** push directly to \`main\` or \`master\` (if currently on \`main\` or \`master\`, create and switch to a new feature side branch first, e.g. \`git checkout -b feat/<topic>\`).
+   - Do NOT use raw \`bash\` \`git push\` (Vibe's GitHub containment blocks direct shell pushes). Instead, call Vibe's \`land_side_branch_pr\` tool (passing \`base_branch: "main"\`, \`pr_title\`, and \`pr_body\`), which is exclusively authorized for this user-invoked \`/land\` run and enforces side-branch-only PR creation with interactive approval. Never merge PRs without explicit user instruction.
+5. Report the final branch name, commit SHA(s), verification summary, and PR URL (if opened).`,
+      },
+      {
+        name: 'rebase',
+        description: 'Cleanly rebase the current branch onto origin/main',
+        category: 'git',
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Rebase the current branch cleanly onto \`origin/main\` ($ARGUMENTS).
+
+1. Check \`git status\` — refuse to start if there are uncommitted changes (ask user or stash cleanly first).
+2. Run \`git fetch origin main\` and \`git rebase origin/main\`.
+3. Resolve any conflicts carefully, preserving intent on both sides, and verify with build/typecheck/tests after the rebase completes.
+4. Do NOT force-push automatically — summarize the rebased commits and ask before pushing.`,
+      },
+      {
+        name: 'releasenotes',
+        description: 'Draft user-facing Features and Bugfixes release notes from a git commit range',
+        category: 'git',
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Draft user-facing release notes for this requested range or set of changes: $ARGUMENTS
+(If blank: determine the most recent release tag on \`main\` and analyze all commits since that tag.)
+
+Structure the release notes in this exact order:
+1. **Features**
+2. **Improvements and Bug Fixes**
+
+Guidelines:
+- Write every note through the eyes of the user: explain what changed and how it helps them.
+- Omit internal refactors, CI tweaks, or changes with no user-facing impact.
+- Keep small fixes to one crisp bullet; give major capabilities a clear short paragraph.
+- After writing the release notes, list any highlights that would benefit from a screenshot or short demo capture.`,
+      },
+    ];
+
+    for (const t of workflowTemplates) {
+      this.registerBuiltIn(t);
+    }
+    log.info('[PromptTemplateRegistry] Registered ' + workflowTemplates.length + ' engineering workflow built-in templates');
+  }
+
   // ── Expansion ───────────────────────────────────────────────────────────
 
   /**
