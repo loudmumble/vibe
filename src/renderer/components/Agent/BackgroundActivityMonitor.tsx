@@ -276,7 +276,7 @@ const BackgroundActivityMonitor: React.FC = () => {
               <span>
                 <span className="font-medium">LLM Memory Extraction</span>
                 <span className="block text-[9px] text-subtext0">
-                  Off by default (no generative LLM calls; local heuristics still run and may call your configured local embedding endpoint when saving a memory). When enabled, sends the user &amp; assistant turn to your tier-routed provider, which may differ from the foreground chat model (including cloud providers if configured).
+                  Off by default (no generative LLM calls; local heuristics still run and may call your configured local embedding endpoint when saving a memory). When enabled, sends your unquoted message (excluding assistant output) to your tier-routed provider, which may differ from the foreground chat model (including cloud providers if configured), and saves only verbatim facts verified against your message.
                 </span>
               </span>
             </label>
