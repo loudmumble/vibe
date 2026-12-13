@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import { View, Text, TouchableOpacity, TextInput, Linking, StyleSheet, ActivityIndicator } from 'react-native';
 import { vibeApi, type RemoteMcpServer, type RemoteProviderInfo } from '../../services/vibeApi';
+import { COLAB_NOTEBOOK_URL, parseColabConnectString } from '../../services/colabConnect';
 import { colors } from '../../theme/colors';
 
 const PERMISSION_MODES = ['risky', 'all', 'auto'] as const;
@@ -19,6 +20,9 @@ export function RemoteSettingsPanel() {
   const [secretRedaction, setSecretRedaction] = useState(true);
   const [sandboxResolved, setSandboxResolved] = useState<string>('unknown');
   const [mcpServers, setMcpServers] = useState<RemoteMcpServer[]>([]);
+  const [colabInput, setColabInput] = useState('');
+  const [colabBusy, setColabBusy] = useState(false);
+  const [colabMsg, setColabMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -87,6 +91,53 @@ export function RemoteSettingsPanel() {
     await load();
   };
 
+  const handleOpenColabNotebook = async () => {
+    try {
+      await Linking.openURL(COLAB_NOTEBOOK_URL);
+    } catch {
+      setColabMsg({ ok: false, text: 'Could not open Colab URL in browser.' });
+    }
+  };
+
+  const handleApplyColab = async () => {
+    const parsed = parseColabConnectString(colabInput);
+    if (!parsed.ok) {
+      setColabMsg({ ok: false, text: parsed.error });
+      return;
+    }
+    setColabBusy(true);
+    setColabMsg(null);
+    const { url, apiKey, contextSize, model } = parsed.config;
+    const res = await vibeApi.configureProvider('llamacpp', {
+      enabled: true,
+      baseUrl: url,
+      apiKey,
+      llamacpp: {
+        mode: 'server',
+        baseUrl: url,
+        contextSize,
+      },
+    });
+    if (!res.success || res.result?.success === false) {
+      setColabMsg({
+        ok: false,
+        text: res.result?.error || res.error || 'Failed to configure desktop llama.cpp server',
+      });
+      setColabBusy(false);
+      return;
+    }
+    setColabInput('');
+    await vibeApi.refreshModels();
+    await load();
+    const count = res.result?.modelCount ?? 0;
+    const modelLabel = model ? ` (${model})` : '';
+    setColabMsg({
+      ok: true,
+      text: `Colab GPU connected${modelLabel} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx`,
+    });
+    setColabBusy(false);
+  };
+
   return (
     <View style={styles.section}>
       <View style={styles.rowBetween}>
@@ -121,6 +172,42 @@ export function RemoteSettingsPanel() {
       <View style={styles.row}>
         <Text style={styles.label}>Active Sandbox Backend</Text>
         <Text style={styles.value}>{sandboxResolved}</Text>
+      </View>
+
+      <View style={styles.subBlock}>
+        <View style={styles.rowBetween}>
+          <Text style={styles.subTitle}>☁ Google Colab GPU Backend</Text>
+          <TouchableOpacity onPress={handleOpenColabNotebook}>
+            <Text style={styles.linkText}>Open Notebook ↗</Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={styles.colabHint}>
+          Run the Colab notebook on your L4/A100/H100 GPU, then paste Cell 3&apos;s connect string to point Desktop Vibe at it.
+        </Text>
+        <View style={styles.colabRow}>
+          <TextInput
+            style={styles.colabInput}
+            value={colabInput}
+            onChangeText={setColabInput}
+            placeholder="vibe-colab://connect?url=https://..."
+            placeholderTextColor={colors.overlay0}
+            autoCapitalize="none"
+            autoCorrect={false}
+            secureTextEntry
+          />
+          <TouchableOpacity
+            style={[styles.colabBtn, (colabBusy || !colabInput.trim()) && styles.colabBtnDisabled]}
+            disabled={colabBusy || !colabInput.trim()}
+            onPress={handleApplyColab}
+          >
+            <Text style={styles.colabBtnText}>{colabBusy ? '…' : 'Apply'}</Text>
+          </TouchableOpacity>
+        </View>
+        {colabMsg ? (
+          <Text style={[styles.colabMsg, { color: colabMsg.ok ? colors.green : colors.red }]}>
+            {colabMsg.text}
+          </Text>
+        ) : null}
       </View>
 
       {providers.length > 0 && (
@@ -176,4 +263,26 @@ const styles = StyleSheet.create({
   miniRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 2 },
   miniName: { color: colors.subtext1, fontSize: 12 },
   miniStatus: { color: colors.overlay1, fontSize: 11, fontWeight: '600' },
+  colabHint: { color: colors.overlay1, fontSize: 11, lineHeight: 15 },
+  colabRow: { flexDirection: 'row', gap: 6, alignItems: 'center', marginTop: 4 },
+  colabInput: {
+    flex: 1,
+    backgroundColor: colors.surface0,
+    color: colors.text,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    fontSize: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.surface2,
+  },
+  colabBtn: {
+    backgroundColor: colors.blue,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 6,
+  },
+  colabBtnDisabled: { opacity: 0.45 },
+  colabBtnText: { color: colors.crust, fontSize: 12, fontWeight: '700' },
+  colabMsg: { fontSize: 11, marginTop: 2 },
 });

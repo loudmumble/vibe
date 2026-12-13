@@ -21,6 +21,7 @@ import {
   sanitizeAccentColor,
   type VibeThemeId,
 } from '../../utils/theme';
+import { COLAB_NOTEBOOK_URL, parseColabConnectString } from '../../utils/colabConnect';
 
 const ModelsPanel = React.lazy(() => import('../Agent/ModelsPanel'));
 
@@ -103,6 +104,9 @@ const SettingsPanel: React.FC = () => {
   const [flashAttention, setFlashAttention] = useState(true);
   const [gpuRestarting, setGpuRestarting] = useState(false);
   const [gpuRestartMsg, setGpuRestartMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [colabConnectInput, setColabConnectInput] = useState('');
+  const [colabConnecting, setColabConnecting] = useState(false);
+  const [colabStatus, setColabStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   // System prompt preset editing state
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
@@ -197,6 +201,60 @@ const SettingsPanel: React.FC = () => {
       }
     });
   }, []);
+
+  const handleApplyColabConnect = async () => {
+    const parsed = parseColabConnectString(colabConnectInput);
+    if (!parsed.ok) {
+      setColabStatus({ ok: false, text: parsed.error });
+      return;
+    }
+
+    setColabConnecting(true);
+    setColabStatus(null);
+    const { url, apiKey, contextSize, model } = parsed.config;
+    try {
+      const res = await window.electronAPI.orchestratorConfigureProvider('llamacpp', {
+        enabled: true,
+        baseUrl: url,
+        apiKey,
+        llamacpp: {
+          mode: 'server',
+          baseUrl: url,
+          contextSize,
+        },
+      });
+      if (!res?.success) {
+        setColabStatus({ ok: false, text: res?.error || 'Failed to configure Colab llama.cpp backend' });
+        return;
+      }
+      setProviderState((prev) => ({
+        ...prev,
+        llamacpp: {
+          ...prev.llamacpp,
+          enabled: true,
+          mode: 'server',
+          baseUrl: res.baseUrl || url,
+          apiKey: '',
+          hasApiKey: true,
+          clearApiKey: false,
+          contextSize,
+        },
+      }));
+      setColabConnectInput('');
+      await loadProviders();
+      await refreshModels();
+      const count = res.modelCount ?? 0;
+      const modelNote = model ? ` (${model})` : '';
+      setColabStatus({
+        ok: true,
+        text: `Connected to Colab GPU${modelNote} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx`,
+      });
+    } catch (err) {
+      setColabStatus({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setColabConnecting(false);
+    }
+  };
 
   const saveConfig = async () => {
     setIsSaving(true);
@@ -744,6 +802,57 @@ const SettingsPanel: React.FC = () => {
                                   Sent as a Bearer token on every request. Leave empty for an open server.
                                 </p>
                               </label>
+
+                              <div className="mt-2 p-2.5 rounded border border-surface1 bg-mantle/60 space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <div>
+                                    <div className="text-xs font-medium text-text">
+                                      ☁ Google Colab GPU Backend <span className="text-[10px] text-subtext0 font-normal">(AI Ultra / Pro+)</span>
+                                    </div>
+                                    <p className="text-[10px] text-subtext0 mt-0.5">
+                                      Launch a large open-weight model on a Colab L4/A100/H100 GPU, then paste Cell 3&apos;s connect string.
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void window.electronAPI.openExternal(COLAB_NOTEBOOK_URL);
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] rounded bg-blue/20 text-blue hover:bg-blue/30 shrink-0 font-medium"
+                                  >
+                                    ☁ Open Colab Notebook ↗
+                                  </button>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="password"
+                                    value={colabConnectInput}
+                                    onChange={(e) => setColabConnectInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' && colabConnectInput.trim() && !colabConnecting) {
+                                        e.preventDefault();
+                                        void handleApplyColabConnect();
+                                      }
+                                    }}
+                                    placeholder="vibe-colab://connect?url=https://...&key=..."
+                                    autoComplete="off"
+                                    className="input text-xs flex-1"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApplyColabConnect()}
+                                    disabled={colabConnecting || !colabConnectInput.trim()}
+                                    className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30 disabled:opacity-40 font-medium shrink-0"
+                                  >
+                                    {colabConnecting ? 'Connecting…' : 'Connect'}
+                                  </button>
+                                </div>
+                                {colabStatus && (
+                                  <p className={`text-[11px] ${colabStatus.ok ? 'text-green' : 'text-red'}`}>
+                                    {colabStatus.text}
+                                  </p>
+                                )}
+                              </div>
                             </>
                           ) : (
                             <>

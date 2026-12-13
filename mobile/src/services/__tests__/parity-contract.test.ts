@@ -26,6 +26,7 @@ jest.mock('../identity', () => ({
 
 import { send } from '../transport';
 import { vibeApi, safeRpc, isDesktopOnlyChannel } from '../vibeApi';
+import { COLAB_NOTEBOOK_URL, parseColabConnectString } from '../colabConnect';
 import { useConnectionStore } from '../../stores/connectionStore';
 
 beforeEach(() => {
@@ -169,5 +170,82 @@ describe('vibeApi Remote Parity Contract (positive & negative)', () => {
     // Empty / invalid channel also fails closed without network I/O
     expect((await safeRpc('')).success).toBe(false);
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('Mobile Google Colab GPU Backend (positive & negative)', () => {
+  const VALID_KEY = 'vibe_colab_mobile_secret_0123456789abcdef';
+
+  it('POSITIVE: parses https & Tailscale connect strings and applies llamacpp server config remotely to Desktop', async () => {
+    expect(COLAB_NOTEBOOK_URL).toBe(
+      'https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-llm-server.ipynb',
+    );
+
+    const parsed = parseColabConnectString(
+      `vibe-colab://connect?url=${encodeURIComponent('https://a100-node.trycloudflare.com/')}&key=${VALID_KEY}&ctx=131072&model=Qwen3.5-35B-A3B`,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.config).toEqual({
+      url: 'https://a100-node.trycloudflare.com',
+      apiKey: VALID_KEY,
+      contextSize: 131072,
+      model: 'Qwen3.5-35B-A3B',
+    });
+
+    const ts = parseColabConnectString(
+      `vibe-colab://connect?url=${encodeURIComponent('http://100.77.12.34:11435')}&key=${VALID_KEY}&ctx=65536`,
+    );
+    expect(ts.ok).toBe(true);
+
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ success: true, result: { success: true, modelCount: 1 } }),
+    });
+
+    const res = await vibeApi.configureProvider('llamacpp', {
+      enabled: true,
+      baseUrl: parsed.config.url,
+      apiKey: parsed.config.apiKey,
+      llamacpp: {
+        mode: 'server',
+        baseUrl: parsed.config.url,
+        contextSize: parsed.config.contextSize,
+      },
+    });
+    expect(res.success).toBe(true);
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+    expect(body).toEqual({
+      channel: 'orchestrator:configure-provider',
+      args: [
+        'llamacpp',
+        {
+          enabled: true,
+          baseUrl: 'https://a100-node.trycloudflare.com',
+          apiKey: VALID_KEY,
+          llamacpp: {
+            mode: 'server',
+            baseUrl: 'https://a100-node.trycloudflare.com',
+            contextSize: 131072,
+          },
+        },
+      ],
+    });
+  });
+
+  it('NEGATIVE: rejects public http://, metadata endpoints, non-HTTP schemes, and weak API keys', () => {
+    const badInputs = [
+      '',
+      `vibe-colab://connect?url=${encodeURIComponent('http://evil.example.com:11435')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('http://169.254.169.254/latest/meta-data')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('http://100.100.100.200')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('https://metadata.google.internal')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('javascript:alert(1)')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('https://ok.trycloudflare.com')}&key=tooshort`,
+      `vibe-colab://connect?url=${encodeURIComponent('https://ok.trycloudflare.com')}&key=${encodeURIComponent('has space in key 123456')}`,
+    ];
+    for (const raw of badInputs) {
+      expect(parseColabConnectString(raw).ok).toBe(false);
+    }
   });
 });
