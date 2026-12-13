@@ -8,7 +8,9 @@ import {
   type VideoStudioMode,
 } from '../../stores/mediaStore';
 import { formatMediaBytes } from '../../utils/mediaFiles';
+import { useEditorStore } from '../../stores/editorStore';
 import { MaskCanvas } from './MaskCanvas';
+import { WorkflowGraphCanvas } from './WorkflowGraphCanvas';
 
 interface MediaPanelProps {
   currentPath?: string | null;
@@ -37,6 +39,8 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     remixNegativePrompt,
     remixSeed,
     remixNonce,
+    customWorkflowJson,
+    customWorkflowOverrides,
     config,
     colabNotebookUrl,
     health,
@@ -52,6 +56,9 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     setVideoMode,
     setSelectedSourceImage,
     setSelectedSourceVideo,
+    setVisualGraphMode,
+    setCustomWorkflowDraft,
+    setCustomWorkflowOverride,
     setActiveJob,
     sendToImageStudio,
     sendToVideoStudio,
@@ -139,10 +146,10 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [muteAudio, setMuteAudio] = useState(false);
   const [concatSelected, setConcatSelected] = useState<string[]>([]);
 
-  // Custom Workflows state (controls & overrides bound strictly to inspected draft)
-  const [customJson, setCustomJson] = useState('');
+  // Custom Workflows state (controls & overrides bound strictly to current draft, synced with store)
+  const customJson = customWorkflowJson;
+  const workflowOverrides = customWorkflowOverrides;
   const [workflowParams, setWorkflowParams] = useState<MediaWorkflowParam[]>([]);
-  const [workflowOverrides, setWorkflowOverrides] = useState<Record<string, string | number | boolean>>({});
   const inspectedWorkflowJsonRef = useRef<string | null>(null);
   const inspectSeqRef = useRef(0);
 
@@ -183,9 +190,63 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const updateCustomJson = (nextJson: string) => {
     inspectSeqRef.current += 1;
     inspectedWorkflowJsonRef.current = null;
-    setCustomJson(nextJson);
+    setCustomWorkflowDraft(nextJson, {});
     setWorkflowParams([]);
-    setWorkflowOverrides({});
+  };
+
+  const openComfyGraphTab = (mode: 'live' | 'canvas') => {
+    setVisualGraphMode(mode);
+    useEditorStore.getState().openVirtualTab('comfyui');
+  };
+
+  const handleLoadBuiltinPreset = async (kind: string) => {
+    setBanner(null);
+    const res = await window.electronAPI.mediaBuildBuiltinGraph({
+      kind,
+      imageParams: {
+        prompt: prompt || undefined,
+        negativePrompt: negativePrompt || undefined,
+        checkpoint: checkpoint || inventory?.checkpoints?.[0] || undefined,
+        width,
+        height,
+        steps,
+        cfg: cfgScale,
+        denoise,
+        sampler,
+        scheduler,
+        upscaleModel: upscaleModel || inventory?.upscalers?.[0] || undefined,
+        rembgNodeClass: inventory?.rembgNodeClass || undefined,
+      },
+      videoParams: {
+        prompt: vidPrompt || undefined,
+        negativePrompt: vidNegPrompt || undefined,
+        checkpoint: vidCheckpoint || inventory?.checkpoints?.[0] || undefined,
+        engine: vidEngine,
+        width: vidWidth,
+        height: vidHeight,
+        frames: vidFrames,
+        fps: vidFps,
+        steps: vidSteps,
+        hasVhsVideoCombine: inventory?.hasVhsVideoCombine ?? false,
+      },
+    });
+    if (!res.success || !res.json) {
+      setBanner({ ok: false, text: res.error || 'Failed to build workflow preset' });
+      return;
+    }
+    const params = res.params ?? [];
+    const initial: Record<string, string | number | boolean> = {};
+    for (const p of params) {
+      initial[`${p.nodeId}.${p.inputKey}`] = p.currentValue;
+    }
+    inspectSeqRef.current += 1;
+    inspectedWorkflowJsonRef.current = res.json;
+    setCustomWorkflowDraft(res.json, initial);
+    setWorkflowParams(params);
+    setBanner({
+      ok: true,
+      text: `Loaded "${kind}" graph (${res.nodeCount ?? 0} nodes · ${params.length} editable inputs).`,
+    });
   };
 
   // Initial load + live progress subscription
@@ -825,7 +886,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
         inspectedWorkflowJsonRef.current = null;
         setBanner({ ok: false, text: res.error || 'Invalid ComfyUI workflow JSON' });
         setWorkflowParams([]);
-        setWorkflowOverrides({});
+        setCustomWorkflowDraft(draft, {});
         return;
       }
       const params = res.params ?? [];
@@ -835,13 +896,13 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       for (const p of params) {
         initial[`${p.nodeId}.${p.inputKey}`] = p.currentValue;
       }
-      setWorkflowOverrides(initial);
+      setCustomWorkflowDraft(draft, initial);
       setBanner({ ok: true, text: `Loaded ${res.nodeCount} nodes · ${params.length} editable parameters.` });
     } catch (err) {
       if (seq !== inspectSeqRef.current) return;
       inspectedWorkflowJsonRef.current = null;
       setWorkflowParams([]);
-      setWorkflowOverrides({});
+      setCustomWorkflowDraft(draft, {});
       setBanner({ ok: false, text: err instanceof Error ? err.message : 'Failed to inspect workflow JSON' });
     }
   };
@@ -852,7 +913,11 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       return;
     }
     setBanner(null);
-    const matchingOverrides = inspectedWorkflowJsonRef.current === customJson ? workflowOverrides : {};
+    // Allow overrides from either Inspect Parameters or direct visual canvas edits on the current draft
+    const matchingOverrides =
+      inspectedWorkflowJsonRef.current === null || inspectedWorkflowJsonRef.current === customJson
+        ? workflowOverrides
+        : {};
     const res = await runBusyOp(() =>
       window.electronAPI.mediaRunCustomWorkflow({
         rawJson: customJson,
@@ -864,8 +929,12 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     if (!res.success) {
       setBanner({ ok: false, text: res.error || 'Custom workflow failed' });
     } else {
+      const first = res.outputs?.[0];
       setBanner({ ok: true, text: `Custom workflow saved ${res.outputs?.length ?? 0} file(s).` });
       await refreshGallery(workspaceRoot);
+      if (first && onOpenAssetInEditor) {
+        onOpenAssetInEditor(first.filePath);
+      }
     }
   };
 
@@ -924,6 +993,14 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
         </div>
 
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => openComfyGraphTab(health?.online ? 'live' : 'canvas')}
+            className="px-2 py-0.5 rounded bg-mauve/20 hover:bg-mauve/30 text-[11px] text-mauve font-medium"
+            title="Open full-screen ComfyUI Live Graph & Vibe Node Canvas in center tab"
+          >
+            🕸️ Node Graph
+          </button>
           {health?.online && (
             <button
               type="button"
@@ -1762,26 +1839,72 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
           </>
         )}
 
-        {/* ═══ CUSTOM WORKFLOWS ═══ */}
+        {/* ═══ CUSTOM WORKFLOWS & VISUAL NODE GRAPH ═══ */}
         {activeSubTab === 'workflows' && (
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-[11px] text-subtext0">
-                Paste any ComfyUI <code>workflow_api.json</code> to auto-generate controls:
+                Visual Node Graph &amp; <code>workflow_api.json</code>:
               </span>
-              {config?.baseUrl && (
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => void window.electronAPI.openExternal(config.baseUrl)}
-                  className="px-2 py-0.5 rounded bg-blue/20 text-blue hover:bg-blue/30 text-[11px] shrink-0"
+                  onClick={() => openComfyGraphTab('live')}
+                  className="px-2 py-0.5 rounded bg-mauve/25 text-mauve hover:bg-mauve/35 text-[11px] font-medium shrink-0"
+                  title="Open the live ComfyUI visual node editor directly inside a Vibe tab"
                 >
-                  Open ComfyUI Graph ↗
+                  🌐 Open Live Graph Tab
                 </button>
-              )}
+                {config?.baseUrl && (
+                  <button
+                    type="button"
+                    onClick={() => void window.electronAPI.openExternal(config.baseUrl)}
+                    className="px-1.5 py-0.5 rounded bg-surface0 text-blue hover:bg-surface1 text-[11px] shrink-0"
+                    title="Open ComfyUI in external system browser"
+                  >
+                    ↗
+                  </button>
+                )}
+              </div>
             </div>
 
+            {/* Quick-load any built-in workflow as an editable visual graph */}
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[10px] text-overlay1 mr-0.5">Load Preset:</span>
+              {(
+                [
+                  { kind: 'image-txt2img', label: 'Txt2Img' },
+                  { kind: 'image-img2img', label: 'Img2Img' },
+                  { kind: 'image-inpaint', label: 'Inpaint' },
+                  { kind: 'image-upscale', label: 'Upscale' },
+                  { kind: 'video-txt2vid', label: 'LTX Video' },
+                ] as const
+              ).map((preset) => (
+                <button
+                  key={preset.kind}
+                  type="button"
+                  onClick={() => void handleLoadBuiltinPreset(preset.kind)}
+                  className="px-1.5 py-0.5 rounded bg-surface0 text-subtext1 hover:text-text hover:bg-surface1 text-[10px]"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Interactive Vibe-native Node Graph Canvas */}
+            {customJson.trim() && (
+              <WorkflowGraphCanvas
+                compact
+                rawJson={customJson}
+                overrides={workflowOverrides}
+                onOverrideChange={(key, val) => setCustomWorkflowOverride(key, val)}
+                activeNodeId={activeJob?.status === 'running' ? activeJob.node : null}
+                onOpenFullTab={() => openComfyGraphTab('canvas')}
+              />
+            )}
+
             <textarea
-              rows={6}
+              rows={5}
               value={customJson}
               onChange={(e) => updateCustomJson(e.target.value)}
               placeholder='{"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "..."}}}'
@@ -1826,14 +1949,14 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                         <input
                           type="checkbox"
                           checked={Boolean(val)}
-                          onChange={(e) => setWorkflowOverrides((prev) => ({ ...prev, [key]: e.target.checked }))}
+                          onChange={(e) => setCustomWorkflowOverride(key, e.target.checked)}
                           className="ml-2 accent-mauve"
                         />
                       ) : p.multiline ? (
                         <textarea
                           rows={2}
                           value={String(val)}
-                          onChange={(e) => setWorkflowOverrides((prev) => ({ ...prev, [key]: e.target.value }))}
+                          onChange={(e) => setCustomWorkflowOverride(key, e.target.value)}
                           className="input text-xs w-full mt-0.5"
                         />
                       ) : (
@@ -1841,10 +1964,10 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                           type={p.valueType === 'number' ? 'number' : 'text'}
                           value={String(val)}
                           onChange={(e) =>
-                            setWorkflowOverrides((prev) => ({
-                              ...prev,
-                              [key]: p.valueType === 'number' ? Number(e.target.value) : e.target.value,
-                            }))
+                            setCustomWorkflowOverride(
+                              key,
+                              p.valueType === 'number' ? Number(e.target.value) : e.target.value,
+                            )
                           }
                           className="input text-xs w-full mt-0.5"
                         />

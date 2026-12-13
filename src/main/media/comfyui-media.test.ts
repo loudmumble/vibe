@@ -44,6 +44,7 @@ import {
 import { DESTRUCTIVE_TOOLS, resolveLlamaCppEmbeddingServer } from '../orchestrator/providers/types';
 import { permissionStore } from '../orchestrator/permission-store';
 import { isBlockedRpcChannel } from '../api-server';
+import { clampEmbedBounds, isComfyEmbedOriginMatch } from './comfyui-embed-view';
 
 const VALID_KEY = 'vibe_comfy_colab_secret_0123456789abcdef';
 
@@ -598,5 +599,39 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       },
     });
     expect(coupled).toEqual({ baseUrl: 'http://127.0.0.1:11435', apiKey: 'local-key' });
+  });
+
+  it('locks embedded ComfyUI WebContentsView auth headers to exact origin, clamps bounds, and blocks embed channels over RPC', () => {
+    expect(isComfyEmbedOriginMatch('https://a100.trycloudflare.com/prompt', 'https://a100.trycloudflare.com')).toBe(true);
+    expect(isComfyEmbedOriginMatch('wss://a100.trycloudflare.com/ws?clientId=1', 'https://a100.trycloudflare.com')).toBe(true);
+    expect(isComfyEmbedOriginMatch('http://127.0.0.1:8188/api/object_info', 'http://127.0.0.1:8188')).toBe(true);
+    expect(isComfyEmbedOriginMatch('ws://127.0.0.1:8188/ws', 'http://127.0.0.1:8188')).toBe(true);
+
+    // Negative: cross-origin, port mismatch, scheme downgrade, non-HTTP(S)/WS schemes, null origin
+    expect(isComfyEmbedOriginMatch('https://evil.example.com/script.js', 'https://a100.trycloudflare.com')).toBe(false);
+    expect(isComfyEmbedOriginMatch('http://a100.trycloudflare.com/prompt', 'https://a100.trycloudflare.com')).toBe(false);
+    expect(isComfyEmbedOriginMatch('ws://a100.trycloudflare.com/ws', 'https://a100.trycloudflare.com')).toBe(false);
+    expect(isComfyEmbedOriginMatch('http://127.0.0.1:8189/prompt', 'http://127.0.0.1:8188')).toBe(false);
+    expect(isComfyEmbedOriginMatch('file:///etc/passwd', 'http://127.0.0.1:8188')).toBe(false);
+    expect(isComfyEmbedOriginMatch('https://a100.trycloudflare.com/', null)).toBe(false);
+
+    // Bounds clamping
+    expect(clampEmbedBounds({ x: -20, y: 50, width: 2000, height: 900 }, { width: 1200, height: 800 })).toEqual({
+      x: 0,
+      y: 50,
+      width: 1200,
+      height: 750,
+    });
+    expect(clampEmbedBounds({ x: 1500, y: 1000, width: 100, height: 100 }, { width: 1200, height: 800 })).toEqual({
+      x: 1200,
+      y: 800,
+      width: 0,
+      height: 0,
+    });
+
+    // Embed channels must be blocked on HTTP RPC
+    for (const ch of ['media:embed-show', 'media:embed-bounds', 'media:embed-hide', 'media:embed-reload', 'media:embed-status']) {
+      expect(isBlockedRpcChannel(ch)).toBe(true);
+    }
   });
 });

@@ -20,6 +20,7 @@ import { getEmailService } from './email/email-service';
 import { getCalendarService } from './calendar/calendar-service';
 import { muxManager } from './mux-manager';
 import { sessionSlotManager } from './orchestrator/session-slot-manager';
+import { comfyUIEmbedController } from './media/comfyui-embed-view';
 
 log.transports.file.level = 'info';
 log.transports.file.maxSize = 10 * 1024 * 1024;
@@ -174,6 +175,7 @@ function rebindWindowReferences(win: BrowserWindow): void {
   setClaudeCodeWindow(win);
   setQwenCodeWindow(win);
   setHermesAgentWindow(win);
+  comfyUIEmbedController.attachWindow(win);
 }
 
 function createAppMenu(): void {

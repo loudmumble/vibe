@@ -46,6 +46,7 @@ import {
   type VideoTransformOptions,
 } from '../media/ffmpeg-service';
 import { localComfyProcess } from '../media/local-comfy-process';
+import { comfyUIEmbedController, type ComfyEmbedBounds } from '../media/comfyui-embed-view';
 import { isPathAllowed, realpathOfTarget } from '../orchestrator/tools/path-jail';
 import { isRpcInvokeEvent } from '../ipc-bridge';
 import { workspaceManager } from '../workspace-manager';
@@ -132,6 +133,8 @@ function resolveWorkspaceRoot(event: unknown, cwd?: string): string {
 }
 
 export function registerMediaHandlers(mainWindow: BrowserWindow): void {
+  comfyUIEmbedController.attachWindow(mainWindow);
+
   const emitProgress = (ev: ComfyJobProgressEvent) => {
     try {
       if (!mainWindow.isDestroyed()) {
@@ -163,6 +166,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       }
       const res = saveComfyUIConfig(safePatch);
       if (!res.ok) return { success: false, error: res.error };
+      comfyUIEmbedController.notifyConfigChanged();
       return { success: true, config: res.config };
     },
   );
@@ -176,6 +180,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       authScheme: 'bearer',
     });
     if (!saved.ok) return { success: false, error: saved.error };
+    comfyUIEmbedController.notifyConfigChanged();
     const health = await comfyUIClient.health();
     return {
       success: true,
@@ -571,8 +576,153 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       }
     },
   );
+
+  // Pure graph serializer so users can materialize any built-in workflow as editable workflow_api.json
+  ipcMain.handle(
+    'media:build-builtin-graph',
+    (
+      _event,
+      payload: {
+        kind: BuiltinWorkflowKind;
+        imageParams?: ImageGenerationParams;
+        videoParams?: VideoGenerationParams;
+      },
+    ) => {
+      try {
+        let graph: Record<string, unknown>;
+        switch (payload.kind) {
+          case 'image-txt2img':
+            graph = buildTxt2ImgWorkflow({
+              prompt: payload.imageParams?.prompt || 'studio lighting, detailed concept art',
+              negativePrompt: payload.imageParams?.negativePrompt,
+              checkpoint: payload.imageParams?.checkpoint || 'sd_xl_base_1.0.safetensors',
+              width: payload.imageParams?.width,
+              height: payload.imageParams?.height,
+              steps: payload.imageParams?.steps,
+              cfg: payload.imageParams?.cfg,
+              sampler: payload.imageParams?.sampler,
+              scheduler: payload.imageParams?.scheduler,
+              seed: payload.imageParams?.seed,
+              batchSize: payload.imageParams?.batchSize,
+              loraName: payload.imageParams?.loraName,
+              loraStrength: payload.imageParams?.loraStrength,
+              controlNetName: payload.imageParams?.controlNetName,
+              controlNetImageName: payload.imageParams?.controlNetName ? 'guide.png' : undefined,
+              controlNetStrength: payload.imageParams?.controlNetStrength,
+            });
+            break;
+          case 'image-img2img':
+            graph = buildImg2ImgWorkflow({
+              prompt: payload.imageParams?.prompt || 'refined high detail render',
+              negativePrompt: payload.imageParams?.negativePrompt,
+              checkpoint: payload.imageParams?.checkpoint || 'sd_xl_base_1.0.safetensors',
+              inputImageName: 'input.png',
+              denoise: payload.imageParams?.denoise,
+              steps: payload.imageParams?.steps,
+              cfg: payload.imageParams?.cfg,
+              sampler: payload.imageParams?.sampler,
+              scheduler: payload.imageParams?.scheduler,
+              seed: payload.imageParams?.seed,
+              loraName: payload.imageParams?.loraName,
+              loraStrength: payload.imageParams?.loraStrength,
+            });
+            break;
+          case 'image-inpaint':
+            graph = buildInpaintWorkflow({
+              prompt: payload.imageParams?.prompt || 'seamless inpainted detail',
+              negativePrompt: payload.imageParams?.negativePrompt,
+              checkpoint: payload.imageParams?.checkpoint || 'sd_xl_base_1.0.safetensors',
+              inputImageName: 'input.png',
+              maskImageName: 'mask.png',
+              denoise: payload.imageParams?.denoise,
+              steps: payload.imageParams?.steps,
+              cfg: payload.imageParams?.cfg,
+              sampler: payload.imageParams?.sampler,
+              scheduler: payload.imageParams?.scheduler,
+              seed: payload.imageParams?.seed,
+            });
+            break;
+          case 'image-upscale':
+            graph = buildUpscaleWorkflow({
+              inputImageName: 'input.png',
+              upscaleModel: payload.imageParams?.upscaleModel || '4x-UltraSharp.pth',
+            });
+            break;
+          case 'image-rembg':
+            graph = buildRembgWorkflow({
+              inputImageName: 'input.png',
+              rembgNodeClass: payload.imageParams?.rembgNodeClass || 'RMBG',
+            });
+            break;
+          case 'video-txt2vid':
+          case 'video-img2vid':
+            graph = buildVideoWorkflow({
+              prompt: payload.videoParams?.prompt || 'cinematic smooth camera pan',
+              negativePrompt: payload.videoParams?.negativePrompt,
+              checkpoint: payload.videoParams?.checkpoint || 'ltx-video-2b-v0.9.5.safetensors',
+              engine: payload.videoParams?.engine || 'ltx',
+              width: payload.videoParams?.width,
+              height: payload.videoParams?.height,
+              frames: payload.videoParams?.frames,
+              fps: payload.videoParams?.fps,
+              steps: payload.videoParams?.steps,
+              cfg: payload.videoParams?.cfg,
+              seed: payload.videoParams?.seed,
+              inputImageName: payload.kind === 'video-img2vid' ? 'keyframe.png' : undefined,
+              hasVhsVideoCombine: payload.videoParams?.hasVhsVideoCombine,
+            });
+            break;
+          default:
+            return { success: false, error: `Unsupported workflow kind: ${String(payload.kind)}` };
+        }
+        const validated = validateCustomWorkflowJson(graph);
+        if (!validated.ok) return { success: false, error: validated.error };
+        const params = inspectCustomWorkflow(validated.graph);
+        return {
+          success: true,
+          json: JSON.stringify(validated.graph, null, 2),
+          nodeCount: Object.keys(validated.graph).length,
+          params,
+        };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  // Desktop-only embedded live ComfyUI WebContentsView controls (explicitly refused over HTTP RPC)
+  const refuseEmbedRpc = {
+    success: false,
+    error: 'Embedded ComfyUI WebContentsView is restricted to the desktop app',
+  };
+
+  ipcMain.handle('media:embed-show', async (event, bounds: ComfyEmbedBounds) => {
+    if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
+    return comfyUIEmbedController.show(bounds);
+  });
+
+  ipcMain.handle('media:embed-bounds', (event, bounds: ComfyEmbedBounds) => {
+    if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
+    return comfyUIEmbedController.setBounds(bounds);
+  });
+
+  ipcMain.handle('media:embed-hide', (event) => {
+    if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
+    return comfyUIEmbedController.hide();
+  });
+
+  ipcMain.handle('media:embed-reload', async (event) => {
+    if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
+    return comfyUIEmbedController.reload();
+  });
+
+  ipcMain.handle('media:embed-status', (event) => {
+    if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
+    return { success: true, status: comfyUIEmbedController.getStatus() };
+  });
 }
 
 export function teardownMediaHandlers(): void {
+  comfyUIEmbedController.destroy();
   localComfyProcess.stop();
 }

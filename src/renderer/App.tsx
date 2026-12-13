@@ -70,6 +70,7 @@ const CalendarPanel     = lazy(() => import('./components/Calendar/CalendarPanel
 const ArchMentorPanel   = lazy(() => import('./components/ArchMentor/ArchMentorPanel'));
 const MediaPanel        = lazy(() => import('./components/Media/MediaPanel'));
 import { MediaViewer } from './components/Editor/MediaViewer';
+import { ComfyUIEmbedTab } from './components/Media/ComfyUIEmbedTab';
 import { isMediaFilePath } from './utils/mediaFiles';
 
 /**
@@ -310,6 +311,7 @@ const App: React.FC = () => {
   const edSplitFile = files.find(f => f.id === edSplitFileId);
   const edSplitFileName = edSplitFile?.name ?? 'Split';
   const edTutorTabActive = useEditorStore(s => s.activeFileId === '__virtual_tutor');
+  const edComfyTabActive = useEditorStore(s => s.activeFileId === '__virtual_comfyui');
   const [blockedSaveNotice, setBlockedSaveNotice] = useState<string | null>(null);
   const blockedSaveTimerRef = useRef<number | null>(null);
   const showBlockedSaveNotice = useCallback((msg: string) => {
@@ -1438,6 +1440,14 @@ const App: React.FC = () => {
                         <TutorPanel />
                       </Suspense>
                     </ErrorBoundary>
+                  ) : edComfyTabActive ? (
+                    <ErrorBoundary name="ComfyUI Graph">
+                      <ComfyUIEmbedTab
+                        workspaceRoot={currentPath || orchestratorCwd || ''}
+                        suspendEmbed={showQuickOpen || showShortcuts || orchExpanded || !firstRunComplete}
+                        onOpenAssetInEditor={(p) => void handleFileOpen(p)}
+                      />
+                    </ErrorBoundary>
                   ) : activeFile?.binaryInfo ? (
                     <BinaryAnalysisPanel
                       filePath={activeFile.path}
@@ -1550,6 +1560,14 @@ const App: React.FC = () => {
                   <div className={`flex-1 flex flex-col min-h-0 ${edSplitFileId ? 'border-r border-surface0' : ''}`}>
                     {edTutorTabActive ? (
                       <ErrorBoundary name="Tutor"><Suspense fallback={<PanelLoader name="Tutor" />}><TutorPanel /></Suspense></ErrorBoundary>
+                    ) : edComfyTabActive ? (
+                      <ErrorBoundary name="ComfyUI Graph">
+                        <ComfyUIEmbedTab
+                          workspaceRoot={currentPath || orchestratorCwd || ''}
+                          suspendEmbed={showQuickOpen || showShortcuts || !firstRunComplete}
+                          onOpenAssetInEditor={(p) => void handleFileOpen(p)}
+                        />
+                      </ErrorBoundary>
                     ) : activeFile?.binaryInfo ? (
                       <BinaryAnalysisPanel
                         filePath={activeFile.path}

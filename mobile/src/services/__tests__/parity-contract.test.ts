@@ -307,7 +307,7 @@ describe('Mobile llama.cpp Binary Mode Extra CLI Args & Qwen4 Engram (positive &
 });
 
 describe('Mobile ComfyUI Media Studio Contract (positive & negative)', () => {
-  it('POSITIVE: routes media health, inventory, Colab connect, generation, gallery, and free VRAM to exact media:* channels', async () => {
+  it('POSITIVE: routes media health, inventory, Colab connect, generation, visual graph, gallery, and free VRAM to exact media:* channels', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       ok: true,
       json: async () => ({ success: true, result: { success: true } }),
@@ -317,6 +317,8 @@ describe('Mobile ComfyUI Media Studio Contract (positive & negative)', () => {
     await vibeApi.mediaInventory();
     await vibeApi.mediaApplyColabConnect('vibe-colab://connect?url=https%3A%2F%2Fa100.trycloudflare.com&key=abcdef0123456789');
     await vibeApi.mediaRunBuiltin({ kind: 'image-txt2img', workspaceRoot: '/home/user/proj', imageParams: { prompt: 'neon logo', checkpoint: 'sdxl.safetensors' } });
+    await vibeApi.mediaBuildBuiltinGraph({ kind: 'image-txt2img' });
+    await vibeApi.mediaRunCustomWorkflow({ rawJson: '{}', overrides: {}, workspaceRoot: '/home/user/proj' });
     await vibeApi.mediaListGallery('/home/user/proj');
     await vibeApi.mediaFreeVram();
 
@@ -326,13 +328,23 @@ describe('Mobile ComfyUI Media Studio Contract (positive & negative)', () => {
       'media:inventory',
       'media:apply-colab-connect',
       'media:run-builtin',
+      'media:build-builtin-graph',
+      'media:run-custom-workflow',
       'media:list-gallery',
       'media:free-vram',
     ]);
   });
 
-  it('NEGATIVE: blocks desktop-only local ComfyUI process spawn/stop channels locally without network I/O', async () => {
-    for (const ch of ['media:start-local', 'media:stop-local']) {
+  it('NEGATIVE: blocks desktop-only local ComfyUI process spawn/stop and WebContentsView embed channels locally without network I/O', async () => {
+    for (const ch of [
+      'media:start-local',
+      'media:stop-local',
+      'media:embed-show',
+      'media:embed-bounds',
+      'media:embed-hide',
+      'media:embed-reload',
+      'media:embed-status',
+    ]) {
       expect(isDesktopOnlyChannel(ch)).toBe(true);
       const res = await safeRpc(ch, []);
       expect(res.success).toBe(false);

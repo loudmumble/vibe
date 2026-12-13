@@ -16,12 +16,61 @@ import { colors } from '../../theme/colors';
 const COMFY_COLAB_URL =
   'https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-comfyui-server.ipynb';
 
-type MobileMediaTab = 'image' | 'video' | 'gallery' | 'setup';
+type MobileMediaTab = 'image' | 'video' | 'graph' | 'gallery' | 'setup';
+
+interface MobileGraphNode {
+  id: string;
+  classType: string;
+  title: string;
+  inputsFrom: string[];
+  scalars: Array<{ key: string; value: string | number | boolean; type: 'string' | 'number' | 'boolean' }>;
+}
+
+function parseMobileWorkflowGraph(raw: string): { ok: true; nodes: MobileGraphNode[] } | { ok: false; error: string } {
+  if (!raw.trim()) return { ok: false, error: 'Load a preset or paste workflow_api.json.' };
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch (e) {
+    return { ok: false, error: `Invalid JSON: ${e instanceof Error ? e.message : String(e)}` };
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, error: 'Workflow must be a ComfyUI API JSON object.' };
+  }
+  const rec = obj as Record<string, unknown>;
+  if (Array.isArray(rec.nodes) && Array.isArray(rec.links)) {
+    return { ok: false, error: 'Use ComfyUI "Save (API Format)" JSON.' };
+  }
+  const nodes: MobileGraphNode[] = [];
+  for (const [id, v] of Object.entries(rec)) {
+    if (id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const n = v as { class_type?: unknown; inputs?: Record<string, unknown>; _meta?: { title?: unknown } };
+    if (typeof n.class_type !== 'string' || !n.inputs || typeof n.inputs !== 'object') continue;
+    const title = typeof n._meta?.title === 'string' && n._meta.title.trim() ? n._meta.title.trim() : n.class_type;
+    const inputsFrom: string[] = [];
+    const scalars: MobileGraphNode['scalars'] = [];
+    for (const [k, iv] of Object.entries(n.inputs)) {
+      if (Array.isArray(iv) && typeof iv[0] === 'string') {
+        inputsFrom.push(`${k} ← #${iv[0]}`);
+      } else if (typeof iv === 'string') {
+        scalars.push({ key: k, value: iv, type: 'string' });
+      } else if (typeof iv === 'number' && Number.isFinite(iv)) {
+        scalars.push({ key: k, value: iv, type: 'number' });
+      } else if (typeof iv === 'boolean') {
+        scalars.push({ key: k, value: iv, type: 'boolean' });
+      }
+    }
+    nodes.push({ id, classType: n.class_type, title, inputsFrom, scalars });
+  }
+  if (nodes.length === 0) return { ok: false, error: 'No valid ComfyUI nodes found.' };
+  return { ok: true, nodes };
+}
 
 /**
  * MediaStudioPanel — Mobile companion for Desktop Vibe's ComfyUI Media Studio & FFmpeg editor.
  * Generates images/videos on Desktop's local, LAN, or Colab ComfyUI backend, previews outputs,
- * and lets users paste a Colab ComfyUI connect string right from their phone.
+ * inspects & runs ComfyUI visual node graphs, and connects Colab GPU servers from your phone.
  */
 export function MediaStudioPanel() {
   const [tab, setTab] = useState<MobileMediaTab>('image');
@@ -43,6 +92,11 @@ export function MediaStudioPanel() {
   const [negPrompt, setNegPrompt] = useState('blurry, low quality, distorted');
   const [vidFrames, setVidFrames] = useState('49');
   const [colabInput, setColabInput] = useState('');
+
+  // Mobile Visual Workflow Graph state
+  const [graphJson, setGraphJson] = useState('');
+  const [graphOverrides, setGraphOverrides] = useState<Record<string, string | number | boolean>>({});
+  const [selectedGraphNodeId, setSelectedGraphNodeId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -144,6 +198,46 @@ export function MediaStudioPanel() {
     await load();
   };
 
+  const handleLoadGraphPreset = async (kind: string) => {
+    setBusy(true);
+    const res = await vibeApi.mediaBuildBuiltinGraph({
+      kind,
+      imageParams: { checkpoint: selectedCheckpoint || checkpoints[0] || undefined },
+      videoParams: { checkpoint: selectedCheckpoint || checkpoints[0] || undefined },
+    });
+    setBusy(false);
+    if (!res.success || res.result?.success === false || !res.result?.json) {
+      setStatusMsg(res.result?.error || res.error || 'Failed to load workflow preset');
+      return;
+    }
+    setGraphJson(res.result.json);
+    setGraphOverrides({});
+    setSelectedGraphNodeId(null);
+    setStatusMsg(`Loaded ${kind} graph (${res.result.nodeCount ?? 0} nodes). Tap a node to inspect/edit.`);
+  };
+
+  const handleRunGraph = async () => {
+    if (!graphJson.trim() || !workspaceRoot) {
+      setStatusMsg('Load a workflow graph and connect to an open Desktop workspace.');
+      return;
+    }
+    setBusy(true);
+    setStatusMsg('Running workflow graph on ComfyUI…');
+    const res = await vibeApi.mediaRunCustomWorkflow({
+      rawJson: graphJson,
+      overrides: graphOverrides,
+      workspaceRoot,
+    });
+    setBusy(false);
+    if (!res.success || res.result?.success === false) {
+      setStatusMsg(res.result?.error || res.error || 'Workflow run failed');
+      return;
+    }
+    const first = res.result?.outputs?.[0];
+    setStatusMsg(first ? `Saved → ${first.relativePath}` : 'Workflow completed.');
+    await load();
+  };
+
   const handleApplyColab = async () => {
     if (!colabInput.trim()) return;
     setBusy(true);
@@ -157,6 +251,8 @@ export function MediaStudioPanel() {
     setStatusMsg(`Colab ComfyUI connected${res.result?.preset ? ` (${res.result.preset})` : ''}.`);
     await load();
   };
+
+  const parsedGraph = parseMobileWorkflowGraph(graphJson);
 
   return (
     <View style={styles.container}>
@@ -190,14 +286,22 @@ export function MediaStudioPanel() {
       </View>
 
       <View style={styles.tabRow}>
-        {(['image', 'video', 'gallery', 'setup'] as MobileMediaTab[]).map((t) => (
+        {(['image', 'video', 'graph', 'gallery', 'setup'] as MobileMediaTab[]).map((t) => (
           <TouchableOpacity
             key={t}
             style={[styles.tabBtn, tab === t && styles.tabBtnActive]}
             onPress={() => setTab(t)}
           >
             <Text style={[styles.tabText, tab === t && styles.tabTextActive]}>
-              {t === 'image' ? 'Image' : t === 'video' ? 'Video' : t === 'gallery' ? `Gallery (${gallery.length})` : 'Colab / Setup'}
+              {t === 'image'
+                ? 'Image'
+                : t === 'video'
+                  ? 'Video'
+                  : t === 'graph'
+                    ? 'Graph'
+                    : t === 'gallery'
+                      ? `Gallery (${gallery.length})`
+                      : 'Setup'}
             </Text>
           </TouchableOpacity>
         ))}
@@ -279,6 +383,111 @@ export function MediaStudioPanel() {
               </View>
             )}
           </>
+        )}
+
+        {tab === 'graph' && (
+          <View style={{ gap: 10 }}>
+            <Text style={styles.label}>🕸️ ComfyUI Visual Workflow Graph</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+              {(
+                [
+                  { kind: 'image-txt2img', label: 'Txt2Img' },
+                  { kind: 'image-img2img', label: 'Img2Img' },
+                  { kind: 'image-inpaint', label: 'Inpaint' },
+                  { kind: 'image-upscale', label: 'Upscale' },
+                  { kind: 'video-txt2vid', label: 'LTX Video' },
+                ] as const
+              ).map((p) => (
+                <TouchableOpacity
+                  key={p.kind}
+                  style={styles.chip}
+                  onPress={() => void handleLoadGraphPreset(p.kind)}
+                >
+                  <Text style={styles.chipText}>+ {p.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+
+            {parsedGraph.ok ? (
+              <View style={{ gap: 8 }}>
+                <Text style={styles.muted}>
+                  {parsedGraph.nodes.length} nodes · Tap a node card to edit parameters
+                </Text>
+                {parsedGraph.nodes.map((node) => {
+                  const expanded = selectedGraphNodeId === node.id;
+                  return (
+                    <TouchableOpacity
+                      key={node.id}
+                      style={[styles.setupCard, expanded && { borderWidth: 1, borderColor: colors.mauve }]}
+                      onPress={() => setSelectedGraphNodeId(expanded ? null : node.id)}
+                    >
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={styles.galleryName}>
+                          #{node.id} · {node.title}
+                        </Text>
+                        <Text style={styles.muted}>{node.classType}</Text>
+                      </View>
+                      {node.inputsFrom.length > 0 && (
+                        <Text style={[styles.muted, { color: colors.blue }]}>
+                          Wires: {node.inputsFrom.join(' · ')}
+                        </Text>
+                      )}
+                      {expanded && node.scalars.length > 0 && (
+                        <View style={{ gap: 6, marginTop: 4 }}>
+                          {node.scalars.map((sc) => {
+                            const key = `${node.id}.${sc.key}`;
+                            const val = graphOverrides[key] ?? sc.value;
+                            return (
+                              <View key={key} style={{ gap: 2 }}>
+                                <Text style={styles.muted}>{sc.key}</Text>
+                                <TextInput
+                                  style={styles.input}
+                                  value={String(val)}
+                                  keyboardType={sc.type === 'number' ? 'numeric' : 'default'}
+                                  onChangeText={(txt) =>
+                                    setGraphOverrides((prev) => ({
+                                      ...prev,
+                                      [key]: sc.type === 'number' ? Number(txt) : txt,
+                                    }))
+                                  }
+                                />
+                              </View>
+                            );
+                          })}
+                        </View>
+                      )}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ) : (
+              <Text style={styles.muted}>{parsedGraph.error}</Text>
+            )}
+
+            <Text style={styles.label}>workflow_api.json</Text>
+            <TextInput
+              style={[styles.input, { minHeight: 74, textAlignVertical: 'top' }]}
+              multiline
+              value={graphJson}
+              onChangeText={(v) => {
+                setGraphJson(v);
+                setGraphOverrides({});
+                setSelectedGraphNodeId(null);
+              }}
+              placeholder='Paste ComfyUI API JSON or tap a preset above…'
+              placeholderTextColor={colors.overlay0}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+
+            <TouchableOpacity
+              style={[styles.primaryBtn, (!graphJson.trim() || busy) && styles.disabled]}
+              disabled={!graphJson.trim() || busy}
+              onPress={handleRunGraph}
+            >
+              <Text style={styles.primaryBtnText}>{busy ? 'Running…' : '▶ Run Workflow Graph'}</Text>
+            </TouchableOpacity>
+          </View>
         )}
 
         {tab === 'gallery' && (

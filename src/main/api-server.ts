@@ -515,6 +515,11 @@ const BLOCKED_RPC_EXACT = new Set([
   'config:import',
   'media:start-local',
   'media:stop-local',
+  'media:embed-show',
+  'media:embed-bounds',
+  'media:embed-hide',
+  'media:embed-reload',
+  'media:embed-status',
 ]);
 
 const RPC_FILE_PATH_CHANNELS = new Set([
