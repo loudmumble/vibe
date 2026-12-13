@@ -367,6 +367,7 @@ export class McpClientManager {
   private statusBroadcaster: ((statuses: McpServerStatus[]) => void) | null = null;
   private toolRefreshInFlight = new Map<string, Promise<McpServerStatus | null>>();
   private toolRefreshPending = new Set<string>();
+  private connectingServerIds = new Set<string>();
   private pendingElicitations = new Map<
     string,
     {
@@ -546,6 +547,7 @@ export class McpClientManager {
     }
     this.errors.delete(id);
 
+    this.connectingServerIds.add(id);
     let transport: StdioClientTransport | StreamableHTTPClientTransport | undefined;
     try {
       if (cfg.transport === 'stdio') {
@@ -650,9 +652,15 @@ export class McpClientManager {
       await this.syncConnectionTools(id, cfg, client, conn, true);
 
       this.connections.set(id, conn);
+      this.connectingServerIds.delete(id);
       rs.attempts = 0;
       rs.authHalted = false;
       rs.nextRetryAt = undefined;
+
+      // Drain any notifications/tools/list_changed received while initial listTools() was pending
+      if (this.toolRefreshPending.has(id) && this.connections.get(id) === conn) {
+        await this.refreshServerTools(id);
+      }
 
       const updatedCfg = getMcpServer(id) ?? cfg;
       this.broadcastSanitizedStatuses();
@@ -682,6 +690,8 @@ export class McpClientManager {
         ...(rs.authHalted ? { authHalted: true } : {}),
         tools: [],
       };
+    } finally {
+      this.connectingServerIds.delete(id);
     }
   }
 
@@ -804,6 +814,9 @@ export class McpClientManager {
     }
 
     if (!this.connections.get(id) || !getMcpServer(id)) {
+      if (this.connectingServerIds.has(id) && getMcpServer(id)) {
+        this.toolRefreshPending.add(id);
+      }
       return null;
     }
 
@@ -996,10 +1009,35 @@ export class McpClientManager {
           const reason = `MCP tool "${tool.name}" on server "${serverId}" is currently disabled`;
           return { success: false, output: reason, error: reason };
         }
-        const currentConn = this.connections.get(serverId);
-        if (currentConn !== owningConn) {
-          const reason = `MCP server "${serverId}" connection is no longer active for this tool registration`;
-          return { success: false, output: reason, error: reason };
+        let activeConn = this.connections.get(serverId);
+        if (activeConn !== owningConn) {
+          const rs = this.reconnectStates.get(serverId);
+          const isReplaced = activeConn !== undefined;
+          const isIntentional = Boolean(rs?.intentionalDisconnect);
+          if (isReplaced || isIntentional) {
+            const reason = `MCP server "${serverId}" connection is no longer active for this tool registration`;
+            return { success: false, output: reason, error: reason };
+          }
+          // Unexpected disconnect (connection absent, not replaced, not intentionally disconnected):
+          // attempt single-flight reconnect and re-validate tool registration before invoking.
+          const reconnected = await this.ensureConnected(serverId);
+          const healedConn = this.connections.get(serverId);
+          const postCfg = getMcpServer(serverId);
+          const healedTool = healedConn?.tools.find((t) => t.name === tool.name);
+          if (
+            !reconnected.connected ||
+            !healedConn ||
+            !postCfg ||
+            (postCfg.disabledTools ?? []).includes(tool.name) ||
+            !healedTool ||
+            healedTool.disabled ||
+            healedTool.quarantined ||
+            !healedConn.registeredIds.has(registeredId)
+          ) {
+            const reason = `MCP server "${serverId}" connection is no longer active for this tool registration`;
+            return { success: false, output: reason, error: reason };
+          }
+          activeConn = healedConn;
         }
 
         const detections = this.defense.analyze(args);
@@ -1029,7 +1067,7 @@ export class McpClientManager {
         };
 
         try {
-          let activeClient = currentConn.client ?? client;
+          let activeClient = activeConn.client ?? client;
           let res: unknown;
           try {
             res = await invokeOnce(activeClient);
@@ -1040,17 +1078,22 @@ export class McpClientManager {
               const reconnected = await this.ensureConnected(serverId);
               if (reconnected.connected) {
                 const postReconnectCfg = getMcpServer(serverId);
-                if (!postReconnectCfg || (postReconnectCfg.disabledTools ?? []).includes(tool.name)) {
-                  const reason = `MCP tool "${tool.name}" on server "${serverId}" is disabled`;
+                const healedConn = this.connections.get(serverId);
+                const healedTool = healedConn?.tools.find((t) => t.name === tool.name);
+                if (
+                  !postReconnectCfg ||
+                  (postReconnectCfg.disabledTools ?? []).includes(tool.name) ||
+                  !healedConn ||
+                  !healedTool ||
+                  healedTool.disabled ||
+                  healedTool.quarantined ||
+                  !healedConn.registeredIds.has(registeredId)
+                ) {
+                  const reason = `MCP tool "${tool.name}" on server "${serverId}" is no longer active or enabled`;
                   return { success: false, output: reason, error: reason };
                 }
-                const healedClient = this.connections.get(serverId)?.client;
-                if (healedClient) {
-                  activeClient = healedClient;
-                  res = await invokeOnce(activeClient);
-                } else {
-                  throw firstErr;
-                }
+                activeClient = healedConn.client;
+                res = await invokeOnce(activeClient);
               } else {
                 this.scheduleReconnect(serverId, reconnected.error ?? firstMsg);
                 throw firstErr;

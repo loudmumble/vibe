@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { VibeIcon } from '../VibeIcon';
 import { APP_VERSION } from '../../version';
 import type { MobileServerConfig } from '../../../main/mobile-server-config';
@@ -15,7 +15,7 @@ import { AccountsSettingsPanel } from './AccountsSettingsPanel';
 import { PermissionsSettingsPanel } from './PermissionsSettingsPanel';
 import { McpSettingsPanel } from './McpSettingsPanel';
 import { RemoteSshPanel } from './RemoteSshPanel';
-import { ComfyUISettingsSection } from './ComfyUISettingsSection';
+import { ComfyUISettingsSection, type ComfyUISettingsHandle } from './ComfyUISettingsSection';
 import {
   CATPPUCCIN_THEMES,
   PRESET_ACCENT_COLORS,
@@ -116,7 +116,14 @@ const SettingsPanel: React.FC = () => {
   const [gpuRestartMsg, setGpuRestartMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [colabConnectInput, setColabConnectInput] = useState('');
   const [colabConnecting, setColabConnecting] = useState(false);
+  const [pendingColabConfirm, setPendingColabConfirm] = useState<{
+    url: string;
+    apiKey: string;
+    contextSize: number;
+    model?: string;
+  } | null>(null);
   const [colabStatus, setColabStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const comfySettingsRef = useRef<ComfyUISettingsHandle | null>(null);
 
   // System prompt preset editing state
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
@@ -213,16 +220,22 @@ const SettingsPanel: React.FC = () => {
     });
   }, []);
 
-  const handleApplyColabConnect = async () => {
+  const handleRequestColabConnect = () => {
     const parsed = parseColabConnectString(colabConnectInput);
     if (!parsed.ok) {
+      setPendingColabConfirm(null);
       setColabStatus({ ok: false, text: parsed.error });
       return;
     }
+    setColabStatus(null);
+    setPendingColabConfirm(parsed.config);
+  };
 
+  const handleConfirmColabConnect = async () => {
+    if (!pendingColabConfirm) return;
+    const { url, apiKey, contextSize, model } = pendingColabConfirm;
     setColabConnecting(true);
     setColabStatus(null);
-    const { url, apiKey, contextSize, model } = parsed.config;
     try {
       const res = await window.electronAPI.orchestratorConfigureProvider('llamacpp', {
         enabled: true,
@@ -239,6 +252,37 @@ const SettingsPanel: React.FC = () => {
         setColabStatus({ ok: false, text: res?.error || 'Failed to configure Colab llama.cpp backend' });
         return;
       }
+      if (res.superseded) {
+        // Reload only authoritative llamacpp fields without clobbering unrelated drafts
+        // and without invoking refreshModels() from a superseded update.
+        try {
+          const provRes = await window.electronAPI.orchestratorProviders();
+          const liveLlama = provRes?.providers?.find((p) => p.id === 'llamacpp');
+          if (liveLlama) {
+            setProviderState((prev) => ({
+              ...prev,
+              llamacpp: {
+                ...prev.llamacpp,
+                enabled: liveLlama.enabled,
+                mode: liveLlama.llamacppMode ?? prev.llamacpp.mode,
+                baseUrl: liveLlama.baseUrl ?? prev.llamacpp.baseUrl,
+                hasApiKey: Boolean(liveLlama.hasApiKey),
+                apiKey: '',
+                clearApiKey: false,
+                contextSize: liveLlama.llamacppContextSize ?? prev.llamacpp.contextSize,
+                modelsDir: liveLlama.llamacppModelsDir ?? prev.llamacpp.modelsDir,
+                binaryPath: liveLlama.llamacppBinaryPath ?? prev.llamacpp.binaryPath,
+                argsText: liveLlama.llamacppArgs !== undefined ? formatLlamaCliArgs(liveLlama.llamacppArgs) : prev.llamacpp.argsText,
+              },
+            }));
+          }
+        } catch {
+          // best-effort authoritative sync
+        }
+        setPendingColabConfirm(null);
+        setColabStatus({ ok: false, text: 'Another llama.cpp update superseded this connection; reloaded active endpoint.' });
+        return;
+      }
       setProviderState((prev) => ({
         ...prev,
         llamacpp: {
@@ -253,10 +297,6 @@ const SettingsPanel: React.FC = () => {
         },
       }));
       await refreshModels();
-      if (res.superseded) {
-        setColabStatus({ ok: false, text: 'Another llama.cpp update superseded this connection; please verify active endpoint.' });
-        return;
-      }
       if (res.authError) {
         setColabStatus({ ok: false, text: `Saved endpoint, but authentication failed: ${res.authError}` });
         return;
@@ -273,6 +313,7 @@ const SettingsPanel: React.FC = () => {
         });
         return;
       }
+      setPendingColabConfirm(null);
       setColabConnectInput('');
       const modelNote = model ? ` (${model})` : '';
       const hostLabel = (() => { try { return new URL(res.baseUrl || url).host; } catch { return url; } })();
@@ -375,6 +416,14 @@ const SettingsPanel: React.FC = () => {
 
       // Save ghidraHome (always pass value so clearing it persists)
       await window.electronAPI.saveConfig({ ghidraHome: apiKeys.ghidraHome.trim() });
+
+      // Persist any pending ComfyUI / Media Studio draft edits before panel closes/switches
+      if (comfySettingsRef.current) {
+        const mediaSave = await comfySettingsRef.current.savePending();
+        if (!mediaSave.success && mediaSave.error) {
+          errors.push(`comfyui: ${mediaSave.error}`);
+        }
+      }
 
       // Re-check Ollama
       const ollamaUrlToCheck = providerState.ollama.baseUrl || apiKeys.ollamaUrl || undefined;
@@ -863,11 +912,14 @@ const SettingsPanel: React.FC = () => {
                                   <input
                                     type="password"
                                     value={colabConnectInput}
-                                    onChange={(e) => setColabConnectInput(e.target.value)}
+                                    onChange={(e) => {
+                                      setColabConnectInput(e.target.value);
+                                      if (pendingColabConfirm) setPendingColabConfirm(null);
+                                    }}
                                     onKeyDown={(e) => {
                                       if (e.key === 'Enter' && colabConnectInput.trim() && !colabConnecting) {
                                         e.preventDefault();
-                                        void handleApplyColabConnect();
+                                        handleRequestColabConnect();
                                       }
                                     }}
                                     placeholder="vibe-colab://connect?url=https://...&key=..."
@@ -876,13 +928,44 @@ const SettingsPanel: React.FC = () => {
                                   />
                                   <button
                                     type="button"
-                                    onClick={() => void handleApplyColabConnect()}
+                                    onClick={handleRequestColabConnect}
                                     disabled={colabConnecting || !colabConnectInput.trim()}
                                     className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30 disabled:opacity-40 font-medium shrink-0"
                                   >
-                                    {colabConnecting ? 'Connecting…' : 'Connect'}
+                                    {colabConnecting ? 'Connecting…' : 'Review'}
                                   </button>
                                 </div>
+                                {pendingColabConfirm && (
+                                  <div className="p-2 rounded border border-yellow/40 bg-yellow/10 space-y-1.5">
+                                    <p className="text-[11px] text-text">
+                                      Replace active <span className="font-mono">llama.cpp</span> endpoint with{' '}
+                                      <span className="font-mono text-yellow break-all">{pendingColabConfirm.url}</span>
+                                      {pendingColabConfirm.model ? ` (${pendingColabConfirm.model})` : ''} ·{' '}
+                                      {Math.round(pendingColabConfirm.contextSize / 1024)}K ctx?
+                                    </p>
+                                    <p className="text-[10px] text-subtext0">
+                                      Confirm this URL belongs to your Colab notebook session. Future llama.cpp inference requests will be sent to this host (embeddings remain local).
+                                    </p>
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={colabConnecting}
+                                        onClick={() => void handleConfirmColabConnect()}
+                                        className="px-2.5 py-1 text-[11px] rounded bg-green/25 text-green hover:bg-green/35 disabled:opacity-40 font-medium"
+                                      >
+                                        {colabConnecting ? 'Connecting…' : 'Confirm & Switch'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={colabConnecting}
+                                        onClick={() => setPendingColabConfirm(null)}
+                                        className="px-2 py-1 text-[11px] rounded bg-surface1 text-subtext0 hover:text-text"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                                 {colabStatus && (
                                   <p className={`text-[11px] ${colabStatus.ok ? 'text-green' : 'text-red'}`}>
                                     {colabStatus.text}
@@ -1297,7 +1380,7 @@ const SettingsPanel: React.FC = () => {
               )}
             </div>
           )}
-          <ComfyUISettingsSection />
+          <ComfyUISettingsSection ref={comfySettingsRef} />
         </>}
 
         {activeTab === 'models' && (

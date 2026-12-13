@@ -1455,6 +1455,7 @@ export interface ProviderInfo {
 export interface OrchestratorProvidersResponse {
   success: boolean;
   providers?: ProviderInfo[];
+  capabilities?: { colabSafeConfigure?: boolean };
   error?: string;
 }
 

@@ -367,7 +367,12 @@ export const vibeApi = {
 
   // Remote Desktop Settings (Providers, Permissions, Sandbox, MCP)
   listProviders: () =>
-    safeRpc<{ success?: boolean; providers?: RemoteProviderInfo[]; settings?: Record<string, unknown> }>('orchestrator:providers'),
+    safeRpc<{
+      success?: boolean;
+      providers?: RemoteProviderInfo[];
+      capabilities?: { colabSafeConfigure?: boolean };
+      settings?: Record<string, unknown>;
+    }>('orchestrator:providers'),
 
   configureProvider: (providerId: string, update: Record<string, unknown>) =>
     safeRpc<{

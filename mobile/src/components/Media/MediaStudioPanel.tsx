@@ -61,7 +61,10 @@ export function MediaStudioPanel() {
         const inv = await vibeApi.mediaInventory();
         const ckpts = inv.result?.inventory?.checkpoints ?? [];
         setCheckpoints(ckpts);
-        if (!selectedCheckpoint && ckpts[0]) setSelectedCheckpoint(ckpts[0]);
+        setSelectedCheckpoint((prev) => (prev && ckpts.includes(prev) ? prev : (ckpts[0] ?? '')));
+      } else {
+        setCheckpoints([]);
+        setSelectedCheckpoint('');
       }
     }
     if (cwd) {
@@ -71,7 +74,7 @@ export function MediaStudioPanel() {
       }
     }
     setLoading(false);
-  }, [selectedCheckpoint]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -167,7 +170,16 @@ export function MediaStudioPanel() {
         <View style={styles.headerActions}>
           {loading && <ActivityIndicator size="small" color={colors.mauve} />}
           {online && (
-            <TouchableOpacity onPress={async () => { await vibeApi.mediaFreeVram(); setStatusMsg('Freed ComfyUI VRAM.'); }}>
+            <TouchableOpacity
+              onPress={async () => {
+                const res = await vibeApi.mediaFreeVram();
+                if (!res.success || res.result?.success === false) {
+                  setStatusMsg(res.result?.error || res.error || 'Failed to free ComfyUI VRAM.');
+                } else {
+                  setStatusMsg('Freed ComfyUI VRAM.');
+                }
+              }}
+            >
               <Text style={styles.linkYellow}>Free VRAM</Text>
             </TouchableOpacity>
           )}
@@ -218,7 +230,7 @@ export function MediaStudioPanel() {
               <>
                 <Text style={styles.label}>Checkpoint</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-                  {checkpoints.slice(0, 8).map((c) => (
+                  {checkpoints.map((c) => (
                     <TouchableOpacity
                       key={c}
                       style={[styles.chip, selectedCheckpoint === c && styles.chipActive]}

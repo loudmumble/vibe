@@ -307,8 +307,26 @@ const App: React.FC = () => {
   const activeFileId = useEditorStore(s => s.activeFileId);
   const activeFile   = files.find(f => f.id === activeFileId);
   const edSplitFileId = useEditorStore(s => s.splitFileId);
-  const edSplitFileName = useEditorStore(s => s.files.find(f => f.id === s.splitFileId)?.name ?? 'Split');
+  const edSplitFile = files.find(f => f.id === edSplitFileId);
+  const edSplitFileName = edSplitFile?.name ?? 'Split';
   const edTutorTabActive = useEditorStore(s => s.activeFileId === '__virtual_tutor');
+  const [blockedSaveNotice, setBlockedSaveNotice] = useState<string | null>(null);
+  const blockedSaveTimerRef = useRef<number | null>(null);
+  const showBlockedSaveNotice = useCallback((msg: string) => {
+    setBlockedSaveNotice(msg);
+    if (blockedSaveTimerRef.current !== null) {
+      window.clearTimeout(blockedSaveTimerRef.current);
+    }
+    blockedSaveTimerRef.current = window.setTimeout(() => {
+      setBlockedSaveNotice(null);
+      blockedSaveTimerRef.current = null;
+    }, 4500);
+  }, []);
+  useEffect(() => () => {
+    if (blockedSaveTimerRef.current !== null) {
+      window.clearTimeout(blockedSaveTimerRef.current);
+    }
+  }, []);
 
   // Helper: switch bottom panel and mark it visited (keep-alive)
   const switchBottomPanel = useCallback((panel: BottomPanel) => {
@@ -346,6 +364,12 @@ const App: React.FC = () => {
     const { files: storeFiles, activeFileId: currentId } = useEditorStore.getState();
     const fileToSave = storeFiles.find(f => f.id === currentId);
     if (!fileToSave) return;
+    if (fileToSave.binaryInfo || isMediaFilePath(fileToSave.path)) {
+      showBlockedSaveNotice(
+        `Cannot Save As "${fileToSave.name}": media and binary tabs are read-only in the text editor. Use Media Studio to export or edit media files.`,
+      );
+      return;
+    }
     const r = await window.electronAPI.saveFileDialog({
       defaultPath: fileToSave.path || fileToSave.name,
     });
@@ -354,7 +378,7 @@ const App: React.FC = () => {
     if (writeResult.success) {
       useEditorStore.getState().updateFilePath(fileToSave.id, r.filePath);
     }
-  }, []);
+  }, [showBlockedSaveNotice]);
 
   // --- New file handler ---
   const handleNewFile = useCallback(() => {
@@ -690,11 +714,17 @@ const App: React.FC = () => {
 
     // Handle menu:save — delegate to Monaco editor (for format-on-save) with direct-save / Save As fallback
     unsubs.push(window.electronAPI.onMenuSave(() => {
+      const { files: storeFiles, activeFileId: currentActiveId } = useEditorStore.getState();
+      const fileToSave = storeFiles.find(f => f.id === currentActiveId);
+      if (fileToSave && (fileToSave.binaryInfo || isMediaFilePath(fileToSave.path))) {
+        showBlockedSaveNotice(
+          `Cannot save "${fileToSave.name}": media and binary tabs are read-only in the text editor. Use Media Studio to edit or export media files.`,
+        );
+        return;
+      }
       const saveEvent = new CustomEvent('vibe:editor-save', { cancelable: true });
       const notHandledByEditor = window.dispatchEvent(saveEvent);
       if (!notHandledByEditor) return;
-      const { files: storeFiles, activeFileId: currentActiveId } = useEditorStore.getState();
-      const fileToSave = storeFiles.find(f => f.id === currentActiveId);
       if (!fileToSave) return;
       if (fileToSave.path) {
         window.electronAPI.writeFile(fileToSave.path, fileToSave.content)
@@ -1437,9 +1467,24 @@ const App: React.FC = () => {
                         <button onClick={() => useEditorStore.getState().closeSplit()}
                           className="text-subtext0 hover:text-red text-xs px-1 cursor-pointer">×</button>
                       </div>
-                      <Suspense fallback={<PanelLoader name="Editor" />}>
-                        <CodeEditor splitFileId={edSplitFileId} />
-                      </Suspense>
+                      {edSplitFile?.binaryInfo ? (
+                        <BinaryAnalysisPanel
+                          filePath={edSplitFile.path}
+                          fileName={edSplitFile.name}
+                          fileSize={edSplitFile.binaryInfo.fileSize}
+                        />
+                      ) : edSplitFile && isMediaFilePath(edSplitFile.path) ? (
+                        <MediaViewer
+                          filePath={edSplitFile.path}
+                          fileName={edSplitFile.name}
+                          workspaceRoot={currentPath || orchestratorCwd || ''}
+                          onOpenMediaStudio={() => switchRightPanel('media')}
+                        />
+                      ) : (
+                        <Suspense fallback={<PanelLoader name="Editor" />}>
+                          <CodeEditor splitFileId={edSplitFileId} />
+                        </Suspense>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1533,9 +1578,24 @@ const App: React.FC = () => {
                         <button onClick={() => useEditorStore.getState().closeSplit()}
                           className="text-subtext0 hover:text-red text-xs px-1 cursor-pointer">×</button>
                       </div>
-                      <Suspense fallback={<PanelLoader name="Editor" />}>
-                        <CodeEditor splitFileId={edSplitFileId} />
-                      </Suspense>
+                      {edSplitFile?.binaryInfo ? (
+                        <BinaryAnalysisPanel
+                          filePath={edSplitFile.path}
+                          fileName={edSplitFile.name}
+                          fileSize={edSplitFile.binaryInfo.fileSize}
+                        />
+                      ) : edSplitFile && isMediaFilePath(edSplitFile.path) ? (
+                        <MediaViewer
+                          filePath={edSplitFile.path}
+                          fileName={edSplitFile.name}
+                          workspaceRoot={currentPath || orchestratorCwd || ''}
+                          onOpenMediaStudio={() => switchRightPanel('media')}
+                        />
+                      ) : (
+                        <Suspense fallback={<PanelLoader name="Editor" />}>
+                          <CodeEditor splitFileId={edSplitFileId} />
+                        </Suspense>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1594,6 +1654,23 @@ const App: React.FC = () => {
       </div>
 
       <StatusBar onTogglePanel={(panel) => switchRightPanel(panel as RightPanel)} />
+      {blockedSaveNotice && (
+        <div
+          role="status"
+          className="fixed bottom-10 right-4 z-50 max-w-md rounded-lg border border-yellow/40 bg-mantle/95 px-3 py-2 text-xs text-yellow shadow-lg flex items-center gap-2"
+        >
+          <span>⚠</span>
+          <span className="flex-1 text-text">{blockedSaveNotice}</span>
+          <button
+            type="button"
+            onClick={() => setBlockedSaveNotice(null)}
+            className="text-subtext0 hover:text-text px-1"
+            aria-label="Dismiss notice"
+          >
+            ×
+          </button>
+        </div>
+      )}
       <GamificationOverlay />
 
       {showQuickOpen && currentPath && (

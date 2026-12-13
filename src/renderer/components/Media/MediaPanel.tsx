@@ -36,6 +36,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     remixPrompt,
     remixNegativePrompt,
     remixSeed,
+    remixNonce,
     config,
     colabNotebookUrl,
     health,
@@ -89,8 +90,16 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [controlNetStrength, setControlNetStrength] = useState(0.75);
   const [upscaleModel, setUpscaleModel] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [sourceImagePreviewUrl, setSourceImagePreviewUrl] = useState('');
-  const [maskPngBase64, setMaskPngBase64] = useState('');
+  const [sourceImagePreview, setSourceImagePreview] = useState<{
+    dataUrl: string;
+    filePath: string;
+    workspaceRoot: string;
+  } | null>(null);
+  const [maskBinding, setMaskBinding] = useState<{
+    dataUrl: string;
+    filePath: string;
+    workspaceRoot: string;
+  } | null>(null);
 
   // Quick FFmpeg Image Edit state
   const [imgEditW, setImgEditW] = useState('');
@@ -104,6 +113,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [vidPrompt, setVidPrompt] = useState('');
   const [vidNegPrompt, setVidNegPrompt] = useState('low quality, jitter, flicker, watermark');
   const [vidEngine, setVidEngine] = useState<'ltx' | 'wan' | 'animatediff'>('ltx');
+  const userSelectedVidEngineRef = useRef(false);
   const [vidCheckpoint, setVidCheckpoint] = useState('');
   const [vidWidth, setVidWidth] = useState(768);
   const [vidHeight, setVidHeight] = useState(512);
@@ -111,12 +121,17 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [vidFps, setVidFps] = useState(24);
   const [vidSteps, setVidSteps] = useState(25);
 
-  // Video FFmpeg Editor state
+  // Video FFmpeg Editor state (scoped to the currently selected clip + workspace)
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
-  const [videoPreviewUrl, setVideoPreviewUrl] = useState('');
-  const [videoProbe, setVideoProbe] = useState<MediaProbeData | null>(null);
+  const [videoClipState, setVideoClipState] = useState<{
+    filePath: string;
+    workspaceRoot: string;
+    previewUrl: string;
+    probe: MediaProbeData | null;
+    loaded: boolean;
+  } | null>(null);
   const [trimStart, setTrimStart] = useState('0');
-  const [trimEnd, setTrimEnd] = useState('5');
+  const [trimEnd, setTrimEnd] = useState('');
   const [exportFormat, setExportFormat] = useState<'mp4' | 'webm' | 'gif'>('mp4');
   const [exportSpeed, setExportSpeed] = useState('1');
   const [exportFps, setExportFps] = useState('');
@@ -124,22 +139,54 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [muteAudio, setMuteAudio] = useState(false);
   const [concatSelected, setConcatSelected] = useState<string[]>([]);
 
-  // Custom Workflows state
+  // Custom Workflows state (controls & overrides bound strictly to inspected draft)
   const [customJson, setCustomJson] = useState('');
   const [workflowParams, setWorkflowParams] = useState<MediaWorkflowParam[]>([]);
   const [workflowOverrides, setWorkflowOverrides] = useState<Record<string, string | number | boolean>>({});
+  const inspectedWorkflowJsonRef = useRef<string | null>(null);
+  const inspectSeqRef = useRef(0);
 
-  // Gallery state
+  // Gallery state (workspace-isolated, bounded LRU cache + deduped in-flight reads)
   const [galleryFilter, setGalleryFilter] = useState<'all' | 'image' | 'video'>('all');
   const [thumbCache, setThumbCache] = useState<Record<string, string>>({});
+  const thumbCacheRef = useRef<Record<string, string>>({});
+  const thumbInFlightRef = useRef<Set<string>>(new Set());
+  const thumbBytesRef = useRef<Record<string, number>>({});
   const [compareMode, setCompareMode] = useState(false);
   const [compareLeft, setCompareLeft] = useState('');
   const [compareRight, setCompareRight] = useState('');
   const [compareSplit, setCompareSplit] = useState(50);
+  const [comparePairCache, setComparePairCache] = useState<
+    Record<string, { dataUrl?: string; loading?: boolean; error?: string }>
+  >({});
+  const comparePairInFlightRef = useRef<Set<string>>(new Set());
 
   // Action feedback
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const lastAppliedRemixNonceRef = useRef(0);
+
+  const thumbKey = (root: string, filePath: string) => `${root}\0${filePath}`;
+
+  const runBusyOp = async <T,>(fn: () => Promise<T>): Promise<T | null> => {
+    setBusy(true);
+    try {
+      return await fn();
+    } catch (err) {
+      setBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updateCustomJson = (nextJson: string) => {
+    inspectSeqRef.current += 1;
+    inspectedWorkflowJsonRef.current = null;
+    setCustomJson(nextJson);
+    setWorkflowParams([]);
+    setWorkflowOverrides({});
+  };
 
   // Initial load + live progress subscription
   useEffect(() => {
@@ -162,87 +209,118 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     setCfgAutoFreeVram(config.autoFreeVram);
   }, [config]);
 
-  // Auto-select first detected checkpoint/upscaler/video engine
+  // Reconcile model & video-engine selections against the active ComfyUI inventory
   useEffect(() => {
-    if (!inventory) return;
-    if (!checkpoint && inventory.checkpoints.length > 0) setCheckpoint(inventory.checkpoints[0]);
-    if (!vidCheckpoint && inventory.checkpoints.length > 0) setVidCheckpoint(inventory.checkpoints[0]);
-    if (!upscaleModel && inventory.upscalers.length > 0) setUpscaleModel(inventory.upscalers[0]);
-    if (inventory.hasWanVideo && !inventory.hasLtxVideo) setVidEngine('wan');
-    else if (inventory.hasLtxVideo) setVidEngine('ltx');
-  }, [inventory, checkpoint, vidCheckpoint, upscaleModel]);
+    if (!inventory) {
+      setCheckpoint('');
+      setVidCheckpoint('');
+      setUpscaleModel('');
+      return;
+    }
+    setCheckpoint((prev) =>
+      prev && inventory.checkpoints.includes(prev) ? prev : (inventory.checkpoints[0] ?? ''),
+    );
+    setVidCheckpoint((prev) =>
+      prev && inventory.checkpoints.includes(prev) ? prev : (inventory.checkpoints[0] ?? ''),
+    );
+    setUpscaleModel((prev) =>
+      prev && inventory.upscalers.includes(prev) ? prev : (inventory.upscalers[0] ?? ''),
+    );
+    setVidEngine((prev) => {
+      const supported =
+        prev === 'ltx'
+          ? inventory.hasLtxVideo
+          : prev === 'wan'
+            ? inventory.hasWanVideo
+            : true;
+      if (userSelectedVidEngineRef.current && supported) {
+        return prev;
+      }
+      if (inventory.hasLtxVideo) return 'ltx';
+      if (inventory.hasWanVideo) return 'wan';
+      return 'animatediff';
+    });
+  }, [inventory]);
 
-  // Sync Remix state from store
+  // Sync Remix state from store via monotonic remixNonce so repeated clicks & empty strings always apply
   useEffect(() => {
-    if (remixPrompt) setPrompt(remixPrompt);
-    if (remixNegativePrompt) setNegativePrompt(remixNegativePrompt);
-    if (remixSeed) setSeed(remixSeed);
-  }, [remixPrompt, remixNegativePrompt, remixSeed]);
+    if (remixNonce === 0 || remixNonce === lastAppliedRemixNonceRef.current) return;
+    lastAppliedRemixNonceRef.current = remixNonce;
+    setPrompt(remixPrompt);
+    setNegativePrompt(remixNegativePrompt);
+    setSeed(remixSeed);
+  }, [remixNonce, remixPrompt, remixNegativePrompt, remixSeed]);
 
   // Load source image preview for Img2Img / Inpaint / Upscale / Remove BG
+  // Immediately clear preview & mask when source or workspace changes so image A's mask cannot submit for image B
   useEffect(() => {
+    setSourceImagePreview(null);
+    setMaskBinding(null);
     if (!selectedSourceImage || !workspaceRoot) {
-      setSourceImagePreviewUrl('');
       return;
     }
     let alive = true;
-    window.electronAPI.mediaReadAsset(selectedSourceImage, workspaceRoot).then((res) => {
-      if (!alive) return;
-      if (res.success && res.dataUrl && res.mediaType === 'image') {
-        setSourceImagePreviewUrl(res.dataUrl);
-      } else {
-        setSourceImagePreviewUrl('');
-      }
-    });
-    return () => { alive = false; };
+    const reqPath = selectedSourceImage;
+    const reqRoot = workspaceRoot;
+    window.electronAPI
+      .mediaReadAsset(reqPath, reqRoot)
+      .then((res) => {
+        if (!alive) return;
+        if (res.success && res.dataUrl && res.mediaType === 'image') {
+          setSourceImagePreview({ dataUrl: res.dataUrl, filePath: reqPath, workspaceRoot: reqRoot });
+        } else {
+          setSourceImagePreview(null);
+        }
+      })
+      .catch(() => {
+        if (alive) setSourceImagePreview(null);
+      });
+    return () => {
+      alive = false;
+    };
   }, [selectedSourceImage, workspaceRoot]);
 
-  // Load source video preview & probe info for FFmpeg editor
+  // Load source video preview & probe info for FFmpeg editor, strictly scoped to (workspaceRoot, selectedSourceVideo)
   useEffect(() => {
+    setVideoClipState(null);
+    setTrimStart('0');
+    setTrimEnd('');
     if (!selectedSourceVideo || !workspaceRoot) {
-      setVideoPreviewUrl('');
-      setVideoProbe(null);
       return;
     }
     let alive = true;
+    const reqPath = selectedSourceVideo;
+    const reqRoot = workspaceRoot;
     Promise.all([
-      window.electronAPI.mediaReadAsset(selectedSourceVideo, workspaceRoot),
-      window.electronAPI.mediaProbe(selectedSourceVideo, workspaceRoot),
+      window.electronAPI.mediaReadAsset(reqPath, reqRoot).catch(() => ({
+        success: false as const,
+        dataUrl: undefined,
+        mediaType: undefined,
+      })),
+      window.electronAPI.mediaProbe(reqPath, reqRoot).catch(() => ({
+        success: false as const,
+        info: undefined,
+      })),
     ]).then(([asset, probe]) => {
       if (!alive) return;
-      if (asset.success && asset.dataUrl && asset.mediaType === 'video') {
-        setVideoPreviewUrl(asset.dataUrl);
-      } else {
-        setVideoPreviewUrl('');
-      }
-      if (probe.success && probe.info) {
-        setVideoProbe(probe.info);
-        if (probe.info.durationSec) {
-          setTrimStart('0');
-          setTrimEnd(probe.info.durationSec.toFixed(2));
-        }
+      const previewUrl = asset.success && asset.dataUrl && asset.mediaType === 'video' ? asset.dataUrl : '';
+      const probeInfo = probe.success && probe.info ? probe.info : null;
+      setVideoClipState({
+        filePath: reqPath,
+        workspaceRoot: reqRoot,
+        previewUrl,
+        probe: probeInfo,
+        loaded: true,
+      });
+      if (probeInfo?.durationSec !== undefined && Number.isFinite(probeInfo.durationSec)) {
+        setTrimStart('0');
+        setTrimEnd(probeInfo.durationSec.toFixed(2));
       }
     });
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+    };
   }, [selectedSourceVideo, workspaceRoot]);
-
-  // Lazy-load image thumbnails when Gallery tab is active
-  useEffect(() => {
-    if (activeSubTab !== 'gallery' || !workspaceRoot) return;
-    let alive = true;
-    const toLoad = gallery
-      .filter((item) => item.mediaType === 'image' && item.sizeBytes <= 8 * 1024 * 1024 && !thumbCache[item.filePath])
-      .slice(0, 24);
-    for (const item of toLoad) {
-      window.electronAPI.mediaReadAsset(item.filePath, workspaceRoot).then((res) => {
-        if (!alive) return;
-        if (res.success && res.dataUrl) {
-          setThumbCache((prev) => ({ ...prev, [item.filePath]: res.dataUrl! }));
-        }
-      });
-    }
-    return () => { alive = false; };
-  }, [activeSubTab, gallery, workspaceRoot, thumbCache]);
 
   const galleryImages = useMemo(() => gallery.filter((g) => g.mediaType === 'image'), [gallery]);
   const galleryVideos = useMemo(() => gallery.filter((g) => g.mediaType === 'video'), [gallery]);
@@ -250,6 +328,167 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     if (galleryFilter === 'all') return gallery;
     return gallery.filter((g) => g.mediaType === galleryFilter);
   }, [gallery, galleryFilter]);
+
+  // Keep concat selection scoped to the active workspace and current gallery videos
+  useEffect(() => {
+    setConcatSelected([]);
+    setCompareLeft('');
+    setCompareRight('');
+    setComparePairCache({});
+    comparePairInFlightRef.current.clear();
+  }, [workspaceRoot]);
+
+  useEffect(() => {
+    const validVideoPaths = new Set(galleryVideos.map((v) => v.filePath));
+    setConcatSelected((prev) => {
+      const next = prev.filter((p) => validVideoPaths.has(p));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [galleryVideos]);
+
+  // Evict thumbnail cache entries that belong to another workspace or left the current gallery
+  useEffect(() => {
+    const activeKeys = new Set(
+      workspaceRoot ? gallery.map((item) => thumbKey(workspaceRoot, item.filePath)) : [],
+    );
+    setThumbCache((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (activeKeys.has(k)) {
+          next[k] = v;
+        } else {
+          changed = true;
+          delete thumbBytesRef.current[k];
+        }
+      }
+      if (!changed) return prev;
+      thumbCacheRef.current = next;
+      return next;
+    });
+  }, [gallery, workspaceRoot]);
+
+  // Lazy-load image thumbnails when Gallery tab is active (deduped in-flight + bounded cache)
+  useEffect(() => {
+    if (activeSubTab !== 'gallery' || !workspaceRoot) return;
+    let alive = true;
+    const MAX_THUMB_ENTRIES = 48;
+    const MAX_THUMB_TOTAL_BYTES = 32 * 1024 * 1024;
+    const reqRoot = workspaceRoot;
+    const toLoad = gallery
+      .filter((item) => {
+        if (item.mediaType !== 'image' || item.sizeBytes > 8 * 1024 * 1024) return false;
+        const key = thumbKey(reqRoot, item.filePath);
+        return !thumbCacheRef.current[key] && !thumbInFlightRef.current.has(key);
+      })
+      .slice(0, 24);
+
+    for (const item of toLoad) {
+      const key = thumbKey(reqRoot, item.filePath);
+      thumbInFlightRef.current.add(key);
+      window.electronAPI
+        .mediaReadAsset(item.filePath, reqRoot)
+        .then((res) => {
+          if (!alive) return;
+          if (res.success && res.dataUrl) {
+            const url = res.dataUrl;
+            const estBytes = url.length;
+            setThumbCache((prev) => {
+              const next: Record<string, string> = { ...prev, [key]: url };
+              thumbBytesRef.current[key] = estBytes;
+              const keys = Object.keys(next);
+              let totalBytes = keys.reduce((acc, k) => acc + (thumbBytesRef.current[k] ?? next[k].length), 0);
+              while (keys.length > MAX_THUMB_ENTRIES || totalBytes > MAX_THUMB_TOTAL_BYTES) {
+                const oldest = keys.shift();
+                if (!oldest || oldest === key) break;
+                totalBytes -= thumbBytesRef.current[oldest] ?? next[oldest]?.length ?? 0;
+                delete next[oldest];
+                delete thumbBytesRef.current[oldest];
+              }
+              thumbCacheRef.current = next;
+              return next;
+            });
+          }
+        })
+        .catch(() => {
+          // ignore transient thumbnail read error
+        })
+        .finally(() => {
+          thumbInFlightRef.current.delete(key);
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [activeSubTab, gallery, workspaceRoot]);
+
+  // On-demand comparison pair loader so images > 8 MiB still load (or show clear preview limit error)
+  useEffect(() => {
+    if (!compareMode || activeSubTab !== 'gallery' || !workspaceRoot) return;
+    let alive = true;
+    const reqRoot = workspaceRoot;
+    for (const targetPath of [compareLeft, compareRight]) {
+      if (!targetPath) continue;
+      const key = thumbKey(reqRoot, targetPath);
+      if (thumbCacheRef.current[key]) continue;
+      if (comparePairInFlightRef.current.has(key)) continue;
+      if (comparePairCache[key]?.dataUrl || comparePairCache[key]?.error) continue;
+      comparePairInFlightRef.current.add(key);
+      setComparePairCache((prev) => ({ ...prev, [key]: { loading: true } }));
+      window.electronAPI
+        .mediaReadAsset(targetPath, reqRoot)
+        .then((res) => {
+          if (!alive) return;
+          if (res.success && res.dataUrl) {
+            setComparePairCache((prev) => ({ ...prev, [key]: { dataUrl: res.dataUrl } }));
+          } else {
+            setComparePairCache((prev) => ({
+              ...prev,
+              [key]: { error: res.error || 'Image exceeds preview limit and cannot be compared inline.' },
+            }));
+          }
+        })
+        .catch((err: unknown) => {
+          if (!alive) return;
+          setComparePairCache((prev) => ({
+            ...prev,
+            [key]: { error: err instanceof Error ? err.message : 'Failed to load image for comparison.' },
+          }));
+        })
+        .finally(() => {
+          comparePairInFlightRef.current.delete(key);
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [compareMode, activeSubTab, workspaceRoot, compareLeft, compareRight, comparePairCache]);
+
+  const activeSourcePreviewUrl =
+    sourceImagePreview &&
+    sourceImagePreview.filePath === selectedSourceImage &&
+    sourceImagePreview.workspaceRoot === workspaceRoot
+      ? sourceImagePreview.dataUrl
+      : '';
+
+  const hasValidInpaintMask = Boolean(
+    maskBinding &&
+      maskBinding.dataUrl &&
+      maskBinding.filePath === selectedSourceImage &&
+      maskBinding.workspaceRoot === workspaceRoot,
+  );
+
+  const activeVideoClip =
+    videoClipState &&
+    videoClipState.filePath === selectedSourceVideo &&
+    videoClipState.workspaceRoot === workspaceRoot
+      ? videoClipState
+      : null;
+
+  const validConcatSelected = useMemo(() => {
+    const allowed = new Set(galleryVideos.map((v) => v.filePath));
+    return concatSelected.filter((p) => allowed.has(p));
+  }, [concatSelected, galleryVideos]);
 
   const pickWorkspaceFile = async (extensions: string[], onPicked: (filePath: string) => void) => {
     const res = await window.electronAPI.openFileDialog({
@@ -306,20 +545,21 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
         setBanner({ ok: false, text: 'Select a source image to edit.' });
         return;
       }
-      setBusy(true);
-      const res = await window.electronAPI.mediaEditImageBasic({
-        inputPath: selectedSourceImage,
-        workspaceRoot,
-        options: {
-          ...(imgEditW ? { width: Number(imgEditW) } : {}),
-          ...(imgEditH ? { height: Number(imgEditH) } : {}),
-          rotateDeg: imgEditRotate,
-          flipH: imgEditFlipH,
-          flipV: imgEditFlipV,
-          format: imgEditFormat,
-        },
-      });
-      setBusy(false);
+      const res = await runBusyOp(() =>
+        window.electronAPI.mediaEditImageBasic({
+          inputPath: selectedSourceImage,
+          workspaceRoot,
+          options: {
+            ...(imgEditW ? { width: Number(imgEditW) } : {}),
+            ...(imgEditH ? { height: Number(imgEditH) } : {}),
+            rotateDeg: imgEditRotate,
+            flipH: imgEditFlipH,
+            flipV: imgEditFlipV,
+            format: imgEditFormat,
+          },
+        }),
+      );
+      if (!res) return;
       if (!res.success) {
         setBanner({ ok: false, text: res.error || 'Image edit failed' });
       } else {
@@ -343,53 +583,68 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       rembg: 'image-rembg',
     };
 
-    if ((imageMode === 'txt2img' || imageMode === 'img2img' || imageMode === 'inpaint') && !checkpoint.trim()) {
-      setBanner({ ok: false, text: 'Select or enter a ComfyUI checkpoint model.' });
-      return;
+    const trimmedCkpt = checkpoint.trim();
+    if (imageMode === 'txt2img' || imageMode === 'img2img' || imageMode === 'inpaint') {
+      if (!trimmedCkpt) {
+        setBanner({ ok: false, text: 'Select or enter a ComfyUI checkpoint model.' });
+        return;
+      }
+      if (inventory && inventory.checkpoints.length > 0 && !inventory.checkpoints.includes(trimmedCkpt)) {
+        setBanner({ ok: false, text: `Selected checkpoint "${trimmedCkpt}" is not available on this ComfyUI server. Pick an installed model.` });
+        return;
+      }
     }
     if (imageMode !== 'txt2img' && !selectedSourceImage) {
       setBanner({ ok: false, text: 'Select a source image from your workspace or Gallery.' });
       return;
     }
-    if (imageMode === 'inpaint' && !maskPngBase64) {
-      setBanner({ ok: false, text: 'Paint an inpaint mask over the image canvas first.' });
+    if (imageMode === 'inpaint' && !hasValidInpaintMask) {
+      setBanner({ ok: false, text: 'Paint an inpaint mask over the currently selected source image first.' });
       return;
     }
-    if (imageMode === 'upscale' && !upscaleModel.trim()) {
-      setBanner({ ok: false, text: 'Select an installed ComfyUI upscale model.' });
-      return;
+    const trimmedUpscaler = upscaleModel.trim();
+    if (imageMode === 'upscale') {
+      if (!trimmedUpscaler) {
+        setBanner({ ok: false, text: 'Select an installed ComfyUI upscale model.' });
+        return;
+      }
+      if (inventory && inventory.upscalers.length > 0 && !inventory.upscalers.includes(trimmedUpscaler)) {
+        setBanner({ ok: false, text: `Selected upscaler "${trimmedUpscaler}" is not installed on this ComfyUI server.` });
+        return;
+      }
     }
 
-    setBusy(true);
     const parsedSeed = seed.trim() !== '' && Number.isFinite(Number(seed)) ? Number(seed) : undefined;
-    const res = await window.electronAPI.mediaRunBuiltin({
-      kind: kindMap[imageMode],
-      workspaceRoot,
-      imageParams: {
-        prompt,
-        negativePrompt,
-        checkpoint: checkpoint.trim(),
-        width,
-        height,
-        steps,
-        cfg: cfgScale,
-        denoise,
-        sampler,
-        scheduler,
-        seed: parsedSeed,
-        batchSize,
-        sourceImagePath: selectedSourceImage || undefined,
-        maskPngBase64: imageMode === 'inpaint' ? maskPngBase64 : undefined,
-        loraName: loraName || undefined,
-        loraStrength,
-        controlNetName: controlNetName || undefined,
-        controlNetImagePath: controlNetImage || undefined,
-        controlNetStrength,
-        upscaleModel: upscaleModel || undefined,
-        rembgNodeClass: inventory?.rembgNodeClass || undefined,
-      },
-    });
-    setBusy(false);
+    const res = await runBusyOp(() =>
+      window.electronAPI.mediaRunBuiltin({
+        kind: kindMap[imageMode],
+        workspaceRoot,
+        imageParams: {
+          prompt,
+          negativePrompt,
+          checkpoint: trimmedCkpt,
+          width,
+          height,
+          steps,
+          cfg: cfgScale,
+          denoise,
+          sampler,
+          scheduler,
+          seed: parsedSeed,
+          batchSize,
+          sourceImagePath: selectedSourceImage || undefined,
+          maskPngBase64: imageMode === 'inpaint' && hasValidInpaintMask ? maskBinding!.dataUrl : undefined,
+          loraName: loraName || undefined,
+          loraStrength,
+          controlNetName: controlNetName || undefined,
+          controlNetImagePath: controlNetImage || undefined,
+          controlNetStrength,
+          upscaleModel: trimmedUpscaler || undefined,
+          rembgNodeClass: inventory?.rembgNodeClass || undefined,
+        },
+      }),
+    );
+    if (!res) return;
 
     if (!res.success) {
       setBanner({ ok: false, text: res.cancelled ? 'Generation cancelled.' : (res.error || 'Generation failed') });
@@ -418,23 +673,41 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
         setBanner({ ok: false, text: 'Select a source video first.' });
         return;
       }
-      setBusy(true);
-      const start = Number(trimStart);
-      const end = Number(trimEnd);
-      const res = await window.electronAPI.mediaTransformVideo({
-        inputPath: selectedSourceVideo,
-        workspaceRoot,
-        options: {
-          ...(Number.isFinite(start) && start >= 0 ? { startSec: start } : {}),
-          ...(Number.isFinite(end) && end > (Number.isFinite(start) ? start : 0) ? { endSec: end } : {}),
-          ...(exportWidth ? { width: Number(exportWidth) } : {}),
-          ...(exportFps ? { fps: Number(exportFps) } : {}),
-          ...(exportSpeed && Number(exportSpeed) !== 1 ? { speed: Number(exportSpeed) } : {}),
-          muteAudio,
-          format: exportFormat,
-        },
-      });
-      setBusy(false);
+      const hasStart = trimStart.trim() !== '';
+      const hasEnd = trimEnd.trim() !== '';
+      const start = hasStart ? Number(trimStart) : NaN;
+      const end = hasEnd ? Number(trimEnd) : NaN;
+      if (hasStart && (!Number.isFinite(start) || start < 0)) {
+        setBanner({ ok: false, text: 'Invalid trim start: enter a non-negative number of seconds.' });
+        return;
+      }
+      if (hasEnd && (!Number.isFinite(end) || end <= 0)) {
+        setBanner({ ok: false, text: 'Invalid trim end: enter a positive number of seconds.' });
+        return;
+      }
+      if (Number.isFinite(start) && Number.isFinite(end) && end <= start) {
+        setBanner({
+          ok: false,
+          text: `Invalid trim range: end (${end}s) must be greater than start (${start}s).`,
+        });
+        return;
+      }
+      const res = await runBusyOp(() =>
+        window.electronAPI.mediaTransformVideo({
+          inputPath: selectedSourceVideo,
+          workspaceRoot,
+          options: {
+            ...(Number.isFinite(start) && start >= 0 ? { startSec: start } : {}),
+            ...(Number.isFinite(end) && end > 0 ? { endSec: end } : {}),
+            ...(exportWidth ? { width: Number(exportWidth) } : {}),
+            ...(exportFps ? { fps: Number(exportFps) } : {}),
+            ...(exportSpeed && Number(exportSpeed) !== 1 ? { speed: Number(exportSpeed) } : {}),
+            muteAudio,
+            format: exportFormat,
+          },
+        }),
+      );
+      if (!res) return;
       if (!res.success) {
         setBanner({ ok: false, text: res.error || 'Video export failed' });
       } else {
@@ -449,8 +722,13 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       setSetupOpen(true);
       return;
     }
-    if (!vidCheckpoint.trim()) {
+    const trimmedVidCkpt = vidCheckpoint.trim();
+    if (!trimmedVidCkpt) {
       setBanner({ ok: false, text: 'Select or enter a ComfyUI video checkpoint.' });
+      return;
+    }
+    if (inventory && inventory.checkpoints.length > 0 && !inventory.checkpoints.includes(trimmedVidCkpt)) {
+      setBanner({ ok: false, text: `Selected video checkpoint "${trimmedVidCkpt}" is not installed on this ComfyUI server.` });
       return;
     }
     if (videoMode === 'img2vid' && !selectedSourceImage) {
@@ -458,25 +736,26 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       return;
     }
 
-    setBusy(true);
-    const res = await window.electronAPI.mediaRunBuiltin({
-      kind: videoMode === 'img2vid' ? 'video-img2vid' : 'video-txt2vid',
-      workspaceRoot,
-      videoParams: {
-        prompt: vidPrompt,
-        negativePrompt: vidNegPrompt,
-        checkpoint: vidCheckpoint.trim(),
-        engine: vidEngine,
-        width: vidWidth,
-        height: vidHeight,
-        frames: vidFrames,
-        fps: vidFps,
-        steps: vidSteps,
-        sourceImagePath: videoMode === 'img2vid' ? selectedSourceImage : undefined,
-        hasVhsVideoCombine: inventory?.hasVhsVideoCombine ?? false,
-      },
-    });
-    setBusy(false);
+    const res = await runBusyOp(() =>
+      window.electronAPI.mediaRunBuiltin({
+        kind: videoMode === 'img2vid' ? 'video-img2vid' : 'video-txt2vid',
+        workspaceRoot,
+        videoParams: {
+          prompt: vidPrompt,
+          negativePrompt: vidNegPrompt,
+          checkpoint: trimmedVidCkpt,
+          engine: vidEngine,
+          width: vidWidth,
+          height: vidHeight,
+          frames: vidFrames,
+          fps: vidFps,
+          steps: vidSteps,
+          sourceImagePath: videoMode === 'img2vid' ? selectedSourceImage : undefined,
+          hasVhsVideoCombine: inventory?.hasVhsVideoCombine ?? false,
+        },
+      }),
+    );
+    if (!res) return;
 
     if (!res.success) {
       setBanner({ ok: false, text: res.cancelled ? 'Video render cancelled.' : (res.error || 'Video render failed') });
@@ -484,20 +763,27 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       const first = res.outputs?.[0];
       setBanner({ ok: true, text: `Rendered video → ${first?.relativePath ?? 'saved'}` });
       await refreshGallery(workspaceRoot);
-      if (first) setSelectedSourceVideo(first.filePath);
+      if (first) {
+        setSelectedSourceVideo(first.filePath);
+        if (onOpenAssetInEditor) {
+          onOpenAssetInEditor(first.filePath);
+        }
+      }
     }
   };
 
   const handleExtractFrameToInpaint = async () => {
-    if (!selectedSourceVideo || !workspaceRoot) return;
-    const t = videoPreviewRef.current?.currentTime ?? Number(trimStart) ?? 0;
-    setBusy(true);
-    const res = await window.electronAPI.mediaExtractFrame({
-      inputPath: selectedSourceVideo,
-      timestampSec: Number.isFinite(t) ? t : 0,
-      workspaceRoot,
-    });
-    setBusy(false);
+    if (!selectedSourceVideo || !workspaceRoot || !activeVideoClip?.loaded || !activeVideoClip.previewUrl) return;
+    const reqPath = selectedSourceVideo;
+    const t = videoPreviewRef.current?.currentTime ?? (Number(trimStart) || 0);
+    const res = await runBusyOp(() =>
+      window.electronAPI.mediaExtractFrame({
+        inputPath: reqPath,
+        timestampSec: Number.isFinite(t) ? t : 0,
+        workspaceRoot,
+      }),
+    );
+    if (!res) return;
     if (!res.success || !res.outputPath) {
       setBanner({ ok: false, text: res.error || 'Frame extraction failed' });
       return;
@@ -508,16 +794,17 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   };
 
   const handleConcatSelected = async () => {
-    if (concatSelected.length < 2 || !workspaceRoot) {
-      setBanner({ ok: false, text: 'Select at least 2 clips to stitch together.' });
+    if (validConcatSelected.length < 2 || !workspaceRoot) {
+      setBanner({ ok: false, text: 'Select at least 2 clips from the current workspace to stitch together.' });
       return;
     }
-    setBusy(true);
-    const res = await window.electronAPI.mediaConcatVideos({
-      inputPaths: concatSelected,
-      workspaceRoot,
-    });
-    setBusy(false);
+    const res = await runBusyOp(() =>
+      window.electronAPI.mediaConcatVideos({
+        inputPaths: validConcatSelected,
+        workspaceRoot,
+      }),
+    );
+    if (!res) return;
     if (!res.success) {
       setBanner({ ok: false, text: res.error || 'Video stitch failed' });
     } else {
@@ -529,20 +816,34 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
 
   const handleInspectWorkflow = async () => {
     setBanner(null);
-    const res = await window.electronAPI.mediaInspectWorkflow(customJson);
-    if (!res.success) {
-      setBanner({ ok: false, text: res.error || 'Invalid ComfyUI workflow JSON' });
+    const draft = customJson;
+    const seq = ++inspectSeqRef.current;
+    try {
+      const res = await window.electronAPI.mediaInspectWorkflow(draft);
+      if (seq !== inspectSeqRef.current) return;
+      if (!res.success) {
+        inspectedWorkflowJsonRef.current = null;
+        setBanner({ ok: false, text: res.error || 'Invalid ComfyUI workflow JSON' });
+        setWorkflowParams([]);
+        setWorkflowOverrides({});
+        return;
+      }
+      const params = res.params ?? [];
+      inspectedWorkflowJsonRef.current = draft;
+      setWorkflowParams(params);
+      const initial: Record<string, string | number | boolean> = {};
+      for (const p of params) {
+        initial[`${p.nodeId}.${p.inputKey}`] = p.currentValue;
+      }
+      setWorkflowOverrides(initial);
+      setBanner({ ok: true, text: `Loaded ${res.nodeCount} nodes · ${params.length} editable parameters.` });
+    } catch (err) {
+      if (seq !== inspectSeqRef.current) return;
+      inspectedWorkflowJsonRef.current = null;
       setWorkflowParams([]);
-      return;
+      setWorkflowOverrides({});
+      setBanner({ ok: false, text: err instanceof Error ? err.message : 'Failed to inspect workflow JSON' });
     }
-    const params = res.params ?? [];
-    setWorkflowParams(params);
-    const initial: Record<string, string | number | boolean> = {};
-    for (const p of params) {
-      initial[`${p.nodeId}.${p.inputKey}`] = p.currentValue;
-    }
-    setWorkflowOverrides(initial);
-    setBanner({ ok: true, text: `Loaded ${res.nodeCount} nodes · ${params.length} editable parameters.` });
   };
 
   const handleRunCustomWorkflow = async () => {
@@ -550,14 +851,16 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       setBanner({ ok: false, text: 'Open a workspace folder first.' });
       return;
     }
-    setBusy(true);
     setBanner(null);
-    const res = await window.electronAPI.mediaRunCustomWorkflow({
-      rawJson: customJson,
-      overrides: workflowOverrides,
-      workspaceRoot,
-    });
-    setBusy(false);
+    const matchingOverrides = inspectedWorkflowJsonRef.current === customJson ? workflowOverrides : {};
+    const res = await runBusyOp(() =>
+      window.electronAPI.mediaRunCustomWorkflow({
+        rawJson: customJson,
+        overrides: matchingOverrides,
+        workspaceRoot,
+      }),
+    );
+    if (!res) return;
     if (!res.success) {
       setBanner({ ok: false, text: res.error || 'Custom workflow failed' });
     } else {
@@ -909,12 +1212,22 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                   ))}
                 </select>
 
-                {imageMode === 'inpaint' && sourceImagePreviewUrl && (
-                  <MaskCanvas imageDataUrl={sourceImagePreviewUrl} onMaskChange={setMaskPngBase64} />
+                {imageMode === 'inpaint' && activeSourcePreviewUrl && (
+                  <MaskCanvas
+                    key={`${workspaceRoot}\0${selectedSourceImage}`}
+                    imageDataUrl={activeSourcePreviewUrl}
+                    onMaskChange={(dataUrl) =>
+                      setMaskBinding(
+                        dataUrl
+                          ? { dataUrl, filePath: selectedSourceImage, workspaceRoot }
+                          : null,
+                      )
+                    }
+                  />
                 )}
-                {imageMode !== 'inpaint' && sourceImagePreviewUrl && (
+                {imageMode !== 'inpaint' && activeSourcePreviewUrl && (
                   <img
-                    src={sourceImagePreviewUrl}
+                    src={activeSourcePreviewUrl}
                     alt="Source preview"
                     className="max-h-40 rounded border border-surface1 object-contain bg-crust"
                   />
@@ -1156,7 +1469,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
 
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || (imageMode === 'inpaint' && !hasValidInpaintMask)}
               onClick={() => void handleRunImage()}
               className="w-full py-2 rounded bg-mauve text-crust font-semibold hover:opacity-90 disabled:opacity-45"
             >
@@ -1229,25 +1542,38 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                   </select>
                 </div>
 
-                {videoPreviewUrl && (
+                {activeVideoClip?.previewUrl ? (
                   <div className="space-y-1.5">
-                    <video ref={videoPreviewRef} src={videoPreviewUrl} controls className="w-full max-h-48 rounded bg-crust" />
+                    <video
+                      key={`${workspaceRoot}\0${activeVideoClip.filePath}`}
+                      ref={videoPreviewRef}
+                      src={activeVideoClip.previewUrl}
+                      controls
+                      className="w-full max-h-48 rounded bg-crust"
+                    />
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="text-subtext0">
-                        {videoProbe?.width && videoProbe?.height ? `${videoProbe.width}×${videoProbe.height}` : ''}
-                        {videoProbe?.durationSec !== undefined ? ` · ${videoProbe.durationSec.toFixed(2)}s` : ''}
-                        {videoProbe?.fps ? ` · ${videoProbe.fps}fps` : ''}
+                        {activeVideoClip.probe?.width && activeVideoClip.probe?.height
+                          ? `${activeVideoClip.probe.width}×${activeVideoClip.probe.height}`
+                          : ''}
+                        {activeVideoClip.probe?.durationSec !== undefined
+                          ? ` · ${activeVideoClip.probe.durationSec.toFixed(2)}s`
+                          : ''}
+                        {activeVideoClip.probe?.fps ? ` · ${activeVideoClip.probe.fps}fps` : ''}
                       </span>
                       <button
                         type="button"
+                        disabled={busy || !activeVideoClip.loaded}
                         onClick={() => void handleExtractFrameToInpaint()}
-                        className="px-2 py-0.5 rounded bg-pink/20 text-pink hover:bg-pink/30"
+                        className="px-2 py-0.5 rounded bg-pink/20 text-pink hover:bg-pink/30 disabled:opacity-40"
                       >
                         📸 Extract Current Frame → Inpaint
                       </button>
                     </div>
                   </div>
-                )}
+                ) : selectedSourceVideo && !activeVideoClip ? (
+                  <div className="text-[11px] text-subtext0 py-2">Loading selected clip preview…</div>
+                ) : null}
 
                 <div className="grid grid-cols-2 gap-2 p-2.5 rounded border border-surface1 bg-mantle/50">
                   <label className="block">
@@ -1318,11 +1644,11 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                     </div>
                     <button
                       type="button"
-                      disabled={busy || concatSelected.length < 2}
+                      disabled={busy || validConcatSelected.length < 2}
                       onClick={() => void handleConcatSelected()}
                       className="px-3 py-1 rounded bg-green/20 text-green hover:bg-green/30 disabled:opacity-40 text-[11px] font-medium"
                     >
-                      Merge {concatSelected.length} Clips → MP4
+                      Merge {validConcatSelected.length} Clips → MP4
                     </button>
                   </div>
                 )}
@@ -1347,6 +1673,9 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                       className="input text-xs w-full"
                     >
                       <option value="">Select Start Frame…</option>
+                      {selectedSourceImage && !galleryImages.some((g) => g.filePath === selectedSourceImage) && (
+                        <option value={selectedSourceImage}>{selectedSourceImage}</option>
+                      )}
                       {galleryImages.map((g) => (
                         <option key={g.filePath} value={g.filePath}>{g.filename}</option>
                       ))}
@@ -1370,7 +1699,10 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                     <span className="text-[11px] text-subtext0">Video Engine</span>
                     <select
                       value={vidEngine}
-                      onChange={(e) => setVidEngine(e.target.value as 'ltx' | 'wan' | 'animatediff')}
+                      onChange={(e) => {
+                        userSelectedVidEngineRef.current = true;
+                        setVidEngine(e.target.value as 'ltx' | 'wan' | 'animatediff');
+                      }}
                       className="input text-xs w-full mt-0.5"
                     >
                       <option value="ltx">LTX-Video {inventory?.hasLtxVideo ? '✓' : ''}</option>
@@ -1451,7 +1783,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
             <textarea
               rows={6}
               value={customJson}
-              onChange={(e) => setCustomJson(e.target.value)}
+              onChange={(e) => updateCustomJson(e.target.value)}
               placeholder='{"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "..."}}}'
               className="input text-[11px] font-mono w-full"
             />
@@ -1462,7 +1794,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                 onClick={async () => {
                   await pickWorkspaceFile(['json'], async (p) => {
                     const r = await window.electronAPI.readFile(p);
-                    if (r.success && r.content) setCustomJson(r.content);
+                    if (r.success && r.content) updateCustomJson(r.content);
                   });
                 }}
                 className="px-2.5 py-1 rounded bg-surface0 text-subtext1 hover:bg-surface1 text-[11px]"
@@ -1573,45 +1905,67 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
             </div>
 
             {/* Before / After Slider */}
-            {compareMode && galleryImages.length >= 2 && (
-              <div className="p-2 rounded border border-surface1 bg-mantle/60 space-y-2">
-                <div className="grid grid-cols-2 gap-1.5">
-                  <select value={compareLeft} onChange={(e) => setCompareLeft(e.target.value)} className="input text-[11px]">
-                    {galleryImages.map((g) => (
-                      <option key={g.filePath} value={g.filePath}>Before: {g.filename}</option>
-                    ))}
-                  </select>
-                  <select value={compareRight} onChange={(e) => setCompareRight(e.target.value)} className="input text-[11px]">
-                    {galleryImages.map((g) => (
-                      <option key={g.filePath} value={g.filePath}>After: {g.filename}</option>
-                    ))}
-                  </select>
-                </div>
-                {thumbCache[compareLeft] && thumbCache[compareRight] && (
-                  <div className="relative w-full h-48 overflow-hidden rounded bg-crust select-none">
-                    <img src={thumbCache[compareRight]} alt="After" className="absolute inset-0 w-full h-full object-contain" />
-                    <div
-                      className="absolute inset-0 overflow-hidden"
-                      style={{ clipPath: `inset(0 ${100 - compareSplit}% 0 0)` }}
-                    >
-                      <img src={thumbCache[compareLeft]} alt="Before" className="w-full h-full object-contain" />
-                    </div>
-                    <div
-                      className="absolute top-0 bottom-0 w-0.5 bg-mauve pointer-events-none"
-                      style={{ left: `${compareSplit}%` }}
-                    />
+            {compareMode && galleryImages.length >= 2 && (() => {
+              const leftKey = compareLeft ? thumbKey(workspaceRoot, compareLeft) : '';
+              const rightKey = compareRight ? thumbKey(workspaceRoot, compareRight) : '';
+              const leftUrl = (leftKey && (thumbCache[leftKey] || comparePairCache[leftKey]?.dataUrl)) || '';
+              const rightUrl = (rightKey && (thumbCache[rightKey] || comparePairCache[rightKey]?.dataUrl)) || '';
+              const compareErr =
+                (leftKey && comparePairCache[leftKey]?.error) ||
+                (rightKey && comparePairCache[rightKey]?.error) ||
+                '';
+              const compareLoading = Boolean(
+                (leftKey && comparePairCache[leftKey]?.loading) ||
+                  (rightKey && comparePairCache[rightKey]?.loading),
+              );
+              return (
+                <div className="p-2 rounded border border-surface1 bg-mantle/60 space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select value={compareLeft} onChange={(e) => setCompareLeft(e.target.value)} className="input text-[11px]">
+                      {galleryImages.map((g) => (
+                        <option key={g.filePath} value={g.filePath}>Before: {g.filename}</option>
+                      ))}
+                    </select>
+                    <select value={compareRight} onChange={(e) => setCompareRight(e.target.value)} className="input text-[11px]">
+                      {galleryImages.map((g) => (
+                        <option key={g.filePath} value={g.filePath}>After: {g.filename}</option>
+                      ))}
+                    </select>
                   </div>
-                )}
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={compareSplit}
-                  onChange={(e) => setCompareSplit(Number(e.target.value))}
-                  className="w-full accent-mauve"
-                />
-              </div>
-            )}
+                  {leftUrl && rightUrl ? (
+                    <div className="relative w-full h-48 overflow-hidden rounded bg-crust select-none">
+                      <img src={rightUrl} alt="After" className="absolute inset-0 w-full h-full object-contain" />
+                      <div
+                        className="absolute inset-0 overflow-hidden"
+                        style={{ clipPath: `inset(0 ${100 - compareSplit}% 0 0)` }}
+                      >
+                        <img src={leftUrl} alt="Before" className="w-full h-full object-contain" />
+                      </div>
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-mauve pointer-events-none"
+                        style={{ left: `${compareSplit}%` }}
+                      />
+                    </div>
+                  ) : compareErr ? (
+                    <div className="p-3 rounded bg-crust text-[11px] text-yellow text-center">
+                      {compareErr}
+                    </div>
+                  ) : compareLoading ? (
+                    <div className="p-3 rounded bg-crust text-[11px] text-subtext0 text-center">
+                      Loading high-resolution comparison preview…
+                    </div>
+                  ) : null}
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={compareSplit}
+                    onChange={(e) => setCompareSplit(Number(e.target.value))}
+                    className="w-full accent-mauve"
+                  />
+                </div>
+              );
+            })()}
 
             {visibleGallery.length === 0 ? (
               <div className="text-center py-8 text-subtext0 text-xs">
@@ -1619,7 +1973,9 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2">
-                {visibleGallery.map((item) => (
+                {visibleGallery.map((item) => {
+                  const itemThumb = thumbCache[thumbKey(workspaceRoot, item.filePath)];
+                  return (
                   <div key={item.filePath} className="rounded border border-surface1 bg-mantle/60 overflow-hidden flex flex-col">
                     <button
                       type="button"
@@ -1627,8 +1983,8 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                       className="relative h-28 bg-crust flex items-center justify-center overflow-hidden group"
                       title={`Open ${item.filename} in Media Viewer`}
                     >
-                      {item.mediaType === 'image' && thumbCache[item.filePath] ? (
-                        <img src={thumbCache[item.filePath]} alt={item.filename} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                      {item.mediaType === 'image' && itemThumb ? (
+                        <img src={itemThumb} alt={item.filename} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
                       ) : (
                         <span className="text-2xl">{item.mediaType === 'video' ? '🎬' : '🖼️'}</span>
                       )}
@@ -1693,7 +2049,8 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

@@ -21,6 +21,7 @@ interface MediaStoreState {
   remixPrompt: string;
   remixNegativePrompt: string;
   remixSeed: string;
+  remixNonce: number;
 
   config: MediaComfyConfig | null;
   colabNotebookUrl: string;
@@ -29,6 +30,7 @@ interface MediaStoreState {
   inventory: MediaComfyInventory | null;
   localProcess: MediaLocalProcessStatus | null;
   gallery: MediaGalleryItemInfo[];
+  galleryWorkspaceRoot: string | null;
   galleryOutputDir: string;
   activeJob: MediaProgressEvent | null;
   loading: boolean;
@@ -47,6 +49,15 @@ interface MediaStoreState {
   refreshGallery: (workspaceRoot?: string) => Promise<void>;
 }
 
+let galleryRequestSeq = 0;
+let activeGalleryWorkspace: string | null = null;
+let lastComfyConnectionKey: string | null = null;
+
+function computeComfyConnectionKey(cfg: MediaComfyConfig | null | undefined): string | null {
+  if (!cfg) return null;
+  return `${cfg.baseUrl.trim()}|${cfg.authScheme}|${cfg.hasApiKey ? '1' : '0'}`;
+}
+
 export const useMediaStore = create<MediaStoreState>((set, get) => ({
   activeSubTab: 'image',
   imageMode: 'txt2img',
@@ -56,6 +67,7 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   remixPrompt: '',
   remixNegativePrompt: '',
   remixSeed: '',
+  remixNonce: 0,
 
   config: null,
   colabNotebookUrl: 'https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-comfyui-server.ipynb',
@@ -64,6 +76,7 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   inventory: null,
   localProcess: null,
   gallery: [],
+  galleryWorkspaceRoot: null,
   galleryOutputDir: '.vibe/media',
   activeJob: null,
   loading: false,
@@ -74,20 +87,24 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   setVideoMode: (videoMode) => set({ videoMode }),
   setSelectedSourceImage: (selectedSourceImage) => set({ selectedSourceImage }),
   setSelectedSourceVideo: (selectedSourceVideo) => set({ selectedSourceVideo }),
-  applyRemix: (remixPrompt, remixNegativePrompt, remixSeed) =>
+  applyRemix: (remixPrompt, remixNegativePrompt = '', remixSeed = '') =>
     set((s) => ({
       activeSubTab: 'image',
       imageMode: 'txt2img',
       remixPrompt,
-      remixNegativePrompt: remixNegativePrompt ?? s.remixNegativePrompt,
-      remixSeed: remixSeed ?? s.remixSeed,
+      remixNegativePrompt,
+      remixSeed,
+      remixNonce: s.remixNonce + 1,
     })),
   setActiveJob: (activeJob) =>
     set((s) => {
       if (!activeJob) return { activeJob: null };
-      // Preserve last preview image across progress ticks when a tick omits previewDataUrl
-      const previewDataUrl = activeJob.previewDataUrl ?? s.activeJob?.previewDataUrl;
-      return { activeJob: { ...s.activeJob, ...activeJob, previewDataUrl } };
+      // Carry forward fields (including previewDataUrl) only for the same jobId
+      if (s.activeJob && s.activeJob.jobId === activeJob.jobId) {
+        const previewDataUrl = activeJob.previewDataUrl ?? s.activeJob.previewDataUrl;
+        return { activeJob: { ...s.activeJob, ...activeJob, previewDataUrl } };
+      }
+      return { activeJob: { ...activeJob } };
     }),
   sendToImageStudio: (filePath, mode) =>
     set({
@@ -110,8 +127,10 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
         window.electronAPI.mediaHealth(),
       ]);
       const patch: Partial<MediaStoreState> = {};
+      let nextConnectionKey = lastComfyConnectionKey;
       if (cfgRes.success && cfgRes.config) {
         patch.config = cfgRes.config;
+        nextConnectionKey = computeComfyConnectionKey(cfgRes.config);
         if (cfgRes.colabNotebookUrl) patch.colabNotebookUrl = cfgRes.colabNotebookUrl;
         if (cfgRes.localProcess) patch.localProcess = cfgRes.localProcess;
       }
@@ -120,16 +139,36 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
         if (healthRes.ffmpeg) patch.ffmpeg = healthRes.ffmpeg;
         if (healthRes.localProcess) patch.localProcess = healthRes.localProcess;
       }
+      const connectionChanged =
+        nextConnectionKey !== null &&
+        lastComfyConnectionKey !== null &&
+        nextConnectionKey !== lastComfyConnectionKey;
+      if (nextConnectionKey !== null) {
+        lastComfyConnectionKey = nextConnectionKey;
+      }
+      if (connectionChanged) {
+        // Clear stale model inventory immediately whenever the ComfyUI server changes
+        patch.inventory = null;
+      }
       set(patch);
 
       if (healthRes.health?.online) {
+        const expectedConnKey = nextConnectionKey;
         const invRes = await window.electronAPI.mediaInventory();
-        if (invRes.success && invRes.inventory) {
+        if (expectedConnKey !== null && lastComfyConnectionKey !== expectedConnKey) {
+          // Server changed while inventory request was in flight; discard stale response
+        } else if (invRes.success && invRes.inventory) {
           set({ inventory: invRes.inventory });
+        } else if (connectionChanged) {
+          set({ inventory: null });
         }
       }
       if (workspaceRoot) {
         await get().refreshGallery(workspaceRoot);
+      } else {
+        activeGalleryWorkspace = null;
+        galleryRequestSeq += 1;
+        set({ gallery: [], galleryWorkspaceRoot: null });
       }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
@@ -139,12 +178,28 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   },
 
   refreshGallery: async (workspaceRoot) => {
-    if (!workspaceRoot) return;
+    if (!workspaceRoot) {
+      activeGalleryWorkspace = null;
+      galleryRequestSeq += 1;
+      set({ gallery: [], galleryWorkspaceRoot: null });
+      return;
+    }
+    const workspaceChanged = activeGalleryWorkspace !== workspaceRoot;
+    activeGalleryWorkspace = workspaceRoot;
+    const seq = ++galleryRequestSeq;
+    if (workspaceChanged) {
+      // Clear prior project's gallery immediately so stale items cannot render under the new workspace
+      set({ gallery: [], galleryWorkspaceRoot: workspaceRoot });
+    }
     try {
       const res = await window.electronAPI.mediaListGallery(workspaceRoot);
+      if (activeGalleryWorkspace !== workspaceRoot || seq !== galleryRequestSeq) {
+        return;
+      }
       if (res.success && Array.isArray(res.items)) {
         set({
           gallery: res.items,
+          galleryWorkspaceRoot: workspaceRoot,
           ...(res.outputDir ? { galleryOutputDir: res.outputDir } : {}),
         });
       }

@@ -8,14 +8,19 @@ interface MaskCanvasProps {
 /**
  * Interactive HTML5 Canvas mask painter for ComfyUI Inpainting.
  * Painted strokes render semi-transparent magenta over the image and export as a
- * ComfyUI-compatible alpha mask PNG (transparent = keep, opaque = inpaint region).
+ * ComfyUI-compatible alpha mask PNG (transparent alpha=0 = inpaint region,
+ * opaque alpha=255 = keep region, matching LoadImage's 1.0 - alpha mask output).
  */
+const MAX_UNDO_SNAPSHOTS = 20;
+const MAX_UNDO_BYTES = 64 * 1024 * 1024; // 64 MiB total undo memory cap
+
 export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChange }) => {
   const imgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
+  const undoBytesRef = useRef(0);
 
   const [brushSize, setBrushSize] = useState(32);
   const [tool, setTool] = useState<'brush' | 'erase'>('brush');
@@ -24,7 +29,8 @@ export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChan
   const exportMask = () => {
     const maskCanvas = maskCanvasRef.current;
     if (!maskCanvas) return;
-    // Build ComfyUI alpha mask: transparent where unpainted, opaque white where painted
+    // Build ComfyUI alpha mask: transparent (alpha=0) where painted to inpaint,
+    // opaque (alpha=255) where untouched to keep (ComfyUI LoadImage outputs mask = 1 - alpha).
     const out = document.createElement('canvas');
     out.width = maskCanvas.width;
     out.height = maskCanvas.height;
@@ -34,19 +40,25 @@ export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChan
 
     const src = mctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height);
     const dst = octx.createImageData(maskCanvas.width, maskCanvas.height);
+    let hasPaintedPixel = false;
     for (let i = 0; i < src.data.length; i += 4) {
       const alpha = src.data[i + 3];
       if (alpha > 10) {
+        hasPaintedPixel = true;
         dst.data[i] = 255;
         dst.data[i + 1] = 255;
         dst.data[i + 2] = 255;
-        dst.data[i + 3] = 255;
+        dst.data[i + 3] = 0;
       } else {
         dst.data[i] = 0;
         dst.data[i + 1] = 0;
         dst.data[i + 2] = 0;
-        dst.data[i + 3] = 0;
+        dst.data[i + 3] = 255;
       }
+    }
+    if (!hasPaintedPixel) {
+      onMaskChange('');
+      return;
     }
     octx.putImageData(dst, 0, 0);
     onMaskChange(out.toDataURL('image/png'));
@@ -54,8 +66,10 @@ export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChan
 
   useEffect(() => {
     if (!imageDataUrl) return;
+    let cancelled = false;
     const img = new Image();
     img.onload = () => {
+      if (cancelled) return;
       const w = img.naturalWidth || 512;
       const h = img.naturalHeight || 512;
       setDims({ w, h });
@@ -76,9 +90,15 @@ export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChan
         mctx.clearRect(0, 0, w, h);
       }
       undoStackRef.current = [];
+      undoBytesRef.current = 0;
       onMaskChange('');
     };
     img.src = imageDataUrl;
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+    };
   }, [imageDataUrl]);
 
   const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -94,8 +114,24 @@ export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChan
     const c = maskCanvasRef.current;
     const ctx = c?.getContext('2d');
     if (!c || !ctx) return;
-    undoStackRef.current.push(ctx.getImageData(0, 0, c.width, c.height));
-    if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+    const snap = ctx.getImageData(0, 0, c.width, c.height);
+    const snapBytes = snap.data.byteLength;
+    if (snapBytes > MAX_UNDO_BYTES) {
+      // Single frame exceeds memory budget; avoid retaining unbounded snapshots
+      undoStackRef.current = [];
+      undoBytesRef.current = 0;
+      return;
+    }
+    while (
+      undoStackRef.current.length >= MAX_UNDO_SNAPSHOTS ||
+      undoBytesRef.current + snapBytes > MAX_UNDO_BYTES
+    ) {
+      const evicted = undoStackRef.current.shift();
+      if (!evicted) break;
+      undoBytesRef.current = Math.max(0, undoBytesRef.current - evicted.data.byteLength);
+    }
+    undoStackRef.current.push(snap);
+    undoBytesRef.current += snapBytes;
   };
 
   const drawSegment = (from: { x: number; y: number }, to: { x: number; y: number }) => {
@@ -147,6 +183,7 @@ export const MaskCanvas: React.FC<MaskCanvasProps> = ({ imageDataUrl, onMaskChan
     const ctx = c?.getContext('2d');
     const snap = undoStackRef.current.pop();
     if (!c || !ctx || !snap) return;
+    undoBytesRef.current = Math.max(0, undoBytesRef.current - snap.data.byteLength);
     ctx.putImageData(snap, 0, 0);
     exportMask();
   };

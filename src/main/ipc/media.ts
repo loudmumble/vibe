@@ -47,6 +47,8 @@ import {
 } from '../media/ffmpeg-service';
 import { localComfyProcess } from '../media/local-comfy-process';
 import { isPathAllowed, realpathOfTarget } from '../orchestrator/tools/path-jail';
+import { isRpcInvokeEvent } from '../ipc-bridge';
+import { workspaceManager } from '../workspace-manager';
 
 const MEDIA_EXTS = new Set([
   '.png',
@@ -106,8 +108,27 @@ function extractPromptSnippet(meta: { prompt?: Record<string, unknown> }): strin
   return undefined;
 }
 
-function resolveWorkspaceRoot(cwd?: string): string {
-  return path.resolve(cwd && cwd.trim() ? cwd.trim() : process.cwd());
+function isPrivateWorktree(dir: string): boolean {
+  const norm = realpathOfTarget(path.resolve(dir)).replace(/\\/g, '/');
+  return /(?:^|\/)\.vibe\/(?:worktrees|autoresearch)(?:\/|$)/.test(norm);
+}
+
+function resolveWorkspaceRoot(event: unknown, cwd?: string): string {
+  const active = path.resolve(workspaceManager.getCwd());
+  if (isRpcInvokeEvent(event)) {
+    const realActive = realpathOfTarget(active);
+    if (isPrivateWorktree(realActive)) {
+      throw new Error('Remote media operations cannot target a private worktree');
+    }
+    if (cwd && cwd.trim()) {
+      const requested = realpathOfTarget(path.resolve(cwd.trim()));
+      if (requested !== realActive) {
+        throw new Error('Remote media operations are restricted to the active desktop workspace');
+      }
+    }
+    return active;
+  }
+  return path.resolve(cwd && cwd.trim() ? cwd.trim() : active);
 }
 
 export function registerMediaHandlers(mainWindow: BrowserWindow): void {
@@ -132,8 +153,15 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(
     'media:save-config',
-    (_event, patch: Partial<ComfyUIConfig> & { clearApiKey?: boolean }) => {
-      const res = saveComfyUIConfig(patch ?? {});
+    (event, patch: Partial<ComfyUIConfig> & { clearApiKey?: boolean }) => {
+      const safePatch = patch ?? {};
+      if (isRpcInvokeEvent(event) && ('localComfyDir' in safePatch || 'localPythonPath' in safePatch)) {
+        return {
+          success: false,
+          error: 'Local ComfyUI launch configuration can only be modified from the desktop app',
+        };
+      }
+      const res = saveComfyUIConfig(safePatch);
       if (!res.ok) return { success: false, error: res.error };
       return { success: true, config: res.config };
     },
@@ -185,15 +213,16 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle('media:cancel-job', async (_event, jobId?: string) => {
-    if (jobId && comfyUIClient.cancelJob(jobId)) {
-      return { success: true };
+    if (jobId) {
+      const ok = await comfyUIClient.cancelJob(jobId);
+      return { success: ok, ...(ok ? {} : { error: 'Active job not found or backend did not confirm cancellation' }) };
     }
     const ok = await comfyUIClient.interrupt();
-    return { success: ok };
+    return { success: ok, ...(ok ? {} : { error: 'ComfyUI server did not confirm interrupt' }) };
   });
 
-  ipcMain.handle('media:start-local', (_event, dir?: string, pythonPath?: string) => {
-    const res = localComfyProcess.start(dir, pythonPath);
+  ipcMain.handle('media:start-local', async (_event, dir?: string, pythonPath?: string) => {
+    const res = await localComfyProcess.start(dir, pythonPath);
     if (!res.ok) return { success: false, error: res.error };
     return { success: true, status: res.status };
   });
@@ -205,7 +234,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle(
     'media:run-builtin',
     async (
-      _event,
+      event,
       payload: {
         kind: BuiltinWorkflowKind;
         workspaceRoot: string;
@@ -221,7 +250,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       },
     ) => {
       try {
-        const workspaceRoot = resolveWorkspaceRoot(payload.workspaceRoot);
+        const workspaceRoot = resolveWorkspaceRoot(event, payload.workspaceRoot);
         let graph;
         let label = 'ComfyUI Generation';
 
@@ -310,7 +339,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle(
     'media:run-custom-workflow',
     async (
-      _event,
+      event,
       payload: {
         rawJson: string;
         overrides?: Record<string, string | number | boolean>;
@@ -325,7 +354,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
         if (!valid.ok) return { success: false, error: valid.error };
         const graph = payload.overrides ? applyCustomWorkflowParams(valid.graph, payload.overrides) : valid.graph;
         const res = await comfyUIClient.runWorkflow(graph, {
-          workspaceRoot: resolveWorkspaceRoot(payload.workspaceRoot),
+          workspaceRoot: resolveWorkspaceRoot(event, payload.workspaceRoot),
           outputSubdir: payload.outputSubdir,
           label: payload.label || 'ComfyUI Custom Workflow',
           onProgress: emitProgress,
@@ -338,9 +367,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     },
   );
 
-  ipcMain.handle('media:list-gallery', (_event, workspaceRootRaw: string, subdir?: string) => {
+  ipcMain.handle('media:list-gallery', (event, workspaceRootRaw: string, subdir?: string) => {
     try {
-      const workspaceRoot = resolveWorkspaceRoot(workspaceRootRaw);
+      const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
       const cfg = loadComfyUIConfig();
       const relDir = sanitizeRelativeOutputDir(subdir ?? cfg.outputDir);
       const absDir = path.resolve(workspaceRoot, relDir);
@@ -378,9 +407,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
-  ipcMain.handle('media:read-asset', (_event, filePathRaw: string, workspaceRootRaw?: string) => {
+  ipcMain.handle('media:read-asset', (event, filePathRaw: string, workspaceRootRaw?: string) => {
     try {
-      const workspaceRoot = resolveWorkspaceRoot(workspaceRootRaw);
+      const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
       const resolved = path.resolve(workspaceRoot, filePathRaw);
       if (!isPathAllowed(resolved, { cwd: workspaceRoot }, 'read')) {
         return { success: false, error: 'Refused to read media asset outside workspace' };
@@ -421,9 +450,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
-  ipcMain.handle('media:delete-asset', (_event, filePathRaw: string, workspaceRootRaw?: string) => {
+  ipcMain.handle('media:delete-asset', (event, filePathRaw: string, workspaceRootRaw?: string) => {
     try {
-      const workspaceRoot = resolveWorkspaceRoot(workspaceRootRaw);
+      const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
       const resolved = path.resolve(workspaceRoot, filePathRaw);
       if (!isPathAllowed(resolved, { cwd: workspaceRoot }, 'write')) {
         return { success: false, error: 'Refused to delete media asset outside workspace' };
@@ -441,9 +470,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   // ── FFmpeg / FFprobe deterministic editing handlers ─────────────────────
 
-  ipcMain.handle('media:probe', async (_event, filePathRaw: string, workspaceRootRaw: string) => {
+  ipcMain.handle('media:probe', async (event, filePathRaw: string, workspaceRootRaw: string) => {
     try {
-      const info = await probeMedia(filePathRaw, resolveWorkspaceRoot(workspaceRootRaw));
+      const info = await probeMedia(filePathRaw, resolveWorkspaceRoot(event, workspaceRootRaw));
       return { success: true, info };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -452,9 +481,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(
     'media:extract-frame',
-    async (_event, payload: { inputPath: string; timestampSec: number; outputPath?: string; workspaceRoot: string }) => {
+    async (event, payload: { inputPath: string; timestampSec: number; outputPath?: string; workspaceRoot: string }) => {
       try {
-        const root = resolveWorkspaceRoot(payload.workspaceRoot);
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
         const cfg = loadComfyUIConfig();
         const out =
           payload.outputPath ||
@@ -470,17 +499,21 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle(
     'media:trim-video',
     async (
-      _event,
+      event,
       payload: { inputPath: string; startSec: number; endSec: number; outputPath?: string; reencode?: boolean; workspaceRoot: string },
     ) => {
       try {
-        const root = resolveWorkspaceRoot(payload.workspaceRoot);
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
         const cfg = loadComfyUIConfig();
-        const ext = path.extname(payload.inputPath) || '.mp4';
+        const reencode = payload.reencode ?? true;
+        const inputExt = path.extname(payload.inputPath).toLowerCase() || '.mp4';
+        const defaultExt = reencode && inputExt !== '.webm' && inputExt !== '.mp4' && inputExt !== '.mov' && inputExt !== '.mkv'
+          ? '.mp4'
+          : inputExt;
         const out =
           payload.outputPath ||
-          path.join(cfg.outputDir, `trim_${path.basename(payload.inputPath, ext)}_${Date.now()}${ext}`);
-        const res = await trimVideo(payload.inputPath, payload.startSec, payload.endSec, out, root, payload.reencode ?? true);
+          path.join(cfg.outputDir, `trim_${path.basename(payload.inputPath, path.extname(payload.inputPath))}_${Date.now()}${defaultExt}`);
+        const res = await trimVideo(payload.inputPath, payload.startSec, payload.endSec, out, root, reencode);
         return { success: true, ...res, relativePath: path.relative(root, res.outputPath).replace(/\\/g, '/') };
       } catch (err) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -490,9 +523,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(
     'media:concat-videos',
-    async (_event, payload: { inputPaths: string[]; outputPath?: string; workspaceRoot: string }) => {
+    async (event, payload: { inputPaths: string[]; outputPath?: string; workspaceRoot: string }) => {
       try {
-        const root = resolveWorkspaceRoot(payload.workspaceRoot);
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
         const cfg = loadComfyUIConfig();
         const out = payload.outputPath || path.join(cfg.outputDir, `merged_${Date.now()}.mp4`);
         const res = await concatVideos(payload.inputPaths, out, root);
@@ -505,9 +538,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(
     'media:transform-video',
-    async (_event, payload: { inputPath: string; options: VideoTransformOptions; outputPath?: string; workspaceRoot: string }) => {
+    async (event, payload: { inputPath: string; options: VideoTransformOptions; outputPath?: string; workspaceRoot: string }) => {
       try {
-        const root = resolveWorkspaceRoot(payload.workspaceRoot);
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
         const cfg = loadComfyUIConfig();
         const fmt = payload.options?.format ?? 'mp4';
         const out =
@@ -523,9 +556,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(
     'media:edit-image-basic',
-    async (_event, payload: { inputPath: string; options: ImageBasicEditOptions; outputPath?: string; workspaceRoot: string }) => {
+    async (event, payload: { inputPath: string; options: ImageBasicEditOptions; outputPath?: string; workspaceRoot: string }) => {
       try {
-        const root = resolveWorkspaceRoot(payload.workspaceRoot);
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
         const cfg = loadComfyUIConfig();
         const fmt = payload.options?.format ?? 'png';
         const out =

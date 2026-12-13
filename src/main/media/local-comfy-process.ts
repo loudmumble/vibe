@@ -12,6 +12,7 @@ const MAX_LOG_LINES = 200;
 
 export interface LocalComfyProcessStatus {
   running: boolean;
+  stopping?: boolean;
   pid?: number;
   dir?: string;
   startedAt?: number;
@@ -21,6 +22,8 @@ export interface LocalComfyProcessStatus {
 
 class LocalComfyProcessManager {
   private child: ChildProcess | null = null;
+  private stopping = false;
+  private killTimer: NodeJS.Timeout | null = null;
   private startedAt: number | undefined;
   private dir: string | undefined;
   private lastExitCode: number | null | undefined;
@@ -35,9 +38,18 @@ class LocalComfyProcessManager {
     }
   }
 
+  private clearKillTimer(): void {
+    if (this.killTimer) {
+      clearTimeout(this.killTimer);
+      this.killTimer = null;
+    }
+  }
+
   public getStatus(): LocalComfyProcessStatus {
+    const alive = Boolean(this.child && this.child.exitCode === null);
     return {
-      running: Boolean(this.child && !this.child.killed && this.child.exitCode === null),
+      running: alive && !this.stopping,
+      stopping: alive && this.stopping,
       pid: this.child?.pid,
       dir: this.dir,
       startedAt: this.startedAt,
@@ -46,7 +58,13 @@ class LocalComfyProcessManager {
     };
   }
 
-  public start(customDir?: string, customPython?: string): { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string } {
+  public async start(
+    customDir?: string,
+    customPython?: string,
+  ): Promise<{ ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }> {
+    if (this.stopping && this.child && this.child.exitCode === null) {
+      return { ok: false, error: 'Local ComfyUI is currently stopping; wait for it to exit before restarting' };
+    }
     if (this.child && this.child.exitCode === null) {
       return { ok: true, status: this.getStatus() };
     }
@@ -81,6 +99,8 @@ class LocalComfyProcessManager {
       // default 8188
     }
 
+    this.clearKillTimer();
+    this.stopping = false;
     this.logRing.length = 0;
     this.lastExitCode = undefined;
     this.dir = resolvedDir;
@@ -95,43 +115,74 @@ class LocalComfyProcessManager {
     this.child = proc;
 
     proc.stdout?.on('data', (chunk: Buffer) => {
+      if (this.child !== proc) return;
       for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
     });
     proc.stderr?.on('data', (chunk: Buffer) => {
+      if (this.child !== proc) return;
       for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
     });
-    proc.on('error', (err) => {
-      this.pushLog(`[vibe] ComfyUI process error: ${err.message}`);
-    });
     proc.on('exit', (code) => {
+      if (this.child !== proc) return;
+      this.clearKillTimer();
+      this.stopping = false;
       this.lastExitCode = code;
       this.pushLog(`[vibe] ComfyUI exited with code ${String(code)}`);
-      if (this.child === proc) {
-        this.child = null;
-      }
+      this.child = null;
     });
 
-    return { ok: true, status: this.getStatus() };
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (res: { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      proc.once('spawn', () => {
+        finish({ ok: true, status: this.getStatus() });
+      });
+
+      proc.on('error', (err: NodeJS.ErrnoException) => {
+        if (this.child === proc) {
+          this.clearKillTimer();
+          this.stopping = false;
+          this.child = null;
+        }
+        const detail = err.code === 'ENOENT'
+          ? `Python executable not found: ${pythonBin}`
+          : `Failed to start local ComfyUI: ${err.message}`;
+        this.pushLog(`[vibe] ${detail}`);
+        finish({ ok: false, error: detail });
+      });
+    });
   }
 
   public stop(): LocalComfyProcessStatus {
     const proc = this.child;
     if (proc && proc.exitCode === null) {
+      this.stopping = true;
       this.pushLog('[vibe] Stopping local ComfyUI process...');
       try {
         proc.kill('SIGTERM');
       } catch {
         // ignore
       }
-      setTimeout(() => {
+      this.clearKillTimer();
+      this.killTimer = setTimeout(() => {
+        this.killTimer = null;
+        if (this.child !== proc) return;
         try {
           if (proc.exitCode === null) proc.kill('SIGKILL');
         } catch {
           // ignore
         }
       }, 4_000);
+    } else {
+      this.stopping = false;
+      this.child = null;
+      this.clearKillTimer();
     }
-    this.child = null;
     return this.getStatus();
   }
 }

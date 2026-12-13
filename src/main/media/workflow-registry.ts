@@ -529,6 +529,7 @@ export function buildVideoWorkflow(params: VideoGenerationParams): ComfyPromptGr
           height,
           length: frames,
           batch_size: 1,
+          strength: 1.0,
         },
         _meta: { title: 'LTX Image-to-Video' },
       };
@@ -572,6 +573,11 @@ export function buildVideoWorkflow(params: VideoGenerationParams): ComfyPromptGr
       };
     }
   } else if (engine === 'wan') {
+    if (!/\bwan/i.test(params.checkpoint)) {
+      throw new Error(
+        `Wan built-in workflow requires a combined Wan checkpoint (CheckpointLoaderSimple). Selected "${params.checkpoint}" — pick a combined Wan checkpoint or import a custom split-loader workflow.`,
+      );
+    }
     if (isImg2Vid && params.inputImageName) {
       graph['10'] = {
         class_type: 'LoadImage',
@@ -632,7 +638,12 @@ export function buildVideoWorkflow(params: VideoGenerationParams): ComfyPromptGr
       };
     }
   } else {
-    // AnimateDiff / SVD / standard batched frame latent fallback
+    if (isImg2Vid) {
+      throw new Error(
+        `Image-to-video keyframe conditioning is not supported by the "${engine}" fallback engine; select LTX-Video or Wan, or run a custom workflow.`,
+      );
+    }
+    // AnimateDiff / SVD / standard batched frame latent fallback (text-only)
     graph['4'] = {
       class_type: 'EmptyLatentImage',
       inputs: { width, height, batch_size: Math.min(frames, 32) },
@@ -666,6 +677,8 @@ export function buildVideoWorkflow(params: VideoGenerationParams): ComfyPromptGr
   return graph;
 }
 
+const RESERVED_NODE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Validate an arbitrary ComfyUI API-format workflow JSON (`workflow_api.json`).
  * Rejects UI-format workflows (which have top-level `nodes: []` / `links: []` arrays)
@@ -693,8 +706,11 @@ export function validateCustomWorkflowJson(
     return { ok: false, error: 'Workflow graph exceeds maximum allowed 500 nodes' };
   }
 
-  const graph: ComfyPromptGraph = {};
+  const graph: ComfyPromptGraph = Object.create(null) as ComfyPromptGraph;
   for (const [nodeId, nodeVal] of entries) {
+    if (RESERVED_NODE_IDS.has(nodeId)) {
+      return { ok: false, error: `Invalid reserved node ID "${nodeId}" in workflow graph` };
+    }
     if (!nodeVal || typeof nodeVal !== 'object' || Array.isArray(nodeVal)) {
       return { ok: false, error: `Invalid node definition at key "${nodeId}"` };
     }
@@ -705,10 +721,14 @@ export function validateCustomWorkflowJson(
     if (!node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) {
       return { ok: false, error: `Node "${nodeId}" is missing an inputs object` };
     }
+    const metaTitle =
+      node._meta && typeof node._meta === 'object' && typeof (node._meta as { title?: unknown }).title === 'string'
+        ? (node._meta as { title: string }).title
+        : undefined;
     graph[nodeId] = {
       class_type: node.class_type.trim(),
       inputs: { ...(node.inputs as Record<string, unknown>) },
-      ...(node._meta && typeof node._meta === 'object' ? { _meta: node._meta as { title?: string } } : {}),
+      ...(metaTitle !== undefined ? { _meta: { title: metaTitle } } : {}),
     };
   }
 
@@ -743,7 +763,8 @@ const EDITABLE_INPUT_KEYS = new Set([
 export function inspectCustomWorkflow(graph: ComfyPromptGraph): DiscoveredWorkflowParam[] {
   const params: DiscoveredWorkflowParam[] = [];
   for (const [nodeId, node] of Object.entries(graph)) {
-    const title = node._meta?.title || node.class_type;
+    const rawTitle = node._meta?.title;
+    const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : node.class_type;
     for (const [key, val] of Object.entries(node.inputs)) {
       if (Array.isArray(val)) continue; // linked node output `[nodeId, slot]`
       if (!EDITABLE_INPUT_KEYS.has(key)) continue;
@@ -788,14 +809,18 @@ export function applyCustomWorkflowParams(
   graph: ComfyPromptGraph,
   overrides: Record<string, string | number | boolean>,
 ): ComfyPromptGraph {
-  const cloned: ComfyPromptGraph = JSON.parse(JSON.stringify(graph)) as ComfyPromptGraph;
+  const cloned: ComfyPromptGraph = Object.assign(
+    Object.create(null) as ComfyPromptGraph,
+    JSON.parse(JSON.stringify(graph)) as ComfyPromptGraph,
+  );
   for (const [compoundKey, val] of Object.entries(overrides)) {
-    const dot = compoundKey.indexOf('.');
+    const dot = compoundKey.lastIndexOf('.');
     if (dot <= 0) continue;
     const nodeId = compoundKey.slice(0, dot);
     const inputKey = compoundKey.slice(dot + 1);
+    if (RESERVED_NODE_IDS.has(nodeId) || RESERVED_NODE_IDS.has(inputKey)) continue;
     const node = cloned[nodeId];
-    if (!node || !node.inputs || !(inputKey in node.inputs)) continue;
+    if (!node || !node.inputs || !Object.prototype.hasOwnProperty.call(node.inputs, inputKey)) continue;
     if (Array.isArray(node.inputs[inputKey])) continue; // never clobber graph wiring links
     node.inputs[inputKey] = val;
   }

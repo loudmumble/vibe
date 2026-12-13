@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   COMFYUI_COLAB_NOTEBOOK_URL,
+  DEFAULT_COMFYUI_CONFIG,
+  buildComfyAuthHeaders,
   parseComfyColabConnectString,
   sanitizeRelativeOutputDir,
   validateComfyEndpointUrl,
@@ -25,17 +27,21 @@ import {
   isSafeComfyArtifactComponent,
 } from './comfyui-client';
 import {
+  buildAtempoChain,
   concatVideos,
+  editImageBasic,
   extractVideoFrame,
   probeMedia,
+  transformVideo,
   trimVideo,
 } from './ffmpeg-service';
 import {
   comfyuiGenerateImageTool,
+  comfyuiRunWorkflowTool,
   mediaEditVideoTool,
   mediaProbeTool,
 } from '../orchestrator/tools/media-tools';
-import { DESTRUCTIVE_TOOLS } from '../orchestrator/providers/types';
+import { DESTRUCTIVE_TOOLS, resolveLlamaCppEmbeddingServer } from '../orchestrator/providers/types';
 import { permissionStore } from '../orchestrator/permission-store';
 import { isBlockedRpcChannel } from '../api-server';
 
@@ -427,5 +433,170 @@ describe('colab/vibe-comfyui-server.ipynb integrity & security', () => {
     expect(src).not.toMatch(/\bhf_[A-Za-z0-9]{16,}\b/);
     expect(src).not.toMatch(/\btskey-auth-[A-Za-z0-9]{10,}\b/);
     expect(src).not.toMatch(/\bghp_[A-Za-z0-9]{20,}\b/);
+  });
+});
+
+describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
+  it('enforces default allowLanHttp=false, strict loopback, no query/fragment, and no keys over plaintext non-loopback HTTP', () => {
+    expect(DEFAULT_COMFYUI_CONFIG.allowLanHttp).toBe(false);
+    expect(validateComfyEndpointUrl('http://127.evil.com:8188').ok).toBe(false);
+    expect(validateComfyEndpointUrl('http://127.999.0.1:8188').ok).toBe(false);
+    expect(validateComfyEndpointUrl('http://127.0.0.1:8188?foo=1').ok).toBe(false);
+    expect(validateComfyEndpointUrl('http://127.0.0.1:8188#frag').ok).toBe(false);
+    expect(validateComfyEndpointUrl('http://192.168.1.50:8188', { allowLanHttp: true, hasApiKey: true }).ok).toBe(false);
+    expect(validateComfyEndpointUrl('http://100.88.12.34:8189', { allowLanHttp: true, hasApiKey: true }).ok).toBe(false);
+    expect(validateComfyEndpointUrl('https://comfy.example.com', { hasApiKey: true }).ok).toBe(true);
+
+    // Auth headers must refuse plaintext non-loopback transport
+    expect(() =>
+      buildComfyAuthHeaders({
+        baseUrl: 'http://192.168.1.50:8188',
+        authScheme: 'bearer',
+        apiKey: VALID_KEY,
+        outputDir: '.vibe/media',
+        autoFreeVram: true,
+        allowLanHttp: true,
+      }),
+    ).toThrow(/unencrypted/i);
+    expect(
+      buildComfyAuthHeaders({
+        baseUrl: 'https://comfy.example.com',
+        authScheme: 'bearer',
+        apiKey: VALID_KEY,
+        outputDir: '.vibe/media',
+        autoFreeVram: false,
+        allowLanHttp: false,
+      }),
+    ).toEqual({ Authorization: `Bearer ${VALID_KEY}` });
+  });
+
+  it('hardens workflow-registry: LTXV strength, AnimateDiff img2vid rejection, __proto__ guard, dotted node IDs, and non-string _meta.title', () => {
+    const ltxI2v = buildVideoWorkflow({
+      prompt: 'camera pan',
+      checkpoint: 'ltx-video.safetensors',
+      engine: 'ltx',
+      inputImageName: 'start.png',
+    });
+    expect(ltxI2v['4']?.class_type).toBe('LTXVImgToVideo');
+    expect(ltxI2v['4']?.inputs.strength).toBe(1.0);
+
+    expect(() =>
+      buildVideoWorkflow({
+        prompt: 'walk',
+        checkpoint: 'sd15.safetensors',
+        engine: 'animatediff',
+        inputImageName: 'start.png',
+      }),
+    ).toThrow(/not supported/i);
+
+    const protoJson = JSON.parse('{"__proto__":{"class_type":"KSampler","inputs":{}}}');
+    expect(validateCustomWorkflowJson(protoJson).ok).toBe(false);
+
+    const dottedGraph = {
+      'sub.node.1': {
+        class_type: 'KSampler',
+        _meta: { title: 12345 as unknown as string },
+        inputs: { seed: 10 },
+      },
+    };
+    const checked = validateCustomWorkflowJson(dottedGraph);
+    expect(checked.ok).toBe(true);
+    if (checked.ok) {
+      const params = inspectCustomWorkflow(checked.graph);
+      expect(params[0]?.nodeTitle).toBe('KSampler');
+      const applied = applyCustomWorkflowParams(checked.graph, { 'sub.node.1.seed': 99 });
+      expect(applied['sub.node.1']?.inputs.seed).toBe(99);
+    }
+  });
+
+  it('hardens FFmpeg: atempo chain bounds, output leaf symlink rejection, and format/extension agreement', async () => {
+    for (const speed of [0.25, 0.5, 1.5, 2, 4]) {
+      const chain = buildAtempoChain(speed);
+      const factors = chain.split(',').map((part) => {
+        const m = /^atempo=([0-9.]+)$/.exec(part);
+        expect(m, `unexpected stage ${part}`).not.toBeNull();
+        const f = Number(m![1]);
+        expect(f).toBeGreaterThanOrEqual(0.5);
+        expect(f).toBeLessThanOrEqual(2.0);
+        return f;
+      });
+      const product = factors.reduce((acc, f) => acc * f, 1);
+      expect(product).toBeCloseTo(speed, 3);
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-ffmpeg-reg-'));
+    const outsideTarget = path.join(os.tmpdir(), `vibe-outside-out-${Date.now()}.png`);
+    try {
+      const inImg = path.join(tmpDir, 'in.png');
+      fs.writeFileSync(inImg, 'fake');
+      const symOut = path.join(tmpDir, 'link.png');
+      fs.symlinkSync(outsideTarget, symOut);
+      await expect(editImageBasic(inImg, { format: 'png' }, symOut, tmpDir)).rejects.toThrow(/symlink|outside/i);
+      await expect(editImageBasic(inImg, { format: 'webp' }, path.join(tmpDir, 'out.png'), tmpDir)).rejects.toThrow(/does not match|extension/i);
+      await expect(transformVideo(inImg, { format: 'webm' }, path.join(tmpDir, 'out.mp4'), tmpDir)).rejects.toThrow(/does not match|extension/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      try { fs.unlinkSync(outsideTarget); } catch { /* ignore */ }
+    }
+  });
+
+  it('rejects non-plain-object JSON for overrides in comfyui_run_workflow', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-tool-reg-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, 'wf.json'),
+        JSON.stringify({ '1': { class_type: 'KSampler', inputs: { seed: 1 } } }),
+      );
+      const ctx = {
+        cwd: tmpDir,
+        sessionId: 's1',
+        messageId: 'm1',
+        agentId: 'sisyphus' as const,
+        abort: new AbortController().signal,
+      };
+      const badOverrides = await comfyuiRunWorkflowTool.execute(
+        {
+          workflowPath: 'wf.json',
+          overrides: '[1, 2, 3]',
+        },
+        ctx,
+      );
+      expect(badOverrides.success).toBe(false);
+      expect(badOverrides.output).toMatch(/JSON object/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves decoupled local embedding server when Colab overrides main llama.cpp URL', () => {
+    const decoupled = resolveLlamaCppEmbeddingServer({
+      id: 'llamacpp',
+      enabled: true,
+      baseUrl: 'https://a100.trycloudflare.com',
+      apiKey: VALID_KEY,
+      llamacpp: {
+        mode: 'server',
+        binaryPath: '',
+        args: [],
+        baseUrl: 'https://a100.trycloudflare.com',
+        embeddingDecoupled: true,
+        embeddingBaseUrl: 'http://127.0.0.1:11435',
+      },
+    });
+    expect(decoupled).toEqual({ baseUrl: 'http://127.0.0.1:11435', apiKey: '' });
+
+    const coupled = resolveLlamaCppEmbeddingServer({
+      id: 'llamacpp',
+      enabled: true,
+      baseUrl: 'http://127.0.0.1:11435',
+      apiKey: 'local-key',
+      llamacpp: {
+        mode: 'server',
+        binaryPath: '',
+        args: [],
+        baseUrl: 'http://127.0.0.1:11435',
+      },
+    });
+    expect(coupled).toEqual({ baseUrl: 'http://127.0.0.1:11435', apiKey: 'local-key' });
   });
 });

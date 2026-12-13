@@ -418,6 +418,12 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
 
   const handleSave = useCallback(async () => {
     if (!activeFile) return;
+    if (activeFile.binaryInfo || /\.(png|jpe?g|webp|gif|bmp|avif|svg|mp4|webm|mov|mkv|avi)$/i.test(activeFile.path)) {
+      setSaveError('Media and binary files cannot be saved from the text editor.');
+      setSaveState('error');
+      setTimeout(() => setSaveState('idle'), 3000);
+      return;
+    }
     setSaveState('saving');
     try {
       let targetPath = activeFile.path;

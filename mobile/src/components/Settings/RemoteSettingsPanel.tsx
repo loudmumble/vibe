@@ -35,6 +35,13 @@ export function RemoteSettingsPanel() {
   const [mcpServers, setMcpServers] = useState<RemoteMcpServer[]>([]);
   const [colabInput, setColabInput] = useState('');
   const [colabBusy, setColabBusy] = useState(false);
+  const [desktopColabSafe, setDesktopColabSafe] = useState<boolean | null>(null);
+  const [pendingColabConfirm, setPendingColabConfirm] = useState<{
+    url: string;
+    apiKey: string;
+    contextSize: number;
+    model?: string;
+  } | null>(null);
   const [colabMsg, setColabMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [llamaArgsOpen, setLlamaArgsOpen] = useState(false);
   const [llamaArgsText, setLlamaArgsText] = useState('');
@@ -54,6 +61,7 @@ export function RemoteSettingsPanel() {
 
     if (provRes.success && Array.isArray(provRes.result?.providers)) {
       setProviders(provRes.result.providers);
+      setDesktopColabSafe(provRes.result?.capabilities?.colabSafeConfigure === true);
       const llamaProv = provRes.result.providers.find((p) => p.id === 'llamacpp');
       if (llamaProv) {
         if (llamaProv.llamacppMode === 'binary') {
@@ -126,23 +134,58 @@ export function RemoteSettingsPanel() {
     }
   };
 
-  const handleApplyColab = async () => {
+  const handleRequestColab = () => {
     const parsed = parseColabConnectString(colabInput);
     if (!parsed.ok) {
+      setPendingColabConfirm(null);
       setColabMsg({ ok: false, text: parsed.error });
       return;
     }
     const conn = useConnectionStore.getState().connection;
     if (!isProtectedDesktopTransport(conn.host, conn.useSSL)) {
+      setPendingColabConfirm(null);
       setColabMsg({
         ok: false,
-        text: 'Refused to send Colab API key over plaintext LAN HTTP. Enable TLS/HTTPS or connect over Tailscale first.',
+        text: 'Refused to send Colab API key over plaintext HTTP. Enable TLS/HTTPS (useSSL) or use strict loopback first.',
       });
       return;
     }
+    setColabMsg(null);
+    setPendingColabConfirm(parsed.config);
+  };
+
+  const handleConfirmColab = async () => {
+    if (!pendingColabConfirm) return;
+    const conn = useConnectionStore.getState().connection;
+    if (!isProtectedDesktopTransport(conn.host, conn.useSSL)) {
+      setPendingColabConfirm(null);
+      setColabMsg({
+        ok: false,
+        text: 'Refused to send Colab API key over plaintext HTTP. Enable TLS/HTTPS (useSSL) or use strict loopback first.',
+      });
+      return;
+    }
+
     setColabBusy(true);
     setColabMsg(null);
-    const { url, apiKey, contextSize, model } = parsed.config;
+
+    // Verify Desktop advertises safe Colab persistence + durable embedding opt-out BEFORE transmitting the key
+    let capOk = desktopColabSafe === true;
+    if (!capOk) {
+      const capCheck = await vibeApi.listProviders();
+      capOk = Boolean(capCheck.success && capCheck.result?.capabilities?.colabSafeConfigure === true);
+      setDesktopColabSafe(capOk);
+    }
+    if (!capOk) {
+      setColabMsg({
+        ok: false,
+        text: 'Desktop Vibe does not advertise safe Colab persistence / embedding isolation. Update Desktop Vibe before applying remotely.',
+      });
+      setColabBusy(false);
+      return;
+    }
+
+    const { url, apiKey, contextSize, model } = pendingColabConfirm;
     const res = await vibeApi.configureProvider('llamacpp', {
       enabled: true,
       baseUrl: url,
@@ -162,13 +205,15 @@ export function RemoteSettingsPanel() {
       setColabBusy(false);
       return;
     }
-    await vibeApi.refreshModels();
-    await load();
     if (res.result?.superseded) {
-      setColabMsg({ ok: false, text: 'Another llama.cpp update superseded this connection; verify active endpoint.' });
+      setPendingColabConfirm(null);
+      await load();
+      setColabMsg({ ok: false, text: 'Another llama.cpp update superseded this connection; reloaded active endpoint.' });
       setColabBusy(false);
       return;
     }
+    await vibeApi.refreshModels();
+    await load();
     if (res.result?.authError) {
       setColabMsg({ ok: false, text: `Saved endpoint, but authentication failed: ${res.result.authError}` });
       setColabBusy(false);
@@ -188,11 +233,12 @@ export function RemoteSettingsPanel() {
       setColabBusy(false);
       return;
     }
+    setPendingColabConfirm(null);
     setColabInput('');
     const modelLabel = model ? ` (${model})` : '';
     setColabMsg({
       ok: true,
-      text: `Colab GPU connected${modelLabel} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx`,
+      text: `Colab GPU connected${modelLabel} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx (embeddings kept local)`,
     });
     setColabBusy(false);
   };
@@ -283,7 +329,10 @@ export function RemoteSettingsPanel() {
           <TextInput
             style={styles.colabInput}
             value={colabInput}
-            onChangeText={setColabInput}
+            onChangeText={(v) => {
+              setColabInput(v);
+              if (pendingColabConfirm) setPendingColabConfirm(null);
+            }}
             placeholder="vibe-colab://connect?url=https://..."
             placeholderTextColor={colors.overlay0}
             autoCapitalize="none"
@@ -293,11 +342,35 @@ export function RemoteSettingsPanel() {
           <TouchableOpacity
             style={[styles.colabBtn, (colabBusy || !colabInput.trim()) && styles.colabBtnDisabled]}
             disabled={colabBusy || !colabInput.trim()}
-            onPress={handleApplyColab}
+            onPress={handleRequestColab}
           >
-            <Text style={styles.colabBtnText}>{colabBusy ? '…' : 'Apply'}</Text>
+            <Text style={styles.colabBtnText}>{colabBusy ? '…' : 'Review'}</Text>
           </TouchableOpacity>
         </View>
+        {pendingColabConfirm ? (
+          <View style={styles.confirmBox}>
+            <Text style={styles.confirmText}>
+              Replace Desktop llama.cpp endpoint with {pendingColabConfirm.url}
+              {pendingColabConfirm.model ? ` (${pendingColabConfirm.model})` : ''} · {Math.round(pendingColabConfirm.contextSize / 1024)}K ctx? Embeddings remain local.
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+              <TouchableOpacity
+                style={[styles.colabBtn, colabBusy && styles.colabBtnDisabled]}
+                disabled={colabBusy}
+                onPress={handleConfirmColab}
+              >
+                <Text style={styles.colabBtnText}>{colabBusy ? 'Connecting…' : 'Confirm & Switch'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.cancelBtn}
+                disabled={colabBusy}
+                onPress={() => setPendingColabConfirm(null)}
+              >
+                <Text style={styles.cancelBtnText}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : null}
         {colabMsg ? (
           <Text style={[styles.colabMsg, { color: colabMsg.ok ? colors.green : colors.red }]}>
             {colabMsg.text}
@@ -456,4 +529,20 @@ const styles = StyleSheet.create({
   colabBtnDisabled: { opacity: 0.45 },
   colabBtnText: { color: colors.crust, fontSize: 12, fontWeight: '700' },
   colabMsg: { fontSize: 11, marginTop: 2 },
+  confirmBox: {
+    marginTop: 6,
+    padding: 8,
+    borderRadius: 6,
+    backgroundColor: colors.surface0,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.yellow,
+  },
+  confirmText: { color: colors.text, fontSize: 11, lineHeight: 15 },
+  cancelBtn: {
+    backgroundColor: colors.surface1,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 6,
+  },
+  cancelBtnText: { color: colors.subtext0, fontSize: 12, fontWeight: '600' },
 });

@@ -37,16 +37,34 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const sendToVideoStudio = useMediaStore((s) => s.sendToVideoStudio);
   const applyRemix = useMediaStore((s) => s.applyRemix);
 
+  const activeSourceRef = useRef({ filePath, workspaceRoot, mounted: true });
+  activeSourceRef.current.filePath = filePath;
+  activeSourceRef.current.workspaceRoot = workspaceRoot;
+  useEffect(() => {
+    activeSourceRef.current.mounted = true;
+    return () => {
+      activeSourceRef.current.mounted = false;
+    };
+  }, []);
+
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setError(null);
     setStatusMsg(null);
     setDataUrl('');
+    setSizeBytes(0);
+    setMetadata({});
     setProbe(null);
 
     Promise.all([
-      window.electronAPI.mediaReadAsset(filePath, workspaceRoot),
+      window.electronAPI.mediaReadAsset(filePath, workspaceRoot).catch((err: unknown) => ({
+        success: false as const,
+        dataUrl: undefined,
+        sizeBytes: undefined,
+        metadata: undefined,
+        error: err instanceof Error ? err.message : String(err),
+      })),
       window.electronAPI.mediaProbe(filePath, workspaceRoot).catch(() => ({ success: false as const, info: undefined })),
     ]).then(([assetRes, probeRes]) => {
       if (!alive) return;
@@ -79,19 +97,36 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   };
 
   const handleExtractCurrentFrame = async () => {
+    const reqFilePath = filePath;
+    const reqWorkspaceRoot = workspaceRoot;
     const t = videoRef.current?.currentTime ?? 0;
     setStatusMsg('Extracting frame…');
-    const res = await window.electronAPI.mediaExtractFrame({
-      inputPath: filePath,
-      timestampSec: t,
-      workspaceRoot,
-    });
-    if (res.success && res.outputPath) {
-      setStatusMsg(`Saved frame → ${res.relativePath ?? res.outputPath}`);
-      sendToImageStudio(res.outputPath, 'inpaint');
-      onOpenMediaStudio();
-    } else {
-      setStatusMsg(res.error || 'Frame extraction failed (is ffmpeg installed?)');
+    try {
+      const res = await window.electronAPI.mediaExtractFrame({
+        inputPath: reqFilePath,
+        timestampSec: t,
+        workspaceRoot: reqWorkspaceRoot,
+      });
+      const stillActive =
+        activeSourceRef.current.mounted &&
+        activeSourceRef.current.filePath === reqFilePath &&
+        activeSourceRef.current.workspaceRoot === reqWorkspaceRoot;
+      if (!stillActive) return;
+      if (res.success && res.outputPath) {
+        setStatusMsg(`Saved frame → ${res.relativePath ?? res.outputPath}`);
+        sendToImageStudio(res.outputPath, 'inpaint');
+        onOpenMediaStudio();
+      } else {
+        setStatusMsg(res.error || 'Frame extraction failed (is ffmpeg installed?)');
+      }
+    } catch (err) {
+      const stillActive =
+        activeSourceRef.current.mounted &&
+        activeSourceRef.current.filePath === reqFilePath &&
+        activeSourceRef.current.workspaceRoot === reqWorkspaceRoot;
+      if (stillActive) {
+        setStatusMsg(err instanceof Error ? err.message : 'Frame extraction failed');
+      }
     }
   };
 

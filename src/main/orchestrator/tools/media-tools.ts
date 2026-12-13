@@ -299,17 +299,26 @@ export const comfyuiRunWorkflowTool: ToolDefinition = {
     if (!valid.ok) return { success: false, output: valid.error };
 
     let parsedOverrides: Record<string, string | number | boolean> | undefined;
-    if (typeof args.overrides === 'string' && args.overrides.trim()) {
-      try {
-        const obj = JSON.parse(args.overrides) as unknown;
-        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    if (args.overrides !== undefined && args.overrides !== null && args.overrides !== '') {
+      if (typeof args.overrides === 'string') {
+        const trimmed = args.overrides.trim();
+        if (trimmed) {
+          let obj: unknown;
+          try {
+            obj = JSON.parse(trimmed) as unknown;
+          } catch {
+            return { success: false, output: 'overrides must be a valid JSON object string' };
+          }
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+            return { success: false, output: 'overrides must be a non-array JSON object' };
+          }
           parsedOverrides = obj as Record<string, string | number | boolean>;
         }
-      } catch {
-        return { success: false, output: 'overrides must be a valid JSON object string' };
+      } else if (typeof args.overrides === 'object' && !Array.isArray(args.overrides)) {
+        parsedOverrides = args.overrides as Record<string, string | number | boolean>;
+      } else {
+        return { success: false, output: 'overrides must be a non-array JSON object' };
       }
-    } else if (args.overrides && typeof args.overrides === 'object' && !Array.isArray(args.overrides)) {
-      parsedOverrides = args.overrides as Record<string, string | number | boolean>;
     }
     const graph = parsedOverrides ? applyCustomWorkflowParams(valid.graph, parsedOverrides) : valid.graph;
 

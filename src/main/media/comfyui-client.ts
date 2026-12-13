@@ -216,24 +216,41 @@ export function extractPngMetadata(filePath: string): { prompt?: Record<string, 
   }
 }
 
+interface ActiveComfyJob {
+  abortCtrl: AbortController;
+  cfg: ComfyUIConfig;
+  promptId?: string;
+  clientId?: string;
+}
+
+const DOWNLOAD_TIMEOUT_MS = 120_000;
+
+function isStrictlyInsideDir(targetCanonical: string, rootCanonical: string): boolean {
+  const prefix = rootCanonical.endsWith(path.sep) ? rootCanonical : rootCanonical + path.sep;
+  return targetCanonical === rootCanonical || targetCanonical.startsWith(prefix);
+}
+
 export class ComfyUIClient {
-  private readonly activeJobs = new Map<string, AbortController>();
+  private readonly activeJobs = new Map<string, ActiveComfyJob>();
 
   private resolveConfig(override?: ComfyUIConfig): ComfyUIConfig {
     const cfg = override ?? loadComfyUIConfig();
-    const check = validateComfyEndpointUrl(cfg.baseUrl, { allowLanHttp: cfg.allowLanHttp });
+    const check = validateComfyEndpointUrl(cfg.baseUrl, {
+      allowLanHttp: cfg.allowLanHttp,
+      hasApiKey: Boolean(cfg.apiKey),
+    });
     if (!check.ok) {
       throw new Error(check.error);
     }
     return { ...cfg, baseUrl: check.url };
   }
 
-  private async fetchJson<T>(
+  private async safeFetch(
     cfg: ComfyUIConfig,
     endpointPath: string,
     init: RequestInit = {},
     timeoutMs = 15_000,
-  ): Promise<T> {
+  ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const mergedSignal = init.signal
@@ -242,12 +259,30 @@ export class ComfyUIClient {
     try {
       const res = await fetch(`${cfg.baseUrl}${endpointPath}`, {
         ...init,
+        redirect: 'manual',
         signal: mergedSignal,
         headers: {
           ...buildComfyAuthHeaders(cfg),
           ...(init.headers as Record<string, string> | undefined),
         },
       });
+      if (res.status >= 300 && res.status < 400) {
+        throw new Error(`ComfyUI request to ${endpointPath} was redirected (HTTP ${res.status}); redirects are blocked`);
+      }
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async fetchJson<T>(
+    cfg: ComfyUIConfig,
+    endpointPath: string,
+    init: RequestInit = {},
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    try {
+      const res = await this.safeFetch(cfg, endpointPath, init, timeoutMs);
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw new Error(
@@ -258,8 +293,6 @@ export class ComfyUIClient {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(redactSecrets(msg, { force: true }));
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -324,8 +357,11 @@ export class ComfyUIClient {
     ];
     const rembgNodeClass = rembgCandidates.find((c) => nodeNames.has(c)) ?? null;
 
+    const checkpoints = extractComboList(info, 'CheckpointLoaderSimple', 'ckpt_name');
+    const hasCombinedWanCkpt = checkpoints.some((c) => /\bwan/i.test(c));
+
     return {
-      checkpoints: extractComboList(info, 'CheckpointLoaderSimple', 'ckpt_name'),
+      checkpoints,
       unets: extractComboList(info, 'UNETLoader', 'unet_name'),
       vaes: extractComboList(info, 'VAELoader', 'vae_name'),
       loras: extractComboList(info, 'LoraLoader', 'lora_name'),
@@ -335,7 +371,8 @@ export class ComfyUIClient {
       schedulers: extractComboList(info, 'KSampler', 'scheduler'),
       hasVhsVideoCombine: nodeNames.has('VHS_VideoCombine'),
       hasLtxVideo: nodeNames.has('EmptyLTXVLatentVideo') || nodeNames.has('LTXVImgToVideo'),
-      hasWanVideo: nodeNames.has('WanImageToVideo') || nodeNames.has('EmptyHunyuanLatentVideo'),
+      // Gate Wan on a compatible combined checkpoint aligned with CheckpointLoaderSimple
+      hasWanVideo: (nodeNames.has('WanImageToVideo') || nodeNames.has('EmptyHunyuanLatentVideo')) && hasCombinedWanCkpt,
       hasAnimateDiff: nodeNames.has('ADE_AnimateDiffLoaderWithContext') || nodeNames.has('ADE_UseEvolvedSampling'),
       rembgNodeClass,
     };
@@ -350,11 +387,16 @@ export class ComfyUIClient {
       throw new Error(`Uploaded image must be between 1 byte and ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB`);
     }
     const cfg = this.resolveConfig(configOverride);
-    const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || `vibe_upload_${Date.now()}.png`;
+    const cleaned = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'vibe_upload.png';
+    const ext = path.extname(cleaned) || '.png';
+    const stem = path.basename(cleaned, ext).slice(0, 64) || 'vibe_upload';
+    // Assign a unique remote filename per upload so distinct workflow inputs (e.g., img2img source
+    // and ControlNet guide with identical basenames) never overwrite each other on the server.
+    const uniqueName = `${stem}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
     const form = new FormData();
     const blob = new Blob([new Uint8Array(buffer)], { type: 'image/png' });
-    form.append('image', blob, safeName);
-    form.append('overwrite', 'true');
+    form.append('image', blob, uniqueName);
+    form.append('overwrite', 'false');
 
     return this.fetchJson<{ name: string; subfolder: string; type: string }>(
       cfg,
@@ -371,10 +413,8 @@ export class ComfyUIClient {
   ): Promise<{ name: string; subfolder: string; type: string }> {
     const resolved = path.resolve(workspaceRoot, filePath);
     const realRoot = realpathOfTarget(path.resolve(workspaceRoot));
-    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
     const realTarget = realpathOfTarget(resolved);
-    const insideWorkspace = realTarget === realRoot || realTarget.startsWith(rootPrefix);
-    if (!insideWorkspace || !isPathAllowed(realTarget, { cwd: workspaceRoot }, 'read')) {
+    if (!isStrictlyInsideDir(realTarget, realRoot) || !isPathAllowed(realTarget, { cwd: workspaceRoot }, 'read')) {
       throw new Error(`Image upload blocked: path is outside workspace (${filePath})`);
     }
     const stat = fs.statSync(realTarget);
@@ -388,44 +428,97 @@ export class ComfyUIClient {
     return this.uploadImageBuffer(buf, path.basename(realTarget), configOverride);
   }
 
-  public async interrupt(configOverride?: ComfyUIConfig): Promise<boolean> {
+  public async interrupt(configOverride?: ComfyUIConfig, promptId?: string): Promise<boolean> {
     try {
       const cfg = this.resolveConfig(configOverride);
-      await fetch(`${cfg.baseUrl}/interrupt`, {
-        method: 'POST',
-        headers: buildComfyAuthHeaders(cfg),
-        signal: AbortSignal.timeout(5_000),
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  public async freeVram(unloadModels = true, configOverride?: ComfyUIConfig): Promise<boolean> {
-    try {
-      const cfg = this.resolveConfig(configOverride);
-      const res = await fetch(`${cfg.baseUrl}/free`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...buildComfyAuthHeaders(cfg),
-        },
-        body: JSON.stringify({ unload_models: unloadModels, free_memory: true }),
-        signal: AbortSignal.timeout(8_000),
-      });
+      const init: RequestInit = promptId
+        ? {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt_id: promptId }),
+          }
+        : { method: 'POST' };
+      const res = await this.safeFetch(cfg, '/interrupt', init, 5_000);
       return res.ok;
     } catch {
       return false;
     }
   }
 
-  public cancelJob(jobId: string): boolean {
-    const ctrl = this.activeJobs.get(jobId);
-    if (!ctrl) return false;
-    ctrl.abort();
-    void this.interrupt();
+  private async cancelPromptOnServer(cfg: ComfyUIConfig, promptId: string): Promise<boolean> {
+    let confirmed = false;
+    // Remove from pending queue if queued
+    try {
+      const qRes = await this.safeFetch(
+        cfg,
+        '/queue',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ delete: [promptId] }),
+        },
+        5_000,
+      );
+      if (qRes.ok) confirmed = true;
+    } catch {
+      // ignore
+    }
+    // Prompt-scoped interrupt only (never fall back to bodyless global interrupt)
+    const intOk = await this.interrupt(cfg, promptId);
+    return confirmed || intOk;
+  }
+
+  public async freeVram(unloadModels = true, configOverride?: ComfyUIConfig): Promise<boolean> {
+    try {
+      const cfg = this.resolveConfig(configOverride);
+      const res = await this.safeFetch(
+        cfg,
+        '/free',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ unload_models: unloadModels, free_memory: true }),
+        },
+        8_000,
+      );
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  public async cancelJob(jobId: string): Promise<boolean> {
+    const job = this.activeJobs.get(jobId);
+    if (!job) return false;
+    job.abortCtrl.abort();
+    if (job.promptId) {
+      return this.cancelPromptOnServer(job.cfg, job.promptId);
+    }
+    // Not yet accepted by ComfyUI: aborting the local controller prevents submission
     return true;
+  }
+
+  private async reconcileTimedOutSubmission(cfg: ComfyUIConfig, clientId: string): Promise<void> {
+    try {
+      const queue = await this.fetchJson<{
+        queue_running?: unknown[];
+        queue_pending?: unknown[];
+      }>(cfg, '/queue', {}, 5_000);
+      const allEntries = [
+        ...(Array.isArray(queue.queue_running) ? queue.queue_running : []),
+        ...(Array.isArray(queue.queue_pending) ? queue.queue_pending : []),
+      ];
+      for (const entry of allEntries) {
+        if (!Array.isArray(entry)) continue;
+        const promptId = typeof entry[1] === 'string' ? entry[1] : null;
+        const extra = entry[3] as { client_id?: string } | undefined;
+        if (promptId && extra?.client_id === clientId) {
+          await this.cancelPromptOnServer(cfg, promptId);
+        }
+      }
+    } catch {
+      // best-effort reconciliation
+    }
   }
 
   public async runWorkflow(
@@ -442,14 +535,17 @@ export class ComfyUIClient {
       return { ok: false, jobId, error: err instanceof Error ? err.message : String(err) };
     }
 
+    const realRoot = realpathOfTarget(path.resolve(options.workspaceRoot));
     const outputRelDir = sanitizeRelativeOutputDir(options.outputSubdir ?? cfg.outputDir);
-    const outAbsDir = path.resolve(options.workspaceRoot, outputRelDir);
-    if (!isPathAllowed(outAbsDir, { cwd: options.workspaceRoot }, 'write')) {
+    const outAbsDir = path.resolve(realRoot, outputRelDir);
+    const realOutCandidate = realpathOfTarget(outAbsDir);
+    if (!isStrictlyInsideDir(realOutCandidate, realRoot) || !isPathAllowed(realOutCandidate, { cwd: realRoot }, 'write')) {
       return { ok: false, jobId, error: `Output directory is outside workspace boundary: ${outputRelDir}` };
     }
 
     const abortCtrl = new AbortController();
-    this.activeJobs.set(jobId, abortCtrl);
+    const jobState: ActiveComfyJob = { abortCtrl, cfg };
+    this.activeJobs.set(jobId, jobState);
     const onExternalAbort = () => abortCtrl.abort();
     if (options.signal) {
       if (options.signal.aborted) abortCtrl.abort();
@@ -461,14 +557,18 @@ export class ComfyUIClient {
       kind: 'media-generation',
       label,
       detail: 'Waiting for GPU…',
-      cancel: () => {
+      cancel: async () => {
         abortCtrl.abort();
-        void this.interrupt(cfg);
+        if (jobState.promptId) {
+          await this.cancelPromptOnServer(cfg, jobState.promptId);
+        }
       },
     });
 
     const isLocal = isLoopbackComfyUrl(cfg.baseUrl);
     let gpuPermit: { release: () => void } | null = null;
+    let wsPromise: Promise<{ waitForPromptDone: (promptId: string) => Promise<void>; close: () => void }> | null = null;
+    let promptTimedOutClientId: string | null = null;
     const emit = (ev: Omit<ComfyJobProgressEvent, 'jobId'>) => {
       options.onProgress?.({ jobId, ...ev });
     };
@@ -489,23 +589,33 @@ export class ComfyUIClient {
       }
 
       const clientId = crypto.randomUUID();
+      jobState.clientId = clientId;
       emit({ status: 'queued', message: 'Submitting workflow to ComfyUI…' });
       backgroundActivityRegistry.update(jobId, { detail: 'Submitting workflow…' });
 
-      // Connect WS before POST /prompt so fast nodes don't complete before listener attaches
-      const wsPromise = this.openProgressSocket(cfg, clientId, jobId, abortCtrl.signal, emit);
+      // Connect WS before POST /prompt so fast nodes don't complete before listener attaches.
+      // Cleanup is owned by the outer finally block even if /prompt fails.
+      wsPromise = this.openProgressSocket(cfg, clientId, jobId, abortCtrl.signal, emit);
 
-      const queued = await this.fetchJson<{ prompt_id?: string; node_errors?: Record<string, unknown> }>(
-        cfg,
-        '/prompt',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: graph, client_id: clientId }),
-          signal: abortCtrl.signal,
-        },
-        30_000,
-      );
+      let queued: { prompt_id?: string; node_errors?: Record<string, unknown> };
+      try {
+        queued = await this.fetchJson<{ prompt_id?: string; node_errors?: Record<string, unknown> }>(
+          cfg,
+          '/prompt',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: graph, client_id: clientId }),
+            signal: abortCtrl.signal,
+          },
+          30_000,
+        );
+      } catch (submitErr) {
+        if (!abortCtrl.signal.aborted) {
+          promptTimedOutClientId = clientId;
+        }
+        throw submitErr;
+      }
 
       if (!queued.prompt_id) {
         const nodeErrs = queued.node_errors ? JSON.stringify(queued.node_errors).slice(0, 300) : 'Missing prompt_id';
@@ -513,6 +623,7 @@ export class ComfyUIClient {
       }
 
       const promptId = queued.prompt_id;
+      jobState.promptId = promptId;
       emit({ status: 'running', percent: 0, message: `Queued (${promptId.slice(0, 8)})` });
       backgroundActivityRegistry.update(jobId, { detail: 'Running ComfyUI graph…' });
 
@@ -526,7 +637,7 @@ export class ComfyUIClient {
       emit({ status: 'downloading', percent: 99, message: 'Downloading outputs…' });
       backgroundActivityRegistry.update(jobId, { detail: 'Saving outputs to workspace…' });
 
-      const outputs = await this.downloadPromptOutputs(cfg, promptId, options.workspaceRoot, outputRelDir, abortCtrl.signal);
+      const outputs = await this.downloadPromptOutputs(cfg, promptId, realRoot, outputRelDir, abortCtrl.signal);
       emit({ status: 'completed', percent: 100, outputs, message: `Saved ${outputs.length} file(s)` });
       return { ok: true, jobId, promptId, outputs };
     } catch (err) {
@@ -537,8 +648,19 @@ export class ComfyUIClient {
     } finally {
       this.activeJobs.delete(jobId);
       if (options.signal) options.signal.removeEventListener('abort', onExternalAbort);
+      if (wsPromise) {
+        try {
+          const handle = await wsPromise;
+          handle.close();
+        } catch {
+          // ignore close errors
+        }
+      }
       try {
-        if (isLocal && cfg.autoFreeVram) {
+        if (promptTimedOutClientId) {
+          await this.reconcileTimedOutSubmission(cfg, promptTimedOutClientId);
+        }
+        if (gpuPermit && isLocal && cfg.autoFreeVram) {
           await this.freeVram(true, cfg);
         }
       } finally {
@@ -568,6 +690,7 @@ export class ComfyUIClient {
         ws = new WebSocket(wsUrl, {
           headers: buildComfyAuthHeaders(cfg),
           handshakeTimeout: 5_000,
+          followRedirects: false,
         });
       } catch {
         // Fallback to HTTP polling if WS cannot initialize
@@ -605,7 +728,6 @@ export class ComfyUIClient {
 
       ws.on('message', (data, isBinary) => {
         if (isBinary) {
-          // ComfyUI binary preview format: 4-byte event type (1=PREVIEW_IMAGE), 4-byte format (1=JPEG, 2=PNG)
           const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
           if (buf.length > 8 && buf.readUInt32BE(0) === 1) {
             const fmt = buf.readUInt32BE(4);
@@ -662,7 +784,6 @@ export class ComfyUIClient {
       };
 
       ws.once('open', () => resolve(handle));
-      // Don't block submission if WS takes >1.5s to open
       setTimeout(() => resolve(handle), 1_500);
     });
   }
@@ -767,9 +888,19 @@ export class ComfyUIClient {
       throw new Error('ComfyUI workflow finished with zero image or video artifacts');
     }
 
-    const outDirAbs = path.resolve(workspaceRoot, outputRelDir);
+    // Strict canonical workspace containment BEFORE and AFTER directory creation
+    const realRoot = realpathOfTarget(path.resolve(workspaceRoot));
+    const outDirAbs = path.resolve(realRoot, outputRelDir);
+    const preRealOutDir = realpathOfTarget(outDirAbs);
+    if (!isStrictlyInsideDir(preRealOutDir, realRoot)) {
+      throw new Error(`Refused write: output directory escapes workspace (${outputRelDir})`);
+    }
     fs.mkdirSync(outDirAbs, { recursive: true });
     const realOutDir = realpathOfTarget(outDirAbs);
+    if (!isStrictlyInsideDir(realOutDir, realRoot)) {
+      throw new Error(`Refused write: canonical output directory escapes workspace (${outputRelDir})`);
+    }
+
     const saved: ComfySavedOutput[] = [];
 
     for (const art of artifacts) {
@@ -778,51 +909,106 @@ export class ComfyUIClient {
         subfolder: art.subfolder,
         type: art.type,
       });
-      const res = await fetch(`${cfg.baseUrl}/view?${qs.toString()}`, {
-        headers: buildComfyAuthHeaders(cfg),
-        signal,
-      });
-      if (!res.ok) {
-        throw new Error(`Failed to download ComfyUI artifact ${art.filename} (HTTP ${res.status})`);
-      }
 
-      const contentLen = Number(res.headers.get('content-length') || '0');
-      if (contentLen > MAX_DOWNLOAD_BYTES) {
-        throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
-      }
-
-      const arrayBuf = await res.arrayBuffer();
-      if (arrayBuf.byteLength > MAX_DOWNLOAD_BYTES) {
-        throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
-      }
+      const dlAbort = new AbortController();
+      const dlTimer = setTimeout(() => dlAbort.abort(), DOWNLOAD_TIMEOUT_MS);
+      const dlSignal = AbortSignal.any([signal, dlAbort.signal]);
 
       const safeBase = path.basename(art.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
       const ext = path.extname(safeBase) || '.png';
       const stem = path.basename(safeBase, ext);
-      let destPath = path.join(outDirAbs, safeBase);
+      let destPath = path.join(realOutDir, safeBase);
       let counter = 1;
       while (fs.existsSync(destPath)) {
-        destPath = path.join(outDirAbs, `${stem}_${counter}${ext}`);
+        destPath = path.join(realOutDir, `${stem}_${counter}${ext}`);
         counter++;
       }
 
       const realDest = realpathOfTarget(destPath);
-      if (!realDest.startsWith(realOutDir + path.sep) && realDest !== realOutDir) {
-        throw new Error(`Refused write outside output directory: ${destPath}`);
+      if (!isStrictlyInsideDir(realDest, realOutDir) || !isStrictlyInsideDir(realDest, realRoot)) {
+        clearTimeout(dlTimer);
+        throw new Error(`Refused write outside workspace output directory: ${destPath}`);
       }
-      if (!isPathAllowed(destPath, { cwd: workspaceRoot }, 'write')) {
+      if (!isPathAllowed(realDest, { cwd: realRoot }, 'write')) {
+        clearTimeout(dlTimer);
         throw new Error(`Refused write outside workspace: ${destPath}`);
       }
 
-      fs.writeFileSync(destPath, Buffer.from(arrayBuf));
+      const tmpDest = path.join(realOutDir, `.${stem}_${process.pid}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.part`);
+      let totalBytes = 0;
+
+      try {
+        const res = await fetch(`${cfg.baseUrl}/view?${qs.toString()}`, {
+          headers: buildComfyAuthHeaders(cfg),
+          redirect: 'manual',
+          signal: dlSignal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          throw new Error(`ComfyUI artifact download was redirected (HTTP ${res.status}); redirects are blocked`);
+        }
+        if (!res.ok) {
+          throw new Error(`Failed to download ComfyUI artifact ${art.filename} (HTTP ${res.status})`);
+        }
+
+        const contentLen = Number(res.headers.get('content-length') || '0');
+        if (contentLen > MAX_DOWNLOAD_BYTES) {
+          throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
+        }
+
+        // Stream chunks directly to temp file while enforcing the 250 MB cap incrementally
+        const fd = fs.openSync(tmpDest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+        try {
+          if (res.body && typeof res.body.getReader === 'function') {
+            const reader = res.body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  totalBytes += value.byteLength;
+                  if (totalBytes > MAX_DOWNLOAD_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
+                  }
+                  fs.writeSync(fd, value);
+                }
+              }
+            } finally {
+              reader.releaseLock();
+            }
+          } else {
+            const arrayBuf = await res.arrayBuffer();
+            totalBytes = arrayBuf.byteLength;
+            if (totalBytes > MAX_DOWNLOAD_BYTES) {
+              throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
+            }
+            fs.writeSync(fd, Buffer.from(arrayBuf));
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+
+        // Publish atomically only after bounded download succeeds
+        fs.renameSync(tmpDest, destPath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      } finally {
+        clearTimeout(dlTimer);
+      }
+
       const { mediaType, mimeType } = classifyOutputMedia(destPath);
       saved.push({
         filePath: destPath,
-        relativePath: path.relative(workspaceRoot, destPath).replace(/\\/g, '/'),
+        relativePath: path.relative(realRoot, destPath).replace(/\\/g, '/'),
         filename: path.basename(destPath),
         mediaType,
         mimeType,
-        sizeBytes: arrayBuf.byteLength,
+        sizeBytes: totalBytes,
       });
     }
 

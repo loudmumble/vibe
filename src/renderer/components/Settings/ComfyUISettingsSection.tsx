@@ -1,12 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { MediaComfyConfig, MediaComfyHealth, MediaLocalProcessStatus } from '../../types/electron';
+
+export interface ComfyUISettingsHandle {
+  savePending: () => Promise<{ success: boolean; error?: string }>;
+}
 
 /**
  * Compact ComfyUI & Media Studio backend settings card rendered inside Settings -> Providers.
  * Supports local ComfyUI, LAN/Tailscale remote servers, optional local Start/Stop process,
  * VRAM auto-release, and 1-paste Google Colab GPU connection.
  */
-export const ComfyUISettingsSection: React.FC = () => {
+export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref) => {
   const [config, setConfig] = useState<MediaComfyConfig | null>(null);
   const [health, setHealth] = useState<MediaComfyHealth | null>(null);
   const [ffmpegOk, setFfmpegOk] = useState<boolean>(false);
@@ -22,18 +26,27 @@ export const ComfyUISettingsSection: React.FC = () => {
   const [colabConnect, setColabConnect] = useState('');
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const initializedRef = useRef(false);
 
-  const load = async () => {
+  const applyConfigToDraft = useCallback((cfg: MediaComfyConfig) => {
+    setConfig(cfg);
+    setBaseUrl(cfg.baseUrl);
+    setOutputDir(cfg.outputDir);
+    setLocalComfyDir(cfg.localComfyDir || '');
+    setAutoFreeVram(cfg.autoFreeVram);
+    initializedRef.current = true;
+  }, []);
+
+  const refreshStatus = useCallback(async (syncDraft = false) => {
     const [cfgRes, healthRes] = await Promise.all([
       window.electronAPI.mediaGetConfig(),
       window.electronAPI.mediaHealth(),
     ]);
     if (cfgRes.success && cfgRes.config) {
       setConfig(cfgRes.config);
-      setBaseUrl(cfgRes.config.baseUrl);
-      setOutputDir(cfgRes.config.outputDir);
-      setLocalComfyDir(cfgRes.config.localComfyDir || '');
-      setAutoFreeVram(cfgRes.config.autoFreeVram);
+      if (syncDraft || !initializedRef.current) {
+        applyConfigToDraft(cfgRes.config);
+      }
       if (cfgRes.colabNotebookUrl) setColabUrl(cfgRes.colabNotebookUrl);
       if (cfgRes.localProcess) setLocalProc(cfgRes.localProcess);
     }
@@ -42,33 +55,64 @@ export const ComfyUISettingsSection: React.FC = () => {
       if (healthRes.ffmpeg) setFfmpegOk(healthRes.ffmpeg.ffmpeg);
       if (healthRes.localProcess) setLocalProc(healthRes.localProcess);
     }
-  };
+  }, [applyConfigToDraft]);
 
   useEffect(() => {
-    void load();
-  }, []);
+    void refreshStatus(true);
+  }, [refreshStatus]);
 
-  const handleSave = async () => {
+  const hasPendingChanges = useCallback((): boolean => {
+    if (!initializedRef.current || !config) return false;
+    return (
+      baseUrl.trim() !== config.baseUrl ||
+      (outputDir.trim() || '.vibe/media') !== config.outputDir ||
+      localComfyDir.trim() !== (config.localComfyDir || '') ||
+      autoFreeVram !== config.autoFreeVram ||
+      apiKey.trim().length > 0 ||
+      clearApiKey
+    );
+  }, [config, baseUrl, outputDir, localComfyDir, autoFreeVram, apiKey, clearApiKey]);
+
+  const handleSave = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
     setSaving(true);
     setStatus(null);
-    const res = await window.electronAPI.mediaSaveConfig({
-      baseUrl: baseUrl.trim(),
-      ...(apiKey.trim() ? { apiKey: apiKey.trim(), authScheme: 'bearer' as const } : {}),
-      ...(clearApiKey ? { clearApiKey: true } : {}),
-      outputDir: outputDir.trim() || '.vibe/media',
-      localComfyDir: localComfyDir.trim(),
-      autoFreeVram,
-    });
-    setSaving(false);
-    if (!res.success) {
-      setStatus({ ok: false, text: res.error || 'Failed to save ComfyUI settings' });
-      return;
+    try {
+      const res = await window.electronAPI.mediaSaveConfig({
+        baseUrl: baseUrl.trim(),
+        ...(apiKey.trim() ? { apiKey: apiKey.trim(), authScheme: 'bearer' as const } : {}),
+        ...(clearApiKey ? { clearApiKey: true } : {}),
+        outputDir: outputDir.trim() || '.vibe/media',
+        localComfyDir: localComfyDir.trim(),
+        autoFreeVram,
+      });
+      if (!res.success) {
+        const errMsg = res.error || 'Failed to save ComfyUI settings';
+        setStatus({ ok: false, text: errMsg });
+        return { success: false, error: errMsg };
+      }
+      setApiKey('');
+      setClearApiKey(false);
+      if (res.config) {
+        applyConfigToDraft(res.config);
+      }
+      setStatus({ ok: true, text: 'ComfyUI & Media settings saved.' });
+      await refreshStatus(false);
+      return { success: true };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Failed to save ComfyUI settings';
+      setStatus({ ok: false, text: errMsg });
+      return { success: false, error: errMsg };
+    } finally {
+      setSaving(false);
     }
-    setApiKey('');
-    setClearApiKey(false);
-    setStatus({ ok: true, text: 'ComfyUI & Media settings saved.' });
-    await load();
-  };
+  }, [baseUrl, apiKey, clearApiKey, outputDir, localComfyDir, autoFreeVram, applyConfigToDraft, refreshStatus]);
+
+  useImperativeHandle(ref, () => ({
+    savePending: async () => {
+      if (!hasPendingChanges()) return { success: true };
+      return handleSave();
+    },
+  }), [hasPendingChanges, handleSave]);
 
   const handleApplyColab = async () => {
     setSaving(true);
@@ -84,7 +128,7 @@ export const ComfyUISettingsSection: React.FC = () => {
       ok: true,
       text: `Colab ComfyUI configured${res.preset ? ` (${res.preset})` : ''} — ${res.health?.online ? 'Online' : 'Saved'}`,
     });
-    await load();
+    await refreshStatus(true);
   };
 
   return (
@@ -106,7 +150,7 @@ export const ComfyUISettingsSection: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={() => void load()}
+          onClick={() => void refreshStatus(false)}
           className="text-[11px] px-2 py-0.5 rounded bg-surface1 text-subtext1 hover:text-text"
         >
           ↻ Check
@@ -165,7 +209,7 @@ export const ComfyUISettingsSection: React.FC = () => {
             {localProc?.running ? (
               <button
                 type="button"
-                onClick={async () => { await window.electronAPI.mediaStopLocal(); await load(); }}
+                onClick={async () => { await window.electronAPI.mediaStopLocal(); await refreshStatus(false); }}
                 className="px-2.5 py-1 text-xs rounded bg-red/20 text-red hover:bg-red/30"
               >
                 Stop
@@ -176,7 +220,7 @@ export const ComfyUISettingsSection: React.FC = () => {
                 onClick={async () => {
                   const r = await window.electronAPI.mediaStartLocal(localComfyDir || undefined);
                   setStatus({ ok: r.success, text: r.success ? 'Local ComfyUI starting…' : (r.error || 'Failed to start') });
-                  setTimeout(() => void load(), 2500);
+                  setTimeout(() => void refreshStatus(false), 2500);
                 }}
                 className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30"
               >
@@ -243,4 +287,5 @@ export const ComfyUISettingsSection: React.FC = () => {
       )}
     </div>
   );
-};
+});
+ComfyUISettingsSection.displayName = 'ComfyUISettingsSection';

@@ -47,7 +47,7 @@ export const DEFAULT_COMFYUI_CONFIG: ComfyUIConfig = {
   authScheme: 'none',
   outputDir: '.vibe/media',
   autoFreeVram: true,
-  allowLanHttp: true,
+  allowLanHttp: false,
 };
 
 const BLOCKED_METADATA_HOSTS = new Set([
@@ -61,15 +61,21 @@ const BLOCKED_METADATA_HOSTS = new Set([
 
 const MIN_COLAB_KEY_LEN = 16;
 
+function isValidIpv4Loopback(h: string): boolean {
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+}
+
 export function isLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || /^127\./.test(h);
+  return h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || isValidIpv4Loopback(h);
 }
 
 export function isTailscaleHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h.endsWith('.ts.net')) return true;
-  const m = /^100\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (h.endsWith('.ts.net') && !h.startsWith('.') && /^[a-z0-9.-]+$/.test(h)) return true;
+  const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (m) {
     const b = Number(m[1]);
     const c = Number(m[2]);
@@ -84,12 +90,14 @@ export function isTailscaleHost(hostname: string): boolean {
 
 export function isRfc1918Host(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (/^10\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(h)) return true;
-  if (/^192\.168\.(\d{1,3})\.(\d{1,3})$/.test(h)) return true;
-  const m = /^172\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (m) {
-    const second = Number(m[1]);
-    if (second >= 16 && second <= 31) return true;
+  const m10 = /^10\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m10 && Number(m10[1]) <= 255 && Number(m10[2]) <= 255 && Number(m10[3]) <= 255) return true;
+  const m192 = /^192\.168\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m192 && Number(m192[1]) <= 255 && Number(m192[2]) <= 255) return true;
+  const m172 = /^172\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31 && Number(m172[2]) <= 255 && Number(m172[3]) <= 255) return true;
   }
   return false;
 }
@@ -103,9 +111,26 @@ export function isLoopbackComfyUrl(rawUrl: string): boolean {
   }
 }
 
+/**
+ * ComfyUI API keys may only be sent over encrypted HTTPS/WSS or strict loopback
+ * (never over plaintext LAN HTTP or unencrypted non-loopback links).
+ */
+export function canSendComfyKeyOverUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'wss:') return true;
+    if (parsed.protocol === 'http:' || parsed.protocol === 'ws:') {
+      return isLoopbackHost(parsed.hostname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function validateComfyEndpointUrl(
   rawUrl: string,
-  opts: { allowLanHttp?: boolean } = {},
+  opts: { allowLanHttp?: boolean; hasApiKey?: boolean } = {},
 ): { ok: true; url: string } | { ok: false; error: string } {
   if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ok: false, error: 'ComfyUI server URL is required' };
@@ -122,6 +147,10 @@ export function validateComfyEndpointUrl(
     return { ok: false, error: 'Do not embed credentials directly in the ComfyUI URL; use the API Key field instead' };
   }
 
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'ComfyUI server URL must not contain query or fragment components' };
+  }
+
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!host || BLOCKED_METADATA_HOSTS.has(host) || host.startsWith('169.254.')) {
     return { ok: false, error: 'Blocked metadata or invalid host in ComfyUI URL' };
@@ -132,6 +161,12 @@ export function validateComfyEndpointUrl(
   }
 
   if (parsed.protocol === 'http:') {
+    if (opts.hasApiKey && !isLoopbackHost(host)) {
+      return {
+        ok: false,
+        error: 'ComfyUI API keys cannot be sent over unencrypted non-loopback http:// — use https:// or remove the API key',
+      };
+    }
     if (isLoopbackHost(host) || isTailscaleHost(host)) {
       return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
     }
@@ -188,7 +223,7 @@ export function parseComfyColabConnectString(
     return { ok: false, error: 'Expected a vibe-colab://connect?... string from the ComfyUI Colab notebook' };
   }
 
-  const urlCheck = validateComfyEndpointUrl(serverUrl, { allowLanHttp: false });
+  const urlCheck = validateComfyEndpointUrl(serverUrl, { allowLanHttp: false, hasApiKey: true });
   if (!urlCheck.ok) return urlCheck;
 
   const cleanKey = apiKey.trim();
@@ -270,17 +305,35 @@ export function saveComfyUIConfig(
   const current = loadComfyUIConfig();
   const allowLanHttp = typeof patch.allowLanHttp === 'boolean' ? patch.allowLanHttp : current.allowLanHttp;
   const candidateUrl = patch.baseUrl !== undefined ? patch.baseUrl : current.baseUrl;
-  const urlCheck = validateComfyEndpointUrl(candidateUrl, { allowLanHttp });
-  if (!urlCheck.ok) {
-    return { ok: false, error: urlCheck.error };
+  const preliminaryUrlCheck = validateComfyEndpointUrl(candidateUrl, { allowLanHttp });
+  if (!preliminaryUrlCheck.ok) {
+    return { ok: false, error: preliminaryUrlCheck.error };
   }
 
-  let nextApiKey = current.apiKey;
+  let originChanged = false;
+  try {
+    originChanged = new URL(preliminaryUrlCheck.url).origin !== new URL(current.baseUrl).origin;
+  } catch {
+    originChanged = true;
+  }
+
+  // Bind stored credentials strictly to their origin: changing baseUrl to a different
+  // origin without supplying a new key clears the previous origin's key instead of
+  // forwarding it to the replacement server.
+  let nextApiKey = originChanged ? undefined : current.apiKey;
   if (patch.clearApiKey) {
     nextApiKey = undefined;
   } else if (typeof patch.apiKey === 'string') {
     const trimmed = patch.apiKey.trim();
     nextApiKey = trimmed || undefined;
+  }
+
+  const urlCheck = validateComfyEndpointUrl(candidateUrl, {
+    allowLanHttp,
+    hasApiKey: Boolean(nextApiKey),
+  });
+  if (!urlCheck.ok) {
+    return { ok: false, error: urlCheck.error };
   }
 
   let nextScheme: ComfyAuthScheme = patch.authScheme ?? current.authScheme;
@@ -328,6 +381,9 @@ export function resetComfyUIConfigCacheForTests(): void {
 
 export function buildComfyAuthHeaders(cfg: ComfyUIConfig): Record<string, string> {
   if (!cfg.apiKey) return {};
+  if (!canSendComfyKeyOverUrl(cfg.baseUrl)) {
+    throw new Error('Refused to transmit ComfyUI API key over unencrypted non-loopback transport');
+  }
   if (cfg.authScheme === 'basic') {
     const encoded = Buffer.from(cfg.apiKey, 'utf8').toString('base64');
     return { Authorization: `Basic ${encoded}` };

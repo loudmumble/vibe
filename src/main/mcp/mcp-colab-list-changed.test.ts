@@ -206,10 +206,21 @@ describe('MCP notifications/tools/list_changed (colab-mcp compatibility)', () =>
     expect(pushed?.config.headers).toBeUndefined();
     expect(pushed?.config.env).toBeUndefined();
 
-    // Live disable must survive subsequent refresh
+    // Live disable must survive subsequent refresh, AND refresh must actually run after early return
     mgr.setToolEnabled('colab-secret-test', 'run_task', false);
     expect(registry.has('mcp__colab-secret-test__run_task')).toBe(false);
-    await mgr.refreshServerTools('colab-secret-test');
+
+    mockState.tools = [
+      ...mockState.tools,
+      {
+        name: 'new_dynamic_tool',
+        description: 'Added dynamically after early-return refresh',
+        inputSchema: { type: 'object', properties: {} },
+      },
+    ];
+    const refreshed = await mgr.refreshServerTools('colab-secret-test');
+    expect(refreshed?.connected).toBe(true);
+    expect(registry.has('mcp__colab-secret-test__new_dynamic_tool')).toBe(true);
     expect(registry.has('mcp__colab-secret-test__run_task')).toBe(false);
 
     await mgr.disconnectServer('colab-secret-test');
