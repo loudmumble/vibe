@@ -13,6 +13,8 @@ const DESKTOP_ONLY_EXACT = new Set([
   'ai:get-provider-key',
   'config:export',
   'config:import',
+  'media:start-local',
+  'media:stop-local',
 ]);
 
 export function isDesktopOnlyChannel(channel: string): boolean {
@@ -40,6 +42,18 @@ export async function safeRpc<T = unknown>(
 }
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+
+export interface RemoteMediaGalleryItem {
+  filePath: string;
+  relativePath: string;
+  filename: string;
+  mediaType: 'image' | 'video';
+  mimeType: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  hasComfyMetadata: boolean;
+  promptPreview?: string;
+}
 
 export interface RemoteAgentDef {
   id: string;
@@ -397,4 +411,37 @@ export const vibeApi = {
 
   deleteRemoteFile: (targetPath: string) =>
     safeRpc<{ success: boolean; error?: string }>('file:delete', [targetPath]),
+
+  // ComfyUI Media Studio
+  mediaHealth: () =>
+    safeRpc<{ success?: boolean; health?: { online: boolean; gpuName?: string; baseUrl?: string; error?: string }; ffmpeg?: { ffmpeg: boolean; ffprobe: boolean } }>('media:health'),
+
+  mediaInventory: () =>
+    safeRpc<{ success?: boolean; inventory?: { checkpoints: string[]; loras: string[]; upscalers: string[]; hasLtxVideo?: boolean; hasWanVideo?: boolean } }>('media:inventory'),
+
+  mediaFreeVram: () =>
+    safeRpc<{ success?: boolean; error?: string }>('media:free-vram'),
+
+  mediaCancelJob: (jobId?: string) =>
+    safeRpc<{ success?: boolean }>('media:cancel-job', jobId ? [jobId] : []),
+
+  mediaApplyColabConnect: (rawConnect: string) =>
+    safeRpc<{ success?: boolean; preset?: string; error?: string }>('media:apply-colab-connect', [rawConnect]),
+
+  mediaRunBuiltin: (payload: Record<string, unknown>) =>
+    safeRpc<{
+      success?: boolean;
+      jobId?: string;
+      outputs?: Array<{ filePath: string; relativePath: string; filename: string; mediaType: 'image' | 'video' }>;
+      error?: string;
+    }>('media:run-builtin', [payload]),
+
+  mediaListGallery: (workspaceRoot: string, subdir?: string) =>
+    safeRpc<{ success?: boolean; items?: RemoteMediaGalleryItem[]; outputDir?: string }>('media:list-gallery', subdir ? [workspaceRoot, subdir] : [workspaceRoot]),
+
+  mediaReadAsset: (filePath: string, workspaceRoot?: string) =>
+    safeRpc<{ success?: boolean; dataUrl?: string; mediaType?: 'image' | 'video'; error?: string }>('media:read-asset', workspaceRoot ? [filePath, workspaceRoot] : [filePath]),
+
+  mediaDeleteAsset: (filePath: string, workspaceRoot?: string) =>
+    safeRpc<{ success?: boolean; error?: string }>('media:delete-asset', workspaceRoot ? [filePath, workspaceRoot] : [filePath]),
 };

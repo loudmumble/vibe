@@ -68,6 +68,9 @@ const MetaHarnessPanel = lazy(() => import('./components/MetaHarness/MetaHarness
 const EmailPanel        = lazy(() => import('./components/Email/EmailPanel'));
 const CalendarPanel     = lazy(() => import('./components/Calendar/CalendarPanel'));
 const ArchMentorPanel   = lazy(() => import('./components/ArchMentor/ArchMentorPanel'));
+const MediaPanel        = lazy(() => import('./components/Media/MediaPanel'));
+import { MediaViewer } from './components/Editor/MediaViewer';
+import { isMediaFilePath } from './utils/mediaFiles';
 
 /**
  * The actual runtime shape of the config:get IPC response.
@@ -90,7 +93,7 @@ interface ConfigGetResponse {
 }
 
 type BottomPanel = 'terminal' | 'decompiler' | 'exploitation' | 'debugger' | 'hex' | 'rop' | 'format' | 'shellcode' | 'memory' | 'heap' | 'callgraph';
-type RightPanel  = 'ai' | 'benchmark' | 'agent' | 'search' | 'crypto' | 'challenges' | 'skilltree' | 'git' | 'process' | 'network' | 'sql' | 'jwt' | 'settings' | 'exploitgen' | 'tutor' | 'mentor' | 'persistent-memory' | 'manus' | 'autoresearch' | 'speckit' | 'library' | 'mojodojo' | 'meta-harness' | 'tickets' | 'email' | 'calendar' | 'archmentor';
+type RightPanel  = 'ai' | 'benchmark' | 'agent' | 'search' | 'crypto' | 'challenges' | 'skilltree' | 'git' | 'process' | 'network' | 'sql' | 'jwt' | 'settings' | 'exploitgen' | 'tutor' | 'mentor' | 'persistent-memory' | 'manus' | 'autoresearch' | 'speckit' | 'media' | 'library' | 'mojodojo' | 'meta-harness' | 'tickets' | 'email' | 'calendar' | 'archmentor';
 
 export type { BottomPanel };
 
@@ -129,6 +132,7 @@ const RIGHT_TABS: { id: RightPanel; label: string; icon: string }[] = [
   { id: 'mentor',     label: 'Mentor',     icon: '👨‍🏫' },
   { id: 'persistent-memory', label: 'Memory', icon: '🧠' },
   { id: 'speckit',    label: 'Workflows',  icon: '🧭' },
+  { id: 'media',      label: 'Media',      icon: '🎬' },
   { id: 'library',    label: 'Library',    icon: 'Lib' },
   { id: 'mojodojo',   label: 'MojoDojo',   icon: '🥋' },
   { id: 'meta-harness', label: 'Meta',       icon: '🧪' },
@@ -140,7 +144,7 @@ const RIGHT_TABS: { id: RightPanel; label: string; icon: string }[] = [
 
 // Grouped tab layout for the right panel header — 4 independent groups, no dropdowns
 const RIGHT_TAB_GROUPS: { label: string; ids: RightPanel[] }[] = [
-  { label: 'AI',       ids: ['agent', 'benchmark', 'meta-harness', 'ai', 'speckit', 'persistent-memory', 'settings'] },
+  { label: 'AI',       ids: ['agent', 'media', 'benchmark', 'meta-harness', 'ai', 'speckit', 'persistent-memory', 'settings'] },
   { label: 'Research', ids: ['manus', 'library', 'skilltree', 'tutor', 'mentor', 'autoresearch', 'email', 'calendar', 'archmentor'] },
   { label: 'Dev',      ids: ['git', 'tickets', 'search', 'network', 'process', 'mojodojo'] },
   { label: 'Sec',      ids: ['crypto', 'challenges', 'exploitgen', 'sql', 'jwt'] },
@@ -364,6 +368,19 @@ const App: React.FC = () => {
   }, []);
 
   const handleFileOpen = useCallback(async (filePath: string) => {
+    if (isMediaFilePath(filePath)) {
+      const name = filePath.split(/[\\/]/).pop() || 'Media';
+      addFile({
+        name,
+        path: filePath,
+        content: '',
+        isModified: false,
+        language: 'plaintext',
+      });
+      incrementAction('filesOpened');
+      return;
+    }
+
     const result = await window.electronAPI.readFile(filePath);
     if (result.success && result.content !== undefined) {
       const name = filePath.split('/').pop() || 'Untitled';
@@ -1138,6 +1155,15 @@ const App: React.FC = () => {
           </ErrorBoundary>
         </div>
       )}
+      {visitedRight.has('media') && (
+        <div style={{ display: rightPanel === 'media' ? 'flex' : 'none', flexDirection: 'column', height: '100%' }}>
+          <ErrorBoundary name="Media Studio">
+            <Suspense fallback={<PanelLoader name="Media Studio" />}>
+              <MediaPanel currentPath={currentPath} onOpenAssetInEditor={handleFileOpen} />
+            </Suspense>
+          </ErrorBoundary>
+        </div>
+      )}
       {visitedRight.has('library') && (
         <div style={{ display: rightPanel === 'library' ? 'flex' : 'none', flexDirection: 'column', height: '100%' }}>
           <ErrorBoundary name="Library">
@@ -1388,6 +1414,13 @@ const App: React.FC = () => {
                       fileName={activeFile.name}
                       fileSize={activeFile.binaryInfo.fileSize}
                     />
+                  ) : activeFile && isMediaFilePath(activeFile.path) ? (
+                    <MediaViewer
+                      filePath={activeFile.path}
+                      fileName={activeFile.name}
+                      workspaceRoot={currentPath || orchestratorCwd || ''}
+                      onOpenMediaStudio={() => switchRightPanel('media')}
+                    />
                   ) : (
                     <Suspense fallback={<PanelLoader name="Editor" />}>
                       <CodeEditor />
@@ -1477,6 +1510,13 @@ const App: React.FC = () => {
                         filePath={activeFile.path}
                         fileName={activeFile.name}
                         fileSize={activeFile.binaryInfo.fileSize}
+                      />
+                    ) : activeFile && isMediaFilePath(activeFile.path) ? (
+                      <MediaViewer
+                        filePath={activeFile.path}
+                        fileName={activeFile.name}
+                        workspaceRoot={currentPath || orchestratorCwd || ''}
+                        onOpenMediaStudio={() => switchRightPanel('media')}
                       />
                     ) : (
                       <Suspense fallback={<PanelLoader name="Editor" />}>

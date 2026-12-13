@@ -16,7 +16,8 @@ export type BackgroundActivityKind =
   | 'memory-extraction'
   | 'autoresearch'
   | 'benchmark'
-  | 'parallel-session';
+  | 'parallel-session'
+  | 'media-generation';
 
 export type BackgroundActivityStatus = 'running' | 'stopping' | 'stop_failed';
 

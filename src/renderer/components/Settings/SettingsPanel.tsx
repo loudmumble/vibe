@@ -15,6 +15,7 @@ import { AccountsSettingsPanel } from './AccountsSettingsPanel';
 import { PermissionsSettingsPanel } from './PermissionsSettingsPanel';
 import { McpSettingsPanel } from './McpSettingsPanel';
 import { RemoteSshPanel } from './RemoteSshPanel';
+import { ComfyUISettingsSection } from './ComfyUISettingsSection';
 import {
   CATPPUCCIN_THEMES,
   PRESET_ACCENT_COLORS,
@@ -1075,6 +1076,7 @@ const SettingsPanel: React.FC = () => {
               )}
             </div>
           )}
+          <ComfyUISettingsSection />
         </>}
 
         {activeTab === 'models' && (

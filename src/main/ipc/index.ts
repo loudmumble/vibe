@@ -8,6 +8,7 @@ import { registerTutorHandlers } from './tutor';
 import { registerSystemHandlers } from './system';
 import { registerMcpHandlers } from './mcp';
 import { registerWorkspaceExtHandlers } from './workspace-ext';
+import { registerMediaHandlers, teardownMediaHandlers } from './media';
 import { mcpClientManager } from '../mcp/mcp-client-manager';
 import { arenaManager } from '../orchestrator/arena-manager';
 import { sshWorkspaceManager } from '../remote/ssh-workspace';
@@ -22,12 +23,14 @@ export function setupIPCHandlers(window: BrowserWindow): void {
   registerSystemHandlers(window);
   registerMcpHandlers();
   registerWorkspaceExtHandlers();
+  registerMediaHandlers(window);
   log.info('IPC handlers registered');
 }
 
 /** Dispose active PTY processes and debugger session cleanly on app quit. */
 export function teardownIPCHandlers(): void {
   teardownTerminalHandlers();
+  teardownMediaHandlers();
   void mcpClientManager.disconnectAll();
   void arenaManager.cleanupAll();
   void sshWorkspaceManager.disconnectAll();

@@ -241,6 +241,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     { id: 'panel-mentor',            icon: '👨‍🏫', label: 'Mentor',               description: 'Open mentor mode panel',                   category: 'panel', action: () => onSwitchRightPanel('mentor') },
     { id: 'panel-persistent-memory', icon: '🧠',   label: 'Persistent Memory',    description: 'View and manage persistent agent memory',  category: 'panel', action: () => onSwitchRightPanel('persistent-memory') },
     { id: 'panel-speckit',           icon: '🧭',   label: 'Workflows',            description: 'Open Workflows (Spec-Kit, ICM Architect, Engineering)', category: 'panel', action: () => onSwitchRightPanel('speckit') },
+    { id: 'panel-media',             icon: '🎬',   label: 'Media Studio',         description: 'Open ComfyUI Image & Video Studio + FFmpeg Editor',    category: 'panel', action: () => onSwitchRightPanel('media') },
     { id: 'panel-library',           icon: '📚',   label: 'Library',              description: 'Open saved notes and research library',    category: 'panel', action: () => onSwitchRightPanel('library') },
     { id: 'panel-mojodojo',          icon: '🥋',   label: 'MojoDojo',             description: 'Open MojoDojo training panel',             category: 'panel', action: () => onSwitchRightPanel('mojodojo') },
     { id: 'panel-meta-harness',      icon: '🧪',   label: 'Meta-Harness',         description: 'Open Meta-Harness evaluation panel',       category: 'panel', action: () => onSwitchRightPanel('meta-harness') },

@@ -1145,6 +1145,30 @@ export interface ElectronAPI {
   sshExec:           (id: string, command: string, timeoutMs?: number) => Promise<{ success: boolean; ok: boolean; output: string; stdout: string; stderr: string; exitCode: number; error?: string }>;
   sshDisconnect:     (id: string) => Promise<{ success: boolean; ok: boolean; error?: string }>;
 
+  // ─── ComfyUI Media Studio & FFmpeg Editing ─────────────────────────────────
+  mediaGetConfig:         () => Promise<{ success: boolean; config?: MediaComfyConfig; colabNotebookUrl?: string; localProcess?: MediaLocalProcessStatus; error?: string }>;
+  mediaSaveConfig:        (patch: Partial<MediaComfyConfig> & { apiKey?: string; clearApiKey?: boolean }) => Promise<{ success: boolean; config?: MediaComfyConfig; error?: string }>;
+  mediaApplyColabConnect: (rawConnect: string) => Promise<{ success: boolean; config?: MediaComfyConfig; preset?: string; health?: MediaComfyHealth; error?: string }>;
+  mediaHealth:            () => Promise<{ success: boolean; health?: MediaComfyHealth; ffmpeg?: { ffmpeg: boolean; ffprobe: boolean; ffmpegVersion?: string }; localProcess?: MediaLocalProcessStatus; error?: string }>;
+  mediaInventory:         () => Promise<{ success: boolean; inventory?: MediaComfyInventory; error?: string }>;
+  mediaFreeVram:          () => Promise<{ success: boolean; error?: string }>;
+  mediaCancelJob:         (jobId?: string) => Promise<{ success: boolean; error?: string }>;
+  mediaStartLocal:        (dir?: string, pythonPath?: string) => Promise<{ success: boolean; status?: MediaLocalProcessStatus; error?: string }>;
+  mediaStopLocal:         () => Promise<{ success: boolean; status?: MediaLocalProcessStatus; error?: string }>;
+  mediaRunBuiltin:        (payload: Record<string, unknown>) => Promise<{ success: boolean; jobId?: string; promptId?: string; outputs?: MediaSavedOutput[]; cancelled?: boolean; error?: string }>;
+  mediaInspectWorkflow:   (rawJson: string) => Promise<{ success: boolean; nodeCount?: number; params?: MediaWorkflowParam[]; error?: string }>;
+  mediaRunCustomWorkflow: (payload: Record<string, unknown>) => Promise<{ success: boolean; jobId?: string; promptId?: string; outputs?: MediaSavedOutput[]; cancelled?: boolean; error?: string }>;
+  mediaListGallery:       (workspaceRoot: string, subdir?: string) => Promise<{ success: boolean; items?: MediaGalleryItemInfo[]; outputDir?: string; error?: string }>;
+  mediaReadAsset:         (filePath: string, workspaceRoot?: string) => Promise<{ success: boolean; filePath?: string; filename?: string; mediaType?: 'image' | 'video'; mimeType?: string; sizeBytes?: number; dataUrl?: string; metadata?: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> }; error?: string }>;
+  mediaDeleteAsset:       (filePath: string, workspaceRoot?: string) => Promise<{ success: boolean; error?: string }>;
+  mediaProbe:             (filePath: string, workspaceRoot: string) => Promise<{ success: boolean; info?: MediaProbeData; error?: string }>;
+  mediaExtractFrame:      (payload: Record<string, unknown>) => Promise<{ success: boolean; outputPath?: string; relativePath?: string; sizeBytes?: number; error?: string }>;
+  mediaTrimVideo:         (payload: Record<string, unknown>) => Promise<{ success: boolean; outputPath?: string; relativePath?: string; sizeBytes?: number; error?: string }>;
+  mediaConcatVideos:      (payload: Record<string, unknown>) => Promise<{ success: boolean; outputPath?: string; relativePath?: string; sizeBytes?: number; error?: string }>;
+  mediaTransformVideo:    (payload: Record<string, unknown>) => Promise<{ success: boolean; outputPath?: string; relativePath?: string; sizeBytes?: number; error?: string }>;
+  mediaEditImageBasic:    (payload: Record<string, unknown>) => Promise<{ success: boolean; outputPath?: string; relativePath?: string; sizeBytes?: number; error?: string }>;
+  onMediaProgress:        (cb: (ev: MediaProgressEvent) => void) => () => void;
+
 }
 
 export interface DirEntry {
@@ -2158,6 +2182,114 @@ export interface MuxOrchestratorMessageEvent {
   role: string;
   text: string;
   timestamp: number;
+}
+
+// ─── ComfyUI Media Studio Types ───────────────────────────────────────────────
+
+export interface MediaComfyConfig {
+  baseUrl: string;
+  authScheme: 'none' | 'bearer' | 'basic';
+  outputDir: string;
+  localComfyDir?: string;
+  localPythonPath?: string;
+  autoFreeVram: boolean;
+  allowLanHttp: boolean;
+  hasApiKey: boolean;
+}
+
+export interface MediaComfyHealth {
+  online: boolean;
+  baseUrl: string;
+  isLocal: boolean;
+  comfyVersion?: string;
+  pytorchVersion?: string;
+  gpuName?: string;
+  vramTotalBytes?: number;
+  vramFreeBytes?: number;
+  queueRunning?: number;
+  queuePending?: number;
+  error?: string;
+}
+
+export interface MediaComfyInventory {
+  checkpoints: string[];
+  unets: string[];
+  vaes: string[];
+  loras: string[];
+  controlnets: string[];
+  upscalers: string[];
+  samplers: string[];
+  schedulers: string[];
+  hasVhsVideoCombine: boolean;
+  hasLtxVideo: boolean;
+  hasWanVideo: boolean;
+  hasAnimateDiff: boolean;
+  rembgNodeClass: string | null;
+}
+
+export interface MediaLocalProcessStatus {
+  running: boolean;
+  pid?: number;
+  dir?: string;
+  startedAt?: number;
+  lastExitCode?: number | null;
+  logs: string[];
+}
+
+export interface MediaSavedOutput {
+  filePath: string;
+  relativePath: string;
+  filename: string;
+  mediaType: 'image' | 'video';
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface MediaWorkflowParam {
+  nodeId: string;
+  nodeTitle: string;
+  classType: string;
+  inputKey: string;
+  valueType: 'string' | 'number' | 'boolean';
+  currentValue: string | number | boolean;
+  multiline?: boolean;
+}
+
+export interface MediaGalleryItemInfo {
+  filePath: string;
+  relativePath: string;
+  filename: string;
+  mediaType: 'image' | 'video';
+  mimeType: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  hasComfyMetadata: boolean;
+  promptPreview?: string;
+}
+
+export interface MediaProbeData {
+  filePath: string;
+  sizeBytes: number;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  videoCodec?: string;
+  audioCodec?: string;
+  formatName?: string;
+}
+
+export interface MediaProgressEvent {
+  jobId: string;
+  status: 'queued' | 'running' | 'downloading' | 'completed' | 'failed' | 'cancelled';
+  node?: string;
+  step?: number;
+  maxSteps?: number;
+  percent?: number;
+  previewDataUrl?: string;
+  message?: string;
+  outputs?: MediaSavedOutput[];
+  error?: string;
 }
 
 declare global {

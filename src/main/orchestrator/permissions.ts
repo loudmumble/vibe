@@ -79,6 +79,11 @@ const FILE_TOOL_PATH_ARG: Readonly<Record<string, string | readonly string[]>> =
   autoresearch_start: 'workspacePath',
   library_add_file: 'path',
   benchmark_generate_tasks: 'sourceDir',
+  comfyui_generate_image: ['sourceImagePath', 'outputDir'],
+  comfyui_generate_video: ['sourceImagePath', 'outputDir'],
+  comfyui_run_workflow: ['workflowPath', 'outputDir'],
+  media_probe: 'path',
+  media_edit_video: ['inputPath', 'outputPath'],
 };
 
 /** Tools whose path argument names a folder to work in (grant the folder itself). */
@@ -93,6 +98,10 @@ const WRITE_PATH_TOOLS: ReadonlySet<string> = new Set([
   ...WRITE_FILE_TOOLS,
   'autoresearch_program_write',
   'autoresearch_start',
+  'comfyui_generate_image',
+  'comfyui_generate_video',
+  'comfyui_run_workflow',
+  'media_edit_video',
 ]);
 
 const AUTORESEARCH_PROGRAM_TOOLS: ReadonlySet<string> = new Set([

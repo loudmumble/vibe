@@ -508,7 +508,13 @@ function handleSSEStream(req: http.IncomingMessage, res: http.ServerResponse): v
 
 // ─── Generic IPC bridge (all 371 invoke channels + all push events) ──────────────
 
-const BLOCKED_RPC_EXACT = new Set(['ai:get-provider-key', 'config:export', 'config:import']);
+const BLOCKED_RPC_EXACT = new Set([
+  'ai:get-provider-key',
+  'config:export',
+  'config:import',
+  'media:start-local',
+  'media:stop-local',
+]);
 
 const RPC_FILE_PATH_CHANNELS = new Set([
   'file:read',
@@ -521,6 +527,9 @@ const RPC_FILE_PATH_CHANNELS = new Set([
   'file:exists',
   'agent:read-file',
   'agent:write-file',
+  'media:read-asset',
+  'media:delete-asset',
+  'media:probe',
 ]);
 
 export function isBlockedRpcChannel(channel: string): boolean {

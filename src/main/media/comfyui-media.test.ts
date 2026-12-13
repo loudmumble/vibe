@@ -1,0 +1,431 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  COMFYUI_COLAB_NOTEBOOK_URL,
+  parseComfyColabConnectString,
+  sanitizeRelativeOutputDir,
+  validateComfyEndpointUrl,
+} from './comfyui-config';
+import {
+  applyCustomWorkflowParams,
+  buildImg2ImgWorkflow,
+  buildInpaintWorkflow,
+  buildRembgWorkflow,
+  buildTxt2ImgWorkflow,
+  buildUpscaleWorkflow,
+  buildVideoWorkflow,
+  inspectCustomWorkflow,
+  validateCustomWorkflowJson,
+} from './workflow-registry';
+import {
+  ComfyUIClient,
+  extractPngMetadata,
+  isSafeComfyArtifactComponent,
+} from './comfyui-client';
+import {
+  concatVideos,
+  extractVideoFrame,
+  probeMedia,
+  trimVideo,
+} from './ffmpeg-service';
+import {
+  comfyuiGenerateImageTool,
+  mediaEditVideoTool,
+  mediaProbeTool,
+} from '../orchestrator/tools/media-tools';
+import { DESTRUCTIVE_TOOLS } from '../orchestrator/providers/types';
+import { permissionStore } from '../orchestrator/permission-store';
+import { isBlockedRpcChannel } from '../api-server';
+
+const VALID_KEY = 'vibe_comfy_colab_secret_0123456789abcdef';
+
+/** Build a tiny valid PNG buffer with an optional ComfyUI tEXt chunk. */
+function makeMinimalPng(textChunks: Array<[string, string]> = []): Buffer {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makeChunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4); // zero CRC fine for parser unit test
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+
+  const chunks = [makeChunk('IHDR', ihdr)];
+  for (const [k, v] of textChunks) {
+    chunks.push(makeChunk('tEXt', Buffer.concat([Buffer.from(k, 'latin1'), Buffer.from([0]), Buffer.from(v, 'utf8')])));
+  }
+  chunks.push(makeChunk('IEND', Buffer.alloc(0)));
+  return Buffer.concat([sig, ...chunks]);
+}
+
+describe('ComfyUI Config & SSRF Security Validation (positive & negative)', () => {
+  it('POSITIVE: accepts loopback, https, Tailscale, and opt-in RFC1918 LAN endpoints', () => {
+    expect(validateComfyEndpointUrl('http://127.0.0.1:8188/').ok).toBe(true);
+    expect(validateComfyEndpointUrl('http://localhost:8188').ok).toBe(true);
+    expect(validateComfyEndpointUrl('https://comfy-a100.trycloudflare.com').ok).toBe(true);
+    expect(validateComfyEndpointUrl('http://100.88.12.34:8189').ok).toBe(true);
+    expect(validateComfyEndpointUrl('http://gpu.tail123.ts.net:8188').ok).toBe(true);
+    expect(validateComfyEndpointUrl('http://192.168.1.50:8188', { allowLanHttp: true }).ok).toBe(true);
+  });
+
+  it('NEGATIVE: blocks cloud metadata endpoints, embedded URL creds, non-HTTP schemes, and plaintext public hosts', () => {
+    const blocked = [
+      '',
+      'http://169.254.169.254/latest/meta-data',
+      'https://169.254.169.254',
+      'https://169.254.170.2',
+      'http://100.100.100.200',
+      'https://100.100.100.200',
+      'https://metadata.google.internal',
+      'https://metadata.goog',
+      'https://[fd00:ec2::254]',
+      'http://public.example.com:8188',
+      'http://8.8.8.8:8188',
+      'https://user:secret@comfy.example.com',
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+    ];
+    for (const url of blocked) {
+      expect(validateComfyEndpointUrl(url, { allowLanHttp: true }).ok, `expected ${url} to be blocked`).toBe(false);
+    }
+    expect(validateComfyEndpointUrl('http://192.168.1.50:8188', { allowLanHttp: false }).ok).toBe(false);
+  });
+
+  it('POSITIVE & NEGATIVE: parses valid Colab ComfyUI connect strings and rejects insecure/weak ones', () => {
+    const ok = parseComfyColabConnectString(
+      `vibe-colab://connect?url=${encodeURIComponent('https://gpu-box.trycloudflare.com/')}&key=${VALID_KEY}&preset=SDXL-1.0-Base`,
+    );
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.config).toEqual({
+        url: 'https://gpu-box.trycloudflare.com',
+        apiKey: VALID_KEY,
+        preset: 'SDXL-1.0-Base',
+      });
+    }
+
+    const bad = [
+      '',
+      'not-a-connect-string',
+      `vibe-colab://connect?url=${encodeURIComponent('http://evil.example.com')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('http://169.254.169.254')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('https://ok.trycloudflare.com')}&key=short`,
+      `vibe-colab://connect?url=${encodeURIComponent('https://ok.trycloudflare.com')}&key=${encodeURIComponent('has spaces in key 123456')}`,
+    ];
+    for (const raw of bad) {
+      expect(parseComfyColabConnectString(raw).ok, `expected ${raw} to fail`).toBe(false);
+    }
+  });
+
+  it('NEGATIVE: neutralizes traversal attempts in sanitizeRelativeOutputDir', () => {
+    expect(sanitizeRelativeOutputDir('../../etc')).toBe('.vibe/media');
+    expect(sanitizeRelativeOutputDir('assets/../outside')).toBe('.vibe/media');
+    expect(sanitizeRelativeOutputDir('assets/generated/')).toBe('assets/generated');
+  });
+});
+
+describe('ComfyUI Workflow Registry & Custom workflow_api.json (positive & negative)', () => {
+  it('POSITIVE: builds valid Image & Video graphs including LoRA, ControlNet, Inpaint, Upscale, RemBG, LTX & Wan', () => {
+    const txt = buildTxt2ImgWorkflow({
+      prompt: 'cyberpunk terminal',
+      checkpoint: 'sdxl.safetensors',
+      loraName: 'detail.safetensors',
+      controlNetName: 'canny.safetensors',
+      controlNetImageName: 'guide.png',
+    });
+    expect(txt['15']?.class_type).toBe('LoraLoader');
+    expect(txt['18']?.class_type).toBe('ControlNetApplyAdvanced');
+
+    const i2i = buildImg2ImgWorkflow({ prompt: 'enhance', checkpoint: 'sdxl.safetensors', inputImageName: 'src.png' });
+    expect(i2i['4']?.class_type).toBe('LoadImage');
+
+    const inp = buildInpaintWorkflow({
+      prompt: 'neon sign',
+      checkpoint: 'sdxl.safetensors',
+      inputImageName: 'src.png',
+      maskImageName: 'mask.png',
+    });
+    expect(inp['6']?.class_type).toBe('VAEEncodeForInpaint');
+
+    const up = buildUpscaleWorkflow({ inputImageName: 'src.png', upscaleModel: '4x-UltraSharp.pth' });
+    expect(up['3']?.class_type).toBe('ImageUpscaleWithModel');
+
+    const rem = buildRembgWorkflow({ inputImageName: 'src.png', rembgNodeClass: 'BRIA_RMBG_Zho' });
+    expect(rem['2']?.class_type).toBe('BRIA_RMBG_Zho');
+
+    const ltx = buildVideoWorkflow({ prompt: 'drone flyover', checkpoint: 'ltx.safetensors', engine: 'ltx', hasVhsVideoCombine: true });
+    expect(ltx['4']?.class_type).toBe('EmptyLTXVLatentVideo');
+    expect(ltx['7']?.class_type).toBe('VHS_VideoCombine');
+
+    const wan = buildVideoWorkflow({
+      prompt: 'ocean waves',
+      checkpoint: 'wan.safetensors',
+      engine: 'wan',
+      inputImageName: 'keyframe.png',
+      hasVhsVideoCombine: false,
+    });
+    expect(wan['4']?.class_type).toBe('WanImageToVideo');
+    expect(wan['7']?.class_type).toBe('SaveAnimatedWEBP');
+  });
+
+  it('POSITIVE & NEGATIVE: validates API workflows, rejects UI-format graphs, and applies safe overrides without clobbering links', () => {
+    const uiFormat = validateCustomWorkflowJson({ nodes: [{ id: 1 }], links: [] });
+    expect(uiFormat.ok).toBe(false);
+    if (!uiFormat.ok) expect(uiFormat.error).toMatch(/Save \(API Format\)/i);
+
+    expect(validateCustomWorkflowJson({}).ok).toBe(false);
+    expect(validateCustomWorkflowJson([]).ok).toBe(false);
+
+    const apiGraph = buildTxt2ImgWorkflow({ prompt: 'original', checkpoint: 'model.safetensors', seed: 42 });
+    const valid = validateCustomWorkflowJson(apiGraph);
+    expect(valid.ok).toBe(true);
+    if (!valid.ok) return;
+
+    const params = inspectCustomWorkflow(valid.graph);
+    expect(params.some((p) => p.nodeId === '2' && p.inputKey === 'text')).toBe(true);
+    expect(params.some((p) => p.nodeId === '5' && p.inputKey === 'seed')).toBe(true);
+
+    // Attempt to clobber linked input `2.clip` (array link) should be ignored, while `2.text` is updated
+    const updated = applyCustomWorkflowParams(valid.graph, {
+      '2.text': 'updated prompt',
+      '2.clip': 'evil_override',
+    });
+    expect(updated['2'].inputs.text).toBe('updated prompt');
+    expect(Array.isArray(updated['2'].inputs.clip)).toBe(true);
+  });
+});
+
+describe('ComfyUIClient Execution, Artifact Security & PNG Metadata', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-media-test-'));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('POSITIVE: runs workflow end-to-end, saves PNG inside workspace, frees VRAM, and extracts PNG ComfyUI metadata', async () => {
+    const pngBytes = makeMinimalPng([
+      ['prompt', JSON.stringify({ '2': { class_type: 'CLIPTextEncode', inputs: { text: 'starlight studio' } } })],
+    ]);
+
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith('/prompt')) {
+          return new Response(JSON.stringify({ prompt_id: 'pid-123' }), { status: 200 });
+        }
+        if (url.includes('/history/pid-123')) {
+          return new Response(
+            JSON.stringify({
+              'pid-123': {
+                status: { completed: true, status_str: 'success' },
+                outputs: { '7': { images: [{ filename: 'vibe_img_00001.png', subfolder: '', type: 'output' }] } },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/view?')) {
+          return new Response(new Uint8Array(pngBytes), { status: 200 });
+        }
+        if (url.endsWith('/free')) {
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      }),
+    );
+
+    const client = new ComfyUIClient();
+    const graph = buildTxt2ImgWorkflow({ prompt: 'starlight studio', checkpoint: 'sdxl.safetensors' });
+    const res = await client.runWorkflow(graph, {
+      workspaceRoot: tmpDir,
+      configOverride: {
+        baseUrl: 'http://127.0.0.1:8188',
+        authScheme: 'none',
+        outputDir: '.vibe/media',
+        autoFreeVram: true,
+        allowLanHttp: true,
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.outputs).toHaveLength(1);
+    expect(res.outputs[0].relativePath).toBe('.vibe/media/vibe_img_00001.png');
+    expect(fs.existsSync(res.outputs[0].filePath)).toBe(true);
+    expect(calls.some((u) => u.endsWith('/free'))).toBe(true);
+
+    const meta = extractPngMetadata(res.outputs[0].filePath);
+    expect((meta.prompt?.['2'] as { inputs?: { text?: string } })?.inputs?.text).toBe('starlight studio');
+  });
+
+  it('NEGATIVE: blocks ComfyUI artifact path traversal descriptors', async () => {
+    expect(isSafeComfyArtifactComponent('../etc/passwd')).toBe(false);
+    expect(isSafeComfyArtifactComponent('/etc/passwd')).toBe(false);
+    expect(isSafeComfyArtifactComponent('C:\\Windows\\evil.png')).toBe(false);
+    expect(isSafeComfyArtifactComponent('good_image_001.png')).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/prompt')) return new Response(JSON.stringify({ prompt_id: 'pid-bad' }), { status: 200 });
+        if (url.includes('/history/pid-bad')) {
+          return new Response(
+            JSON.stringify({
+              'pid-bad': {
+                status: { completed: true, status_str: 'success' },
+                outputs: { '7': { images: [{ filename: '../../escaped.png', subfolder: '', type: 'output' }] } },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      }),
+    );
+
+    const client = new ComfyUIClient();
+    const res = await client.runWorkflow(buildTxt2ImgWorkflow({ prompt: 'x', checkpoint: 'm.safetensors' }), {
+      workspaceRoot: tmpDir,
+      configOverride: {
+        baseUrl: 'http://127.0.0.1:8188',
+        authScheme: 'none',
+        outputDir: '.vibe/media',
+        autoFreeVram: false,
+        allowLanHttp: true,
+      },
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toMatch(/unsafe ComfyUI output artifact/i);
+  });
+});
+
+describe('FFmpeg Service, Orchestrator Media Tools & RPC Security (negative)', () => {
+  let tmpDir: string;
+  let outsideFile: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-ffmpeg-ws-'));
+    outsideFile = path.join(os.tmpdir(), `vibe-outside-${Date.now()}.mp4`);
+    fs.writeFileSync(outsideFile, 'not-in-workspace');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try { fs.unlinkSync(outsideFile); } catch { /* ignore */ }
+  });
+
+  it('NEGATIVE: FFmpeg rejects inputs/outputs outside workspace, symlink escapes, and invalid ranges', async () => {
+    await expect(probeMedia(outsideFile, tmpDir)).rejects.toThrow(/outside authorized workspace/i);
+
+    const symPath = path.join(tmpDir, 'escape.mp4');
+    fs.symlinkSync(outsideFile, symPath);
+    await expect(probeMedia(symPath, tmpDir)).rejects.toThrow(/outside authorized workspace/i);
+
+    const inFile = path.join(tmpDir, 'clip.mp4');
+    fs.writeFileSync(inFile, 'fake');
+    await expect(trimVideo(inFile, 5, 2, path.join(tmpDir, 'out.mp4'), tmpDir)).rejects.toThrow(/startSec < endSec/i);
+    await expect(extractVideoFrame(inFile, -1, path.join(tmpDir, 'frame.png'), tmpDir)).rejects.toThrow(/non-negative/i);
+    await expect(concatVideos([inFile], path.join(tmpDir, 'merged.mp4'), tmpDir)).rejects.toThrow(/at least 2/i);
+  });
+
+  it('NEGATIVE: Orchestrator media tools enforce risky defaults, path jail, and Tool Runner Required fail-closed', async () => {
+    expect(DESTRUCTIVE_TOOLS.has('comfyui_generate_image')).toBe(true);
+    expect(DESTRUCTIVE_TOOLS.has('comfyui_generate_video')).toBe(true);
+    expect(DESTRUCTIVE_TOOLS.has('comfyui_run_workflow')).toBe(true);
+    expect(DESTRUCTIVE_TOOLS.has('media_edit_video')).toBe(true);
+
+    // Block local ComfyUI process spawn over LAN RPC
+    expect(isBlockedRpcChannel('media:start-local')).toBe(true);
+    expect(isBlockedRpcChannel('media:stop-local')).toBe(true);
+
+    // Fail closed when Tool Runner mode is required
+    const testCtx = {
+      cwd: tmpDir,
+      sessionId: 's1',
+      messageId: 'm1',
+      agentId: 'sisyphus' as const,
+      abort: new AbortController().signal,
+    };
+    vi.spyOn(permissionStore, 'getRunnerMode').mockReturnValue('required');
+    const probeRes = await mediaProbeTool.execute({ path: 'clip.mp4' }, testCtx);
+    expect(probeRes.success).toBe(false);
+    expect(probeRes.output).toMatch(/Tool Runner mode is "required"/i);
+
+    const editRes = await mediaEditVideoTool.execute(
+      { operation: 'trim', inputPath: 'clip.mp4', outputPath: 'out.mp4', startSec: 0, endSec: 2 },
+      testCtx,
+    );
+    expect(editRes.success).toBe(false);
+    expect(editRes.output).toMatch(/Tool Runner mode is "required"/i);
+
+    // Reject source image outside workspace
+    vi.spyOn(ComfyUIClient.prototype, 'getInventory').mockResolvedValue({
+      checkpoints: ['sdxl.safetensors'],
+      unets: [],
+      vaes: [],
+      loras: [],
+      controlnets: [],
+      upscalers: [],
+      samplers: ['euler'],
+      schedulers: ['normal'],
+      hasVhsVideoCombine: false,
+      hasLtxVideo: false,
+      hasWanVideo: false,
+      hasAnimateDiff: false,
+      rembgNodeClass: null,
+    });
+    const genRes = await comfyuiGenerateImageTool.execute(
+      { mode: 'img2img', prompt: 'test', sourceImagePath: outsideFile },
+      testCtx,
+    );
+    expect(genRes.success).toBe(false);
+    expect(genRes.output).toMatch(/outside/i);
+  });
+});
+
+describe('colab/vibe-comfyui-server.ipynb integrity & security', () => {
+  const notebookPath = path.resolve(__dirname, '../../../colab/vibe-comfyui-server.ipynb');
+
+  it('points COMFYUI_COLAB_NOTEBOOK_URL at the repository notebook and enforces auth + GPU release with zero secrets', () => {
+    expect(COMFYUI_COLAB_NOTEBOOK_URL).toBe(
+      'https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-comfyui-server.ipynb',
+    );
+    const nb = JSON.parse(fs.readFileSync(notebookPath, 'utf8')) as {
+      nbformat: number;
+      cells: Array<{ source: string[] }>;
+    };
+    expect(nb.nbformat).toBe(4);
+    expect(nb.cells.length).toBeGreaterThanOrEqual(4);
+
+    const src = nb.cells.map((c) => c.source.join('')).join('\n');
+    expect(src).toContain('secrets.token_urlsafe');
+    expect(src).toContain('secrets.compare_digest');
+    expect(src).toContain('127.0.0.1');
+    expect(src).toContain('vibe-colab://connect?');
+    expect(src).toContain('runtime.unassign()');
+
+    // Negative check: zero hardcoded tokens
+    expect(src).not.toMatch(/\bsk-[A-Za-z0-9]{16,}\b/);
+    expect(src).not.toMatch(/\bhf_[A-Za-z0-9]{16,}\b/);
+    expect(src).not.toMatch(/\btskey-auth-[A-Za-z0-9]{10,}\b/);
+    expect(src).not.toMatch(/\bghp_[A-Za-z0-9]{20,}\b/);
+  });
+});

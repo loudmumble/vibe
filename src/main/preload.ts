@@ -947,4 +947,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
   sshExec:           (id: string, command: string, timeoutMs?: number) => ipcRenderer.invoke('ssh:exec', id, command, timeoutMs),
   sshDisconnect:     (id: string) => ipcRenderer.invoke('ssh:disconnect', id),
 
+  // ─── ComfyUI Media Studio & FFmpeg Editing ─────────────────────────────────
+  mediaGetConfig:         () => ipcRenderer.invoke('media:get-config'),
+  mediaSaveConfig:        (patch: Record<string, unknown>) => ipcRenderer.invoke('media:save-config', patch),
+  mediaApplyColabConnect: (rawConnect: string) => ipcRenderer.invoke('media:apply-colab-connect', rawConnect),
+  mediaHealth:            () => ipcRenderer.invoke('media:health'),
+  mediaInventory:         () => ipcRenderer.invoke('media:inventory'),
+  mediaFreeVram:          () => ipcRenderer.invoke('media:free-vram'),
+  mediaCancelJob:         (jobId?: string) => ipcRenderer.invoke('media:cancel-job', jobId),
+  mediaStartLocal:        (dir?: string, pythonPath?: string) => ipcRenderer.invoke('media:start-local', dir, pythonPath),
+  mediaStopLocal:         () => ipcRenderer.invoke('media:stop-local'),
+  mediaRunBuiltin:        (payload: Record<string, unknown>) => ipcRenderer.invoke('media:run-builtin', payload),
+  mediaInspectWorkflow:   (rawJson: string) => ipcRenderer.invoke('media:inspect-workflow', rawJson),
+  mediaRunCustomWorkflow: (payload: Record<string, unknown>) => ipcRenderer.invoke('media:run-custom-workflow', payload),
+  mediaListGallery:       (workspaceRoot: string, subdir?: string) => ipcRenderer.invoke('media:list-gallery', workspaceRoot, subdir),
+  mediaReadAsset:         (filePath: string, workspaceRoot?: string) => ipcRenderer.invoke('media:read-asset', filePath, workspaceRoot),
+  mediaDeleteAsset:       (filePath: string, workspaceRoot?: string) => ipcRenderer.invoke('media:delete-asset', filePath, workspaceRoot),
+  mediaProbe:             (filePath: string, workspaceRoot: string) => ipcRenderer.invoke('media:probe', filePath, workspaceRoot),
+  mediaExtractFrame:      (payload: Record<string, unknown>) => ipcRenderer.invoke('media:extract-frame', payload),
+  mediaTrimVideo:         (payload: Record<string, unknown>) => ipcRenderer.invoke('media:trim-video', payload),
+  mediaConcatVideos:      (payload: Record<string, unknown>) => ipcRenderer.invoke('media:concat-videos', payload),
+  mediaTransformVideo:    (payload: Record<string, unknown>) => ipcRenderer.invoke('media:transform-video', payload),
+  mediaEditImageBasic:    (payload: Record<string, unknown>) => ipcRenderer.invoke('media:edit-image-basic', payload),
+  onMediaProgress:        (cb: (ev: Record<string, unknown>) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, ev: Record<string, unknown>) => cb(ev);
+    ipcRenderer.on('media:progress', handler);
+    return () => { ipcRenderer.removeListener('media:progress', handler); };
+  },
+
 });
