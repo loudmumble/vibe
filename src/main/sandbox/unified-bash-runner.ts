@@ -5,15 +5,16 @@
  * CLI tool calls route through this runner so they share ONE execution boundary:
  *   1. User's own UID — native read/write on workspace files with zero sudo/ACL friction.
  *   2. Bubblewrap (`bwrap`) workspace isolation (or configured podman/docker) —
- *      binds only the active workspace (+ explicitly approved paths) RW while
+ *      binds only the active workspace (+ explicitly approved RW/RO paths) while
  *      leaving ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.config/gh, ~/.vibe unmounted.
  *   3. `systemd-run --user --scope` attribution — runs inside `vibe-agent.slice`
- *      under a per-call unit (`vibe-exec-<tool>-<id>.scope`) with `OOMPolicy=kill`,
- *      enabling `journalctl --user -u 'vibe-exec-*'` tracking.
+ *      under a per-call unit (`vibe-exec-<tool>-<id>.scope`) with `OOMPolicy=kill`
+ *      and `--expand-environment=no` (when supported), enabling
+ *      `journalctl --user -u 'vibe-exec-*'` tracking.
  *   4. Argv-safe bash dispatch — structured binary invocations execute via
  *      `/bin/bash -c 'exec "$@"' _ <bin> <args...>` so every command flows through
  *      bash with ZERO shell interpolation or metacharacter injection risk.
- *   5. Secret-redacted structured audit log (`~/.vibe/logs/agent-exec-audit.jsonl`,
+ *   5. Always-on force-redacted structured audit log (`~/.vibe/logs/agent-exec-audit.jsonl`,
  *      mode 0o600, auto-rotated at 10 MiB) + in-memory ring buffer for UI inspection.
  */
 
@@ -37,7 +38,7 @@ import {
   isSystemdUserScopeAvailable,
   SYSTEMD_AGENT_SLICE,
   wrapWithSystemdOomScope,
-} from '../orchestrator/bg-process-manager';
+} from './systemd-scope';
 import { redactSecrets } from '../orchestrator/secret-redactor';
 
 const GH_TOKEN_VALUE_RE = /(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/;
@@ -61,6 +62,8 @@ export interface UnifiedAuditEntry {
   sessionId?: string;
   agentId?: string;
   toolId: string;
+  /** True only once the OS process was actually spawned (false on refusal, pre-abort, or spawn failure). */
+  started: boolean;
   unit?: string;
   slice?: string;
   backend: ResolvedSandboxBackend;
@@ -91,6 +94,15 @@ export interface UnifiedRunOptions {
   allowNetwork?: boolean;
   /** Additional explicitly approved paths to bind-mount RW inside bwrap/container. */
   grantedPaths?: string[];
+  /** Additional explicitly approved paths to bind-mount READ-ONLY inside bwrap/container. */
+  readOnlyGrantedPaths?: string[];
+  /**
+   * For structured host-toolchain CLIs (git, python3, objdump, ffmpeg, yt-dlp) that rely
+   * on host-installed binaries absent from bare `ubuntu:24.04` container images: in `auto`
+   * mode, prefer `bwrap` (which binds host `/usr`, `/bin`, `/opt` RO) rather than bare
+   * Docker/Podman containers; explicit `docker`/`podman` settings are always honored.
+   */
+  preferHostToolchain?: boolean;
   /** Optional extra environment variables (sensitive vars are still scrubbed). */
   env?: Record<string, string>;
   /** Execution timeout in ms (default 30s). */
@@ -101,6 +113,8 @@ export interface UnifiedRunOptions {
   signal?: AbortSignal;
   /** Optional stdin text piped to the process before closing stdin. */
   input?: string;
+  /** Keep stdin attached (adds `-i` for container runtimes such as docker/podman). */
+  interactiveStdin?: boolean;
   /** Set true to skip writing the audit log file (used only in isolated unit tests). */
   skipAuditFile?: boolean;
   /** Override audit log path (for testing). */
@@ -133,6 +147,45 @@ export function getRecentUnifiedAuditEntries(limit = 50): UnifiedAuditEntry[] {
   return recentAuditRing.slice(-n).reverse();
 }
 
+/**
+ * Resolve the effective backend for a unified invocation, respecting explicit
+ * configuration and optional `preferHostToolchain` semantics for `auto` mode.
+ */
+export function resolveEffectiveUnifiedBackend(options?: {
+  backend?: SandboxBackendKind;
+  profile?: SandboxProfile;
+  preferHostToolchain?: boolean;
+}): { configuredBackend: SandboxBackendKind; resolvedBackend: ResolvedSandboxBackend } {
+  const cfg = getSandboxConfig();
+  const configuredBackend = options?.backend ?? cfg.backend;
+  const profile: SandboxProfile = options?.profile ?? 'agent-workspace';
+  let resolvedBackend = resolveSandboxBackend(configuredBackend);
+
+  if (
+    options?.preferHostToolchain &&
+    configuredBackend === 'auto' &&
+    profile === 'agent-workspace' &&
+    (resolvedBackend === 'docker' || resolvedBackend === 'podman')
+  ) {
+    resolvedBackend = 'host';
+  }
+
+  return { configuredBackend, resolvedBackend };
+}
+
+/**
+ * Returns true when the effective unified runner backend can enforce offline
+ * (`--unshare-net` / `--network=none`) isolation for the given options.
+ */
+export function canUnifiedRunnerEnforceOffline(options?: {
+  backend?: SandboxBackendKind;
+  profile?: SandboxProfile;
+  preferHostToolchain?: boolean;
+}): boolean {
+  const { resolvedBackend } = resolveEffectiveUnifiedBackend(options);
+  return resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker';
+}
+
 export function getUnifiedRunnerStatus(): {
   uid: number;
   user: string;
@@ -146,10 +199,7 @@ export function getUnifiedRunnerStatus(): {
 } {
   const cfg = getSandboxConfig();
   const det = detectSandboxBackends();
-  let resolved = resolveSandboxBackend(cfg.backend);
-  if (cfg.backend === 'auto' && (resolved === 'docker' || resolved === 'podman')) {
-    resolved = 'host';
-  }
+  const { resolvedBackend } = resolveEffectiveUnifiedBackend({ backend: cfg.backend });
   let uid = -1;
   let user = 'unknown';
   try {
@@ -163,7 +213,7 @@ export function getUnifiedRunnerStatus(): {
     uid,
     user,
     configuredBackend: cfg.backend,
-    resolvedBackend: resolved,
+    resolvedBackend,
     bwrapAvailable: det.details.bwrap.available,
     systemdUserScope: isSystemdUserScopeAvailable(),
     slice: SYSTEMD_AGENT_SLICE,
@@ -184,21 +234,34 @@ export function scrubUnifiedEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
-function recordAuditEntry(entry: UnifiedAuditEntry, options: UnifiedRunOptions): void {
-  recentAuditRing.push(entry);
+function sanitizeAuditText(raw: string, maxLen = 600): string {
+  // Always force redaction regardless of local-session redaction preference so
+  // main-process logs, JSONL files, and Permissions IPC never persist raw secrets.
+  const redacted = redactSecrets(raw, { force: true });
+  return redacted.replace(/[\r\n]+/g, ' \\n ').slice(0, maxLen);
+}
+
+function recordAuditEntry(entry: UnifiedAuditEntry, options?: Pick<UnifiedRunOptions, 'skipAuditFile' | 'auditLogPath'>): void {
+  const safeEntry: UnifiedAuditEntry = {
+    ...entry,
+    command: sanitizeAuditText(entry.command, 600),
+    ...(entry.error !== undefined ? { error: sanitizeAuditText(entry.error, 400) } : {}),
+  };
+
+  recentAuditRing.push(safeEntry);
   if (recentAuditRing.length > RING_BUFFER_LIMIT) {
     recentAuditRing.splice(0, recentAuditRing.length - RING_BUFFER_LIMIT);
   }
 
   log.info(
-    `[UnifiedBash] tool=${entry.toolId} backend=${entry.backend} isolated=${entry.isolated} ` +
-      `systemd=${entry.systemdScoped}${entry.unit ? ` unit=${entry.unit}` : ''} ` +
-      `exit=${entry.exitCode ?? 'null'} dur=${entry.durationMs}ms cmd=${entry.command.slice(0, 160)}`,
+    `[UnifiedBash] tool=${safeEntry.toolId} started=${safeEntry.started} backend=${safeEntry.backend} isolated=${safeEntry.isolated} ` +
+      `systemd=${safeEntry.systemdScoped}${safeEntry.unit ? ` unit=${safeEntry.unit}` : ''} ` +
+      `exit=${safeEntry.exitCode ?? 'null'} dur=${safeEntry.durationMs}ms cmd=${safeEntry.command.slice(0, 160)}`,
   );
 
-  if (options.skipAuditFile) return;
+  if (options?.skipAuditFile) return;
 
-  const targetPath = options.auditLogPath ?? getAuditLogPath();
+  const targetPath = options?.auditLogPath ?? getAuditLogPath();
   try {
     const dir = path.dirname(targetPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -215,7 +278,7 @@ function recordAuditEntry(entry: UnifiedAuditEntry, options: UnifiedRunOptions):
     } catch {
       // file does not exist yet
     }
-    const line = JSON.stringify(entry) + '\n';
+    const line = JSON.stringify(safeEntry) + '\n';
     const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, 0o600);
     try {
       fs.writeSync(fd, line, undefined, 'utf8');
@@ -227,9 +290,32 @@ function recordAuditEntry(entry: UnifiedAuditEntry, options: UnifiedRunOptions):
   }
 }
 
-function formatAuditCommand(displayCommand: string): string {
-  const redacted = redactSecrets(displayCommand);
-  return redacted.replace(/[\r\n]+/g, ' \\n ').slice(0, 600);
+/**
+ * Record an audit entry for an external unified-spec consumer (e.g. `BgProcessManager`)
+ * using the same force-redacted sink, JSONL file, and UI ring buffer.
+ */
+export function recordExternalUnifiedAudit(
+  entry: Omit<UnifiedAuditEntry, 'ts' | 'uid' | 'user'>,
+  options?: Pick<UnifiedRunOptions, 'skipAuditFile' | 'auditLogPath'>,
+): void {
+  let uid = -1;
+  let user = 'unknown';
+  try {
+    const info = os.userInfo();
+    uid = info.uid;
+    user = info.username;
+  } catch {
+    // ignore
+  }
+  recordAuditEntry(
+    {
+      ts: new Date().toISOString(),
+      uid,
+      user,
+      ...entry,
+    },
+    options,
+  );
 }
 
 /**
@@ -250,13 +336,19 @@ export function buildUnifiedSpawnSpec(
   unitName?: string;
 } {
   const cfg = getSandboxConfig();
-  const configuredBackend = options.backend ?? cfg.backend;
   const profile: SandboxProfile = options.profile ?? 'agent-workspace';
-  let resolvedBackend = resolveSandboxBackend(configuredBackend);
+  const { configuredBackend, resolvedBackend } = resolveEffectiveUnifiedBackend({
+    backend: options.backend,
+    profile,
+    preferHostToolchain: options.preferHostToolchain,
+  });
 
   // Fail closed if caller explicitly requested a strict isolation backend that isn't available
   if (
-    (configuredBackend === 'bwrap' || configuredBackend === 'podman' || configuredBackend === 'docker') &&
+    (configuredBackend === 'bwrap' ||
+      configuredBackend === 'podman' ||
+      configuredBackend === 'docker' ||
+      configuredBackend === 'vibe-agent') &&
     resolvedBackend !== configuredBackend
   ) {
     throw new Error(
@@ -264,21 +356,24 @@ export function buildUnifiedSpawnSpec(
     );
   }
 
-  // In `auto` mode for `agent-workspace`, prefer `bwrap` (which shares host /usr, /bin, /opt
-  // read-only so host toolchains like git, python3, node, ffmpeg, objdump work seamlessly).
-  // Do NOT silently hijack host-toolchain commands into a bare `ubuntu:24.04` container image
-  // just because Docker/Podman is installed; honor container runtimes when explicitly selected
-  // or when running isolated profiles (e.g. `exploit-lab`, `tutor-test`).
-  if (
-    configuredBackend === 'auto' &&
-    profile === 'agent-workspace' &&
-    (resolvedBackend === 'docker' || resolvedBackend === 'podman')
-  ) {
-    resolvedBackend = 'host';
+  // Never fall through to unsandboxed direct host spawn when `vibe-agent` is selected:
+  // `vibe-agent` isolation must be executed via ToolRunnerClient over the service socket.
+  if (resolvedBackend === 'vibe-agent') {
+    throw new Error(
+      'Sandbox refused: backend "vibe-agent" requires delegation through the vibe-tool-runner service rather than direct local spawn.',
+    );
   }
 
   const useSandbox = resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker';
   const allowNetwork = options.allowNetwork ?? cfg.allowNetworkInAgent;
+
+  // Fail closed if the caller explicitly requested offline execution (`allowNetwork: false`)
+  // and no namespace/container backend is active to enforce network isolation.
+  if (options.allowNetwork === false && !useSandbox) {
+    throw new Error(
+      `Sandbox refused: offline execution (allowNetwork: false) requires an isolated sandbox backend (bwrap, podman, or docker), but resolved backend is "${resolvedBackend}".`,
+    );
+  }
 
   let innerExecutable: string;
   let innerArgs: string[];
@@ -292,6 +387,8 @@ export function buildUnifiedSpawnSpec(
       backend: resolvedBackend,
       allowNetwork,
       grantedPaths: options.grantedPaths,
+      readOnlyGrantedPaths: options.readOnlyGrantedPaths,
+      interactiveStdin: Boolean(options.interactiveStdin || options.input !== undefined),
       containerImage: cfg.containerImage,
       env: options.env,
     });
@@ -300,6 +397,7 @@ export function buildUnifiedSpawnSpec(
     env = scrubUnifiedEnv(built.env);
     isolated = built.isolated;
   } else {
+    // Only explicit/fallback `host` reaches direct local execution.
     innerExecutable = '/bin/bash';
     innerArgs = [...bashArgs];
     env = scrubUnifiedEnv(buildScrubbedEnv(options.env));
@@ -338,6 +436,7 @@ async function executeUnifiedBashArgs(
   const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxBuffer = Math.max(1024, options.maxBuffer ?? DEFAULT_MAX_BUFFER);
   const resolvedCwd = path.resolve(options.cwd);
+  const profile: SandboxProfile = options.profile ?? 'agent-workspace';
 
   let uid = -1;
   let user = 'unknown';
@@ -354,6 +453,11 @@ async function executeUnifiedBashArgs(
     spec = buildUnifiedSpawnSpec(bashArgs, { ...options, cwd: resolvedCwd });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
+    const { resolvedBackend } = resolveEffectiveUnifiedBackend({
+      backend: options.backend,
+      profile,
+      preferHostToolchain: options.preferHostToolchain,
+    });
     recordAuditEntry(
       {
         ts: new Date().toISOString(),
@@ -362,11 +466,12 @@ async function executeUnifiedBashArgs(
         sessionId: options.sessionId,
         agentId: options.agentId,
         toolId: options.toolId,
-        backend: resolveSandboxBackend(options.backend ?? getSandboxConfig().backend),
+        started: false,
+        backend: resolvedBackend,
         isolated: false,
         systemdScoped: false,
         cwd: resolvedCwd,
-        command: formatAuditCommand(displayCommand),
+        command: displayCommand,
         exitCode: -1,
         durationMs: Date.now() - startedAt,
         timedOut: false,
@@ -383,7 +488,7 @@ async function executeUnifiedBashArgs(
       aborted: false,
       truncated: false,
       durationMs: Date.now() - startedAt,
-      backend: resolveSandboxBackend(options.backend ?? getSandboxConfig().backend),
+      backend: resolvedBackend,
       isolated: false,
       systemdScoped: false,
     };
@@ -399,13 +504,12 @@ async function executeUnifiedBashArgs(
         sessionId: options.sessionId,
         agentId: options.agentId,
         toolId: options.toolId,
-        unit: spec.unitName,
-        slice: spec.systemdScoped ? SYSTEMD_AGENT_SLICE : undefined,
+        started: false,
         backend: spec.backend,
-        isolated: spec.isolated,
-        systemdScoped: spec.systemdScoped,
+        isolated: false,
+        systemdScoped: false,
         cwd: resolvedCwd,
-        command: formatAuditCommand(displayCommand),
+        command: displayCommand,
         exitCode: null,
         durationMs,
         timedOut: false,
@@ -422,22 +526,67 @@ async function executeUnifiedBashArgs(
       truncated: false,
       durationMs,
       backend: spec.backend,
-      isolated: spec.isolated,
-      systemdScoped: spec.systemdScoped,
-      auditUnit: spec.unitName,
+      isolated: false,
+      systemdScoped: false,
     };
+  }
+
+  // Determine spawn working directory:
+  // - `exploit-lab` intentionally binds a single regular file and executes from `/tmp`.
+  // - Workspace/grader profiles MUST have an existing directory; never silently fall back to `/tmp`.
+  let spawnCwd: string;
+  if (profile === 'exploit-lab') {
+    spawnCwd = os.tmpdir();
+  } else {
+    let isDir = false;
+    try {
+      isDir = fs.statSync(resolvedCwd).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      const msg = `Working directory does not exist or is not a directory: ${resolvedCwd}`;
+      const durationMs = Date.now() - startedAt;
+      recordAuditEntry(
+        {
+          ts: new Date().toISOString(),
+          uid,
+          user,
+          sessionId: options.sessionId,
+          agentId: options.agentId,
+          toolId: options.toolId,
+          started: false,
+          backend: spec.backend,
+          isolated: false,
+          systemdScoped: false,
+          cwd: resolvedCwd,
+          command: displayCommand,
+          exitCode: -1,
+          durationMs,
+          timedOut: false,
+          aborted: false,
+          error: msg,
+        },
+        options,
+      );
+      return {
+        stdout: '',
+        stderr: msg,
+        exitCode: -1,
+        timedOut: false,
+        aborted: false,
+        truncated: false,
+        durationMs,
+        backend: spec.backend,
+        isolated: false,
+        systemdScoped: false,
+      };
+    }
+    spawnCwd = resolvedCwd;
   }
 
   return await new Promise<UnifiedRunResult>((resolve) => {
     const ownGroup = process.platform !== 'win32';
-    let spawnCwd = os.tmpdir();
-    try {
-      if (fs.statSync(resolvedCwd).isDirectory()) {
-        spawnCwd = resolvedCwd;
-      }
-    } catch {
-      // Fall back to os.tmpdir()
-    }
     let child;
     try {
       child = spawn(spec.executable, spec.args, {
@@ -457,13 +606,12 @@ async function executeUnifiedBashArgs(
           sessionId: options.sessionId,
           agentId: options.agentId,
           toolId: options.toolId,
-          unit: spec.unitName,
-          slice: spec.systemdScoped ? SYSTEMD_AGENT_SLICE : undefined,
+          started: false,
           backend: spec.backend,
-          isolated: spec.isolated,
-          systemdScoped: spec.systemdScoped,
+          isolated: false,
+          systemdScoped: false,
           cwd: resolvedCwd,
-          command: formatAuditCommand(displayCommand),
+          command: displayCommand,
           exitCode: null,
           durationMs,
           timedOut: false,
@@ -481,15 +629,18 @@ async function executeUnifiedBashArgs(
         truncated: false,
         durationMs,
         backend: spec.backend,
-        isolated: spec.isolated,
-        systemdScoped: spec.systemdScoped,
-        auditUnit: spec.unitName,
+        isolated: false,
+        systemdScoped: false,
         error: errnoErr,
       });
       return;
     }
 
     processRegistry.register(child);
+    let childSpawned = typeof child.pid === 'number' && child.pid > 0;
+    child.on('spawn', () => {
+      childSpawned = true;
+    });
 
     if (options.input !== undefined && child.stdin) {
       child.stdin.on('error', () => { /* ignore EPIPE */ });
@@ -525,7 +676,12 @@ async function executeUnifiedBashArgs(
     const terminate = (): void => {
       killGroup('SIGTERM');
       if (!killEscalationTimer) {
-        killEscalationTimer = setTimeout(() => killGroup('SIGKILL'), 400);
+        // Keep the escalation timer running even if the outer wrapper exits early
+        // so surviving descendants in the detached process group still receive SIGKILL.
+        killEscalationTimer = setTimeout(() => {
+          killGroup('SIGKILL');
+          processRegistry.unregister(child);
+        }, 400);
         if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
       }
     };
@@ -579,10 +735,16 @@ async function executeUnifiedBashArgs(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (killEscalationTimer) clearTimeout(killEscalationTimer);
-      processRegistry.unregister(child);
       options.signal?.removeEventListener('abort', onAbort);
 
+      // On normal exit (not timed out / aborted), unregister immediately.
+      // When timedOut/aborted, keep killEscalationTimer armed so surviving
+      // process-group descendants receive SIGKILL and then unregister.
+      if (!killEscalationTimer) {
+        processRegistry.unregister(child);
+      }
+
+      const actuallyStarted = childSpawned && (!error || exitCode !== null);
       const durationMs = Date.now() - startedAt;
       recordAuditEntry(
         {
@@ -592,13 +754,14 @@ async function executeUnifiedBashArgs(
           sessionId: options.sessionId,
           agentId: options.agentId,
           toolId: options.toolId,
-          unit: spec.unitName,
-          slice: spec.systemdScoped ? SYSTEMD_AGENT_SLICE : undefined,
+          started: actuallyStarted,
+          unit: actuallyStarted ? spec.unitName : undefined,
+          slice: actuallyStarted && spec.systemdScoped ? SYSTEMD_AGENT_SLICE : undefined,
           backend: spec.backend,
-          isolated: spec.isolated,
-          systemdScoped: spec.systemdScoped,
+          isolated: actuallyStarted ? spec.isolated : false,
+          systemdScoped: actuallyStarted ? spec.systemdScoped : false,
           cwd: resolvedCwd,
-          command: formatAuditCommand(displayCommand),
+          command: displayCommand,
           exitCode,
           durationMs,
           timedOut,
@@ -617,9 +780,9 @@ async function executeUnifiedBashArgs(
         truncated,
         durationMs,
         backend: spec.backend,
-        isolated: spec.isolated,
-        systemdScoped: spec.systemdScoped,
-        auditUnit: spec.unitName,
+        isolated: actuallyStarted ? spec.isolated : false,
+        systemdScoped: actuallyStarted ? spec.systemdScoped : false,
+        auditUnit: actuallyStarted ? spec.unitName : undefined,
         error,
       });
     };
@@ -633,9 +796,9 @@ async function executeUnifiedBashArgs(
 
 /**
  * Execute a shell command string through `/bin/bash -c <command>` inside Vibe's
- * unified sandbox (`bwrap` + `systemd-run --user --scope` + audit log).
+ * unified sandbox (`bwrap` / container + `systemd-run --user --scope` + audit log).
  */
-export function runUnifiedBashCommand(
+export async function runUnifiedBashCommand(
   command: string,
   options: UnifiedRunOptions,
 ): Promise<UnifiedRunResult> {
@@ -643,17 +806,18 @@ export function runUnifiedBashCommand(
 }
 
 /**
- * Execute a structured `[executable, ...args]` invocation through `/bin/bash -c 'exec "$@"' _`
- * inside Vibe's unified sandbox (`bwrap` + `systemd-run --user --scope` + audit log).
- *
- * Because arguments are passed as POSIX positional parameters (`"$@"`), there is zero
- * shell interpolation or metacharacter injection risk even for untrusted filenames.
+ * Execute a structured binary + argv array through `/bin/bash -c 'exec "$@"' _ <bin> <args...>`
+ * inside Vibe's unified sandbox. Zero shell interpolation or metacharacter injection risk.
  */
-export function runUnifiedCommand(
+export async function runUnifiedCommand(
   executable: string,
   args: string[],
   options: UnifiedRunOptions,
 ): Promise<UnifiedRunResult> {
   const display = [executable, ...args].join(' ');
-  return executeUnifiedBashArgs(['-c', 'exec "$@"', '_', executable, ...args], display, options);
+  return executeUnifiedBashArgs(
+    ['-c', 'exec "$@"', '_', executable, ...args],
+    display,
+    { preferHostToolchain: true, ...options },
+  );
 }

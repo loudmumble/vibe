@@ -35,18 +35,23 @@ const RUNNER_MODES: Array<{ id: ToolRunnerMode; label: string; detail: string }>
 ];
 
 /** One line saying where file, shell and git tools run right now. */
-function runnerSummary(r: ToolRunnerState, bwrapAvailable?: boolean): { text: string; tone: 'ok' | 'warn' | 'bad' } {
+function runnerSummary(r: ToolRunnerState, effectiveBackend?: string): { text: string; tone: 'ok' | 'warn' | 'bad' } {
+  const isBwrap = effectiveBackend === 'bwrap';
+  const isContainer = effectiveBackend === 'podman' || effectiveBackend === 'docker';
   if (r.mode === 'off') {
-    return bwrapAvailable
-      ? { text: 'Using zero-root Bubblewrap sandbox under your own UID (legacy service account off).', tone: 'ok' }
-      : { text: 'Tools run as your own user.', tone: 'warn' };
+    if (isBwrap) return { text: 'Using zero-root Bubblewrap sandbox under your own UID (legacy service account off).', tone: 'ok' };
+    if (isContainer) return { text: `Using ${effectiveBackend} container sandbox (legacy service account off).`, tone: 'ok' };
+    return { text: 'Tools run unsandboxed as your own user (no OS-level isolation active).', tone: 'warn' };
   }
   if (r.available) return { text: `Tools run as "${r.user ?? 'vibe-agent'}" (service ${r.version ?? ''}).`, tone: 'ok' };
   if (r.installed || r.mode === 'required') return { text: `Tools are refused: ${r.error ?? 'the service cannot be reached'}.`, tone: 'bad' };
-  if (bwrapAvailable) {
+  if (isBwrap) {
     return { text: 'Legacy service account not installed — running under your UID with zero-root Bubblewrap isolation.', tone: 'ok' };
   }
-  return { text: 'The legacy service account is not installed, so tools run as your own user. Install bubblewrap for zero-root isolation.', tone: 'warn' };
+  if (isContainer) {
+    return { text: `Legacy service account not installed — running inside ${effectiveBackend} container isolation.`, tone: 'ok' };
+  }
+  return { text: 'Legacy service account not installed and sandbox backend is host — tools run unsandboxed as your own user.', tone: 'warn' };
 }
 
 function ruleKindLabel(rule: PermissionRuleView): string {
@@ -68,7 +73,7 @@ interface SandboxStatusView {
 }
 
 const SANDBOX_BACKENDS: Array<{ id: string; label: string; detail: string }> = [
-  { id: 'auto', label: 'Automatic (recommended)', detail: 'Prefers Bubblewrap (bwrap) → vibe-agent → Podman → Docker → host.' },
+  { id: 'auto', label: 'Automatic (recommended)', detail: 'Prefers Bubblewrap (bwrap) → Podman → Docker → vibe-agent → host.' },
   { id: 'bwrap', label: 'Bubblewrap (bwrap)', detail: 'Zero-root Linux namespace sandbox (~5ms startup, ephemeral /tmp, optional --unshare-net).' },
   { id: 'podman', label: 'Podman (rootless container)', detail: 'Read-only rootfs, --cap-drop=ALL, --pids-limit=128, --memory=512m.' },
   { id: 'docker', label: 'Docker (container)', detail: 'Read-only rootfs, --cap-drop=ALL, --pids-limit=128, --memory=512m.' },
@@ -131,6 +136,9 @@ export const PermissionsSettingsPanel: React.FC = () => {
         const res = await window.electronAPI.permissionsRunnerAudit(40);
         if (res && Array.isArray(res.entries)) {
           setAuditEntries(res.entries);
+        }
+        if (res && res.status) {
+          setState(prev => (prev ? { ...prev, unifiedRunner: res.status } : prev));
         }
       }
     } catch {
@@ -227,12 +235,13 @@ export const PermissionsSettingsPanel: React.FC = () => {
     try {
       await window.electronAPI.sandboxSetConfig(patch);
       await refreshSandbox(true);
+      await refreshAudit();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
-  }, [refreshSandbox]);
+  }, [refreshSandbox, refreshAudit]);
 
   const run = useCallback(async (action: () => Promise<PermissionsState & { success: boolean; error?: string }>) => {
     setBusy(true);
@@ -316,13 +325,33 @@ export const PermissionsSettingsPanel: React.FC = () => {
               Refresh log
             </button>
           </div>
-          <p className="text-[11px] text-subtext0">
-            All agent OS, Git, reverse-engineering, FFmpeg, and CLI commands run under your own UID (
-            <span className="font-mono text-text">{state.unifiedRunner.user} / uid={state.unifiedRunner.uid}</span>
-            ) with native workspace permissions, sensitive host paths unmounted inside{' '}
-            <span className="font-mono text-text">bwrap</span>, and redacted audit logging to{' '}
-            <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
-          </p>
+          {state.unifiedRunner.resolvedBackend === 'bwrap' ? (
+            <p className="text-[11px] text-subtext0">
+              All agent OS, Git, reverse-engineering, FFmpeg, and CLI commands run under your own UID (
+              <span className="font-mono text-text">{state.unifiedRunner.user} / uid={state.unifiedRunner.uid}</span>
+              ) inside <span className="font-mono text-text">bwrap</span> with sensitive host paths unmounted,
+              and force-redacted audit logging to{' '}
+              <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
+            </p>
+          ) : state.unifiedRunner.resolvedBackend === 'podman' || state.unifiedRunner.resolvedBackend === 'docker' ? (
+            <p className="text-[11px] text-subtext0">
+              Agent shell commands run inside <span className="font-mono text-text">{state.unifiedRunner.resolvedBackend}</span>{' '}
+              container isolation (read-only rootfs, dropped capabilities) with force-redacted audit logging to{' '}
+              <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
+            </p>
+          ) : state.unifiedRunner.resolvedBackend === 'vibe-agent' ? (
+            <p className="text-[11px] text-subtext0">
+              Configured for the <span className="font-mono text-text">vibe-agent</span> service account; direct local
+              unified-runner spawns are refused unless delegated through the service socket.
+            </p>
+          ) : (
+            <p className="text-[11px] text-yellow">
+              Unsandboxed host mode active (<span className="font-mono">{state.unifiedRunner.user} / uid={state.unifiedRunner.uid}</span>):
+              no filesystem namespace or container isolation is currently active. Install{' '}
+              <span className="font-mono">bubblewrap</span> or select an isolated backend below. Force-redacted audit log:{' '}
+              <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
+            </p>
+          )}
           {state.unifiedRunner.systemdUserScope && (
             <p className="text-[10px] text-overlay1">
               Inspect live process attribution via{' '}
@@ -358,6 +387,7 @@ export const PermissionsSettingsPanel: React.FC = () => {
                                 : 'text-red'
                           }
                         >
+                          {entry.started === false ? 'not-started ' : ''}
                           exit={entry.exitCode ?? 'null'}
                           {entry.timedOut ? ' (timeout)' : entry.aborted ? ' (aborted)' : ''}
                         </span>
@@ -382,7 +412,7 @@ export const PermissionsSettingsPanel: React.FC = () => {
           <button className="ml-auto text-[11px] text-blue hover:underline" onClick={() => void refresh()}>Check again</button>
         </div>
         {(() => {
-          const s = runnerSummary(state.toolRunner, state.unifiedRunner?.bwrapAvailable);
+          const s = runnerSummary(state.toolRunner, state.unifiedRunner?.resolvedBackend);
           const cls = s.tone === 'ok' ? 'text-green' : s.tone === 'bad' ? 'text-red' : 'text-yellow';
           return <p className={'text-[11px] ' + cls} role={s.tone === 'bad' ? 'alert' : undefined}>{s.text}</p>;
         })()}

@@ -1010,23 +1010,40 @@ build_project() {
 setup_tool_runner() {
     step "Agent sandbox & isolation"
 
+    local has_bwrap="false"
     if command -v bwrap &>/dev/null; then
+        has_bwrap="true"
         success "Bubblewrap (bwrap) detected — zero-root workspace isolation active by default"
         substep "Agent commands run under your UID with native workspace permissions, systemd user slice (vibe-agent.slice), and ~/.vibe/logs/agent-exec-audit.jsonl"
     else
-        warn "Bubblewrap (bwrap) not found — install 'bubblewrap' for zero-root namespace isolation"
+        warn "Bubblewrap (bwrap) is NOT installed — without bwrap, Podman/Docker, or vibe-agent, agent commands will run unsandboxed as your user"
+        substep "Install 'bubblewrap' for zero-root workspace isolation, or re-run with --service-account"
     fi
 
     if [[ "${SERVICE_ACCOUNT_WANTED:-false}" != "true" ]]; then
         if [[ "$MODE" == "interactive" ]] && [[ -z "${SERVICE_ACCOUNT_WANTED:-}" ]]; then
+            local default_yn="n"
+            local prompt_text="Also set up the optional separate 'vibe-agent' system account (requires sudo & vibe-agent-grant ACLs)?"
+            if [[ "$has_bwrap" != "true" ]]; then
+                default_yn="y"
+                prompt_text="Bubblewrap is unavailable. Set up the separate 'vibe-agent' system account for OS isolation (requires sudo)?"
+            fi
             local answer
-            answer="$(ask_yn "Also set up the optional separate 'vibe-agent' system account (requires sudo & vibe-agent-grant ACLs)?" "n")"
+            answer="$(ask_yn "$prompt_text" "$default_yn")"
             if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
-                info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into vibe-agent)"
+                if [[ "$has_bwrap" == "true" ]]; then
+                    info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into vibe-agent)"
+                else
+                    warn "Proceeding without bwrap or vibe-agent — commands will run under your user UID unless Podman/Docker is configured"
+                fi
                 return 0
             fi
         else
-            info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into the legacy vibe-agent account)"
+            if [[ "$has_bwrap" == "true" ]]; then
+                info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into the legacy vibe-agent account)"
+            else
+                warn "No bwrap detected and --service-account not requested — commands will fall back to container (if available) or unsandboxed user UID"
+            fi
             return 0
         fi
     fi

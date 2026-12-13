@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { backgroundActivityRegistry } from '../orchestrator/background-activity';
 import { isPathAllowed, realpathOfTarget } from '../orchestrator/tools/path-jail';
-import { runUnifiedCommand } from '../sandbox/unified-bash-runner';
+import { canUnifiedRunnerEnforceOffline, runUnifiedCommand } from '../sandbox/unified-bash-runner';
 
 const DEFAULT_FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -77,12 +77,14 @@ async function runExecFile(
   unified?: { cwd: string; audit?: FfmpegAuditContext },
 ): Promise<{ stdout: string; stderr: string }> {
   if (unified) {
+    const canonicalCwd = realpathOfTarget(path.resolve(unified.cwd));
+    const enforceOffline = canUnifiedRunnerEnforceOffline({ preferHostToolchain: true });
     const res = await runUnifiedCommand(bin, args, {
       toolId: unified.audit?.toolId ?? `media_${bin}`,
-      cwd: unified.cwd,
+      cwd: canonicalCwd,
       sessionId: unified.audit?.sessionId,
       agentId: unified.audit?.agentId,
-      allowNetwork: false,
+      ...(enforceOffline ? { allowNetwork: false } : {}),
       timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       signal,

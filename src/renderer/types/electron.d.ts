@@ -183,6 +183,7 @@ export interface UnifiedAuditEntryView {
   sessionId?: string;
   agentId?: string;
   toolId: string;
+  started?: boolean;
   unit?: string;
   slice?: string;
   backend: string;

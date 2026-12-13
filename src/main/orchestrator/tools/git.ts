@@ -268,9 +268,24 @@ export const gitCommitTool: ToolDefinition = {
 
 // ─── git_fetch / git_pull / git_push ──────────────────────────────────────────
 
-/** Deterministic precondition: the current branch must track an upstream. */
-async function hasUpstream(cwd: string, ctx: ToolContext, toolId: string): Promise<boolean> {
-  return (await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd, ctx, toolId)).success;
+type UpstreamLookupResult =
+  | { status: 'ok'; upstream: string }
+  | { status: 'missing' }
+  | { status: 'error'; error: string };
+
+const MISSING_UPSTREAM_RE =
+  /no upstream configured|does not have a commit checked out|no such branch|unknown revision|fatal: HEAD does not point to a branch/i;
+
+/** Deterministic precondition: distinguish confirmed missing upstream from general Git failures. */
+async function checkUpstream(cwd: string, ctx: ToolContext, toolId: string): Promise<UpstreamLookupResult> {
+  const res = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd, ctx, toolId);
+  if (res.success && res.output.trim()) {
+    return { status: 'ok', upstream: res.output.trim() };
+  }
+  if (MISSING_UPSTREAM_RE.test(res.output)) {
+    return { status: 'missing' };
+  }
+  return { status: 'error', error: res.output || 'Failed to inspect upstream branch.' };
 }
 
 export const gitFetchTool: ToolDefinition = {
@@ -298,8 +313,12 @@ export const gitPullTool: ToolDefinition = {
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const cwd = resolveCwd(args, ctx, 'write');
-    if (!(await hasUpstream(cwd, ctx, 'git_pull'))) {
+    const up = await checkUpstream(cwd, ctx, 'git_pull');
+    if (up.status === 'missing') {
       return { success: false, output: 'No upstream configured for the current branch. Set one with: git branch --set-upstream-to=<remote>/<branch>.' };
+    }
+    if (up.status === 'error') {
+      return { success: false, output: up.error };
     }
     const result = await runGit(['pull', '--ff-only'], cwd, ctx, 'git_pull', { timeoutMs: 30_000 });
     return result.success
@@ -308,12 +327,29 @@ export const gitPullTool: ToolDefinition = {
   },
 };
 
-/** True when the current branch's upstream remote resolves to a github.com URL. */
-async function upstreamTargetsGitHub(cwd: string, ctx: ToolContext): Promise<boolean> {
-  const up = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd, ctx, 'git_push');
-  const remote = up.success && up.output ? up.output.split('/')[0] || 'origin' : 'origin';
-  const url = await runGit(['remote', 'get-url', remote], cwd, ctx, 'git_push');
-  return url.success && /github\.com/i.test(url.output);
+type RemoteCheckResult =
+  | { status: 'github' }
+  | { status: 'allowed' }
+  | { status: 'error'; error: string };
+
+/** Inspect whether the upstream remote resolves to a github.com URL (fails closed on lookup error). */
+async function checkUpstreamRemote(
+  upstream: string,
+  cwd: string,
+  ctx: ToolContext,
+): Promise<RemoteCheckResult> {
+  const remote = upstream.split('/')[0] || 'origin';
+  const url = await runGit(['remote', 'get-url', '--push', '--all', remote], cwd, ctx, 'git_push');
+  if (!url.success || !url.output.trim()) {
+    return {
+      status: 'error',
+      error: url.output || `Could not resolve remote URL for "${remote}".`,
+    };
+  }
+  if (/github\.com/i.test(url.output)) {
+    return { status: 'github' };
+  }
+  return { status: 'allowed' };
 }
 
 export const gitPushTool: ToolDefinition = {
@@ -325,13 +361,24 @@ export const gitPushTool: ToolDefinition = {
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const cwd = resolveCwd(args, ctx, 'write');
-    if (!(await hasUpstream(cwd, ctx, 'git_push'))) {
+    const up = await checkUpstream(cwd, ctx, 'git_push');
+    if (up.status === 'missing') {
       return { success: false, output: 'No upstream configured for the current branch. Push explicitly first with: git push -u <remote> <branch>.' };
     }
-    if (await upstreamTargetsGitHub(cwd, ctx)) {
+    if (up.status === 'error') {
+      return { success: false, output: up.error };
+    }
+    const remoteCheck = await checkUpstreamRemote(up.upstream, cwd, ctx);
+    if (remoteCheck.status === 'github') {
       return {
         success: false,
         output: 'Command blocked: this push targets a GitHub remote. Use the sanitized publish pipeline (Git ▸ Publish) for public releases.',
+      };
+    }
+    if (remoteCheck.status === 'error') {
+      return {
+        success: false,
+        output: `Command blocked: could not verify the push destination remote URL (${remoteCheck.error}).`,
       };
     }
     const result = await runGit(['push'], cwd, ctx, 'git_push', { timeoutMs: 30_000 });

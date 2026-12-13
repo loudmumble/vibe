@@ -13,119 +13,27 @@
  *   - Output is ring-buffered (256 KB cap per process) and passed through `redactSecrets`.
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import log from 'electron-log';
 import { processRegistry } from '../process-registry';
 import { redactSecrets } from './secret-redactor';
+import {
+  buildUnifiedSpawnSpec,
+  recordExternalUnifiedAudit,
+} from '../sandbox/unified-bash-runner';
+export {
+  SYSTEMD_AGENT_SLICE,
+  isSystemdUserScopeAvailable,
+  supportsSystemdNoExpandEnv,
+  resetSystemdScopeProbeCache,
+  wrapWithSystemdOomScope,
+  type SystemdScopeMetadata,
+} from '../sandbox/systemd-scope';
 
 const MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_CONCURRENT_PER_SESSION = 8;
-const GH_TOKEN_VALUE_RE = /(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/;
-const GH_TOKEN_NAME_DENYLIST = new Set([
-  'GITHUB_TOKEN',
-  'GH_TOKEN',
-  'GH_ENTERPRISE_TOKEN',
-  'GITHUB_ENTERPRISE_TOKEN',
-  'GITHUB_PAT',
-]);
-
-let cachedSystemdRunAvailable: boolean | null = null;
-
-/**
- * Probe once whether `systemd-run --user --scope` works in this Linux session
- * (requires a live user D-Bus/systemd manager). Cached for process lifetime.
- */
-export function isSystemdUserScopeAvailable(): boolean {
-  if (process.platform !== 'linux') return false;
-  if (cachedSystemdRunAvailable !== null) return cachedSystemdRunAvailable;
-  try {
-    const res = spawnSync(
-      'systemd-run',
-      ['--user', '--scope', '--quiet', '--collect', '--property=OOMPolicy=kill', '/bin/true'],
-      { stdio: 'ignore', timeout: 1500 },
-    );
-    cachedSystemdRunAvailable = res.status === 0 && !res.error;
-  } catch {
-    cachedSystemdRunAvailable = false;
-  }
-  return cachedSystemdRunAvailable;
-}
-
-/** Reset cached systemd probe (for tests). */
-export function resetSystemdScopeProbeCache(override?: boolean | null): void {
-  cachedSystemdRunAvailable = override === undefined ? null : override;
-}
-
-export const SYSTEMD_AGENT_SLICE = 'vibe-agent.slice';
-
-export interface SystemdScopeMetadata {
-  slice?: string;
-  unitName?: string;
-  description?: string;
-  forceAvailable?: boolean;
-}
-
-function sanitizeSystemdToken(raw: string, maxLen = 48): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-  return (cleaned || 'task').slice(0, maxLen);
-}
-
-/**
- * Wrap a Linux command invocation in a transient user systemd scope with
- * `OOMPolicy=kill` and optional `vibe-agent.slice` / unit attribution when
- * available, otherwise return the original command.
- */
-export function wrapWithSystemdOomScope(
-  executable: string,
-  args: string[],
-  meta?: SystemdScopeMetadata,
-): { executable: string; args: string[]; isolatedWithSystemd: boolean; unitName?: string } {
-  const available = meta?.forceAvailable ?? isSystemdUserScopeAvailable();
-  if (!available) {
-    return { executable, args, isolatedWithSystemd: false };
-  }
-  const scopeArgs: string[] = [
-    '--user',
-    '--scope',
-    '--quiet',
-    '--collect',
-    '--property=OOMPolicy=kill',
-  ];
-  const slice = meta?.slice?.trim();
-  if (slice) {
-    scopeArgs.push(`--slice=${sanitizeSystemdToken(slice, 64)}`);
-  }
-  let resolvedUnit: string | undefined;
-  if (meta?.unitName?.trim()) {
-    const base = sanitizeSystemdToken(meta.unitName.trim(), 72);
-    resolvedUnit = base.endsWith('.scope') ? base : `${base}.scope`;
-    scopeArgs.push(`--unit=${resolvedUnit}`);
-  }
-  if (meta?.description?.trim()) {
-    const desc = meta.description.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 140);
-    if (desc) scopeArgs.push(`--description=${desc}`);
-  }
-  scopeArgs.push('--', executable, ...args);
-  return {
-    executable: 'systemd-run',
-    args: scopeArgs,
-    isolatedWithSystemd: true,
-    unitName: resolvedUnit,
-  };
-}
-
-function scrubEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const safe: NodeJS.ProcessEnv = { ...baseEnv };
-  for (const [k, v] of Object.entries(safe)) {
-    if (GH_TOKEN_NAME_DENYLIST.has(k) || (v && GH_TOKEN_VALUE_RE.test(v))) {
-      delete safe[k];
-    }
-  }
-  delete safe.VIBE_SUDO_PASSWORD;
-  return safe;
-}
 
 export type ManagedProcessState = 'running' | 'exited' | 'stopped' | 'error';
 
@@ -222,28 +130,61 @@ class BgProcessManager {
         `Maximum concurrent background processes (${MAX_CONCURRENT_PER_SESSION}) reached for this session. Stop an existing process first.`,
       );
     }
-    if (!fs.existsSync(options.cwd)) {
+    let cwdIsDir = false;
+    try {
+      cwdIsDir = fs.statSync(options.cwd).isDirectory();
+    } catch {
+      cwdIsDir = false;
+    }
+    if (!cwdIsDir) {
       throw new Error(`Working directory does not exist: ${options.cwd}`);
     }
 
     const id = `proc_${crypto.randomBytes(4).toString('hex')}`;
     const label = (options.label?.trim() || options.command.trim().slice(0, 48));
-    const safeEnv = scrubEnv({ ...process.env, ...(options.env ?? {}) });
-    const wrapped = wrapWithSystemdOomScope('/bin/bash', ['-c', options.command], {
-      slice: SYSTEMD_AGENT_SLICE,
-      unitName: `vibe-bg-${id}.scope`,
-      description: `Vibe Agent BG [${id}]: ${label.slice(0, 60)}`,
-    });
-    const ownGroup = process.platform !== 'win32';
 
-    const child = spawn(wrapped.executable, wrapped.args, {
+    // Route background commands through the unified runner's sandbox + systemd + audit boundary.
+    // Fails closed if the configured isolation backend is unavailable or cwd is forbidden.
+    // Systemd unit description intentionally omits command text (uses toolId + sessionId only).
+    let spec: ReturnType<typeof buildUnifiedSpawnSpec>;
+    try {
+      spec = buildUnifiedSpawnSpec(['-c', options.command], {
+        toolId: `process_start`,
+        cwd: options.cwd,
+        sessionId: options.sessionId,
+        env: options.env,
+        interactiveStdin: true,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      recordExternalUnifiedAudit({
+        sessionId: options.sessionId,
+        toolId: 'process_start',
+        started: false,
+        backend: 'host',
+        isolated: false,
+        systemdScoped: false,
+        cwd: options.cwd,
+        command: options.command,
+        exitCode: -1,
+        durationMs: 0,
+        timedOut: false,
+        aborted: false,
+        error: message,
+      });
+      throw err;
+    }
+
+    const ownGroup = process.platform !== 'win32';
+    const child = spawn(spec.executable, spec.args, {
       cwd: options.cwd,
-      env: safeEnv,
+      env: spec.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: ownGroup,
     });
     processRegistry.register(child);
 
+    const startedAt = Date.now();
     const rec: ManagedProcessRecord = {
       id,
       sessionId: options.sessionId,
@@ -255,14 +196,38 @@ class BgProcessManager {
       state: 'running',
       exitCode: null,
       signal: null,
-      startedAt: Date.now(),
+      startedAt,
       endedAt: null,
       buffer: '',
       totalBytesSeen: 0,
       truncatedBytes: 0,
-      isolatedWithSystemd: wrapped.isolatedWithSystemd,
+      isolatedWithSystemd: spec.systemdScoped,
     };
     this.processes.set(id, rec);
+
+    let auditedClose = false;
+    const auditOnce = (exitCode: number | null, error?: string): void => {
+      if (auditedClose) return;
+      auditedClose = true;
+      const actuallyStarted = typeof child.pid === 'number' && child.pid > 0 && (!error || exitCode !== null);
+      recordExternalUnifiedAudit({
+        sessionId: options.sessionId,
+        toolId: 'process_start',
+        started: actuallyStarted,
+        unit: actuallyStarted ? spec.unitName : undefined,
+        slice: actuallyStarted && spec.systemdScoped ? 'vibe-agent.slice' : undefined,
+        backend: spec.backend,
+        isolated: actuallyStarted ? spec.isolated : false,
+        systemdScoped: actuallyStarted ? spec.systemdScoped : false,
+        cwd: options.cwd,
+        command: options.command,
+        exitCode,
+        durationMs: Date.now() - startedAt,
+        timedOut: false,
+        aborted: rec.state === 'stopped',
+        ...(error ? { error } : {}),
+      });
+    };
 
     child.stdout?.on('data', (chunk: Buffer) => this.appendOutput(rec, chunk));
     child.stderr?.on('data', (chunk: Buffer) => this.appendOutput(rec, chunk));
@@ -271,6 +236,7 @@ class BgProcessManager {
       rec.endedAt = Date.now();
       this.appendOutput(rec, Buffer.from(`\n[process error: ${err.message}]\n`));
       processRegistry.unregister(child);
+      auditOnce(null, err.message);
     });
     child.on('close', (code, sig) => {
       if (rec.state === 'running') {
@@ -280,9 +246,12 @@ class BgProcessManager {
       rec.signal = sig ? String(sig) : null;
       rec.endedAt = Date.now();
       processRegistry.unregister(child);
+      auditOnce(code);
     });
 
-    log.info(`[BgProcessManager] Started ${id} (pid=${child.pid ?? 'n/a'}, systemd=${wrapped.isolatedWithSystemd}): ${label}`);
+    log.info(
+      `[BgProcessManager] Started ${id} (pid=${child.pid ?? 'n/a'}, backend=${spec.backend}, isolated=${spec.isolated}, systemd=${spec.systemdScoped})`,
+    );
     return this.toSummary(rec);
   }
 

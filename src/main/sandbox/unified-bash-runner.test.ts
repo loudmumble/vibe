@@ -4,7 +4,8 @@ import * as os from 'os';
 import * as path from 'path';
 import * as executionBackend from './execution-backend';
 import * as sandboxConfig from './sandbox-config';
-import * as bgProcessManager from '../orchestrator/bg-process-manager';
+import * as systemdScope from './systemd-scope';
+import { setSecretRedactionEnabled } from '../orchestrator/secret-redactor';
 import {
   buildUnifiedSpawnSpec,
   getRecentUnifiedAuditEntries,
@@ -24,6 +25,8 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
   });
 
   afterEach(() => {
+    setSecretRedactionEnabled(true);
+    systemdScope.resetSystemdScopeProbeCache(null, null);
     vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -44,39 +47,63 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     expect(fs.existsSync(markerFile)).toBe(false);
   });
 
-  it('POSITIVE: buildUnifiedSpawnSpec layers bwrap workspace isolation inside systemd-run --user vibe-agent.slice scope', () => {
-    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('bwrap');
-    vi.spyOn(bgProcessManager, 'isSystemdUserScopeAvailable').mockReturnValue(true);
+  it('POSITIVE: buildUnifiedSpawnSpec layers bwrap RO/RW mounts + env overrides inside systemd-run --user --expand-environment=no scope', () => {
+    const roDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-ro-grant-'));
+    try {
+      vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('bwrap');
+      vi.spyOn(systemdScope, 'isSystemdUserScopeAvailable').mockReturnValue(true);
+      systemdScope.resetSystemdScopeProbeCache(true, true);
 
-    const spec = buildUnifiedSpawnSpec(['-c', 'echo ok'], {
-      toolId: 'git_diff',
-      cwd: tmpDir,
-      sessionId: 'sess-1234567890',
-      backend: 'bwrap',
-      allowNetwork: false,
-    });
+      const spec = buildUnifiedSpawnSpec(['-c', 'echo ok'], {
+        toolId: 'git_diff',
+        cwd: tmpDir,
+        sessionId: 'sess-1234567890',
+        backend: 'bwrap',
+        allowNetwork: false,
+        readOnlyGrantedPaths: [roDir],
+        env: {
+          BUILD_TARGET: 'release',
+          HOME: '/evil/home',
+          AWS_SECRET_ACCESS_KEY: 'must-not-pass',
+        },
+      });
 
-    expect(spec.executable).toBe('systemd-run');
-    expect(spec.systemdScoped).toBe(true);
-    expect(spec.isolated).toBe(true);
-    expect(spec.backend).toBe('bwrap');
-    expect(spec.unitName).toMatch(/^vibe-exec-git_diff-[0-9a-f]{8}\.scope$/);
-    expect(spec.args).toContain('--user');
-    expect(spec.args).toContain('--scope');
-    expect(spec.args).toContain(`--slice=${bgProcessManager.SYSTEMD_AGENT_SLICE}`);
-    expect(spec.args).toContain(`--unit=${spec.unitName}`);
-    expect(spec.args).toContain('--property=OOMPolicy=kill');
+      expect(spec.executable).toBe('systemd-run');
+      expect(spec.systemdScoped).toBe(true);
+      expect(spec.isolated).toBe(true);
+      expect(spec.backend).toBe('bwrap');
+      expect(spec.unitName).toMatch(/^vibe-exec-git_diff-[0-9a-f]{8}\.scope$/);
+      expect(spec.args).toContain('--user');
+      expect(spec.args).toContain('--scope');
+      expect(spec.args).toContain('--expand-environment=no');
+      expect(spec.args).toContain(`--slice=${systemdScope.SYSTEMD_AGENT_SLICE}`);
+      expect(spec.args).toContain(`--unit=${spec.unitName}`);
+      expect(spec.args).toContain('--property=OOMPolicy=kill');
 
-    const sepIdx = spec.args.indexOf('--');
-    expect(sepIdx).toBeGreaterThan(-1);
-    expect(spec.args[sepIdx + 1]).toBe('bwrap');
-    expect(spec.args).toContain('--unshare-net');
-    expect(spec.args).toContain('--bind');
-    expect(spec.args).toContain(tmpDir);
-    expect(spec.args).toContain('/bin/bash');
+      const sepIdx = spec.args.indexOf('--');
+      expect(sepIdx).toBeGreaterThan(-1);
+      expect(spec.args[sepIdx + 1]).toBe('bwrap');
+      expect(spec.args).toContain('--unshare-net');
+      expect(spec.args).toContain('--bind');
+      expect(spec.args).toContain(tmpDir);
+      // Read-only grant uses --ro-bind (not --bind)
+      const roIdx = spec.args.findIndex(
+        (v, i) => v === '--ro-bind' && spec.args[i + 1] === roDir && spec.args[i + 2] === roDir,
+      );
+      expect(roIdx).toBeGreaterThan(-1);
+      // Scrubbed extra env forwarded after --clearenv, while HOME/AWS_* stay protected
+      const buildTargetIdx = spec.args.findIndex(
+        (v, i) => v === '--setenv' && spec.args[i + 1] === 'BUILD_TARGET' && spec.args[i + 2] === 'release',
+      );
+      expect(buildTargetIdx).toBeGreaterThan(-1);
+      expect(spec.args.join(' ')).not.toContain('/evil/home');
+      expect(spec.args.join(' ')).not.toContain('must-not-pass');
+    } finally {
+      fs.rmSync(roDir, { recursive: true, force: true });
+    }
   });
 
-  it('NEGATIVE: fails closed when an explicitly configured isolation backend is unavailable', () => {
+  it('NEGATIVE: fails closed for unavailable backends, vibe-agent direct spawn, and offline requests on host', () => {
     vi.spyOn(sandboxConfig, 'getSandboxConfig').mockReturnValue({
       backend: 'bwrap',
       containerImage: 'ubuntu:24.04',
@@ -90,49 +117,71 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
         cwd: tmpDir,
       }),
     ).toThrow(/configured backend "bwrap" is unavailable/i);
+
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('vibe-agent');
+    expect(() =>
+      buildUnifiedSpawnSpec(['-c', 'id'], {
+        toolId: 'bash',
+        cwd: tmpDir,
+        backend: 'vibe-agent',
+      }),
+    ).toThrow(/vibe-tool-runner/i);
+
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
+    expect(() =>
+      buildUnifiedSpawnSpec(['-c', 'curl example.com'], {
+        toolId: 'bash',
+        cwd: tmpDir,
+        backend: 'host',
+        allowNetwork: false,
+      }),
+    ).toThrow(/offline execution/i);
   });
 
-  it('POSITIVE: auto mode skips bare docker for host-toolchain agent-workspace, while explicit docker and exploit-lab still enforce docker', () => {
+  it('POSITIVE: auto mode preserves docker for bash while preferHostToolchain avoids bare docker containers', () => {
     vi.spyOn(sandboxConfig, 'getSandboxConfig').mockReturnValue({
       backend: 'auto',
       containerImage: 'ubuntu:24.04',
       allowNetworkInAgent: true,
     });
     vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('docker');
-    vi.spyOn(bgProcessManager, 'isSystemdUserScopeAvailable').mockReturnValue(false);
+    vi.spyOn(systemdScope, 'isSystemdUserScopeAvailable').mockReturnValue(false);
 
-    const autoSpec = buildUnifiedSpawnSpec(['-c', 'git status'], {
-      toolId: 'git_status',
-      cwd: tmpDir,
-    });
-    expect(autoSpec.backend).toBe('host');
-    expect(autoSpec.executable).toBe('/bin/bash');
-
-    const explicitDocker = buildUnifiedSpawnSpec(['-c', 'id'], {
+    // Arbitrary shell commands in auto mode honor container runtime (matching base bash behavior)
+    const bashAuto = buildUnifiedSpawnSpec(['-c', 'echo hi'], {
       toolId: 'bash',
       cwd: tmpDir,
+    });
+    expect(bashAuto.backend).toBe('docker');
+    expect(bashAuto.executable).toBe('docker');
+
+    // Structured host-toolchain CLIs skip bare container in auto mode unless docker is explicitly configured
+    const hostToolchainAuto = buildUnifiedSpawnSpec(['-c', 'exec "$@"', '_', 'git', 'status'], {
+      toolId: 'git_status',
+      cwd: tmpDir,
+      preferHostToolchain: true,
+    });
+    expect(hostToolchainAuto.backend).toBe('host');
+    expect(hostToolchainAuto.executable).toBe('/bin/bash');
+
+    const explicitDocker = buildUnifiedSpawnSpec(['-c', 'id'], {
+      toolId: 'git_status',
+      cwd: tmpDir,
       backend: 'docker',
+      preferHostToolchain: true,
     });
     expect(explicitDocker.backend).toBe('docker');
     expect(explicitDocker.executable).toBe('docker');
-
-    const exploitSpec = buildUnifiedSpawnSpec(['-c', 'gdb'], {
-      toolId: 'gdb_run',
-      cwd: tmpDir,
-      profile: 'exploit-lab',
-      allowNetwork: false,
-    });
-    expect(exploitSpec.backend).toBe('docker');
-    expect(exploitSpec.executable).toBe('docker');
   });
 
-  it('NEGATIVE: refuses mounting sensitive host directories (~/.ssh, ~/.kube, ~/.config/gh) into bwrap', () => {
+  it('NEGATIVE: refuses mounting sensitive host directories AND ancestors that contain them (~/.config, ~/.ssh, ~/.kube, ~/.config/gh)', () => {
     vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('bwrap');
-    vi.spyOn(bgProcessManager, 'isSystemdUserScopeAvailable').mockReturnValue(false);
+    vi.spyOn(systemdScope, 'isSystemdUserScopeAvailable').mockReturnValue(false);
 
     for (const forbidden of [
       path.join(os.homedir(), '.ssh'),
       path.join(os.homedir(), '.kube'),
+      path.join(os.homedir(), '.config'),
       path.join(os.homedir(), '.config', 'gh'),
     ]) {
       expect(() =>
@@ -143,6 +192,22 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
         }),
       ).toThrow(/forbidden/i);
     }
+  });
+
+  it('NEGATIVE: returns working-directory error when workspace cwd does not exist instead of falling back to /tmp', async () => {
+    const missingDir = path.join(tmpDir, 'does-not-exist');
+    const res = await runUnifiedBashCommand('pwd', {
+      toolId: 'missing_cwd_test',
+      cwd: missingDir,
+      backend: 'host',
+      auditLogPath: auditFile,
+    });
+    expect(res.exitCode).toBe(-1);
+    expect(res.stderr).toMatch(/working directory does not exist/i);
+    const recent = getRecentUnifiedAuditEntries(5);
+    const entry = recent.find((e) => e.toolId === 'missing_cwd_test');
+    expect(entry?.started).toBe(false);
+    expect(entry?.isolated).toBe(false);
   });
 
   it('POSITIVE & NEGATIVE: scrubs GitHub tokens, AWS keys, and VIBE_SUDO_PASSWORD from child env', async () => {
@@ -189,7 +254,8 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     }
   });
 
-  it('POSITIVE: writes 0600 JSONL audit entries with secrets redacted and populates in-memory ring buffer', async () => {
+  it('POSITIVE: force-redacts secrets in 0600 JSONL audit entries even when local session redaction is disabled', async () => {
+    setSecretRedactionEnabled(false);
     const secretTok = 'ghp_' + 'Z'.repeat(38);
     const res = await runUnifiedBashCommand(`echo "API_KEY=sk-proj-supersecretvalue1234567890 ${secretTok}" >/dev/null`, {
       toolId: 'bash_audit_test',
@@ -213,6 +279,7 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     expect(raw).not.toContain('sk-proj-supersecretvalue1234567890');
     const parsed = JSON.parse(raw);
     expect(parsed.toolId).toBe('bash_audit_test');
+    expect(parsed.started).toBe(true);
     expect(parsed.sessionId).toBe('audit-sess-1');
     expect(parsed.exitCode).toBe(0);
 
@@ -221,7 +288,7 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
 
     const status = getUnifiedRunnerStatus();
     expect(typeof status.uid).toBe('number');
-    expect(status.slice).toBe(bgProcessManager.SYSTEMD_AGENT_SLICE);
+    expect(status.slice).toBe(systemdScope.SYSTEMD_AGENT_SLICE);
   });
 
   it('POSITIVE: terminates running child cleanly on AbortSignal and timeoutMs', async () => {

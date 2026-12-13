@@ -28,10 +28,12 @@ export interface SandboxExecOptions {
   backend?: SandboxBackendKind;
   allowNetwork?: boolean;
   grantedPaths?: string[];
+  readOnlyGrantedPaths?: string[];
   containerImage?: string;
   timeoutMs?: number;
   maxBuffer?: number;
   input?: string;
+  interactiveStdin?: boolean;
   signal?: AbortSignal;
   env?: Record<string, string>;
 }
@@ -264,7 +266,11 @@ function isForbiddenBindPath(candidatePath: string, homeDir: string): boolean {
       return true;
     }
     for (const forbidden of forbiddenExactOrSubtree) {
-      if (p === forbidden || p.startsWith(forbidden + path.sep)) {
+      if (
+        p === forbidden ||
+        p.startsWith(forbidden + path.sep) ||
+        forbidden.startsWith(p + path.sep)
+      ) {
         return true;
       }
     }
@@ -287,12 +293,14 @@ function isForbiddenBindPath(candidatePath: string, homeDir: string): boolean {
   return false;
 }
 
-function filterGrantedPaths(grantedPaths: string[] | undefined, resolvedCwd: string): string[] {
+function filterGrantedPaths(
+  grantedPaths: string[] | undefined,
+  excluded: Set<string>,
+): string[] {
   if (!grantedPaths || grantedPaths.length === 0) {
     return [];
   }
   const homeDir = os.homedir();
-  const seen = new Set<string>([resolvedCwd]);
   const safe: string[] = [];
 
   for (const rawPath of grantedPaths) {
@@ -301,17 +309,33 @@ function filterGrantedPaths(grantedPaths: string[] | undefined, resolvedCwd: str
     }
     const expanded = expandHome(rawPath.trim(), homeDir);
     const resolved = path.resolve(expanded);
-    if (seen.has(resolved)) {
+    if (excluded.has(resolved)) {
       continue;
     }
     if (isForbiddenBindPath(resolved, homeDir)) {
       continue;
     }
-    seen.add(resolved);
+    excluded.add(resolved);
     safe.push(resolved);
   }
 
   return safe;
+}
+
+const PROTECTED_BWRAP_ENV_KEYS = new Set(['PATH', 'HOME', 'TERM', 'VIBE_SUDO_PASSWORD']);
+const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function collectScrubbedExtraEnv(extraEnv?: Record<string, string>): Array<[string, string]> {
+  if (!extraEnv) return [];
+  const entries: Array<[string, string]> = [];
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (typeof value !== 'string') continue;
+    if (!SAFE_ENV_KEY_RE.test(key)) continue;
+    if (PROTECTED_BWRAP_ENV_KEYS.has(key) || isSensitiveEnvKey(key)) continue;
+    if (value.includes('\0')) continue;
+    entries.push([key, value]);
+  }
+  return entries;
 }
 
 export function buildSandboxCommand(
@@ -336,7 +360,10 @@ export function buildSandboxCommand(
   const allowNetwork =
     options.profile === 'agent-workspace' ? (options.allowNetwork ?? true) : false;
 
-  const safeGrantedPaths = filterGrantedPaths(options.grantedPaths, resolvedCwd);
+  const seenMounts = new Set<string>([resolvedCwd]);
+  const safeGrantedPaths = filterGrantedPaths(options.grantedPaths, seenMounts);
+  const safeReadOnlyGrantedPaths = filterGrantedPaths(options.readOnlyGrantedPaths, seenMounts);
+  const scrubbedExtraEnv = collectScrubbedExtraEnv(options.env);
 
   if ((backend === 'bwrap' || backend === 'podman' || backend === 'docker') && isForbiddenBindPath(resolvedCwd, os.homedir())) {
     throw new Error(`Sandbox refused to bind forbidden working directory: ${resolvedCwd}`);
@@ -396,6 +423,9 @@ export function buildSandboxCommand(
       for (const granted of safeGrantedPaths) {
         bwrapArgs.push('--bind', granted, granted);
       }
+      for (const roGranted of safeReadOnlyGrantedPaths) {
+        bwrapArgs.push('--ro-bind', roGranted, roGranted);
+      }
       bwrapArgs.push('--chdir', resolvedCwd);
     } else if (options.profile === 'tutor-grader') {
       bwrapArgs.push('--ro-bind', resolvedCwd, resolvedCwd);
@@ -417,10 +447,11 @@ export function buildSandboxCommand(
       '--setenv',
       'TERM',
       'xterm-256color',
-      '--',
-      executable,
-      ...args
     );
+    for (const [k, v] of scrubbedExtraEnv) {
+      bwrapArgs.push('--setenv', k, v);
+    }
+    bwrapArgs.push('--', executable, ...args);
 
     return {
       executable: 'bwrap',
@@ -440,6 +471,7 @@ export function buildSandboxCommand(
     const containerArgs: string[] = [
       'run',
       '--rm',
+      ...(options.interactiveStdin || options.input !== undefined ? ['-i'] : []),
       '--init',
       '--read-only',
       '--cap-drop=ALL',
@@ -464,6 +496,13 @@ export function buildSandboxCommand(
       for (const granted of safeGrantedPaths) {
         containerArgs.push('-v', `${granted}:${granted}:rw`);
       }
+      for (const roGranted of safeReadOnlyGrantedPaths) {
+        containerArgs.push('-v', `${roGranted}:${roGranted}:ro`);
+      }
+    }
+
+    for (const [k, v] of scrubbedExtraEnv) {
+      containerArgs.push('-e', `${k}=${v}`);
     }
 
     const containerWorkdir = options.profile === 'exploit-lab' ? '/tmp' : resolvedCwd;

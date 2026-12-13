@@ -13,14 +13,14 @@ async function safeExecFile(
   command: string,
   args: string[],
   ctx: ToolContext,
-  options?: { maxBuffer?: number; timeout?: number; grantedPaths?: string[] },
+  options?: { maxBuffer?: number; timeout?: number; readOnlyGrantedPaths?: string[] },
 ): Promise<string> {
   const res = await runUnifiedCommand(command, args, {
     toolId: 'decompile',
     cwd: ctx.cwd,
     sessionId: ctx.sessionId,
     agentId: ctx.agentId,
-    grantedPaths: options?.grantedPaths,
+    readOnlyGrantedPaths: options?.readOnlyGrantedPaths,
     timeoutMs: options?.timeout ?? 15000,
     maxBuffer: options?.maxBuffer ?? 5 * 1024 * 1024,
     signal: ctx.abort,
@@ -70,7 +70,7 @@ function findGhidraHeadless(ghidraHome?: string): string | null {
 async function fallbackAnalysis(
   binaryPath: string,
   ctx: ToolContext,
-  grantedPaths?: string[],
+  readOnlyGrantedPaths?: string[],
 ): Promise<{ output: string; method: string }> {
   const sections: string[] = [];
 
@@ -78,8 +78,9 @@ async function fallbackAnalysis(
   const disasm = await safeExecFile('objdump', ['-d', binaryPath], ctx, {
     maxBuffer: 20 * 1024 * 1024,
     timeout: 30000,
-    grantedPaths,
+    readOnlyGrantedPaths,
   });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (disasm && !disasm.startsWith('(error')) {
     sections.push(`=== DISASSEMBLY (objdump -d) ===\n${headLines(disasm, 5000)}`);
   } else if (disasm.startsWith('(error')) {
@@ -87,19 +88,22 @@ async function fallbackAnalysis(
   }
 
   // ELF headers
-  const headers = await safeExecFile('readelf', ['-h', binaryPath], ctx, { grantedPaths });
+  const headers = await safeExecFile('readelf', ['-h', binaryPath], ctx, { readOnlyGrantedPaths });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (headers && !headers.startsWith('(error')) {
     sections.push(`=== ELF HEADER ===\n${headers}`);
   }
 
   // Section headers
-  const sectionHeaders = await safeExecFile('readelf', ['-S', binaryPath], ctx, { grantedPaths });
+  const sectionHeaders = await safeExecFile('readelf', ['-S', binaryPath], ctx, { readOnlyGrantedPaths });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (sectionHeaders && !sectionHeaders.startsWith('(error')) {
     sections.push(`=== SECTIONS ===\n${sectionHeaders}`);
   }
 
   // Strings (first 100 lines)
-  const strings = await safeExecFile('strings', [binaryPath], ctx, { grantedPaths });
+  const strings = await safeExecFile('strings', [binaryPath], ctx, { readOnlyGrantedPaths });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (strings && !strings.startsWith('(error')) {
     sections.push(`=== STRINGS ===\n${headLines(strings, 100)}`);
   }
@@ -134,15 +138,25 @@ export const decompileTool: ToolDefinition = {
       return { success: false, output: `File not found: ${binaryPath}` };
     }
 
+    const abortedResult = (): ToolResult => ({
+      success: false,
+      output: 'decompile aborted.',
+      metadata: { aborted: true, path: binaryPath },
+    });
+
+    if (ctx.abort?.aborted) return abortedResult();
+
     const binaryDir = path.dirname(binaryPath);
     const rel = path.relative(ctx.cwd, binaryDir);
-    const baseGranted = rel.startsWith('..') || path.isAbsolute(rel) ? [binaryDir] : [];
+    const baseRoGranted = rel.startsWith('..') || path.isAbsolute(rel) ? [binaryDir] : [];
+    const roGrantedOpt = baseRoGranted.length > 0 ? baseRoGranted : undefined;
 
     const ghidraHeadless = findGhidraHeadless(ctx?.env?.GHIDRA_HOME);
 
     // If Ghidra is not available, use fallback immediately
     if (!ghidraHeadless) {
-      const fb = await fallbackAnalysis(binaryPath, ctx, baseGranted.length > 0 ? baseGranted : undefined);
+      const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+      if (ctx.abort?.aborted) return abortedResult();
       return {
         success: true,
         output: `[Method: ${fb.method} — Install Ghidra for full decompilation]\n\n${fb.output}`,
@@ -200,7 +214,7 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
     fs.writeFileSync(scriptPath, ghidraScript, 'utf-8');
 
     const ghidraRoot = path.dirname(path.dirname(ghidraHeadless));
-    const ghidraGranted = [...baseGranted, projectDir, ghidraRoot];
+    const ghidraRoGranted = [...baseRoGranted, ghidraRoot];
 
     // Run Ghidra headless through the unified sandboxed bash runner (argv-safe)
     const res = await runUnifiedCommand(
@@ -218,7 +232,8 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
         cwd: ctx.cwd,
         sessionId: ctx.sessionId,
         agentId: ctx.agentId,
-        grantedPaths: ghidraGranted,
+        grantedPaths: [projectDir],
+        readOnlyGrantedPaths: ghidraRoGranted,
         env: ctx?.env,
         timeoutMs: 300000,
         maxBuffer: 2 * 1024 * 1024,
@@ -226,12 +241,13 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
       },
     );
 
-    if (res.aborted) {
-      return { success: false, output: 'decompile aborted.', metadata: { aborted: true, path: binaryPath } };
+    if (res.aborted || ctx.abort?.aborted) {
+      return abortedResult();
     }
 
     if (res.timedOut) {
-      const fb = await fallbackAnalysis(binaryPath, ctx, baseGranted.length > 0 ? baseGranted : undefined);
+      const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+      if (ctx.abort?.aborted) return abortedResult();
       return {
         success: true,
         output: `[Method: ${fb.method} — Ghidra timed out after 300s]\n\n${fb.output}`,
@@ -240,7 +256,8 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
     }
 
     if (res.error) {
-      const fb = await fallbackAnalysis(binaryPath, ctx, baseGranted.length > 0 ? baseGranted : undefined);
+      const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+      if (ctx.abort?.aborted) return abortedResult();
       return {
         success: true,
         output: `[Method: ${fb.method} — Ghidra spawn error: ${res.error.message}]\n\n${fb.output}`,
@@ -253,7 +270,8 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
       try {
         pseudocode = fs.readFileSync(outputFile, 'utf-8');
       } catch (readErr: unknown) {
-        const fb = await fallbackAnalysis(binaryPath, ctx, baseGranted.length > 0 ? baseGranted : undefined);
+        const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+        if (ctx.abort?.aborted) return abortedResult();
         const msg = readErr instanceof Error ? readErr.message : String(readErr);
         return {
           success: true,
@@ -266,11 +284,13 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
 
       // Also grab headers and strings for context (no shell interpolation)
       const headers = await safeExecFile('readelf', ['-h', binaryPath], ctx, {
-        grantedPaths: baseGranted.length > 0 ? baseGranted : undefined,
+        readOnlyGrantedPaths: roGrantedOpt,
       });
+      if (ctx.abort?.aborted) return abortedResult();
       const stringsRaw = await safeExecFile('strings', [binaryPath], ctx, {
-        grantedPaths: baseGranted.length > 0 ? baseGranted : undefined,
+        readOnlyGrantedPaths: roGrantedOpt,
       });
+      if (ctx.abort?.aborted) return abortedResult();
       const strings = stringsRaw ? headLines(stringsRaw, 100) : '';
 
       let output = `[Method: Ghidra — ${funcCount} functions decompiled]\n\n`;
@@ -295,7 +315,8 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
         logTail = '\n\n=== GHIDRA LOG (last 30 lines) ===\n' + logLines.slice(-30).join('\n');
       }
     } catch (_logErr: unknown) { void _logErr; }
-    const fb = await fallbackAnalysis(binaryPath, ctx, baseGranted.length > 0 ? baseGranted : undefined);
+    const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+    if (ctx.abort?.aborted) return abortedResult();
     return {
       success: true,
       output: `[Method: ${fb.method} — Ghidra exited with code ${res.exitCode}]${logTail}\n\n${fb.output}`,
