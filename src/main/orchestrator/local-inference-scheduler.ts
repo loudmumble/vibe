@@ -115,6 +115,24 @@ export class LocalInferenceScheduler {
     });
   }
 
+  /**
+   * Synchronous non-blocking permit acquisition for admission hooks (such as Electron
+   * `webRequest.onBeforeRequest`) that cannot await a queued slot. Returns a permit
+   * immediately when a slot is free, or `null` when the local GPU is already busy.
+   */
+  public tryAcquire(req: InferenceAcquireRequest): InferencePermit | null {
+    if (!isLocalInferenceProvider(req.provider)) {
+      return { release: () => {}, waitedMs: 0, wasQueued: false };
+    }
+    if (req.signal?.aborted) {
+      return null;
+    }
+    if (!this.canRunNow(req)) {
+      return null;
+    }
+    return this.grantPermit(req, 0, false);
+  }
+
   public getStatus(): LocalInferenceSchedulerStatus {
     return {
       activeCount: this.active.length,

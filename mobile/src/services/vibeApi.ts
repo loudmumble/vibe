@@ -447,7 +447,21 @@ export const vibeApi = {
     safeRpc<{ success?: boolean; error?: string }>('media:free-vram'),
 
   mediaCancelJob: (jobId?: string) =>
-    safeRpc<{ success?: boolean }>('media:cancel-job', jobId ? [jobId] : []),
+    safeRpc<{ success?: boolean; error?: string }>('media:cancel-job', jobId ? [jobId] : []),
+
+  mediaJobStatus: (jobId: string) =>
+    safeRpc<{
+      success?: boolean;
+      job?: {
+        jobId: string;
+        status: 'running' | 'completed' | 'failed' | 'cancelled' | 'not_found';
+        promptId?: string;
+        outputs?: Array<{ filePath: string; relativePath: string; filename: string; mediaType: 'image' | 'video' }>;
+        error?: string;
+        updatedAt: number;
+      };
+      error?: string;
+    }>('media:job-status', [jobId]),
 
   mediaApplyColabConnect: (rawConnect: string) =>
     safeRpc<{ success?: boolean; preset?: string; error?: string }>('media:apply-colab-connect', [rawConnect]),

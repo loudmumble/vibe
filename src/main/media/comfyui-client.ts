@@ -223,7 +223,17 @@ interface ActiveComfyJob {
   clientId?: string;
 }
 
+export interface ComfyJobStatusSnapshot {
+  jobId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'not_found';
+  promptId?: string;
+  outputs?: ComfySavedOutput[];
+  error?: string;
+  updatedAt: number;
+}
+
 const DOWNLOAD_TIMEOUT_MS = 120_000;
+const MAX_RECENT_JOB_STATUSES = 30;
 
 function isStrictlyInsideDir(targetCanonical: string, rootCanonical: string): boolean {
   const prefix = rootCanonical.endsWith(path.sep) ? rootCanonical : rootCanonical + path.sep;
@@ -232,6 +242,31 @@ function isStrictlyInsideDir(targetCanonical: string, rootCanonical: string): bo
 
 export class ComfyUIClient {
   private readonly activeJobs = new Map<string, ActiveComfyJob>();
+  private readonly jobStatuses = new Map<string, ComfyJobStatusSnapshot>();
+
+  private setJobStatus(snapshot: ComfyJobStatusSnapshot): void {
+    this.jobStatuses.set(snapshot.jobId, snapshot);
+    if (this.jobStatuses.size > MAX_RECENT_JOB_STATUSES) {
+      const oldestKey = this.jobStatuses.keys().next().value;
+      if (oldestKey && !this.activeJobs.has(oldestKey)) {
+        this.jobStatuses.delete(oldestKey);
+      }
+    }
+  }
+
+  public getJobStatus(jobId: string): ComfyJobStatusSnapshot {
+    const existing = this.jobStatuses.get(jobId);
+    if (existing) return existing;
+    if (this.activeJobs.has(jobId)) {
+      return {
+        jobId,
+        status: 'running',
+        promptId: this.activeJobs.get(jobId)?.promptId,
+        updatedAt: Date.now(),
+      };
+    }
+    return { jobId, status: 'not_found', updatedAt: Date.now() };
+  }
 
   private resolveConfig(override?: ComfyUIConfig): ComfyUIConfig {
     const cfg = override ?? loadComfyUIConfig();
@@ -546,6 +581,7 @@ export class ComfyUIClient {
     const abortCtrl = new AbortController();
     const jobState: ActiveComfyJob = { abortCtrl, cfg };
     this.activeJobs.set(jobId, jobState);
+    this.setJobStatus({ jobId, status: 'running', updatedAt: Date.now() });
     const onExternalAbort = () => abortCtrl.abort();
     if (options.signal) {
       if (options.signal.aborted) abortCtrl.abort();
@@ -585,6 +621,7 @@ export class ComfyUIClient {
 
       if (abortCtrl.signal.aborted) {
         emit({ status: 'cancelled', message: 'Cancelled before queueing' });
+        this.setJobStatus({ jobId, status: 'cancelled', error: 'Cancelled', updatedAt: Date.now() });
         return { ok: false, jobId, error: 'Cancelled', cancelled: true };
       }
 
@@ -624,6 +661,7 @@ export class ComfyUIClient {
 
       const promptId = queued.prompt_id;
       jobState.promptId = promptId;
+      this.setJobStatus({ jobId, status: 'running', promptId, updatedAt: Date.now() });
       emit({ status: 'running', percent: 0, message: `Queued (${promptId.slice(0, 8)})` });
       backgroundActivityRegistry.update(jobId, { detail: 'Running ComfyUI graph…' });
 
@@ -631,6 +669,7 @@ export class ComfyUIClient {
 
       if (abortCtrl.signal.aborted) {
         emit({ status: 'cancelled', message: 'Cancelled' });
+        this.setJobStatus({ jobId, status: 'cancelled', promptId, error: 'Cancelled', updatedAt: Date.now() });
         return { ok: false, jobId, error: 'Cancelled', cancelled: true };
       }
 
@@ -638,11 +677,19 @@ export class ComfyUIClient {
       backgroundActivityRegistry.update(jobId, { detail: 'Saving outputs to workspace…' });
 
       const outputs = await this.downloadPromptOutputs(cfg, promptId, realRoot, outputRelDir, abortCtrl.signal);
+      this.setJobStatus({ jobId, status: 'completed', promptId, outputs, updatedAt: Date.now() });
       emit({ status: 'completed', percent: 100, outputs, message: `Saved ${outputs.length} file(s)` });
       return { ok: true, jobId, promptId, outputs };
     } catch (err) {
       const cancelled = abortCtrl.signal.aborted;
       const msg = cancelled ? 'Cancelled' : redactSecrets(err instanceof Error ? err.message : String(err), { force: true });
+      this.setJobStatus({
+        jobId,
+        status: cancelled ? 'cancelled' : 'failed',
+        promptId: jobState.promptId,
+        error: msg,
+        updatedAt: Date.now(),
+      });
       emit({ status: cancelled ? 'cancelled' : 'failed', error: msg });
       return { ok: false, jobId, error: msg, ...(cancelled ? { cancelled: true } : {}) };
     } finally {

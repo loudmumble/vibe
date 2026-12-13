@@ -9,6 +9,7 @@ import {
   Linking,
   StyleSheet,
   ActivityIndicator,
+  Switch,
 } from 'react-native';
 import { vibeApi, type RemoteMediaGalleryItem } from '../../services/vibeApi';
 import { colors } from '../../theme/colors';
@@ -97,6 +98,7 @@ export function MediaStudioPanel() {
   const [graphJson, setGraphJson] = useState('');
   const [graphOverrides, setGraphOverrides] = useState<Record<string, string | number | boolean>>({});
   const [selectedGraphNodeId, setSelectedGraphNodeId] = useState<string | null>(null);
+  const [activeGraphJobId, setActiveGraphJobId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -221,21 +223,79 @@ export function MediaStudioPanel() {
       setStatusMsg('Load a workflow graph and connect to an open Desktop workspace.');
       return;
     }
+    if (activeGraphJobId) {
+      setStatusMsg(`Job ${activeGraphJobId} is still tracked — check status or cancel it before starting another.`);
+      return;
+    }
+    const jobId = `mob_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    setActiveGraphJobId(jobId);
     setBusy(true);
-    setStatusMsg('Running workflow graph on ComfyUI…');
+    setStatusMsg(`Running workflow graph (${jobId})…`);
     const res = await vibeApi.mediaRunCustomWorkflow({
       rawJson: graphJson,
       overrides: graphOverrides,
       workspaceRoot,
+      jobId,
     });
     setBusy(false);
-    if (!res.success || res.result?.success === false) {
-      setStatusMsg(res.result?.error || res.error || 'Workflow run failed');
+    if (!res.success) {
+      // Transport/HTTP failure: keep activeGraphJobId so the user can recover status or cancel this exact job
+      setStatusMsg(
+        `Connection interrupted for job ${jobId} (${res.error || 'network error'}). Tap "Check Job Status" or "Cancel Job".`,
+      );
       return;
     }
+    if (res.result?.success === false) {
+      setActiveGraphJobId(null);
+      setStatusMsg(res.result?.error || 'Workflow run failed');
+      return;
+    }
+    setActiveGraphJobId(null);
     const first = res.result?.outputs?.[0];
     setStatusMsg(first ? `Saved → ${first.relativePath}` : 'Workflow completed.');
     await load();
+  };
+
+  const handleCheckGraphJob = async () => {
+    if (!activeGraphJobId) return;
+    setBusy(true);
+    const res = await vibeApi.mediaJobStatus(activeGraphJobId);
+    setBusy(false);
+    const job = res.result?.job;
+    if (!res.success || !job) {
+      setStatusMsg(res.result?.error || res.error || `Could not query status for ${activeGraphJobId}`);
+      return;
+    }
+    if (job.status === 'running') {
+      setStatusMsg(`Job ${job.jobId} is still running on Desktop…`);
+      return;
+    }
+    setActiveGraphJobId(null);
+    if (job.status === 'completed') {
+      const first = job.outputs?.[0];
+      setStatusMsg(first ? `Recovered job ${job.jobId} → ${first.relativePath}` : `Job ${job.jobId} completed.`);
+      await load();
+    } else if (job.status === 'cancelled') {
+      setStatusMsg(`Job ${job.jobId} was cancelled.`);
+    } else if (job.status === 'failed') {
+      setStatusMsg(`Job ${job.jobId} failed: ${job.error || 'unknown error'}`);
+    } else {
+      setStatusMsg(`Job ${job.jobId} is no longer active on Desktop.`);
+    }
+  };
+
+  const handleCancelGraphJob = async () => {
+    if (!activeGraphJobId) return;
+    const targetId = activeGraphJobId;
+    setBusy(true);
+    const res = await vibeApi.mediaCancelJob(targetId);
+    setBusy(false);
+    if (res.success && res.result?.success !== false) {
+      setActiveGraphJobId(null);
+      setStatusMsg(`Cancelled graph job ${targetId}.`);
+    } else {
+      setStatusMsg(res.result?.error || res.error || `Failed to cancel job ${targetId}. Tap "Check Job Status".`);
+    }
   };
 
   const handleApplyColab = async () => {
@@ -437,6 +497,27 @@ export function MediaStudioPanel() {
                           {node.scalars.map((sc) => {
                             const key = `${node.id}.${sc.key}`;
                             const val = graphOverrides[key] ?? sc.value;
+                            if (sc.type === 'boolean') {
+                              return (
+                                <View
+                                  key={key}
+                                  style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+                                >
+                                  <Text style={styles.muted}>{sc.key}</Text>
+                                  <Switch
+                                    value={Boolean(val)}
+                                    onValueChange={(nextBool) =>
+                                      setGraphOverrides((prev) => ({
+                                        ...prev,
+                                        [key]: nextBool,
+                                      }))
+                                    }
+                                    trackColor={{ false: colors.surface1, true: colors.mauve }}
+                                    thumbColor={colors.text}
+                                  />
+                                </View>
+                              );
+                            }
                             return (
                               <View key={key} style={{ gap: 2 }}>
                                 <Text style={styles.muted}>{sc.key}</Text>
@@ -445,10 +526,16 @@ export function MediaStudioPanel() {
                                   value={String(val)}
                                   keyboardType={sc.type === 'number' ? 'numeric' : 'default'}
                                   onChangeText={(txt) =>
-                                    setGraphOverrides((prev) => ({
-                                      ...prev,
-                                      [key]: sc.type === 'number' ? Number(txt) : txt,
-                                    }))
+                                    setGraphOverrides((prev) => {
+                                      if (sc.type === 'number') {
+                                        const parsedNum = Number(txt);
+                                        return {
+                                          ...prev,
+                                          [key]: Number.isFinite(parsedNum) ? parsedNum : sc.value,
+                                        };
+                                      }
+                                      return { ...prev, [key]: txt };
+                                    })
                                   }
                                 />
                               </View>
@@ -480,9 +567,31 @@ export function MediaStudioPanel() {
               autoCorrect={false}
             />
 
+            {activeGraphJobId && (
+              <View style={[styles.setupCard, { gap: 6 }]}>
+                <Text style={styles.muted}>Active Graph Job: {activeGraphJobId}</Text>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <TouchableOpacity
+                    style={[styles.secondaryBtn, { flex: 1 }]}
+                    disabled={busy}
+                    onPress={handleCheckGraphJob}
+                  >
+                    <Text style={styles.secondaryBtnText}>↻ Check Job Status</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.stopBtn, { flex: 1 }]}
+                    disabled={busy}
+                    onPress={handleCancelGraphJob}
+                  >
+                    <Text style={styles.stopBtnText}>⏹ Cancel Job</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+
             <TouchableOpacity
-              style={[styles.primaryBtn, (!graphJson.trim() || busy) && styles.disabled]}
-              disabled={!graphJson.trim() || busy}
+              style={[styles.primaryBtn, (!graphJson.trim() || busy || Boolean(activeGraphJobId)) && styles.disabled]}
+              disabled={!graphJson.trim() || busy || Boolean(activeGraphJobId)}
               onPress={handleRunGraph}
             >
               <Text style={styles.primaryBtnText}>{busy ? 'Running…' : '▶ Run Workflow Graph'}</Text>
@@ -584,7 +693,9 @@ const styles = StyleSheet.create({
   chipText: { color: colors.text, fontSize: 11 },
   primaryBtn: { flex: 1, backgroundColor: colors.mauve, paddingVertical: 11, borderRadius: 8, alignItems: 'center' },
   primaryBtnText: { color: colors.crust, fontWeight: '700', fontSize: 13 },
-  stopBtn: { backgroundColor: colors.red, paddingHorizontal: 14, borderRadius: 8, justifyContent: 'center' },
+  secondaryBtn: { backgroundColor: colors.surface1, paddingVertical: 9, paddingHorizontal: 12, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  secondaryBtnText: { color: colors.text, fontWeight: '600', fontSize: 12 },
+  stopBtn: { backgroundColor: colors.red, paddingVertical: 9, paddingHorizontal: 14, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
   stopBtnText: { color: colors.crust, fontWeight: '700', fontSize: 12 },
   disabled: { opacity: 0.45 },
   previewBox: { marginTop: 8, gap: 6 },

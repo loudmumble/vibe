@@ -156,9 +156,10 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle(
     'media:save-config',
-    (event, patch: Partial<ComfyUIConfig> & { clearApiKey?: boolean }) => {
+    async (event, patch: Partial<ComfyUIConfig> & { clearApiKey?: boolean }) => {
       const safePatch = patch ?? {};
-      if (isRpcInvokeEvent(event) && ('localComfyDir' in safePatch || 'localPythonPath' in safePatch)) {
+      const fromRpc = isRpcInvokeEvent(event);
+      if (fromRpc && ('localComfyDir' in safePatch || 'localPythonPath' in safePatch)) {
         return {
           success: false,
           error: 'Local ComfyUI launch configuration can only be modified from the desktop app',
@@ -166,12 +167,12 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       }
       const res = saveComfyUIConfig(safePatch);
       if (!res.ok) return { success: false, error: res.error };
-      comfyUIEmbedController.notifyConfigChanged();
+      await comfyUIEmbedController.notifyConfigChanged({ fromRpc });
       return { success: true, config: res.config };
     },
   );
 
-  ipcMain.handle('media:apply-colab-connect', async (_event, rawConnect: string) => {
+  ipcMain.handle('media:apply-colab-connect', async (event, rawConnect: string) => {
     const parsed = parseComfyColabConnectString(rawConnect);
     if (!parsed.ok) return { success: false, error: parsed.error };
     const saved = saveComfyUIConfig({
@@ -180,7 +181,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       authScheme: 'bearer',
     });
     if (!saved.ok) return { success: false, error: saved.error };
-    comfyUIEmbedController.notifyConfigChanged();
+    await comfyUIEmbedController.notifyConfigChanged({ fromRpc: isRpcInvokeEvent(event) });
     const health = await comfyUIClient.health();
     return {
       success: true,
@@ -224,6 +225,12 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     }
     const ok = await comfyUIClient.interrupt();
     return { success: ok, ...(ok ? {} : { error: 'ComfyUI server did not confirm interrupt' }) };
+  });
+
+  ipcMain.handle('media:job-status', (_event, jobId: string) => {
+    const id = typeof jobId === 'string' ? jobId.trim() : '';
+    if (!id) return { success: false, error: 'jobId is required' };
+    return { success: true, job: comfyUIClient.getJobStatus(id) };
   });
 
   ipcMain.handle('media:start-local', async (_event, dir?: string, pythonPath?: string) => {
@@ -351,6 +358,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
         workspaceRoot: string;
         outputSubdir?: string;
         label?: string;
+        jobId?: string;
       },
     ) => {
       try {
@@ -358,7 +366,12 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
         const valid = validateCustomWorkflowJson(parsed);
         if (!valid.ok) return { success: false, error: valid.error };
         const graph = payload.overrides ? applyCustomWorkflowParams(valid.graph, payload.overrides) : valid.graph;
+        const requestedJobId =
+          typeof payload.jobId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(payload.jobId.trim())
+            ? payload.jobId.trim()
+            : undefined;
         const res = await comfyUIClient.runWorkflow(graph, {
+          jobId: requestedJobId,
           workspaceRoot: resolveWorkspaceRoot(event, payload.workspaceRoot),
           outputSubdir: payload.outputSubdir,
           label: payload.label || 'ComfyUI Custom Workflow',
@@ -719,6 +732,11 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('media:embed-status', (event) => {
     if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
     return { success: true, status: comfyUIEmbedController.getStatus() };
+  });
+
+  ipcMain.handle('media:embed-approve-origin', (event, origin: string) => {
+    if (isRpcInvokeEvent(event)) return refuseEmbedRpc;
+    return comfyUIEmbedController.approveOrigin(origin);
   });
 }
 

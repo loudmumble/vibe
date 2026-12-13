@@ -17,6 +17,7 @@ interface CommandPaletteProps {
   onShowBottom: () => void;
   onNewFile: () => void;
   onOpenFile: () => void;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /** Generate AI-suggested commands based on the current file type and recent activity */
@@ -194,11 +195,16 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
   onShowBottom,
   onNewFile,
   onOpenFile,
+  onOpenChange,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    onOpenChange?.(isOpen);
+  }, [isOpen, onOpenChange]);
 
   // Primitive selectors prevent re-rendering CommandPalette on every editor keystroke
   const activeFileLang = useEditorStore(s => s.files.find(f => f.id === s.activeFileId)?.language ?? null);

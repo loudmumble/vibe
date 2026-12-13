@@ -520,6 +520,7 @@ const BLOCKED_RPC_EXACT = new Set([
   'media:embed-hide',
   'media:embed-reload',
   'media:embed-status',
+  'media:embed-approve-origin',
 ]);
 
 const RPC_FILE_PATH_CHANNELS = new Set([

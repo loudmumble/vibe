@@ -57,7 +57,9 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     setSelectedSourceImage,
     setSelectedSourceVideo,
     setVisualGraphMode,
+    customWorkflowRevision,
     setCustomWorkflowDraft,
+    setCustomWorkflowOverridesForRevision,
     setCustomWorkflowOverride,
     setActiveJob,
     sendToImageStudio,
@@ -146,12 +148,20 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [muteAudio, setMuteAudio] = useState(false);
   const [concatSelected, setConcatSelected] = useState<string[]>([]);
 
-  // Custom Workflows state (controls & overrides bound strictly to current draft, synced with store)
+  // Custom Workflows state (controls & overrides bound strictly to current shared draft revision)
   const customJson = customWorkflowJson;
   const workflowOverrides = customWorkflowOverrides;
   const [workflowParams, setWorkflowParams] = useState<MediaWorkflowParam[]>([]);
-  const inspectedWorkflowJsonRef = useRef<string | null>(null);
+  const [inspectedRevision, setInspectedRevision] = useState<number | null>(null);
   const inspectSeqRef = useRef(0);
+
+  // Drop stale sidebar parameter metadata if another consumer (e.g. center canvas) replaced the draft
+  useEffect(() => {
+    if (inspectedRevision !== null && inspectedRevision !== customWorkflowRevision) {
+      setWorkflowParams([]);
+      setInspectedRevision(null);
+    }
+  }, [customWorkflowRevision, inspectedRevision]);
 
   // Gallery state (workspace-isolated, bounded LRU cache + deduped in-flight reads)
   const [galleryFilter, setGalleryFilter] = useState<'all' | 'image' | 'video'>('all');
@@ -189,7 +199,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
 
   const updateCustomJson = (nextJson: string) => {
     inspectSeqRef.current += 1;
-    inspectedWorkflowJsonRef.current = null;
+    setInspectedRevision(null);
     setCustomWorkflowDraft(nextJson, {});
     setWorkflowParams([]);
   };
@@ -240,8 +250,8 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       initial[`${p.nodeId}.${p.inputKey}`] = p.currentValue;
     }
     inspectSeqRef.current += 1;
-    inspectedWorkflowJsonRef.current = res.json;
-    setCustomWorkflowDraft(res.json, initial);
+    const rev = setCustomWorkflowDraft(res.json, initial);
+    setInspectedRevision(rev);
     setWorkflowParams(params);
     setBanner({
       ok: true,
@@ -877,32 +887,40 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
 
   const handleInspectWorkflow = async () => {
     setBanner(null);
-    const draft = customJson;
+    const { customWorkflowJson: draft, customWorkflowRevision: capturedRevision } = useMediaStore.getState();
     const seq = ++inspectSeqRef.current;
     try {
       const res = await window.electronAPI.mediaInspectWorkflow(draft);
       if (seq !== inspectSeqRef.current) return;
+      const latest = useMediaStore.getState();
+      if (latest.customWorkflowRevision !== capturedRevision || latest.customWorkflowJson !== draft) {
+        return;
+      }
       if (!res.success) {
-        inspectedWorkflowJsonRef.current = null;
+        setInspectedRevision(null);
         setBanner({ ok: false, text: res.error || 'Invalid ComfyUI workflow JSON' });
         setWorkflowParams([]);
-        setCustomWorkflowDraft(draft, {});
+        setCustomWorkflowOverridesForRevision(capturedRevision, {});
         return;
       }
       const params = res.params ?? [];
-      inspectedWorkflowJsonRef.current = draft;
+      setInspectedRevision(capturedRevision);
       setWorkflowParams(params);
       const initial: Record<string, string | number | boolean> = {};
       for (const p of params) {
         initial[`${p.nodeId}.${p.inputKey}`] = p.currentValue;
       }
-      setCustomWorkflowDraft(draft, initial);
+      setCustomWorkflowOverridesForRevision(capturedRevision, initial);
       setBanner({ ok: true, text: `Loaded ${res.nodeCount} nodes · ${params.length} editable parameters.` });
     } catch (err) {
       if (seq !== inspectSeqRef.current) return;
-      inspectedWorkflowJsonRef.current = null;
+      const latest = useMediaStore.getState();
+      if (latest.customWorkflowRevision !== capturedRevision || latest.customWorkflowJson !== draft) {
+        return;
+      }
+      setInspectedRevision(null);
       setWorkflowParams([]);
-      setCustomWorkflowDraft(draft, {});
+      setCustomWorkflowOverridesForRevision(capturedRevision, {});
       setBanner({ ok: false, text: err instanceof Error ? err.message : 'Failed to inspect workflow JSON' });
     }
   };
@@ -913,15 +931,11 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       return;
     }
     setBanner(null);
-    // Allow overrides from either Inspect Parameters or direct visual canvas edits on the current draft
-    const matchingOverrides =
-      inspectedWorkflowJsonRef.current === null || inspectedWorkflowJsonRef.current === customJson
-        ? workflowOverrides
-        : {};
+    const { customWorkflowJson: currentJson, customWorkflowOverrides: currentOverrides } = useMediaStore.getState();
     const res = await runBusyOp(() =>
       window.electronAPI.mediaRunCustomWorkflow({
-        rawJson: customJson,
-        overrides: matchingOverrides,
+        rawJson: currentJson,
+        overrides: currentOverrides,
         workspaceRoot,
       }),
     );
@@ -1934,7 +1948,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
               </button>
             </div>
 
-            {workflowParams.length > 0 && (
+            {workflowParams.length > 0 && inspectedRevision === customWorkflowRevision && (
               <div className="space-y-2 p-2.5 rounded border border-surface1 bg-mantle/50">
                 <div className="text-[11px] font-medium text-mauve">Discovered Editable Inputs ({workflowParams.length})</div>
                 {workflowParams.map((p) => {
@@ -1949,14 +1963,14 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                         <input
                           type="checkbox"
                           checked={Boolean(val)}
-                          onChange={(e) => setCustomWorkflowOverride(key, e.target.checked)}
+                          onChange={(e) => setCustomWorkflowOverride(key, e.target.checked, inspectedRevision)}
                           className="ml-2 accent-mauve"
                         />
                       ) : p.multiline ? (
                         <textarea
                           rows={2}
                           value={String(val)}
-                          onChange={(e) => setCustomWorkflowOverride(key, e.target.value)}
+                          onChange={(e) => setCustomWorkflowOverride(key, e.target.value, inspectedRevision)}
                           className="input text-xs w-full mt-0.5"
                         />
                       ) : (
@@ -1967,6 +1981,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                             setCustomWorkflowOverride(
                               key,
                               p.valueType === 'number' ? Number(e.target.value) : e.target.value,
+                              inspectedRevision,
                             )
                           }
                           className="input text-xs w-full mt-0.5"
