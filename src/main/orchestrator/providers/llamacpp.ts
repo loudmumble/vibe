@@ -1259,8 +1259,11 @@ export class LlamaCppProvider implements AIProvider {
     return parts.join('\n');
   }
 
-  private buildArgs(request: ProviderRequest, modelPath: string): string[] {
-    const familyParams = getModelFamilyParams(request.model);
+  buildBinaryArgs(request: ProviderRequest, modelPath: string): string[] {
+    const familyParams = getModelFamilyParams(request.model, request.enableThinking);
+    const extraArgs = Array.isArray(this.config?.args)
+      ? this.config.args.filter((a): a is string => typeof a === 'string' && a.length > 0)
+      : [];
 
     const args = [
       '-m', modelPath,
@@ -1280,8 +1283,11 @@ export class LlamaCppProvider implements AIProvider {
       }
     }
 
+    const userSpecifiesFlashAttn = extraArgs.some(
+      (a) => a === '--flash-attn' || a.startsWith('--flash-attn=') || a === '-fa',
+    );
     const flashEnabled = this.config?.flashAttention ?? true;
-    if (flashEnabled) {
+    if (flashEnabled && !userSpecifiesFlashAttn) {
       args.push('--flash-attn');
     }
 
@@ -1294,11 +1300,15 @@ export class LlamaCppProvider implements AIProvider {
       args.push('--no-callback');
     }
 
-    if (this.config?.args) {
-      args.push(...this.config.args);
+    if (extraArgs.length > 0) {
+      args.push(...extraArgs);
     }
 
     return args;
+  }
+
+  private buildArgs(request: ProviderRequest, modelPath: string): string[] {
+    return this.buildBinaryArgs(request, modelPath);
   }
 
   private async runSubprocessWithInput(
@@ -1489,6 +1499,7 @@ async function findModelPath(modelName: string, config: LlamaCppConfig): Promise
   if (!config.binaryPath) return null;
 
   const searchDirs = [
+    config.modelsDir ?? '',
     config.cwd ? join(config.cwd, 'models') : '',
     join(dirname(config.binaryPath), 'models'),
     join(dirname(config.binaryPath), '..', 'models'),

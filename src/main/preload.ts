@@ -362,7 +362,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorSetGstack:      (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-gstack', enabled),
   orchestratorSetUseFullPrompt: (enabled: boolean)             => ipcRenderer.invoke('orchestrator:set-use-full-prompt', enabled),
   orchestratorSetMythosLoopCount: (count: number)             => ipcRenderer.invoke('orchestrator:set-mythos-loop-count', count),
-  setLlamaCppConfig:      (config: { binaryPath: string; args?: string[]; cwd?: string; contextSize?: number }) => ipcRenderer.invoke('orchestrator:set-llamacpp-config', config),
+  setLlamaCppConfig:      (config: { binaryPath?: string; args?: string[]; cwd?: string; contextSize?: number; mode?: string; baseUrl?: string; apiKey?: string; modelsDir?: string; flashAttention?: boolean; parallelSlots?: number }) => ipcRenderer.invoke('orchestrator:set-llamacpp-config', config),
   llamacppListModels:   ()                             => ipcRenderer.invoke('orchestrator:llamacpp-list-models'),
   // scope: 'once' (default) | 'run' | 'always'; optionId names the rule offered on the card.
   orchestratorApprovalResponse: (approvalId: string, approved: boolean, scope?: 'once' | 'run' | 'always', optionId?: string) =>

@@ -81,6 +81,7 @@ import {
   type CustomPersonaConfig,
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
+import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
 import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
 import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
@@ -1936,7 +1937,22 @@ function registerOrchestratorHandlers(): void {
     if (mode === 'binary' && !config.binaryPath?.trim()) {
       return { success: false, error: 'Binary path is required when using binary mode' };
     }
+    const argsCheck = sanitizeLlamaCliArgs(config.args);
+    if (!argsCheck.ok) {
+      return { success: false, error: argsCheck.error };
+    }
     const settings = providerRegistry.getSettings();
+    const prevProvider: ProviderConfig | undefined = settings.providers.llamacpp
+      ? {
+          ...settings.providers.llamacpp,
+          llamacpp: settings.providers.llamacpp.llamacpp
+            ? {
+                ...settings.providers.llamacpp.llamacpp,
+                args: [...(settings.providers.llamacpp.llamacpp.args ?? [])],
+              }
+            : undefined,
+        }
+      : undefined;
     if (!settings.providers.llamacpp) {
       settings.providers.llamacpp = { id: 'llamacpp', enabled: false };
     }
@@ -1954,7 +1970,7 @@ function registerOrchestratorHandlers(): void {
       mode: config.mode ?? 'binary',
       baseUrl: serverUrl ?? config.baseUrl,
       binaryPath: config.binaryPath ?? '',
-      args: config.args ?? [],
+      args: argsCheck.args !== undefined ? argsCheck.args : (prevProvider?.llamacpp?.args ?? []),
       cwd: config.cwd,
       contextSize: config.contextSize ?? settings.providers.llamacpp.llamacpp?.contextSize ?? 32768,
       flashAttention: config.flashAttention ?? true,
@@ -1972,7 +1988,20 @@ function registerOrchestratorHandlers(): void {
     }
     const tiers = [config.tier1Model, config.tier2Model, config.tier3Model].filter(Boolean);
     const tieringNote = config.tierRoutingEnabled && tiers.length > 0 ? ` [3-tier: ${tiers.join(' + ')}]` : '';
-    saveProviderSettings(settings);
+    const persisted = saveProviderSettings(settings);
+    if (!persisted) {
+      if (prevProvider) {
+        settings.providers.llamacpp = prevProvider;
+        if (llamacppProvider && 'configure' in llamacppProvider) {
+          llamacppProvider.configure(prevProvider);
+        }
+      }
+      return {
+        success: false,
+        persisted: false,
+        error: 'Failed to persist llama.cpp settings to disk; live provider configuration was rolled back',
+      };
+    }
     const llamacppServer = resolveLlamaCppServer(settings.providers.llamacpp);
     getEmbeddingService()?.setLlamaCppServer(llamacppServer.baseUrl, llamacppServer.apiKey);
     log.info('[orchestrator:set-llamacpp-config] mode=' + (config.mode ?? 'binary') + ' baseUrl=' + (config.baseUrl ?? 'local') + ' binary=' + (config.binaryPath ?? '') + tieringNote);
@@ -2998,6 +3027,7 @@ function registerOrchestratorHandlers(): void {
         llamacppBinaryPath: pid === 'llamacpp' ? (config.llamacpp?.binaryPath ?? '') : undefined,
         llamacppContextSize: pid === 'llamacpp' ? (config.llamacpp?.contextSize ?? 32768) : undefined,
         llamacppModelsDir: pid === 'llamacpp' ? (config.llamacpp?.modelsDir ?? '') : undefined,
+        llamacppArgs: pid === 'llamacpp' ? [...(config.llamacpp?.args ?? [])] : undefined,
       };
     });
 
@@ -3005,6 +3035,7 @@ function registerOrchestratorHandlers(): void {
   });
 
   // ── orchestrator:configure-provider ────────────────────────────────────
+  let providerConfigRevision = 0;
   ipcMain.handle(
     'orchestrator:configure-provider',
     async (_event, providerId: string, update: Partial<ProviderConfig>) => {
@@ -3078,15 +3109,21 @@ function registerOrchestratorHandlers(): void {
       }
 
       if (pid === 'llamacpp') {
+        const argsCheck = sanitizeLlamaCliArgs(update.llamacpp?.args);
+        if (!argsCheck.ok) {
+          return { success: false, error: argsCheck.error };
+        }
+        const prevLlama = current.llamacpp ?? {
+          mode: 'server' as const,
+          baseUrl: 'http://localhost:11435',
+          binaryPath: '',
+          args: [],
+          contextSize: 32768,
+        };
         merged.llamacpp = {
-          ...(current.llamacpp ?? {
-            mode: 'server',
-            baseUrl: 'http://localhost:11435',
-            binaryPath: '',
-            args: [],
-            contextSize: 32768,
-          }),
+          ...prevLlama,
           ...(update.llamacpp ?? {}),
+          args: argsCheck.args !== undefined ? argsCheck.args : [...(prevLlama.args ?? [])],
         };
         // One server, two URL fields: an explicit outer URL in this update moves
         // the nested one too, then both are stored in the same normalised form.
@@ -3101,29 +3138,59 @@ function registerOrchestratorHandlers(): void {
         if (typeof merged.apiKey === 'string') merged.apiKey = merged.apiKey.trim();
       }
 
+      const skipEmbeddingSync = Boolean((update as Record<string, unknown>).skipEmbeddingSync);
+      const prevEmbedServer = pid === 'llamacpp' ? resolveLlamaCppServer(current) : null;
+      const prevOllamaUrl = pid === 'ollama' ? current.baseUrl : undefined;
+
       pr.configureProvider(pid, merged);
 
-      // Embeddings go to the same Ollama server as chat — follow an endpoint change.
-      if (pid === 'ollama') {
+      const settings = pr.getSettings();
+      const persisted = saveProviderSettings(settings);
+      if (!persisted) {
+        // Roll back in-memory provider configuration so runtime matches disk durability
+        pr.configureProvider(pid, current);
+        return {
+          success: false,
+          persisted: false,
+          error: 'Failed to persist provider settings to disk; live provider configuration was rolled back',
+        };
+      }
+
+      // Embeddings go to the same local server as chat — unless caller explicitly opted out
+      // (e.g., Colab remote GPU inference where local workspace text must not be silently redirected).
+      if (pid === 'ollama' && !skipEmbeddingSync) {
         getEmbeddingService()?.setOllamaUrl(merged.baseUrl);
       }
-      if (pid === 'llamacpp') {
+      if (pid === 'llamacpp' && !skipEmbeddingSync) {
         const server = resolveLlamaCppServer(merged);
         getEmbeddingService()?.setLlamaCppServer(server.baseUrl, server.apiKey);
       }
+      void prevEmbedServer;
+      void prevOllamaUrl;
 
-      const settings = pr.getSettings();
-      saveProviderSettings(settings);
+      let discoveryError: string | undefined;
+      let authError: string | undefined;
+      const refreshRev = ++providerConfigRevision;
 
       if (merged.enabled) {
         try {
           await pr.refreshProviderModels(pid);
-          if (modelManager) {
+          if (modelManager && refreshRev === providerConfigRevision) {
             modelManager.assignModelsToAgents();
           }
         } catch (refreshErr: unknown) {
           const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
+          discoveryError = msg;
           log.warn('[orchestrator:configure-provider] Model refresh for ' + pid + ' failed: ' + msg);
+        }
+
+        if (pid === 'llamacpp') {
+          const lp = pr.getProvider('llamacpp');
+          const lastAuth =
+            lp && 'getLastAuthFailure' in lp
+              ? (lp as { getLastAuthFailure: () => string | null }).getLastAuthFailure()
+              : null;
+          if (lastAuth) authError = lastAuth;
         }
       }
 
@@ -3135,7 +3202,16 @@ function registerOrchestratorHandlers(): void {
         }
       }
 
-      return { success: true, baseUrl: merged.baseUrl, modelCount: pr.getProviderModels(pid).length };
+      const superseded = refreshRev !== providerConfigRevision;
+      return {
+        success: true,
+        persisted: true,
+        baseUrl: merged.baseUrl,
+        modelCount: pr.getProviderModels(pid).length,
+        ...(authError ? { authError } : {}),
+        ...(discoveryError ? { discoveryError } : {}),
+        ...(superseded ? { superseded: true } : {}),
+      };
     },
   );
 
