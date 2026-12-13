@@ -1,9 +1,6 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import type { ToolDefinition, ToolResult, ToolContext } from '../types';
 import log from 'electron-log';
-
-const execFileAsync = promisify(execFile);
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 const ALLOWED_YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -68,7 +65,7 @@ export const youtubeTranscriptTool: ToolDefinition = {
   ],
   execute: async (
     args: Record<string, unknown>,
-    _ctx: ToolContext,
+    ctx: ToolContext,
   ): Promise<ToolResult> => {
     const urlCheck = validateYouTubeUrl(String(args.url ?? ''));
     if (!urlCheck.ok) {
@@ -83,24 +80,49 @@ export const youtubeTranscriptTool: ToolDefinition = {
     const lang = langCheck.lang;
 
     try {
-      // First try manually uploaded subtitles, then auto-generated
-      const { stdout } = await execFileAsync('yt-dlp', [
-        '--skip-download',
-        '--write-sub',
-        '--write-auto-sub',
-        '--sub-lang', lang,
-        '--sub-format', 'vtt',
-        '--print-to-file', '%(subtitles)s', '-',
-        // Actually: yt-dlp can output subs to stdout with --print
-        // But the cleanest approach is to download to temp and read.
-        // Instead, use the json subtitle extraction:
-        '--dump-json',
-        '--',
-        url,
-      ], {
-        timeout: 30_000,
-        maxBuffer: 50 * 1024 * 1024, // 50MB buffer for large JSON
-      });
+      // First try manually uploaded subtitles, then auto-generated via unified sandboxed runner
+      const runRes = await runUnifiedCommand(
+        'yt-dlp',
+        [
+          '--skip-download',
+          '--write-sub',
+          '--write-auto-sub',
+          '--sub-lang', lang,
+          '--sub-format', 'vtt',
+          '--print-to-file', '%(subtitles)s', '-',
+          '--dump-json',
+          '--',
+          url,
+        ],
+        {
+          toolId: 'youtube_transcript',
+          cwd: ctx.cwd,
+          sessionId: ctx.sessionId,
+          agentId: ctx.agentId,
+          allowNetwork: true,
+          timeoutMs: 30_000,
+          maxBuffer: 50 * 1024 * 1024, // 50MB buffer for large JSON
+          signal: ctx.abort,
+        },
+      );
+      if (runRes.aborted) {
+        return { success: false, output: '', error: 'youtube_transcript aborted.' };
+      }
+      if (runRes.timedOut) {
+        return { success: false, output: '', error: 'yt-dlp timed out after 30s.' };
+      }
+      if (runRes.error || runRes.exitCode !== 0) {
+        const msg = runRes.stderr.trim() || runRes.error?.message || `yt-dlp exited with code ${String(runRes.exitCode)}`;
+        if (runRes.exitCode === 127 || msg.includes('ENOENT') || msg.includes('not found')) {
+          return {
+            success: false,
+            output: 'yt-dlp is not installed. Install it via `pip install yt-dlp` or your package manager.',
+            error: 'yt-dlp not found',
+          };
+        }
+        return { success: false, output: '', error: msg };
+      }
+      const stdout = runRes.stdout;
 
       // Parse the JSON to get subtitle URLs
       const info = JSON.parse(stdout);

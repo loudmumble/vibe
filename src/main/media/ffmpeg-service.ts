@@ -19,8 +19,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { backgroundActivityRegistry } from '../orchestrator/background-activity';
 import { isPathAllowed, realpathOfTarget } from '../orchestrator/tools/path-jail';
+import { runUnifiedCommand } from '../sandbox/unified-bash-runner';
 
 const DEFAULT_FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
+
+export interface FfmpegAuditContext {
+  toolId?: string;
+  sessionId?: string;
+  agentId?: string;
+}
 
 export interface FfmpegAvailability {
   ffmpeg: boolean;
@@ -62,12 +69,37 @@ export interface ImageBasicEditOptions {
   quality?: number;
 }
 
-function runExecFile(
+async function runExecFile(
   bin: string,
   args: string[],
   timeoutMs = DEFAULT_FFMPEG_TIMEOUT_MS,
   signal?: AbortSignal,
+  unified?: { cwd: string; audit?: FfmpegAuditContext },
 ): Promise<{ stdout: string; stderr: string }> {
+  if (unified) {
+    const res = await runUnifiedCommand(bin, args, {
+      toolId: unified.audit?.toolId ?? `media_${bin}`,
+      cwd: unified.cwd,
+      sessionId: unified.audit?.sessionId,
+      agentId: unified.audit?.agentId,
+      allowNetwork: false,
+      timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      signal,
+    });
+    if (res.aborted) {
+      throw new Error(`${bin} aborted`);
+    }
+    if (res.timedOut) {
+      throw new Error(`${bin} timed out after ${timeoutMs}ms`);
+    }
+    if (res.error || res.exitCode !== 0) {
+      const msg = res.stderr.trim() || res.error?.message || `exit code ${String(res.exitCode)}`;
+      throw new Error(`${bin} failed: ${msg.slice(0, 600)}`);
+    }
+    return { stdout: res.stdout, stderr: res.stderr };
+  }
+
   return new Promise((resolve, reject) => {
     const child = execFile(
       bin,
@@ -189,7 +221,11 @@ export async function checkFfmpegAvailability(): Promise<FfmpegAvailability> {
   };
 }
 
-export async function probeMedia(inputPath: string, workspaceRoot: string): Promise<MediaProbeInfo> {
+export async function probeMedia(
+  inputPath: string,
+  workspaceRoot: string,
+  audit?: FfmpegAuditContext,
+): Promise<MediaProbeInfo> {
   const safeInput = assertWorkspaceInput(inputPath, workspaceRoot);
   const stat = fs.statSync(safeInput);
   try {
@@ -197,6 +233,8 @@ export async function probeMedia(inputPath: string, workspaceRoot: string): Prom
       'ffprobe',
       ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', safeInput],
       15_000,
+      undefined,
+      { cwd: workspaceRoot, audit: { ...audit, toolId: audit?.toolId ?? 'media_probe' } },
     );
     const parsed = JSON.parse(stdout) as {
       format?: { duration?: string; format_name?: string };
@@ -242,7 +280,9 @@ async function runTrackedFfmpegToOutput(
   label: string,
   buildArgs: (tempOutputPath: string) => string[],
   finalOutputPath: string,
+  workspaceRoot: string,
   externalSignal?: AbortSignal,
+  audit?: FfmpegAuditContext,
 ): Promise<void> {
   const ext = path.extname(finalOutputPath);
   const tmpOut = path.join(
@@ -264,7 +304,13 @@ async function runTrackedFfmpegToOutput(
     cancel: () => ctrl.abort(),
   });
   try {
-    await runExecFile('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...buildArgs(tmpOut)], DEFAULT_FFMPEG_TIMEOUT_MS, ctrl.signal);
+    await runExecFile(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-y', ...buildArgs(tmpOut)],
+      DEFAULT_FFMPEG_TIMEOUT_MS,
+      ctrl.signal,
+      { cwd: workspaceRoot, audit: { ...audit, toolId: audit?.toolId ?? 'media_edit_video' } },
+    );
     fs.renameSync(tmpOut, finalOutputPath);
   } catch (err) {
     try {
@@ -285,6 +331,7 @@ export async function extractVideoFrame(
   outputPath: string,
   workspaceRoot: string,
   signal?: AbortSignal,
+  audit?: FfmpegAuditContext,
 ): Promise<{ outputPath: string; sizeBytes: number }> {
   if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec) || timestampSec < 0) {
     throw new Error('timestampSec must be a non-negative finite number');
@@ -295,7 +342,9 @@ export async function extractVideoFrame(
     `Extract frame (${path.basename(safeIn)})`,
     (tmpOut) => ['-ss', timestampSec.toFixed(3), '-i', safeIn, '-frames:v', '1', '-q:v', '2', tmpOut],
     safeOut,
+    workspaceRoot,
     signal,
+    audit,
   );
   return { outputPath: safeOut, sizeBytes: fs.statSync(safeOut).size };
 }
@@ -308,6 +357,7 @@ export async function trimVideo(
   workspaceRoot: string,
   reencode = true,
   signal?: AbortSignal,
+  audit?: FfmpegAuditContext,
 ): Promise<{ outputPath: string; sizeBytes: number }> {
   if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec) {
     throw new Error('Trim range requires 0 <= startSec < endSec');
@@ -341,7 +391,9 @@ export async function trimVideo(
       ];
     },
     safeOut,
+    workspaceRoot,
     signal,
+    audit,
   );
   return { outputPath: safeOut, sizeBytes: fs.statSync(safeOut).size };
 }
@@ -351,6 +403,7 @@ export async function concatVideos(
   outputPath: string,
   workspaceRoot: string,
   signal?: AbortSignal,
+  audit?: FfmpegAuditContext,
 ): Promise<{ outputPath: string; sizeBytes: number }> {
   if (!Array.isArray(inputPaths) || inputPaths.length < 2) {
     throw new Error('concatVideos requires at least 2 input video files');
@@ -367,7 +420,7 @@ export async function concatVideos(
 
   // Probe inputs so we normalize heterogeneous resolutions/codecs/audio cleanly via
   // FFmpeg's concat filter (avoiding concat-demuxer manifest parsing completely).
-  const probes = await Promise.all(safeInputs.map((p) => probeMedia(p, workspaceRoot)));
+  const probes = await Promise.all(safeInputs.map((p) => probeMedia(p, workspaceRoot, audit)));
   const firstVideo = probes.find((p) => p.width && p.height);
   const targetW = firstVideo?.width ? Math.max(16, Math.min(4096, Math.round(firstVideo.width / 2) * 2)) : 1280;
   const targetH = firstVideo?.height ? Math.max(16, Math.min(4096, Math.round(firstVideo.height / 2) * 2)) : 720;
@@ -418,7 +471,9 @@ export async function concatVideos(
       return args;
     },
     safeOut,
+    workspaceRoot,
     signal,
+    audit,
   );
   return { outputPath: safeOut, sizeBytes: fs.statSync(safeOut).size };
 }
@@ -429,6 +484,7 @@ export async function transformVideo(
   outputPath: string,
   workspaceRoot: string,
   signal?: AbortSignal,
+  audit?: FfmpegAuditContext,
 ): Promise<{ outputPath: string; sizeBytes: number }> {
   const safeIn = assertWorkspaceInput(inputPath, workspaceRoot);
   const safeOut = assertWorkspaceOutput(outputPath, workspaceRoot);
@@ -509,7 +565,9 @@ export async function transformVideo(
       return args;
     },
     safeOut,
+    workspaceRoot,
     signal,
+    audit,
   );
   return { outputPath: safeOut, sizeBytes: fs.statSync(safeOut).size };
 }
@@ -520,6 +578,7 @@ export async function editImageBasic(
   outputPath: string,
   workspaceRoot: string,
   signal?: AbortSignal,
+  audit?: FfmpegAuditContext,
 ): Promise<{ outputPath: string; sizeBytes: number }> {
   const safeIn = assertWorkspaceInput(inputPath, workspaceRoot);
   const safeOut = assertWorkspaceOutput(outputPath, workspaceRoot);
@@ -556,7 +615,9 @@ export async function editImageBasic(
       return args;
     },
     safeOut,
+    workspaceRoot,
     signal,
+    audit,
   );
   return { outputPath: safeOut, sizeBytes: fs.statSync(safeOut).size };
 }

@@ -1,6 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
-import type { PermissionsMode, PermissionsState, PermissionRuleView, ToolRunnerMode, ToolRunnerState } from '../../types/electron';
+import type {
+  PermissionsMode,
+  PermissionsState,
+  PermissionRuleView,
+  ToolRunnerMode,
+  ToolRunnerState,
+  UnifiedAuditEntryView,
+} from '../../types/electron';
 
 /**
  * Settings ▸ Permissions — how the agent asks before it acts.
@@ -24,15 +31,22 @@ const MODES: Array<{ id: PermissionsMode; label: string; detail: string }> = [
 const RUNNER_MODES: Array<{ id: ToolRunnerMode; label: string; detail: string }> = [
   { id: 'auto', label: 'Automatic', detail: 'Use the service account whenever it is installed; refuse to run these tools if it is installed but unreachable.' },
   { id: 'required', label: 'Always', detail: 'Only ever run these tools as the service account; refuse them if it is not installed.' },
-  { id: 'off', label: 'Off', detail: 'Run these tools inside Vibe as your own user (no OS-level boundary).' },
+  { id: 'off', label: 'Off', detail: 'Run these tools inside Vibe under your own UID (isolated by Bubblewrap + systemd user scope when available).' },
 ];
 
 /** One line saying where file, shell and git tools run right now. */
-function runnerSummary(r: ToolRunnerState): { text: string; tone: 'ok' | 'warn' | 'bad' } {
-  if (r.mode === 'off') return { text: 'Tools run as your own user.', tone: 'warn' };
+function runnerSummary(r: ToolRunnerState, bwrapAvailable?: boolean): { text: string; tone: 'ok' | 'warn' | 'bad' } {
+  if (r.mode === 'off') {
+    return bwrapAvailable
+      ? { text: 'Using zero-root Bubblewrap sandbox under your own UID (legacy service account off).', tone: 'ok' }
+      : { text: 'Tools run as your own user.', tone: 'warn' };
+  }
   if (r.available) return { text: `Tools run as "${r.user ?? 'vibe-agent'}" (service ${r.version ?? ''}).`, tone: 'ok' };
   if (r.installed || r.mode === 'required') return { text: `Tools are refused: ${r.error ?? 'the service cannot be reached'}.`, tone: 'bad' };
-  return { text: 'The service account is not installed, so tools run as your own user. Run the installer to set it up.', tone: 'warn' };
+  if (bwrapAvailable) {
+    return { text: 'Legacy service account not installed — running under your UID with zero-root Bubblewrap isolation.', tone: 'ok' };
+  }
+  return { text: 'The legacy service account is not installed, so tools run as your own user. Install bubblewrap for zero-root isolation.', tone: 'warn' };
 }
 
 function ruleKindLabel(rule: PermissionRuleView): string {
@@ -65,6 +79,8 @@ const SANDBOX_BACKENDS: Array<{ id: string; label: string; detail: string }> = [
 export const PermissionsSettingsPanel: React.FC = () => {
   const [state, setState] = useState<PermissionsState | null>(null);
   const [sandbox, setSandbox] = useState<SandboxStatusView | null>(null);
+  const [auditEntries, setAuditEntries] = useState<UnifiedAuditEntryView[]>([]);
+  const [auditExpanded, setAuditExpanded] = useState(false);
   const [hooksStatus, setHooksStatus] = useState<{
     userHooksPath: string;
     userHooksTrusted: boolean;
@@ -106,6 +122,19 @@ export const PermissionsSettingsPanel: React.FC = () => {
       }
     } catch {
       // Non-fatal if sandbox IPC unavailable
+    }
+  }, []);
+
+  const refreshAudit = useCallback(async () => {
+    try {
+      if (typeof window.electronAPI?.permissionsRunnerAudit === 'function') {
+        const res = await window.electronAPI.permissionsRunnerAudit(40);
+        if (res && Array.isArray(res.entries)) {
+          setAuditEntries(res.entries);
+        }
+      }
+    } catch {
+      // Non-fatal if audit IPC unavailable
     }
   }, []);
 
@@ -182,12 +211,13 @@ export const PermissionsSettingsPanel: React.FC = () => {
     try {
       apply(await window.electronAPI.permissionsGet());
       await refreshSandbox(false);
+      await refreshAudit();
       await refreshHooks();
       await refreshAuditor();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [apply, refreshSandbox, refreshHooks, refreshAuditor]);
+  }, [apply, refreshSandbox, refreshAudit, refreshHooks, refreshAuditor]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -257,20 +287,109 @@ export const PermissionsSettingsPanel: React.FC = () => {
         </p>
       </div>
 
+      {state.unifiedRunner && (
+        <div className="panel p-3 space-y-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold text-blue">Unified Bash Sandbox &amp; Audit</h3>
+            <span
+              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                state.unifiedRunner.resolvedBackend === 'host'
+                  ? 'bg-yellow/20 text-yellow'
+                  : 'bg-green/20 text-green'
+              }`}
+            >
+              {state.unifiedRunner.resolvedBackend}
+            </span>
+            <span
+              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                state.unifiedRunner.systemdUserScope
+                  ? 'bg-blue/20 text-blue'
+                  : 'bg-surface1 text-subtext0'
+              }`}
+            >
+              {state.unifiedRunner.systemdUserScope ? state.unifiedRunner.slice : 'no systemd user scope'}
+            </span>
+            <button
+              className="ml-auto text-[11px] text-blue hover:underline"
+              onClick={() => void refreshAudit()}
+            >
+              Refresh log
+            </button>
+          </div>
+          <p className="text-[11px] text-subtext0">
+            All agent OS, Git, reverse-engineering, FFmpeg, and CLI commands run under your own UID (
+            <span className="font-mono text-text">{state.unifiedRunner.user} / uid={state.unifiedRunner.uid}</span>
+            ) with native workspace permissions, sensitive host paths unmounted inside{' '}
+            <span className="font-mono text-text">bwrap</span>, and redacted audit logging to{' '}
+            <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
+          </p>
+          {state.unifiedRunner.systemdUserScope && (
+            <p className="text-[10px] text-overlay1">
+              Inspect live process attribution via{' '}
+              <span className="font-mono text-subtext1">journalctl --user -u &apos;vibe-exec-*&apos;</span>
+            </p>
+          )}
+          <div className="pt-1">
+            <button
+              type="button"
+              className="text-[11px] text-blue hover:underline"
+              onClick={() => {
+                setAuditExpanded(prev => !prev);
+                void refreshAudit();
+              }}
+            >
+              {auditExpanded ? 'Hide' : 'Show'} recent command executions ({auditEntries.length})
+            </button>
+            {auditExpanded && (
+              <div className="mt-2 max-h-56 overflow-y-auto rounded bg-surface0 border border-surface1 divide-y divide-surface1">
+                {auditEntries.length === 0 ? (
+                  <p className="p-2 text-[11px] text-overlay0">No unified runner commands recorded yet in this session.</p>
+                ) : (
+                  auditEntries.map((entry, idx) => (
+                    <div key={`${entry.ts}-${idx}`} className="p-2 text-[10px] font-mono space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-blue font-semibold">{entry.toolId}</span>
+                        <span
+                          className={
+                            entry.exitCode === 0
+                              ? 'text-green'
+                              : entry.aborted || entry.timedOut
+                                ? 'text-yellow'
+                                : 'text-red'
+                          }
+                        >
+                          exit={entry.exitCode ?? 'null'}
+                          {entry.timedOut ? ' (timeout)' : entry.aborted ? ' (aborted)' : ''}
+                        </span>
+                        <span className="text-overlay0">{entry.durationMs}ms</span>
+                        <span className="text-overlay1">{entry.backend}{entry.isolated ? '·iso' : ''}</span>
+                        {entry.unit && <span className="text-overlay0 truncate max-w-[200px]">{entry.unit}</span>}
+                        <span className="ml-auto text-overlay0">{new Date(entry.ts).toLocaleTimeString()}</span>
+                      </div>
+                      <div className="text-subtext1 break-all">{entry.command}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="panel p-3 space-y-2">
         <div className="flex items-center gap-2">
-          <h3 className="text-sm font-semibold text-blue">Tool runner (service account)</h3>
+          <h3 className="text-sm font-semibold text-blue">Tool runner (optional service account)</h3>
           <button className="ml-auto text-[11px] text-blue hover:underline" onClick={() => void refresh()}>Check again</button>
         </div>
         {(() => {
-          const s = runnerSummary(state.toolRunner);
+          const s = runnerSummary(state.toolRunner, state.unifiedRunner?.bwrapAvailable);
           const cls = s.tone === 'ok' ? 'text-green' : s.tone === 'bad' ? 'text-red' : 'text-yellow';
           return <p className={'text-[11px] ' + cls} role={s.tone === 'bad' ? 'alert' : undefined}>{s.text}</p>;
         })()}
         <p className="text-[11px] text-subtext0">
-          Shell, file and git tools can run as the separate <span className="font-mono">vibe-agent</span> account, so they can only
-          touch folders you have shared with the <span className="font-mono">vibe</span> group. Share a project folder with:
-          <span className="font-mono text-text"> vibe-agent-grant /path/to/project</span>
+          Optionally run shell, file and git tools as a separate <span className="font-mono">vibe-agent</span> system account
+          (requires <span className="font-mono">./install.sh --service-account</span> and{' '}
+          <span className="font-mono text-text">vibe-agent-grant /path/to/project</span>).
         </p>
         {RUNNER_MODES.map(m => (
           <label key={m.id} className="flex items-start gap-2 cursor-pointer">

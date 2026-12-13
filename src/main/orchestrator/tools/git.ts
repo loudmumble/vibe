@@ -4,6 +4,7 @@ import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
 import type { PathAccess } from '../permission-store';
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 /**
  * Helper: resolve and path-jail cwd from args or context.
@@ -23,41 +24,80 @@ function resolveCwd(args: Record<string, unknown>, ctx: ToolContext, access: Pat
 }
 
 /**
- * Helper: run a git command using execFileSync (no shell interpolation),
- * scoping safe.directory strictly to the validated working directory rather than '*'.
+ * Resolve host git user.name / user.email (non-secret identity) so `git commit`
+ * succeeds inside `bwrap` where HOME=/tmp does not mount ~/.gitconfig.
  */
-function runGit(gitArgs: string[], cwd: string): { success: boolean; output: string } {
+function resolveCommitIdentityArgs(cwd: string): string[] {
+  const extra: string[] = [];
+  for (const key of ['user.name', 'user.email'] as const) {
+    try {
+      const val = execFileSync('git', ['-C', cwd, 'config', '--get', key], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+      }).trim();
+      if (val) {
+        extra.push('-c', `${key}=${val}`);
+      }
+    } catch {
+      // ignore unset identity key
+    }
+  }
+  return extra;
+}
+
+/**
+ * Helper: run a git command asynchronously through the unified sandboxed bash
+ * runner (`bwrap` + `systemd-run --user --scope` + audit log), passing all
+ * arguments via argv (`exec "$@"`) with zero shell interpolation.
+ */
+async function runGit(
+  gitArgs: string[],
+  cwd: string,
+  ctx: ToolContext,
+  toolId: string,
+  extra?: { timeoutMs?: number; includeIdentity?: boolean },
+): Promise<{ success: boolean; output: string }> {
   let safeDir = path.resolve(cwd);
   try {
     safeDir = fs.realpathSync(safeDir);
   } catch {
     // Directory may not exist yet; use lexical resolved path
   }
-  try {
-    const result = execFileSync('git', ['-c', `safe.directory=${safeDir}`, ...gitArgs], {
+  const identityArgs = extra?.includeIdentity ? resolveCommitIdentityArgs(cwd) : [];
+  const res = await runUnifiedCommand(
+    'git',
+    ['-c', `safe.directory=${safeDir}`, ...identityArgs, ...gitArgs],
+    {
+      toolId,
       cwd,
-      encoding: 'utf-8',
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
+      timeoutMs: extra?.timeoutMs ?? 15_000,
       maxBuffer: 5 * 1024 * 1024,
-      timeout: 15000,
-    });
-    return { success: true, output: (result || '').trim() };
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('not a git repository')) {
-      return { success: false, output: `Not a git repository: ${cwd}` };
-    }
-    return { success: false, output: `Git command failed: ${msg.slice(0, 500)}` };
+      signal: ctx.abort,
+      env: ctx.env,
+    },
+  );
+
+  if (res.exitCode === 0) {
+    return { success: true, output: res.stdout.trim() };
   }
+  const combined = (res.stderr || res.stdout || res.error?.message || `exit code ${res.exitCode ?? 1}`).trim();
+  if (combined.includes('not a git repository')) {
+    return { success: false, output: `Not a git repository: ${cwd}` };
+  }
+  return { success: false, output: `Git command failed: ${combined.slice(0, 500)}` };
 }
 
 /**
  * Detect current branch with fallback chain (no shell piping).
  */
-function detectBranch(cwd: string): string {
-  const attempt1 = runGit(['branch', '--show-current'], cwd);
+async function detectBranch(cwd: string, ctx: ToolContext): Promise<string> {
+  const attempt1 = await runGit(['branch', '--show-current'], cwd, ctx, 'git_status');
   if (attempt1.success && attempt1.output) return attempt1.output;
 
-  const attempt2 = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], cwd);
+  const attempt2 = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], cwd, ctx, 'git_status');
   if (attempt2.success && attempt2.output) return attempt2.output;
 
   return '(detached)';
@@ -75,8 +115,8 @@ export const gitStatusTool: ToolDefinition = {
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const cwd = resolveCwd(args, ctx);
 
-    const branch = detectBranch(cwd);
-    const status = runGit(['status', '--porcelain'], cwd);
+    const branch = await detectBranch(cwd, ctx);
+    const status = await runGit(['status', '--porcelain'], cwd, ctx, 'git_status');
 
     if (!status.success) {
       return { success: false, output: status.output };
@@ -106,7 +146,7 @@ export const gitDiffTool: ToolDefinition = {
     const staged = args.staged === true || args.staged === 'true';
     const gitArgs = staged ? ['diff', '--staged'] : ['diff'];
 
-    const result = runGit(gitArgs, cwd);
+    const result = await runGit(gitArgs, cwd, ctx, 'git_diff');
     if (!result.success) {
       return { success: false, output: result.output };
     }
@@ -133,7 +173,7 @@ export const gitLogTool: ToolDefinition = {
     const cwd = resolveCwd(args, ctx);
     const limit = Math.max(1, Math.min(Number(args.limit) || 30, 200));
 
-    const result = runGit(['log', '--oneline', `-${limit}`, '--decorate'], cwd);
+    const result = await runGit(['log', '--oneline', `-${limit}`, '--decorate'], cwd, ctx, 'git_log');
     if (!result.success) {
       return { success: false, output: result.output };
     }
@@ -174,14 +214,14 @@ export const gitStageTool: ToolDefinition = {
     }
 
     // Pass file paths as array args — no shell interpolation
-    const result = runGit(['add', '--', ...files], cwd);
+    const result = await runGit(['add', '--', ...files], cwd, ctx, 'git_stage');
 
     if (!result.success) {
       return { success: false, output: result.output };
     }
 
     // Show what was staged
-    const statusAfter = runGit(['status', '--porcelain'], cwd);
+    const statusAfter = await runGit(['status', '--porcelain'], cwd, ctx, 'git_stage');
     return {
       success: true,
       output: `Staged ${files.length} file(s): ${files.join(', ')}\n\nCurrent status:\n${statusAfter.output || '(clean)'}`,
@@ -210,7 +250,7 @@ export const gitCommitTool: ToolDefinition = {
     }
 
     // Pass message directly as arg — no shell escaping needed
-    const result = runGit(['commit', '-m', message], cwd);
+    const result = await runGit(['commit', '-m', message], cwd, ctx, 'git_commit', { includeIdentity: true });
 
     if (!result.success) {
       if (result.output.includes('nothing to commit') || result.output.includes('no changes added')) {
@@ -229,8 +269,8 @@ export const gitCommitTool: ToolDefinition = {
 // ─── git_fetch / git_pull / git_push ──────────────────────────────────────────
 
 /** Deterministic precondition: the current branch must track an upstream. */
-function hasUpstream(cwd: string): boolean {
-  return runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd).success;
+async function hasUpstream(cwd: string, ctx: ToolContext, toolId: string): Promise<boolean> {
+  return (await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd, ctx, toolId)).success;
 }
 
 export const gitFetchTool: ToolDefinition = {
@@ -242,7 +282,7 @@ export const gitFetchTool: ToolDefinition = {
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const cwd = resolveCwd(args, ctx, 'read');
-    const result = runGit(['fetch', '--all', '--prune'], cwd);
+    const result = await runGit(['fetch', '--all', '--prune'], cwd, ctx, 'git_fetch', { timeoutMs: 30_000 });
     return result.success
       ? { success: true, output: result.output || 'Fetched.' }
       : { success: false, output: result.output };
@@ -258,10 +298,10 @@ export const gitPullTool: ToolDefinition = {
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const cwd = resolveCwd(args, ctx, 'write');
-    if (!hasUpstream(cwd)) {
+    if (!(await hasUpstream(cwd, ctx, 'git_pull'))) {
       return { success: false, output: 'No upstream configured for the current branch. Set one with: git branch --set-upstream-to=<remote>/<branch>.' };
     }
-    const result = runGit(['pull', '--ff-only'], cwd);
+    const result = await runGit(['pull', '--ff-only'], cwd, ctx, 'git_pull', { timeoutMs: 30_000 });
     return result.success
       ? { success: true, output: result.output || 'Already up to date.' }
       : { success: false, output: result.output };
@@ -269,10 +309,10 @@ export const gitPullTool: ToolDefinition = {
 };
 
 /** True when the current branch's upstream remote resolves to a github.com URL. */
-function upstreamTargetsGitHub(cwd: string): boolean {
-  const up = runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd);
+async function upstreamTargetsGitHub(cwd: string, ctx: ToolContext): Promise<boolean> {
+  const up = await runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd, ctx, 'git_push');
   const remote = up.success && up.output ? up.output.split('/')[0] || 'origin' : 'origin';
-  const url = runGit(['remote', 'get-url', remote], cwd);
+  const url = await runGit(['remote', 'get-url', remote], cwd, ctx, 'git_push');
   return url.success && /github\.com/i.test(url.output);
 }
 
@@ -285,16 +325,16 @@ export const gitPushTool: ToolDefinition = {
   ],
   execute: async (args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
     const cwd = resolveCwd(args, ctx, 'write');
-    if (!hasUpstream(cwd)) {
+    if (!(await hasUpstream(cwd, ctx, 'git_push'))) {
       return { success: false, output: 'No upstream configured for the current branch. Push explicitly first with: git push -u <remote> <branch>.' };
     }
-    if (upstreamTargetsGitHub(cwd)) {
+    if (await upstreamTargetsGitHub(cwd, ctx)) {
       return {
         success: false,
         output: 'Command blocked: this push targets a GitHub remote. Use the sanitized publish pipeline (Git ▸ Publish) for public releases.',
       };
     }
-    const result = runGit(['push'], cwd);
+    const result = await runGit(['push'], cwd, ctx, 'git_push', { timeoutMs: 30_000 });
     return result.success
       ? { success: true, output: result.output || 'Pushed.' }
       : { success: false, output: result.output };

@@ -7,7 +7,6 @@
  * Tool Runner isolation (`auto` / `required` / `off`).
  */
 
-import { execFile } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -25,6 +24,7 @@ import { permissionStore } from '../permission-store';
 import { toolRunnerClient } from '../tool-runner-client';
 import { writeFileTool } from './write';
 import { bashTool } from './bash';
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 export type { IcmWorkspaceStatus, IcmGraphNode, IcmGraphEdge, IcmGraphData, IcmReadFileIpcResult };
 
@@ -130,46 +130,40 @@ function ensureContainedOutputPath(
   return { ok: true, realParent, canonicalTarget };
 }
 
-function runPythonScriptLocal(
+async function runPythonScriptLocal(
   scriptPath: string,
   args: string[],
   cwd: string,
   signal?: AbortSignal,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  audit?: { toolId?: string; sessionId?: string; agentId?: string },
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolve) => {
-    const child = execFile(
-      'python3',
-      [scriptPath, ...args],
-      {
-        cwd,
-        timeout: timeoutMs,
-        maxBuffer: MAX_EXEC_OUTPUT,
-        env: {
-          PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-          HOME: process.env.HOME ?? '',
-          LANG: process.env.LANG ?? 'C.UTF-8',
-          PYTHONUTF8: '1',
-        },
-        signal,
-      },
-      (err, stdout, stderr) => {
-        if (!err) {
-          resolve({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 });
-          return;
-        }
-        const code = typeof (err as NodeJS.ErrnoException & { code?: number | string }).code === 'number'
-          ? ((err as unknown as { code: number }).code)
-          : 1;
-        resolve({
-          stdout: stdout ?? '',
-          stderr: stderr || err.message,
-          exitCode: code,
-        });
-      },
-    );
-    void child;
+  const res = await runUnifiedCommand('python3', [scriptPath, ...args], {
+    toolId: audit?.toolId ?? 'icm_validate',
+    cwd,
+    sessionId: audit?.sessionId,
+    agentId: audit?.agentId,
+    allowNetwork: false,
+    grantedPaths: [path.dirname(scriptPath)],
+    env: { PYTHONUTF8: '1' },
+    timeoutMs,
+    maxBuffer: MAX_EXEC_OUTPUT,
+    signal,
   });
+  if (res.aborted) {
+    return { stdout: res.stdout, stderr: res.stderr || 'Aborted', exitCode: 1 };
+  }
+  if (res.timedOut) {
+    return { stdout: res.stdout, stderr: res.stderr || `Timed out after ${timeoutMs}ms`, exitCode: 124 };
+  }
+  if (res.error) {
+    return { stdout: res.stdout, stderr: res.stderr || res.error.message, exitCode: 1 };
+  }
+  return {
+    stdout: res.stdout,
+    stderr: res.stderr,
+    exitCode: res.exitCode ?? 1,
+  };
 }
 
 /**
@@ -866,7 +860,14 @@ export const icmValidateTool: ToolDefinition = {
       return toolRunnerClient.execute(bashTool, { command: cmdParts.join(' ') }, ctx);
     }
 
-    const res = await runPythonScriptLocal(scriptFile, scriptArgs, realTargetDir, ctx.abort);
+    const res = await runPythonScriptLocal(
+      scriptFile,
+      scriptArgs,
+      realTargetDir,
+      ctx.abort,
+      DEFAULT_TIMEOUT_MS,
+      { toolId: 'icm_validate', sessionId: ctx.sessionId, agentId: ctx.agentId },
+    );
     const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join('\n');
 
     return {

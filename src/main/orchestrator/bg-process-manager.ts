@@ -58,30 +58,61 @@ export function resetSystemdScopeProbeCache(override?: boolean | null): void {
   cachedSystemdRunAvailable = override === undefined ? null : override;
 }
 
+export const SYSTEMD_AGENT_SLICE = 'vibe-agent.slice';
+
+export interface SystemdScopeMetadata {
+  slice?: string;
+  unitName?: string;
+  description?: string;
+  forceAvailable?: boolean;
+}
+
+function sanitizeSystemdToken(raw: string, maxLen = 48): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return (cleaned || 'task').slice(0, maxLen);
+}
+
 /**
  * Wrap a Linux command invocation in a transient user systemd scope with
- * `OOMPolicy=kill` when available, otherwise return the original command.
+ * `OOMPolicy=kill` and optional `vibe-agent.slice` / unit attribution when
+ * available, otherwise return the original command.
  */
 export function wrapWithSystemdOomScope(
   executable: string,
   args: string[],
-): { executable: string; args: string[]; isolatedWithSystemd: boolean } {
-  if (!isSystemdUserScopeAvailable()) {
+  meta?: SystemdScopeMetadata,
+): { executable: string; args: string[]; isolatedWithSystemd: boolean; unitName?: string } {
+  const available = meta?.forceAvailable ?? isSystemdUserScopeAvailable();
+  if (!available) {
     return { executable, args, isolatedWithSystemd: false };
   }
+  const scopeArgs: string[] = [
+    '--user',
+    '--scope',
+    '--quiet',
+    '--collect',
+    '--property=OOMPolicy=kill',
+  ];
+  const slice = meta?.slice?.trim();
+  if (slice) {
+    scopeArgs.push(`--slice=${sanitizeSystemdToken(slice, 64)}`);
+  }
+  let resolvedUnit: string | undefined;
+  if (meta?.unitName?.trim()) {
+    const base = sanitizeSystemdToken(meta.unitName.trim(), 72);
+    resolvedUnit = base.endsWith('.scope') ? base : `${base}.scope`;
+    scopeArgs.push(`--unit=${resolvedUnit}`);
+  }
+  if (meta?.description?.trim()) {
+    const desc = meta.description.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 140);
+    if (desc) scopeArgs.push(`--description=${desc}`);
+  }
+  scopeArgs.push('--', executable, ...args);
   return {
     executable: 'systemd-run',
-    args: [
-      '--user',
-      '--scope',
-      '--quiet',
-      '--collect',
-      '--property=OOMPolicy=kill',
-      '--',
-      executable,
-      ...args,
-    ],
+    args: scopeArgs,
     isolatedWithSystemd: true,
+    unitName: resolvedUnit,
   };
 }
 
@@ -198,7 +229,11 @@ class BgProcessManager {
     const id = `proc_${crypto.randomBytes(4).toString('hex')}`;
     const label = (options.label?.trim() || options.command.trim().slice(0, 48));
     const safeEnv = scrubEnv({ ...process.env, ...(options.env ?? {}) });
-    const wrapped = wrapWithSystemdOomScope('/bin/bash', ['-c', options.command]);
+    const wrapped = wrapWithSystemdOomScope('/bin/bash', ['-c', options.command], {
+      slice: SYSTEMD_AGENT_SLICE,
+      unitName: `vibe-bg-${id}.scope`,
+      description: `Vibe Agent BG [${id}]: ${label.slice(0, 60)}`,
+    });
     const ownGroup = process.platform !== 'win32';
 
     const child = spawn(wrapped.executable, wrapped.args, {

@@ -460,8 +460,8 @@ install_system_deps() {
                 fuse_pkg="fuse2"
             fi
 
-            if run_with_spinner "Installing base-devel, python, curl, git, ${fuse_pkg}" \
-                pkg_install base-devel python python-pip openssl curl git "${fuse_pkg}"; then
+            if run_with_spinner "Installing base-devel, python, curl, git, bubblewrap, ${fuse_pkg}" \
+                pkg_install base-devel python python-pip openssl curl git bubblewrap "${fuse_pkg}"; then
                 success "Arch packages installed"
             else
                 warn "Some packages may have failed — checking..."
@@ -476,19 +476,19 @@ install_system_deps() {
                 fi
             done
 
-            if run_with_spinner "Installing build-essential, python3, curl, git, dev libs, deb tools" \
+            if run_with_spinner "Installing build-essential, python3, curl, git, bubblewrap, dev libs, deb tools" \
                 pkg_install build-essential python3 python3-pip python3-venv \
                             libssl-dev libffi-dev python3-dev make g++ libc6-dev \
-                            curl git${fuse_pkg:+ }${fuse_pkg} fakeroot dpkg-dev; then
+                            curl git bubblewrap${fuse_pkg:+ }${fuse_pkg} fakeroot dpkg-dev; then
                 success "Debian/Ubuntu packages installed"
             else
                 warn "Some packages may have failed — checking..."
             fi
             ;;
         fedora)
-            if run_with_spinner "Installing gcc, python3, curl, git, dev libs" \
+            if run_with_spinner "Installing gcc, python3, curl, git, bubblewrap, dev libs" \
                 pkg_install gcc gcc-c++ make python3 python3-pip python3-devel \
-                            openssl-devel libffi-devel curl git fuse-libs; then
+                            openssl-devel libffi-devel curl git bubblewrap fuse-libs; then
                 success "Fedora packages installed"
             else
                 warn "Some packages may have failed — checking..."
@@ -1002,28 +1002,37 @@ build_project() {
 }
 
 # ─── Phase 4.5: Agent service account ───────────────────────────────────────
-# Agent shell/file/git tools run as a separate system account (vibe-agent) so
-# the OS limits what they can touch: only folders shared with the `vibe` group
-# (see vibe-agent-grant). Skip with --no-service-account.
+# Default (Option B — zero root): agent OS/git/RE/media commands run under your
+# own UID inside Bubblewrap (`bwrap`) workspace isolation wrapped in
+# `systemd-run --user --scope --slice=vibe-agent.slice` with JSONL audit logs.
+# Opt into the legacy separate `vibe-agent` system account via --service-account.
 
 setup_tool_runner() {
-    step "Agent service account"
+    step "Agent sandbox & isolation"
 
-    if [[ "${SERVICE_ACCOUNT_WANTED:-true}" != "true" ]]; then
-        info "Skipping the agent service account (--no-service-account)"
-        return 0
+    if command -v bwrap &>/dev/null; then
+        success "Bubblewrap (bwrap) detected — zero-root workspace isolation active by default"
+        substep "Agent commands run under your UID with native workspace permissions, systemd user slice (vibe-agent.slice), and ~/.vibe/logs/agent-exec-audit.jsonl"
+    else
+        warn "Bubblewrap (bwrap) not found — install 'bubblewrap' for zero-root namespace isolation"
+    fi
+
+    if [[ "${SERVICE_ACCOUNT_WANTED:-false}" != "true" ]]; then
+        if [[ "$MODE" == "interactive" ]] && [[ -z "${SERVICE_ACCOUNT_WANTED:-}" ]]; then
+            local answer
+            answer="$(ask_yn "Also set up the optional separate 'vibe-agent' system account (requires sudo & vibe-agent-grant ACLs)?" "n")"
+            if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
+                info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into vibe-agent)"
+                return 0
+            fi
+        else
+            info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into the legacy vibe-agent account)"
+            return 0
+        fi
     fi
     if [[ "$(uname -s)" != "Linux" ]] || ! command -v systemctl &>/dev/null; then
         warn "The agent service account needs Linux with systemd — skipping (tools run as your user)"
         return 0
-    fi
-    if [[ "$MODE" == "interactive" ]]; then
-        local answer
-        answer="$(ask_yn "Run agent tools as a separate 'vibe-agent' account (recommended)?" "y")"
-        if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
-            info "Skipped — agent tools will run as your user"
-            return 0
-        fi
     fi
 
     cd "$SCRIPT_DIR"
@@ -1821,9 +1830,10 @@ usage() {
     printf "  (no flags)     Full install (default; non-interactive)\n"
     printf "  --interactive  Run the wizard with prompts (-i)\n"
     printf "  --minimal      Core dependencies only\n"
-    printf "  --with-ollama  Also install/configure Ollama\n"
-    printf "  --no-service-account  Run agent tools as your user (no vibe-agent account)\n"
-    printf "  --help         Show this help (-h)\n\n"
+    printf "  --with-ollama         Also install/configure Ollama\n"
+    printf "  --service-account     Opt in to legacy separate 'vibe-agent' system account (default: zero-root bwrap)\n"
+    printf "  --no-service-account  Explicitly skip the legacy 'vibe-agent' service account (default)\n"
+    printf "  --help                Show this help (-h)\n\n"
     printf "${BOLD}Remote Ollama:${NC}\n"
     printf "  To allow remote connections, start the Ollama server with:\n"
     printf "  ${CYAN}OLLAMA_HOST=0.0.0.0:11434 ollama serve${NC}\n"
@@ -1838,6 +1848,7 @@ main() {
             --minimal) MODE="minimal"; shift ;;
             --auto)    shift ;;  # back-compat no-op: full install is the default
             --with-ollama) OLLAMA_WANTED="true"; shift ;;
+            --service-account) SERVICE_ACCOUNT_WANTED="true"; shift ;;
             --no-service-account) SERVICE_ACCOUNT_WANTED="false"; shift ;;
             --help|-h) usage; exit 0 ;;
             *)

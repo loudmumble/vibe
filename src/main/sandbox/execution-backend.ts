@@ -240,6 +240,8 @@ function isForbiddenBindPath(candidatePath: string, homeDir: string): boolean {
     path.resolve(resolvedHome, '.ssh'),
     path.resolve(resolvedHome, '.gnupg'),
     path.resolve(resolvedHome, '.aws'),
+    path.resolve(resolvedHome, '.kube'),
+    path.resolve(resolvedHome, '.config', 'gh'),
     path.resolve(resolvedHome, '.vibe'),
     path.resolve(resolvedHome, '.vibe_config.json'),
     path.resolve('/etc/shadow'),
@@ -375,6 +377,12 @@ export function buildSandboxCommand(
       '--ro-bind-try',
       '/etc/ca-certificates',
       '/etc/ca-certificates',
+      '--ro-bind-try',
+      '/etc/gitconfig',
+      '/etc/gitconfig',
+      '--ro-bind-try',
+      '/opt',
+      '/opt',
     ];
 
     if (!allowNetwork) {

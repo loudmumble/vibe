@@ -14,6 +14,11 @@ import { permissionStore, describeRule, type AskMode } from '../permission-store
 import { hooksEngine } from '../hooks-engine';
 import { toolRunnerClient } from '../tool-runner-client';
 import { DESTRUCTIVE_TOOLS } from '../providers/types';
+import {
+  getAuditLogPath,
+  getRecentUnifiedAuditEntries,
+  getUnifiedRunnerStatus,
+} from '../../sandbox/unified-bash-runner';
 
 export interface PermissionsAndHooksIpcDeps {
   ipcMain: IpcMain;
@@ -42,6 +47,7 @@ export function registerPermissionsAndHooksIpc(deps: PermissionsAndHooksIpcDeps)
     const toolRegistry = getToolRegistry();
     return {
       toolRunner: { mode: permissionStore.getRunnerMode(), ...(await toolRunnerClient.status(true)) },
+      unifiedRunner: getUnifiedRunnerStatus(),
       mode: autoApproveEnabled ? 'auto' : permissionStore.getAskMode(),
       askMode: permissionStore.getAskMode(),
       autoApprove: autoApproveEnabled,
@@ -56,6 +62,15 @@ export function registerPermissionsAndHooksIpc(deps: PermissionsAndHooksIpcDeps)
   };
 
   ipcMain.handle('permissions:get', async () => permissionsSnapshot());
+
+  ipcMain.handle('permissions:runner-audit', async (_event, limit?: unknown) => {
+    const n = typeof limit === 'number' && Number.isFinite(limit) ? Math.floor(limit) : 50;
+    return {
+      entries: getRecentUnifiedAuditEntries(n),
+      auditLogPath: getAuditLogPath(),
+      status: getUnifiedRunnerStatus(),
+    };
+  });
 
   // Where file, shell and git tools run: 'auto' | 'required' | 'off' (tool-runner-client.ts).
   ipcMain.handle('permissions:set-runner-mode', async (_event, mode: string) => {

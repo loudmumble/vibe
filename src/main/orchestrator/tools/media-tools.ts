@@ -351,7 +351,11 @@ export const mediaProbeTool: ToolDefinition = {
     const p = typeof args.path === 'string' ? args.path.trim() : '';
     if (!p) return { success: false, output: 'path is required' };
     try {
-      const info = await probeMedia(p, ctx.cwd);
+      const info = await probeMedia(p, ctx.cwd, {
+        toolId: 'media_probe',
+        sessionId: ctx.sessionId,
+        agentId: ctx.agentId,
+      });
       return { success: true, output: JSON.stringify(info, null, 2) };
     } catch (err) {
       return { success: false, output: err instanceof Error ? err.message : String(err) };
@@ -387,6 +391,12 @@ export const mediaEditVideoTool: ToolDefinition = {
     const outPath = typeof args.outputPath === 'string' ? args.outputPath.trim() : '';
     if (!outPath) return { success: false, output: 'outputPath is required' };
 
+    const audit = {
+      toolId: 'media_edit_video',
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
+    };
+
     try {
       if (op === 'trim') {
         const res = await trimVideo(
@@ -397,6 +407,7 @@ export const mediaEditVideoTool: ToolDefinition = {
           ctx.cwd,
           true,
           ctx.abort,
+          audit,
         );
         return { success: true, output: JSON.stringify(res, null, 2) };
       }
@@ -407,12 +418,13 @@ export const mediaEditVideoTool: ToolDefinition = {
           outPath,
           ctx.cwd,
           ctx.abort,
+          audit,
         );
         return { success: true, output: JSON.stringify(res, null, 2) };
       }
       if (op === 'concat') {
         const paths = Array.isArray(args.inputPaths) ? args.inputPaths.map(String) : [];
-        const res = await concatVideos(paths, outPath, ctx.cwd, ctx.abort);
+        const res = await concatVideos(paths, outPath, ctx.cwd, ctx.abort, audit);
         return { success: true, output: JSON.stringify(res, null, 2) };
       }
       if (op === 'transform') {
@@ -432,6 +444,7 @@ export const mediaEditVideoTool: ToolDefinition = {
           outPath,
           ctx.cwd,
           ctx.abort,
+          audit,
         );
         return { success: true, output: JSON.stringify(res, null, 2) };
       }
@@ -449,6 +462,7 @@ export const mediaEditVideoTool: ToolDefinition = {
           outPath,
           ctx.cwd,
           ctx.abort,
+          audit,
         );
         return { success: true, output: JSON.stringify(res, null, 2) };
       }
