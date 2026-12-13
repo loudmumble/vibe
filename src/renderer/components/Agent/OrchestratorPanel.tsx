@@ -564,6 +564,65 @@ export const OrchestratorPanel: React.FC<{
     }
     if (added.length) setOrchAttachments((prev) => [...prev, ...added]);
   }, []);
+
+  const activePinnedCwd = useOrchestratorStore((s) => s.cwd);
+  const [pinnedContextState, setPinnedContextState] = useState<{ cwd: string | null; folders: string[] }>({
+    cwd: null,
+    folders: [],
+  });
+  const pinnedListSeqRef = useRef(0);
+  const pinnedContextFolders =
+    activePinnedCwd && pinnedContextState.cwd === activePinnedCwd ? pinnedContextState.folders : [];
+
+  const refreshPinnedContextFolders = useCallback(async (targetCwd: string | null) => {
+    const seq = ++pinnedListSeqRef.current;
+    if (!targetCwd) {
+      setPinnedContextState({ cwd: null, folders: [] });
+      return;
+    }
+    // Immediately clear stale workspace folders while loading the new workspace
+    setPinnedContextState((prev) => (prev.cwd === targetCwd ? prev : { cwd: null, folders: [] }));
+    try {
+      const res = await window.electronAPI?.orchestratorPinnedContextList?.();
+      if (seq !== pinnedListSeqRef.current) return;
+      if (res?.success && Array.isArray(res.folders)) {
+        if (res.cwd && res.cwd !== targetCwd) return;
+        setPinnedContextState({ cwd: res.cwd ?? targetCwd, folders: res.folders });
+      }
+    } catch {
+      // ignore if IPC unavailable
+    }
+  }, []);
+
+  const handlePinContextFolder = useCallback(async () => {
+    const startCwd = activePinnedCwd;
+    if (!startCwd) return;
+    try {
+      const picked = await window.electronAPI?.openFileDialog?.({ properties: ['openDirectory'] });
+      if (!picked || picked.canceled || !picked.filePaths?.[0]) return;
+      const res = await window.electronAPI?.orchestratorPinnedContextAdd?.(picked.filePaths[0], startCwd);
+      if (res?.success) {
+        setPinnedContextState({ cwd: startCwd, folders: res.folders });
+      } else if (res?.error) {
+        setOrchExportStatus(`❌ ${res.error}`);
+        setTimeout(() => setOrchExportStatus(''), 5000);
+      }
+    } catch (err: unknown) {
+      setOrchExportStatus(`❌ ${err instanceof Error ? err.message : String(err)}`);
+      setTimeout(() => setOrchExportStatus(''), 5000);
+    }
+  }, [activePinnedCwd]);
+
+  const handleUnpinContextFolder = useCallback(async (folderPath: string) => {
+    const startCwd = activePinnedCwd;
+    if (!startCwd) return;
+    try {
+      const res = await window.electronAPI?.orchestratorPinnedContextRemove?.(folderPath, startCwd);
+      if (res?.success) setPinnedContextState({ cwd: startCwd, folders: res.folders });
+    } catch {
+      // ignore
+    }
+  }, [activePinnedCwd]);
   const [showAgentDropdown,     setShowAgentDropdown]     = useState(false);
   const [showModelAssignments,  setShowModelAssignments]  = useState(false);
   const [editingAgent,          setEditingAgent]          = useState<string | null>(null);
@@ -1372,6 +1431,58 @@ useEffect(() => {
     setTimeout(() => setOrchExportStatus(''), 5000);
   };
 
+  useEffect(() => {
+    void refreshPinnedContextFolders(cwd || null);
+  }, [cwd, refreshPinnedContextFolders]);
+
+  const handleExportTrainingJsonl = async () => {
+    setShowExportDropdown(false);
+    const startSessionId = activeSessionId || 'session';
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const r = await window.electronAPI.saveFileDialog({
+      title: 'Export Redacted Training Trace (JSONL)',
+      defaultPath: `training-trace-${ts}.jsonl`,
+      filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
+    });
+    if (r.canceled || !r.filePath) return;
+    const res = await window.electronAPI.orchestratorExportTraining(startSessionId, r.filePath);
+    if (res.success) {
+      setOrchExportStatus(`✅ Exported ${res.rowCount ?? 0} redacted training pairs to ${res.path ?? r.filePath}`);
+    } else {
+      setOrchExportStatus(`❌ ${res.error ?? 'JSONL trace export failed'}`);
+    }
+    setTimeout(() => setOrchExportStatus(''), 5000);
+  };
+
+  const handleExportDirsJsonl = async () => {
+    setShowExportDropdown(false);
+    const startCwd = cwd || undefined;
+    let dirs = startCwd && pinnedContextState.cwd === startCwd ? pinnedContextState.folders : [];
+    if (dirs.length === 0) {
+      const picked = await window.electronAPI.openFileDialog({ properties: ['openDirectory', 'multiSelections'] });
+      if (picked.canceled || !picked.filePaths?.length) return;
+      dirs = picked.filePaths;
+    }
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const save = await window.electronAPI.saveFileDialog({
+      title: 'Export Redacted Directory Corpus (JSONL)',
+      defaultPath: `corpus-${ts}.jsonl`,
+      filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
+    });
+    if (save.canceled || !save.filePath) return;
+    const res = await window.electronAPI.orchestratorExportDirJsonl({
+      directories: dirs,
+      outputPath: save.filePath,
+      expectedCwd: startCwd,
+    });
+    if (res.success) {
+      setOrchExportStatus(`✅ Exported ${res.rowCount} redacted docs (${res.skippedCount} skipped) to ${res.path ?? save.filePath}`);
+    } else {
+      setOrchExportStatus(`❌ ${res.error ?? 'Directory JSONL export failed'}`);
+    }
+    setTimeout(() => setOrchExportStatus(''), 5000);
+  };
+
   // ── Persona editor helpers ────────────────────────────────────────────────
   const generatePersonaId = (name: string): string => {
     const base = name.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '').replace(/^-+|-+$/g, '');
@@ -1724,6 +1835,23 @@ useEffect(() => {
                   <span>{label}</span>
                 </button>
               ))}
+              <div className="border-t border-surface1 my-0.5" />
+              <button
+                onClick={() => { handleExportTrainingJsonl().catch((err: unknown) => { log.error('JSONL trace export failed:', err); setOrchExportStatus('❌ Export failed'); }); }}
+                className="w-full text-left px-3 py-2 text-xs text-text hover:bg-surface0 transition-colors flex items-center gap-2"
+                title="Export redacted session instruction/output pairs as JSONL"
+              >
+                <span>📦</span>
+                <span>Training Trace (.jsonl)</span>
+              </button>
+              <button
+                onClick={() => { handleExportDirsJsonl().catch((err: unknown) => { log.error('JSONL dir export failed:', err); setOrchExportStatus('❌ Export failed'); }); }}
+                className="w-full text-left px-3 py-2 text-xs text-text hover:bg-surface0 transition-colors flex items-center gap-2"
+                title="Export pinned (or selected) directories as a redacted JSONL corpus"
+              >
+                <span>🗂️</span>
+                <span>{pinnedContextFolders.length > 0 ? `Pinned Folders (${pinnedContextFolders.length}) .jsonl` : 'Folder Corpus (.jsonl)'}</span>
+              </button>
             </div>,
             document.body
           )}
@@ -2923,6 +3051,34 @@ useEffect(() => {
                   >
                     📎 Attach PDF / Media
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => void handlePinContextFolder()}
+                    className="text-[10px] px-2 py-0.5 rounded border border-surface1 bg-surface0 text-subtext0 hover:text-text hover:border-surface2"
+                    title="Pin a local directory as read-only reference context for the model (and JSONL corpus export)"
+                  >
+                    📌 Context
+                  </button>
+                  {pinnedContextFolders.map((folderPath) => {
+                    const label = folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath;
+                    return (
+                      <span
+                        key={folderPath}
+                        title={`Pinned context folder: ${folderPath}`}
+                        className="inline-flex items-center gap-1 text-[10px] font-mono bg-mauve/10 border border-mauve/30 text-mauve rounded px-1.5 py-0.5"
+                      >
+                        📌 {label}
+                        <button
+                          type="button"
+                          onClick={() => void handleUnpinContextFolder(folderPath)}
+                          className="hover:text-red ml-0.5"
+                          title={`Unpin ${label}`}
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    );
+                  })}
                   {orchAttachments.map((att, idx) => (
                     <span
                       key={`${att.name}-${idx}`}

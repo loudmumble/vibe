@@ -521,6 +521,7 @@ const RPC_FILE_PATH_CHANNELS = new Set([
   'file:exists',
   'agent:read-file',
   'agent:write-file',
+  'orchestrator:pinned-context:add',
 ]);
 
 export function isBlockedRpcChannel(channel: string): boolean {
@@ -620,6 +621,51 @@ async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): P
         jsonResponse(res, 403, { success: false, error: deniedDest });
         return;
       }
+    }
+  }
+  if (channel === 'orchestrator:export-training') {
+    const outPath = args[1];
+    if (outPath !== undefined && outPath !== null && outPath !== '') {
+      const deniedDest = validateRpcFilePath(outPath);
+      if (deniedDest) {
+        jsonResponse(res, 403, { success: false, error: deniedDest });
+        return;
+      }
+    }
+  } else if (channel === 'orchestrator:export-dir-jsonl') {
+    const opts = args[0];
+    if (opts !== undefined && opts !== null) {
+      if (typeof opts !== 'object' || Array.isArray(opts)) {
+        jsonResponse(res, 400, { success: false, error: 'Invalid export options' });
+        return;
+      }
+      const o = opts as Record<string, unknown>;
+      if (o.outputPath !== undefined && o.outputPath !== null && o.outputPath !== '') {
+        const deniedDest = validateRpcFilePath(o.outputPath);
+        if (deniedDest) {
+          jsonResponse(res, 403, { success: false, error: deniedDest });
+          return;
+        }
+      }
+      if (o.directories !== undefined) {
+        if (!Array.isArray(o.directories)) {
+          jsonResponse(res, 400, { success: false, error: 'directories must be an array of paths' });
+          return;
+        }
+        for (const dir of o.directories) {
+          const deniedRoot = validateRpcFilePath(dir);
+          if (deniedRoot) {
+            jsonResponse(res, 403, { success: false, error: deniedRoot });
+            return;
+          }
+        }
+      }
+    }
+  } else if (channel === 'orchestrator:pinned-context:add' || channel === 'orchestrator:pinned-context:remove') {
+    const deniedPin = validateRpcFilePath(args[0]);
+    if (deniedPin) {
+      jsonResponse(res, 403, { success: false, error: deniedPin });
+      return;
     }
   }
   try {
