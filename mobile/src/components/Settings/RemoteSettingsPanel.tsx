@@ -1,6 +1,20 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { View, Text, TouchableOpacity, TextInput, Linking, StyleSheet, ActivityIndicator } from 'react-native';
 import { vibeApi, type RemoteMcpServer, type RemoteProviderInfo } from '../../services/vibeApi';
+import {
+  COLAB_NOTEBOOK_URL,
+  isProtectedDesktopTransport,
+  parseColabConnectString,
+} from '../../services/colabConnect';
+import {
+  formatLlamaCliArgs,
+  getEngramPlePath,
+  hasQwen4EngramOffload,
+  parseLlamaCliArgs,
+  setEngramPlePath,
+  toggleQwen4EngramOffload,
+} from '../../services/llamaCliArgs';
+import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
 
 const PERMISSION_MODES = ['risky', 'all', 'auto'] as const;
@@ -19,8 +33,16 @@ export function RemoteSettingsPanel() {
   const [secretRedaction, setSecretRedaction] = useState(true);
   const [sandboxResolved, setSandboxResolved] = useState<string>('unknown');
   const [mcpServers, setMcpServers] = useState<RemoteMcpServer[]>([]);
+  const [colabInput, setColabInput] = useState('');
+  const [colabBusy, setColabBusy] = useState(false);
+  const [colabMsg, setColabMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [llamaArgsOpen, setLlamaArgsOpen] = useState(false);
+  const [llamaArgsText, setLlamaArgsText] = useState('');
+  const llamaArgsDirtyRef = useRef(false);
+  const [llamaArgsBusy, setLlamaArgsBusy] = useState(false);
+  const [llamaArgsMsg, setLlamaArgsMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceSyncArgs = false) => {
     setLoading(true);
     const [provRes, permRes, sbRes, mcpRes, stRes] = await Promise.all([
       vibeApi.listProviders(),
@@ -32,6 +54,15 @@ export function RemoteSettingsPanel() {
 
     if (provRes.success && Array.isArray(provRes.result?.providers)) {
       setProviders(provRes.result.providers);
+      const llamaProv = provRes.result.providers.find((p) => p.id === 'llamacpp');
+      if (llamaProv) {
+        if (llamaProv.llamacppMode === 'binary') {
+          setLlamaArgsOpen(true);
+        }
+        if ((forceSyncArgs || !llamaArgsDirtyRef.current) && Array.isArray(llamaProv.llamacppArgs)) {
+          setLlamaArgsText(formatLlamaCliArgs(llamaProv.llamacppArgs));
+        }
+      }
     }
     if (permRes.success && permRes.result) {
       if (permRes.result.mode) setPermMode(permRes.result.mode);
@@ -87,6 +118,121 @@ export function RemoteSettingsPanel() {
     await load();
   };
 
+  const handleOpenColabNotebook = async () => {
+    try {
+      await Linking.openURL(COLAB_NOTEBOOK_URL);
+    } catch {
+      setColabMsg({ ok: false, text: 'Could not open Colab URL in browser.' });
+    }
+  };
+
+  const handleApplyColab = async () => {
+    const parsed = parseColabConnectString(colabInput);
+    if (!parsed.ok) {
+      setColabMsg({ ok: false, text: parsed.error });
+      return;
+    }
+    const conn = useConnectionStore.getState().connection;
+    if (!isProtectedDesktopTransport(conn.host, conn.useSSL)) {
+      setColabMsg({
+        ok: false,
+        text: 'Refused to send Colab API key over plaintext LAN HTTP. Enable TLS/HTTPS or connect over Tailscale first.',
+      });
+      return;
+    }
+    setColabBusy(true);
+    setColabMsg(null);
+    const { url, apiKey, contextSize, model } = parsed.config;
+    const res = await vibeApi.configureProvider('llamacpp', {
+      enabled: true,
+      baseUrl: url,
+      apiKey,
+      skipEmbeddingSync: true,
+      llamacpp: {
+        mode: 'server',
+        baseUrl: url,
+        contextSize,
+      },
+    });
+    if (!res.success || res.result?.success === false) {
+      setColabMsg({
+        ok: false,
+        text: res.result?.error || res.error || 'Failed to configure desktop llama.cpp server',
+      });
+      setColabBusy(false);
+      return;
+    }
+    await vibeApi.refreshModels();
+    await load();
+    if (res.result?.superseded) {
+      setColabMsg({ ok: false, text: 'Another llama.cpp update superseded this connection; verify active endpoint.' });
+      setColabBusy(false);
+      return;
+    }
+    if (res.result?.authError) {
+      setColabMsg({ ok: false, text: `Saved endpoint, but authentication failed: ${res.result.authError}` });
+      setColabBusy(false);
+      return;
+    }
+    if (res.result?.discoveryError) {
+      setColabMsg({ ok: false, text: `Saved endpoint, but model discovery failed: ${res.result.discoveryError}` });
+      setColabBusy(false);
+      return;
+    }
+    const count = res.result?.modelCount ?? 0;
+    if (count === 0) {
+      setColabMsg({
+        ok: false,
+        text: 'Saved endpoint, but no models were discovered (verify Cell 3 is running and the key is valid).',
+      });
+      setColabBusy(false);
+      return;
+    }
+    setColabInput('');
+    const modelLabel = model ? ` (${model})` : '';
+    setColabMsg({
+      ok: true,
+      text: `Colab GPU connected${modelLabel} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx`,
+    });
+    setColabBusy(false);
+  };
+
+  const handleSaveLlamaArgs = async () => {
+    const parsed = parseLlamaCliArgs(llamaArgsText);
+    if (!parsed.ok) {
+      setLlamaArgsMsg({ ok: false, text: parsed.error });
+      return;
+    }
+    setLlamaArgsBusy(true);
+    setLlamaArgsMsg(null);
+    const res = await vibeApi.configureProvider('llamacpp', {
+      skipEmbeddingSync: true,
+      llamacpp: { args: parsed.args },
+    });
+    if (!res.success || res.result?.success === false) {
+      setLlamaArgsMsg({
+        ok: false,
+        text: res.result?.error || res.error || 'Failed to save llama.cpp binary CLI args',
+      });
+      setLlamaArgsBusy(false);
+      return;
+    }
+    llamaArgsDirtyRef.current = false;
+    setLlamaArgsMsg({
+      ok: true,
+      text: parsed.args.length > 0
+        ? `Saved ${parsed.args.length} binary CLI arg${parsed.args.length === 1 ? '' : 's'} on desktop`
+        : 'Cleared extra binary CLI args on desktop',
+    });
+    await load(true);
+    setLlamaArgsBusy(false);
+  };
+
+  const llamaProvider = providers.find((p) => p.id === 'llamacpp');
+  const parsedLlamaArgs = parseLlamaCliArgs(llamaArgsText);
+  const engramOffloadOn = parsedLlamaArgs.ok && hasQwen4EngramOffload(parsedLlamaArgs.args);
+  const engramPlePath = parsedLlamaArgs.ok ? getEngramPlePath(parsedLlamaArgs.args) : '';
+
   return (
     <View style={styles.section}>
       <View style={styles.rowBetween}>
@@ -122,6 +268,118 @@ export function RemoteSettingsPanel() {
         <Text style={styles.label}>Active Sandbox Backend</Text>
         <Text style={styles.value}>{sandboxResolved}</Text>
       </View>
+
+      <View style={styles.subBlock}>
+        <View style={styles.rowBetween}>
+          <Text style={styles.subTitle}>☁ Google Colab GPU Backend</Text>
+          <TouchableOpacity onPress={handleOpenColabNotebook}>
+            <Text style={styles.linkText}>Open Notebook ↗</Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={styles.colabHint}>
+          Run the Colab notebook on your L4/A100/H100 GPU, then paste Cell 3&apos;s connect string to point Desktop Vibe at it.
+        </Text>
+        <View style={styles.colabRow}>
+          <TextInput
+            style={styles.colabInput}
+            value={colabInput}
+            onChangeText={setColabInput}
+            placeholder="vibe-colab://connect?url=https://..."
+            placeholderTextColor={colors.overlay0}
+            autoCapitalize="none"
+            autoCorrect={false}
+            secureTextEntry
+          />
+          <TouchableOpacity
+            style={[styles.colabBtn, (colabBusy || !colabInput.trim()) && styles.colabBtnDisabled]}
+            disabled={colabBusy || !colabInput.trim()}
+            onPress={handleApplyColab}
+          >
+            <Text style={styles.colabBtnText}>{colabBusy ? '…' : 'Apply'}</Text>
+          </TouchableOpacity>
+        </View>
+        {colabMsg ? (
+          <Text style={[styles.colabMsg, { color: colabMsg.ok ? colors.green : colors.red }]}>
+            {colabMsg.text}
+          </Text>
+        ) : null}
+      </View>
+
+      {llamaProvider && (
+        <View style={styles.subBlock}>
+          <TouchableOpacity
+            style={styles.rowBetween}
+            onPress={() => setLlamaArgsOpen((v) => !v)}
+          >
+            <Text style={styles.subTitle}>
+              ⚙ llama.cpp Binary · Engram &amp; Extra CLI Args ({llamaProvider.llamacppMode ?? 'server'})
+            </Text>
+            <Text style={styles.linkText}>{llamaArgsOpen ? 'Hide ▲' : 'Edit ▼'}</Text>
+          </TouchableOpacity>
+          {llamaArgsOpen && (
+            <>
+              <TouchableOpacity
+                style={styles.row}
+                disabled={!parsedLlamaArgs.ok}
+                onPress={() => {
+                  if (!parsedLlamaArgs.ok) return;
+                  const next = toggleQwen4EngramOffload(parsedLlamaArgs.args, !engramOffloadOn);
+                  setLlamaArgsText(formatLlamaCliArgs(next));
+                  llamaArgsDirtyRef.current = true;
+                }}
+              >
+                <Text style={styles.label}>Qwen4 Engram SSD Offload</Text>
+                <Text style={[styles.value, { color: engramOffloadOn ? colors.green : colors.overlay1 }]}>
+                  {engramOffloadOn ? 'ON' : 'OFF'}
+                </Text>
+              </TouchableOpacity>
+              <TextInput
+                style={styles.colabInput}
+                value={engramPlePath}
+                editable={parsedLlamaArgs.ok}
+                onChangeText={(val) => {
+                  if (!parsedLlamaArgs.ok) return;
+                  const next = setEngramPlePath(parsedLlamaArgs.args, val);
+                  setLlamaArgsText(formatLlamaCliArgs(next));
+                  llamaArgsDirtyRef.current = true;
+                }}
+                placeholder="Engram Table --ple path (e.g. /path/to/engram-Q8_0.gguf)"
+                placeholderTextColor={colors.overlay0}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <View style={styles.colabRow}>
+                <TextInput
+                  style={styles.colabInput}
+                  value={llamaArgsText}
+                  onChangeText={(val) => {
+                    setLlamaArgsText(val);
+                    llamaArgsDirtyRef.current = true;
+                  }}
+                  placeholder="-ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU"
+                  placeholderTextColor={colors.overlay0}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TouchableOpacity
+                  style={[styles.colabBtn, (llamaArgsBusy || !parsedLlamaArgs.ok) && styles.colabBtnDisabled]}
+                  disabled={llamaArgsBusy || !parsedLlamaArgs.ok}
+                  onPress={handleSaveLlamaArgs}
+                >
+                  <Text style={styles.colabBtnText}>{llamaArgsBusy ? '…' : 'Save'}</Text>
+                </TouchableOpacity>
+              </View>
+              {!parsedLlamaArgs.ok ? (
+                <Text style={[styles.colabMsg, { color: colors.red }]}>{parsedLlamaArgs.error}</Text>
+              ) : llamaArgsMsg ? (
+                <Text style={[styles.colabMsg, { color: llamaArgsMsg.ok ? colors.green : colors.red }]}>
+                  {llamaArgsMsg.text}
+                </Text>
+              ) : null}
+            </>
+          )}
+        </View>
+      )}
 
       {providers.length > 0 && (
         <View style={styles.subBlock}>
@@ -176,4 +434,26 @@ const styles = StyleSheet.create({
   miniRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 2 },
   miniName: { color: colors.subtext1, fontSize: 12 },
   miniStatus: { color: colors.overlay1, fontSize: 11, fontWeight: '600' },
+  colabHint: { color: colors.overlay1, fontSize: 11, lineHeight: 15 },
+  colabRow: { flexDirection: 'row', gap: 6, alignItems: 'center', marginTop: 4 },
+  colabInput: {
+    flex: 1,
+    backgroundColor: colors.surface0,
+    color: colors.text,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    fontSize: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.surface2,
+  },
+  colabBtn: {
+    backgroundColor: colors.blue,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 6,
+  },
+  colabBtnDisabled: { opacity: 0.45 },
+  colabBtnText: { color: colors.crust, fontSize: 12, fontWeight: '700' },
+  colabMsg: { fontSize: 11, marginTop: 2 },
 });

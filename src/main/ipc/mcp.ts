@@ -19,6 +19,15 @@ export function registerMcpHandlers(): void {
     }
   });
 
+  // Forward dynamic tool-list changes (notifications/tools/list_changed, e.g. colab-mcp)
+  mcpClientManager.setStatusBroadcaster((statuses) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('mcp:servers-updated', statuses);
+      }
+    }
+  });
+
   ipcMain.handle('mcp:list-servers', async () => {
     return mcpClientManager.listStatuses();
   });
