@@ -27,11 +27,17 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'fd00:ec2::254',
 ]);
 
+function isValidIpv4Loopback(h: string): boolean {
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+}
+
 function isPrivateTailscaleOrLoopback(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost' || h === '::1' || /^127\./.test(h)) return true;
-  if (h.endsWith('.ts.net')) return true;
-  const m = /^100\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || isValidIpv4Loopback(h)) return true;
+  if (h.endsWith('.ts.net') && !h.startsWith('.') && /^[a-z0-9.-]+$/.test(h)) return true;
+  const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (m) {
     const second = Number(m[1]);
     const third = Number(m[2]);
@@ -41,6 +47,16 @@ function isPrivateTailscaleOrLoopback(hostname: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Credential-bearing Mobile -> Desktop RPCs (such as applying a Colab bearer key)
+ * require TLS (`useSSL === true`) or a protected local/Tailscale Desktop transport.
+ */
+export function isProtectedDesktopTransport(host: string, useSSL: boolean): boolean {
+  if (useSSL) return true;
+  if (!host || typeof host !== 'string') return false;
+  return isPrivateTailscaleOrLoopback(host.trim());
 }
 
 export function parseColabConnectString(
@@ -88,6 +104,13 @@ export function parseColabConnectString(
     parsed = new URL(serverUrl.trim());
   } catch {
     return { ok: false, error: 'Invalid server URL in Colab connect string' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Server URL must not contain embedded username or password credentials' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'Server URL must not include query or fragment components' };
   }
 
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');

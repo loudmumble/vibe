@@ -217,6 +217,7 @@ const SettingsPanel: React.FC = () => {
         enabled: true,
         baseUrl: url,
         apiKey,
+        skipEmbeddingSync: true,
         llamacpp: {
           mode: 'server',
           baseUrl: url,
@@ -240,14 +241,33 @@ const SettingsPanel: React.FC = () => {
           contextSize,
         },
       }));
-      setColabConnectInput('');
-      await loadProviders();
       await refreshModels();
+      if (res.superseded) {
+        setColabStatus({ ok: false, text: 'Another llama.cpp update superseded this connection; please verify active endpoint.' });
+        return;
+      }
+      if (res.authError) {
+        setColabStatus({ ok: false, text: `Saved endpoint, but authentication failed: ${res.authError}` });
+        return;
+      }
+      if (res.discoveryError) {
+        setColabStatus({ ok: false, text: `Saved endpoint, but model discovery failed: ${res.discoveryError}` });
+        return;
+      }
       const count = res.modelCount ?? 0;
+      if (count === 0) {
+        setColabStatus({
+          ok: false,
+          text: 'Saved endpoint, but no models were discovered (verify Cell 3 is running and the key is current).',
+        });
+        return;
+      }
+      setColabConnectInput('');
       const modelNote = model ? ` (${model})` : '';
+      const hostLabel = (() => { try { return new URL(res.baseUrl || url).host; } catch { return url; } })();
       setColabStatus({
         ok: true,
-        text: `Connected to Colab GPU${modelNote} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx`,
+        text: `Connected to ${hostLabel}${modelNote} · ${count} model${count === 1 ? '' : 's'} · ${Math.round(contextSize / 1024)}K ctx (embeddings kept local)`,
       });
     } catch (err) {
       setColabStatus({ ok: false, text: err instanceof Error ? err.message : String(err) });

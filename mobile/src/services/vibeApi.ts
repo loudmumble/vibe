@@ -351,7 +351,15 @@ export const vibeApi = {
     safeRpc<{ success?: boolean; providers?: RemoteProviderInfo[]; settings?: Record<string, unknown> }>('orchestrator:providers'),
 
   configureProvider: (providerId: string, update: Record<string, unknown>) =>
-    safeRpc<{ success: boolean; modelCount?: number; error?: string }>('orchestrator:configure-provider', [providerId, update]),
+    safeRpc<{
+      success: boolean;
+      modelCount?: number;
+      persisted?: boolean;
+      authError?: string;
+      discoveryError?: string;
+      superseded?: boolean;
+      error?: string;
+    }>('orchestrator:configure-provider', [providerId, update]),
 
   refreshModels: () =>
     safeRpc<{ success: boolean; error?: string }>('orchestrator:refresh-models'),

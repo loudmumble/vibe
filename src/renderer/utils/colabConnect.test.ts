@@ -79,11 +79,15 @@ describe('parseColabConnectString — negative & security cases', () => {
     }
   });
 
-  it('rejects insecure plaintext http:// on public hosts and non-HTTP schemes', () => {
+  it('rejects insecure plaintext http:// on public hosts, spoofed 127.* domains, embedded creds, and non-HTTP schemes', () => {
     const blockedUrls = [
       'http://public.example.com:11435',
       'http://8.8.8.8:11435',
       'http://192.168.1.50:11435',
+      'http://127.evil.com:11435',
+      'http://127.999.0.1:11435',
+      'https://user:pass@ok.trycloudflare.com',
+      'https://ok.trycloudflare.com?foo=bar',
       'javascript:alert(1)',
       'file:///etc/passwd',
       'data:text/plain,hello',
@@ -135,7 +139,7 @@ describe('colab/vibe-llm-server.ipynb artifact integrity & security', () => {
     );
   });
 
-  it('is valid nbformat 4 JSON with mandatory auth, tool-calling, release cell, and zero hardcoded secrets', () => {
+  it('is valid nbformat 4 JSON with mandatory auth, tool-calling, guarded shutdown cell, tailscale serve, and zero hardcoded secrets', () => {
     const raw = fs.readFileSync(notebookPath, 'utf8');
     const nb = JSON.parse(raw) as { nbformat: number; cells: Array<{ cell_type: string; source: string[] }> };
     expect(nb.nbformat).toBe(4);
@@ -148,7 +152,10 @@ describe('colab/vibe-llm-server.ipynb artifact integrity & security', () => {
     expect(allSource).toContain('--jinja');
     expect(allSource).toContain('127.0.0.1');
     expect(allSource).toContain('vibe-colab://connect?');
+    expect(allSource).toContain('CONFIRM_SHUTDOWN = False');
     expect(allSource).toContain('runtime.unassign()');
+    expect(allSource).toContain('tailscale", "serve"');
+    expect(allSource).toContain('if not os.path.isdir(LLAMA_SRC_DIR):');
 
     // Negative check: ensure no accidental hardcoded API keys or tokens were committed
     expect(allSource).not.toMatch(/\bsk-[A-Za-z0-9]{16,}\b/);

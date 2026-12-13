@@ -1,7 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, Text, TouchableOpacity, TextInput, Linking, StyleSheet, ActivityIndicator } from 'react-native';
 import { vibeApi, type RemoteMcpServer, type RemoteProviderInfo } from '../../services/vibeApi';
-import { COLAB_NOTEBOOK_URL, parseColabConnectString } from '../../services/colabConnect';
+import {
+  COLAB_NOTEBOOK_URL,
+  isProtectedDesktopTransport,
+  parseColabConnectString,
+} from '../../services/colabConnect';
+import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
 
 const PERMISSION_MODES = ['risky', 'all', 'auto'] as const;
@@ -105,6 +110,14 @@ export function RemoteSettingsPanel() {
       setColabMsg({ ok: false, text: parsed.error });
       return;
     }
+    const conn = useConnectionStore.getState().connection;
+    if (!isProtectedDesktopTransport(conn.host, conn.useSSL)) {
+      setColabMsg({
+        ok: false,
+        text: 'Refused to send Colab API key over plaintext LAN HTTP. Enable TLS/HTTPS or connect over Tailscale first.',
+      });
+      return;
+    }
     setColabBusy(true);
     setColabMsg(null);
     const { url, apiKey, contextSize, model } = parsed.config;
@@ -112,6 +125,7 @@ export function RemoteSettingsPanel() {
       enabled: true,
       baseUrl: url,
       apiKey,
+      skipEmbeddingSync: true,
       llamacpp: {
         mode: 'server',
         baseUrl: url,
@@ -126,10 +140,33 @@ export function RemoteSettingsPanel() {
       setColabBusy(false);
       return;
     }
-    setColabInput('');
     await vibeApi.refreshModels();
     await load();
+    if (res.result?.superseded) {
+      setColabMsg({ ok: false, text: 'Another llama.cpp update superseded this connection; verify active endpoint.' });
+      setColabBusy(false);
+      return;
+    }
+    if (res.result?.authError) {
+      setColabMsg({ ok: false, text: `Saved endpoint, but authentication failed: ${res.result.authError}` });
+      setColabBusy(false);
+      return;
+    }
+    if (res.result?.discoveryError) {
+      setColabMsg({ ok: false, text: `Saved endpoint, but model discovery failed: ${res.result.discoveryError}` });
+      setColabBusy(false);
+      return;
+    }
     const count = res.result?.modelCount ?? 0;
+    if (count === 0) {
+      setColabMsg({
+        ok: false,
+        text: 'Saved endpoint, but no models were discovered (verify Cell 3 is running and the key is valid).',
+      });
+      setColabBusy(false);
+      return;
+    }
+    setColabInput('');
     const modelLabel = model ? ` (${model})` : '';
     setColabMsg({
       ok: true,

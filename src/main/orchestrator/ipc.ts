@@ -3000,6 +3000,7 @@ function registerOrchestratorHandlers(): void {
   });
 
   // ── orchestrator:configure-provider ────────────────────────────────────
+  let providerConfigRevision = 0;
   ipcMain.handle(
     'orchestrator:configure-provider',
     async (_event, providerId: string, update: Partial<ProviderConfig>) => {
@@ -3096,29 +3097,59 @@ function registerOrchestratorHandlers(): void {
         if (typeof merged.apiKey === 'string') merged.apiKey = merged.apiKey.trim();
       }
 
+      const skipEmbeddingSync = Boolean((update as Record<string, unknown>).skipEmbeddingSync);
+      const prevEmbedServer = pid === 'llamacpp' ? resolveLlamaCppServer(current) : null;
+      const prevOllamaUrl = pid === 'ollama' ? current.baseUrl : undefined;
+
       pr.configureProvider(pid, merged);
 
-      // Embeddings go to the same Ollama server as chat — follow an endpoint change.
-      if (pid === 'ollama') {
+      const settings = pr.getSettings();
+      const persisted = saveProviderSettings(settings);
+      if (!persisted) {
+        // Roll back in-memory provider configuration so runtime matches disk durability
+        pr.configureProvider(pid, current);
+        return {
+          success: false,
+          persisted: false,
+          error: 'Failed to persist provider settings to disk; live provider configuration was rolled back',
+        };
+      }
+
+      // Embeddings go to the same local server as chat — unless caller explicitly opted out
+      // (e.g., Colab remote GPU inference where local workspace text must not be silently redirected).
+      if (pid === 'ollama' && !skipEmbeddingSync) {
         getEmbeddingService()?.setOllamaUrl(merged.baseUrl);
       }
-      if (pid === 'llamacpp') {
+      if (pid === 'llamacpp' && !skipEmbeddingSync) {
         const server = resolveLlamaCppServer(merged);
         getEmbeddingService()?.setLlamaCppServer(server.baseUrl, server.apiKey);
       }
+      void prevEmbedServer;
+      void prevOllamaUrl;
 
-      const settings = pr.getSettings();
-      saveProviderSettings(settings);
+      let discoveryError: string | undefined;
+      let authError: string | undefined;
+      const refreshRev = ++providerConfigRevision;
 
       if (merged.enabled) {
         try {
           await pr.refreshProviderModels(pid);
-          if (modelManager) {
+          if (modelManager && refreshRev === providerConfigRevision) {
             modelManager.assignModelsToAgents();
           }
         } catch (refreshErr: unknown) {
           const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
+          discoveryError = msg;
           log.warn('[orchestrator:configure-provider] Model refresh for ' + pid + ' failed: ' + msg);
+        }
+
+        if (pid === 'llamacpp') {
+          const lp = pr.getProvider('llamacpp');
+          const lastAuth =
+            lp && 'getLastAuthFailure' in lp
+              ? (lp as { getLastAuthFailure: () => string | null }).getLastAuthFailure()
+              : null;
+          if (lastAuth) authError = lastAuth;
         }
       }
 
@@ -3130,7 +3161,16 @@ function registerOrchestratorHandlers(): void {
         }
       }
 
-      return { success: true, baseUrl: merged.baseUrl, modelCount: pr.getProviderModels(pid).length };
+      const superseded = refreshRev !== providerConfigRevision;
+      return {
+        success: true,
+        persisted: true,
+        baseUrl: merged.baseUrl,
+        modelCount: pr.getProviderModels(pid).length,
+        ...(authError ? { authError } : {}),
+        ...(discoveryError ? { discoveryError } : {}),
+        ...(superseded ? { superseded: true } : {}),
+      };
     },
   );
 

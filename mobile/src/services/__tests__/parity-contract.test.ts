@@ -26,7 +26,7 @@ jest.mock('../identity', () => ({
 
 import { send } from '../transport';
 import { vibeApi, safeRpc, isDesktopOnlyChannel } from '../vibeApi';
-import { COLAB_NOTEBOOK_URL, parseColabConnectString } from '../colabConnect';
+import { COLAB_NOTEBOOK_URL, isProtectedDesktopTransport, parseColabConnectString } from '../colabConnect';
 import { useConnectionStore } from '../../stores/connectionStore';
 
 beforeEach(() => {
@@ -233,10 +233,13 @@ describe('Mobile Google Colab GPU Backend (positive & negative)', () => {
     });
   });
 
-  it('NEGATIVE: rejects public http://, metadata endpoints, non-HTTP schemes, and weak API keys', () => {
+  it('NEGATIVE: rejects public http://, spoofed 127.* domains, embedded creds, metadata endpoints, non-HTTP schemes, weak keys, and unprotected plaintext LAN Desktop hops', () => {
     const badInputs = [
       '',
       `vibe-colab://connect?url=${encodeURIComponent('http://evil.example.com:11435')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('http://127.evil.com:11435')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('http://127.999.0.1:11435')}&key=${VALID_KEY}`,
+      `vibe-colab://connect?url=${encodeURIComponent('https://user:pass@ok.trycloudflare.com')}&key=${VALID_KEY}`,
       `vibe-colab://connect?url=${encodeURIComponent('http://169.254.169.254/latest/meta-data')}&key=${VALID_KEY}`,
       `vibe-colab://connect?url=${encodeURIComponent('http://100.100.100.200')}&key=${VALID_KEY}`,
       `vibe-colab://connect?url=${encodeURIComponent('https://metadata.google.internal')}&key=${VALID_KEY}`,
@@ -247,5 +250,10 @@ describe('Mobile Google Colab GPU Backend (positive & negative)', () => {
     for (const raw of badInputs) {
       expect(parseColabConnectString(raw).ok).toBe(false);
     }
+
+    expect(isProtectedDesktopTransport('192.168.1.42', false)).toBe(false);
+    expect(isProtectedDesktopTransport('192.168.1.42', true)).toBe(true);
+    expect(isProtectedDesktopTransport('100.88.12.34', false)).toBe(true);
+    expect(isProtectedDesktopTransport('127.0.0.1', false)).toBe(true);
   });
 });

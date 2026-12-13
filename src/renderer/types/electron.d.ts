@@ -879,7 +879,7 @@ export interface ElectronAPI {
 
   // ─── Orchestrator Provider Management ────────────────────────────────────
   orchestratorProviders:          ()                                                    => Promise<IpcResult>;
-  orchestratorConfigureProvider:  (providerId: string, update: Record<string, unknown>) => Promise<IpcResult & { baseUrl?: string; modelCount?: number }>;
+  orchestratorConfigureProvider:  (providerId: string, update: Record<string, unknown>) => Promise<IpcResult & { baseUrl?: string; modelCount?: number; persisted?: boolean; authError?: string; discoveryError?: string; superseded?: boolean }>;
   orchestratorProviderSettings:   (action: string, settings?: ProviderSettingsData | Record<string, unknown>) => Promise<IpcResult>;
   orchestratorSetAgentOverride:   (agentId: string, providerId: string, modelId: string) => Promise<IpcResult>;
   orchestratorRemoveAgentOverride: (agentId: string)                                    => Promise<IpcResult>;
