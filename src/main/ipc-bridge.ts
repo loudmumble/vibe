@@ -153,12 +153,19 @@ export function installEmitTap(window: BrowserWindow): void {
  * IpcMainInvokeEvent/WebContents are large interfaces; only the members handlers
  * actually touch are implemented.
  */
+const RPC_EVENT_BRAND = Symbol('vibe.rpcInvokeEvent');
+
+/** Returns true iff `event` was synthesized by the HTTP RPC bridge (dispatchInvoke). */
+export function isRpcInvokeEvent(event: unknown): boolean {
+  return Boolean(event && typeof event === 'object' && (event as Record<symbol, unknown>)[RPC_EVENT_BRAND] === true);
+}
+
 function makeApiEvent(): IpcMainInvokeEvent {
   const sender = {
     send: (channel: string, ...args: unknown[]): void => emitToClients(channel, args),
     isDestroyed: (): boolean => false,
   };
-  return { sender } as unknown as IpcMainInvokeEvent;
+  return { sender, [RPC_EVENT_BRAND]: true } as unknown as IpcMainInvokeEvent;
 }
 
 function makeApiSendEvent(): IpcMainEvent {
@@ -166,7 +173,7 @@ function makeApiSendEvent(): IpcMainEvent {
     send: (channel: string, ...args: unknown[]): void => emitToClients(channel, args),
     isDestroyed: (): boolean => false,
   };
-  return { sender } as unknown as IpcMainEvent;
+  return { sender, [RPC_EVENT_BRAND]: true } as unknown as IpcMainEvent;
 }
 
 /** Invoke a captured handler by channel name. Throws if the channel is unknown. */

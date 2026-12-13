@@ -51,12 +51,14 @@ function isPrivateTailscaleOrLoopback(hostname: string): boolean {
 
 /**
  * Credential-bearing Mobile -> Desktop RPCs (such as applying a Colab bearer key)
- * require TLS (`useSSL === true`) or a protected local/Tailscale Desktop transport.
+ * require TLS (`useSSL === true`) or strict loopback — never plaintext HTTP over
+ * LAN or unverified CGNAT/.ts.net routes.
  */
 export function isProtectedDesktopTransport(host: string, useSSL: boolean): boolean {
   if (useSSL) return true;
   if (!host || typeof host !== 'string') return false;
-  return isPrivateTailscaleOrLoopback(host.trim());
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || isValidIpv4Loopback(h);
 }
 
 export function parseColabConnectString(

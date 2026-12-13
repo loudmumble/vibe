@@ -21,6 +21,7 @@ import { TicketsPanel } from './src/components/Tickets/TicketsPanel';
 import { MemoryPanel } from './src/components/Memory/MemoryPanel';
 import { RemoteHubPanel } from './src/components/Remote/RemoteHubPanel';
 import { RemoteSettingsPanel } from './src/components/Settings/RemoteSettingsPanel';
+import { MediaStudioPanel } from './src/components/Media/MediaStudioPanel';
 import { OfflineGuard } from './src/components/Common/OfflineGuard';
 import { ErrorBoundary } from './src/components/Common/ErrorBoundary';
 import { useNetworkStatus } from './src/hooks/useNetworkStatus';
@@ -125,6 +126,7 @@ type OverlayPanel =
   | 'git'
   | 'security'
   | 'workflows'
+  | 'media'
   | 'tickets'
   | 'memory'
   | 'hub'
@@ -135,7 +137,7 @@ type OverlayPanel =
   | null;
 
 const OVERLAY_SET = new Set<string>([
-  'ai', 'search', 'git', 'security', 'workflows', 'tickets', 'memory', 'hub',
+  'ai', 'search', 'git', 'security', 'workflows', 'media', 'tickets', 'memory', 'hub',
   'processes', 'network', 'exploit', 'fleet',
 ]);
 
@@ -230,6 +232,11 @@ export default function App() {
                 {overlayPanel === 'workflows' && (
                   <OfflineGuard networkState={networkState} panelName="Workflows">
                     <WorkflowsPanel onLaunchWorkflow={() => { setOverlayPanel(null); setActiveTab('agent'); }} />
+                  </OfflineGuard>
+                )}
+                {overlayPanel === 'media' && (
+                  <OfflineGuard networkState={networkState} panelName="Media Studio">
+                    <MediaStudioPanel />
                   </OfflineGuard>
                 )}
                 {overlayPanel === 'tickets' && (

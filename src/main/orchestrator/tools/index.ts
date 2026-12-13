@@ -61,6 +61,15 @@ import {
   beginLandAuthorization,
   endLandAuthorization,
 } from './workflow-tools';
+import {
+  comfyuiListModelsTool,
+  comfyuiGenerateImageTool,
+  comfyuiGenerateVideoTool,
+  comfyuiRunWorkflowTool,
+  mediaProbeTool,
+  mediaEditVideoTool,
+  mediaTools,
+} from './media-tools';
 export { createSecurityTools } from './security';
 export { wikiTools } from './wiki';
 
@@ -119,6 +128,13 @@ export {
   setFreshReviewProviderRegistry,
   beginLandAuthorization,
   endLandAuthorization,
+  comfyuiListModelsTool,
+  comfyuiGenerateImageTool,
+  comfyuiGenerateVideoTool,
+  comfyuiRunWorkflowTool,
+  mediaProbeTool,
+  mediaEditVideoTool,
+  mediaTools,
 };
 
 export const builtinTools: ToolDefinition[] = [
@@ -152,6 +168,7 @@ export const builtinTools: ToolDefinition[] = [
   readSkillResourceTool,
   ...icmTools,
   ...workflowTools,
+  ...mediaTools,
   graphifyQueryTool,
   graphifyPathTool,
   graphifyExplainTool,

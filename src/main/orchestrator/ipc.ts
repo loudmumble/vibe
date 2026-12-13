@@ -99,6 +99,7 @@ import {
   llamaCppAuthHeaders,
   normalizeLlamaCppUrl,
   normalizeOllamaEndpoint,
+  resolveLlamaCppEmbeddingServer,
   resolveLlamaCppServer,
 } from './providers/types';
 import { TrainingExporter } from './training-export';
@@ -132,7 +133,8 @@ import { backgroundActivityRegistry } from './background-activity';
 import { getEmailService } from '../email/email-service';
 import { getCalendarService } from '../calendar/calendar-service';
 import type { CaldavConfig, CalendarEventCreate } from '../calendar/calendar-types';
-import { broadcastStreamEvent, validateRpcFilePath, wireOrchestrator } from '../api-server';
+import { broadcastStreamEvent, validateDesktopExportPath, validateRpcFilePath, wireOrchestrator } from '../api-server';
+import { isRpcInvokeEvent } from '../ipc-bridge';
 import { memoryMcpManager, resolveMemoryMcpLaunch } from '../memory-mcp-manager';
 import { mcpClientManager } from '../mcp/mcp-client-manager';
 import { registerPermissionsAndHooksIpc } from './ipc/permissions-hooks-ipc';
@@ -763,7 +765,7 @@ export async function initializeOrchestrator(
 
   // 6. Initialize Embedding Service
   const ollamaUrlForEmbed = provSettings.providers.ollama.baseUrl || DEFAULT_OLLAMA_URL;
-  const llamacppForEmbed = resolveLlamaCppServer(provSettings.providers.llamacpp);
+  const llamacppForEmbed = resolveLlamaCppEmbeddingServer(provSettings.providers.llamacpp);
   initEmbeddingService({
     baseUrl: ollamaUrlForEmbed,
     llamacppUrl: llamacppForEmbed.baseUrl,
@@ -1966,6 +1968,9 @@ function registerOrchestratorHandlers(): void {
       // '' clears the key (server restarted without --api-key); undefined leaves it.
       settings.providers.llamacpp.apiKey = config.apiKey.trim();
     }
+    const prevChatUrl = normalizeLlamaCppUrl(prevProvider?.llamacpp?.baseUrl ?? prevProvider?.baseUrl);
+    const nextChatUrl = serverUrl ?? normalizeLlamaCppUrl(config.baseUrl);
+    const keepDecoupled = Boolean(prevProvider?.llamacpp?.embeddingDecoupled) && (!nextChatUrl || nextChatUrl === prevChatUrl);
     settings.providers.llamacpp.llamacpp = {
       mode: config.mode ?? 'binary',
       baseUrl: serverUrl ?? config.baseUrl,
@@ -1981,20 +1986,22 @@ function registerOrchestratorHandlers(): void {
       tier3Model: config.tier3Model,
       tierRoutingEnabled: config.tierRoutingEnabled,
       modelsDir: config.modelsDir,
+      ...(keepDecoupled
+        ? {
+            embeddingDecoupled: true,
+            embeddingBaseUrl: prevProvider?.llamacpp?.embeddingBaseUrl,
+            embeddingApiKey: prevProvider?.llamacpp?.embeddingApiKey,
+          }
+        : {}),
     };
     const llamacppProvider = providerRegistry.getProvider('llamacpp');
-    if (llamacppProvider && 'configure' in llamacppProvider) {
-      llamacppProvider.configure(settings.providers.llamacpp);
-    }
+    providerRegistry.configureProvider('llamacpp', settings.providers.llamacpp);
     const tiers = [config.tier1Model, config.tier2Model, config.tier3Model].filter(Boolean);
     const tieringNote = config.tierRoutingEnabled && tiers.length > 0 ? ` [3-tier: ${tiers.join(' + ')}]` : '';
     const persisted = saveProviderSettings(settings);
     if (!persisted) {
       if (prevProvider) {
-        settings.providers.llamacpp = prevProvider;
-        if (llamacppProvider && 'configure' in llamacppProvider) {
-          llamacppProvider.configure(prevProvider);
-        }
+        providerRegistry.configureProvider('llamacpp', prevProvider);
       }
       return {
         success: false,
@@ -2002,8 +2009,8 @@ function registerOrchestratorHandlers(): void {
         error: 'Failed to persist llama.cpp settings to disk; live provider configuration was rolled back',
       };
     }
-    const llamacppServer = resolveLlamaCppServer(settings.providers.llamacpp);
-    getEmbeddingService()?.setLlamaCppServer(llamacppServer.baseUrl, llamacppServer.apiKey);
+    const llamacppEmbedServer = resolveLlamaCppEmbeddingServer(settings.providers.llamacpp);
+    getEmbeddingService()?.setLlamaCppServer(llamacppEmbedServer.baseUrl, llamacppEmbedServer.apiKey);
     log.info('[orchestrator:set-llamacpp-config] mode=' + (config.mode ?? 'binary') + ' baseUrl=' + (config.baseUrl ?? 'local') + ' binary=' + (config.binaryPath ?? '') + tieringNote);
 
     if (config.mode === 'server' && config.baseUrl) {
@@ -3031,7 +3038,11 @@ function registerOrchestratorHandlers(): void {
       };
     });
 
-    return { success: true, providers: providerList };
+    return {
+      success: true,
+      providers: providerList,
+      capabilities: { colabSafeConfigure: true },
+    };
   });
 
   // ── orchestrator:configure-provider ────────────────────────────────────
@@ -3139,10 +3150,33 @@ function registerOrchestratorHandlers(): void {
       }
 
       const skipEmbeddingSync = Boolean((update as Record<string, unknown>).skipEmbeddingSync);
-      const prevEmbedServer = pid === 'llamacpp' ? resolveLlamaCppServer(current) : null;
-      const prevOllamaUrl = pid === 'ollama' ? current.baseUrl : undefined;
+      const prevEmbedServer = pid === 'llamacpp' ? resolveLlamaCppEmbeddingServer(current) : null;
+
+      if (pid === 'llamacpp' && merged.llamacpp) {
+        if (skipEmbeddingSync) {
+          merged.llamacpp.embeddingDecoupled = true;
+          merged.llamacpp.embeddingBaseUrl =
+            current.llamacpp?.embeddingBaseUrl ?? prevEmbedServer?.baseUrl;
+          merged.llamacpp.embeddingApiKey =
+            current.llamacpp?.embeddingApiKey ?? prevEmbedServer?.apiKey;
+        } else {
+          // Preserve prior decoupling unless caller explicitly switched the chat endpoint URL
+          const prevChatUrl = normalizeLlamaCppUrl(current.llamacpp?.baseUrl ?? current.baseUrl);
+          const nextChatUrl = normalizeLlamaCppUrl(merged.llamacpp.baseUrl ?? merged.baseUrl);
+          if (current.llamacpp?.embeddingDecoupled && nextChatUrl === prevChatUrl) {
+            merged.llamacpp.embeddingDecoupled = true;
+            merged.llamacpp.embeddingBaseUrl = current.llamacpp.embeddingBaseUrl;
+            merged.llamacpp.embeddingApiKey = current.llamacpp.embeddingApiKey;
+          } else if (update.llamacpp?.embeddingDecoupled === undefined) {
+            delete merged.llamacpp.embeddingDecoupled;
+            delete merged.llamacpp.embeddingBaseUrl;
+            delete merged.llamacpp.embeddingApiKey;
+          }
+        }
+      }
 
       pr.configureProvider(pid, merged);
+      const configuredGen = pr.getProviderGeneration(pid);
 
       const settings = pr.getSettings();
       const persisted = saveProviderSettings(settings);
@@ -3162,11 +3196,9 @@ function registerOrchestratorHandlers(): void {
         getEmbeddingService()?.setOllamaUrl(merged.baseUrl);
       }
       if (pid === 'llamacpp' && !skipEmbeddingSync) {
-        const server = resolveLlamaCppServer(merged);
-        getEmbeddingService()?.setLlamaCppServer(server.baseUrl, server.apiKey);
+        const embedServer = resolveLlamaCppEmbeddingServer(merged);
+        getEmbeddingService()?.setLlamaCppServer(embedServer.baseUrl, embedServer.apiKey);
       }
-      void prevEmbedServer;
-      void prevOllamaUrl;
 
       let discoveryError: string | undefined;
       let authError: string | undefined;
@@ -3175,7 +3207,9 @@ function registerOrchestratorHandlers(): void {
       if (merged.enabled) {
         try {
           await pr.refreshProviderModels(pid);
-          if (modelManager && refreshRev === providerConfigRevision) {
+          const stillCurrent =
+            refreshRev === providerConfigRevision && pr.getProviderGeneration(pid) === configuredGen;
+          if (modelManager && stillCurrent) {
             modelManager.assignModelsToAgents();
           }
         } catch (refreshErr: unknown) {
@@ -3184,7 +3218,7 @@ function registerOrchestratorHandlers(): void {
           log.warn('[orchestrator:configure-provider] Model refresh for ' + pid + ' failed: ' + msg);
         }
 
-        if (pid === 'llamacpp') {
+        if (pid === 'llamacpp' && pr.getProviderGeneration(pid) === configuredGen) {
           const lp = pr.getProvider('llamacpp');
           const lastAuth =
             lp && 'getLastAuthFailure' in lp
@@ -3202,7 +3236,8 @@ function registerOrchestratorHandlers(): void {
         }
       }
 
-      const superseded = refreshRev !== providerConfigRevision;
+      const superseded =
+        refreshRev !== providerConfigRevision || pr.getProviderGeneration(pid) !== configuredGen;
       return {
         success: true,
         persisted: true,
@@ -3915,7 +3950,7 @@ function registerOrchestratorHandlers(): void {
   });
 
   // ── orchestrator:export-training ────────────────────────────────────────
-  ipcMain.handle('orchestrator:export-training', async (_event, sessionId: string, outputFilePath?: string) => {
+  ipcMain.handle('orchestrator:export-training', async (event, sessionId: string, outputFilePath?: string) => {
     try {
       if (!sessionManager) return { success: false, error: 'Not initialized' };
       const activeId = sessionManager.getSessionId();
@@ -3926,7 +3961,8 @@ function registerOrchestratorHandlers(): void {
         };
       }
       if (outputFilePath !== undefined && outputFilePath !== null && outputFilePath !== '') {
-        const deniedDest = validateRpcFilePath(outputFilePath);
+        const validateDest = isRpcInvokeEvent(event) ? validateRpcFilePath : validateDesktopExportPath;
+        const deniedDest = validateDest(outputFilePath);
         if (deniedDest) return { success: false, error: deniedDest };
       }
       const exporter = new TrainingExporter(join(orchestratorCwd, '.vibe', 'training'));
@@ -3953,8 +3989,10 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:export-dir-jsonl ───────────────────────────────────────
   ipcMain.handle(
     'orchestrator:export-dir-jsonl',
-    async (_event, opts?: { directories?: string[]; outputPath?: string; expectedCwd?: string }) => {
+    async (event, opts?: { directories?: string[]; outputPath?: string; expectedCwd?: string }) => {
       try {
+        const fromRpc = isRpcInvokeEvent(event);
+        const validatePath = fromRpc ? validateRpcFilePath : validateDesktopExportPath;
         if (opts?.expectedCwd && resolve(opts.expectedCwd) !== resolve(orchestratorCwd)) {
           return {
             success: false,
@@ -3964,7 +4002,7 @@ function registerOrchestratorHandlers(): void {
           };
         }
         if (opts?.outputPath !== undefined && opts.outputPath !== null && opts.outputPath !== '') {
-          const deniedDest = validateRpcFilePath(opts.outputPath);
+          const deniedDest = validatePath(opts.outputPath);
           if (deniedDest) {
             return { success: false, rowCount: 0, skippedCount: 0, error: deniedDest };
           }
@@ -3976,7 +4014,7 @@ function registerOrchestratorHandlers(): void {
           return { success: false, rowCount: 0, skippedCount: 0, error: 'No directories selected or pinned' };
         }
         for (const d of dirs) {
-          const deniedDir = validateRpcFilePath(d);
+          const deniedDir = validatePath(d);
           if (deniedDir) {
             return { success: false, rowCount: 0, skippedCount: 0, error: deniedDir };
           }

@@ -44,7 +44,7 @@ interface QueuedWaiter {
 
 export function isLocalInferenceProvider(provider: string): boolean {
   const normalized = provider.trim().toLowerCase();
-  return normalized === 'ollama' || normalized === 'llamacpp';
+  return normalized === 'ollama' || normalized === 'llamacpp' || normalized === 'comfyui';
 }
 
 function resolveMaxSlots(req: InferenceAcquireRequest): number {

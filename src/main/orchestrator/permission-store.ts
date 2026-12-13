@@ -41,6 +41,11 @@ DESTRUCTIVE_TOOLS.add('process_input');
 DESTRUCTIVE_TOOLS.add('process_stop');
 // Pushing a side branch and opening a GitHub PR requires explicit approval in risky mode.
 DESTRUCTIVE_TOOLS.add('land_side_branch_pr');
+// Media generation and FFmpeg writes consume GPU/external compute or write workspace assets and require approval in risky mode.
+DESTRUCTIVE_TOOLS.add('comfyui_generate_image');
+DESTRUCTIVE_TOOLS.add('comfyui_generate_video');
+DESTRUCTIVE_TOOLS.add('comfyui_run_workflow');
+DESTRUCTIVE_TOOLS.add('media_edit_video');
 
 export type AskMode = 'risky' | 'all';
 /** Where file, shell and git tools run: see tool-runner-client.ts. */

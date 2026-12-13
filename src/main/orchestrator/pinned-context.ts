@@ -167,6 +167,42 @@ export function clearPinnedContextFolders(cwd: string): void {
 }
 
 /**
+ * Safely read a regular file anchored inside an approved canonical root directory
+ * using symlink-free traversal and O_NOFOLLOW + fstatSync on the opened descriptor.
+ */
+export function readAnchoredRegularFile(approvedDir: string, realTarget: string, maxBytes: number): Buffer | null {
+  if (!isSameOrChild(realTarget, approvedDir)) return null;
+  const rel = path.relative(approvedDir, realTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+
+  const segments = rel.split(/[\\/]/).filter(Boolean);
+  let cursor = approvedDir;
+  for (let i = 0; i < segments.length; i++) {
+    cursor = path.join(cursor, segments[i]);
+    const lst = fs.lstatSync(cursor);
+    if (lst.isSymbolicLink()) return null;
+    if (i < segments.length - 1 && !lst.isDirectory()) return null;
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(cursor, openFlags);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    const buf = Buffer.alloc(Math.min(st.size, maxBytes));
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = fs.readSync(fd, buf, offset, buf.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return buf.subarray(0, offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
  * Build a compact, bounded `<pinned_context_folders>` prompt block summarizing
  * user-pinned reference directories (layout + redacted README excerpt if present).
  */
@@ -218,10 +254,9 @@ export function buildPinnedContextBlock(folders: string[]): string | null {
       const rp = path.join(dir, candidate);
       try {
         const realRp = fs.realpathSync(rp);
-        if (!isSameOrChild(realRp, dir)) continue;
-        const st = fs.statSync(realRp);
-        if (st.isFile() && st.size > 0 && st.size <= 256 * 1024) {
-          const rawText = fs.readFileSync(realRp, 'utf8').slice(0, MAX_README_SNIPPET_CHARS);
+        const buf = readAnchoredRegularFile(dir, realRp, 256 * 1024);
+        if (buf && buf.length > 0) {
+          const rawText = buf.toString('utf8').slice(0, MAX_README_SNIPPET_CHARS);
           readmeSnippet = sanitizeFence(redactSecrets(rawText.trim(), { force: true }));
           break;
         }

@@ -114,6 +114,19 @@ export interface LlamaCppConfig {
 
   /** Enable automatic tier routing (tier1 → tier2 → tier3 based on complexity) */
   tierRoutingEnabled?: boolean;
+
+  /**
+   * When true, local EmbeddingService does NOT inherit this llama.cpp chat endpoint
+   * (e.g., when chat points at a remote Google Colab GPU) and uses `embeddingBaseUrl`
+   * / `embeddingApiKey` instead across restarts and ordinary settings saves.
+   */
+  embeddingDecoupled?: boolean;
+
+  /** Separate llama.cpp server URL used for embeddings when `embeddingDecoupled` is true. */
+  embeddingBaseUrl?: string;
+
+  /** Separate llama.cpp API key used for embeddings when `embeddingDecoupled` is true. */
+  embeddingApiKey?: string;
 }
 
 export interface GoogleOAuthAccount {
@@ -855,6 +868,21 @@ export function resolveLlamaCppServer(config: ProviderConfig | null | undefined)
     baseUrl: normalizeLlamaCppUrl(config?.llamacpp?.baseUrl) ?? normalizeLlamaCppUrl(config?.baseUrl) ?? DEFAULT_LLAMACPP_URL,
     apiKey: (config?.apiKey ?? '').trim(),
   };
+}
+
+/**
+ * Resolve the llama.cpp endpoint used specifically for local workspace embeddings.
+ * When `llamacpp.embeddingDecoupled` is true (e.g. remote Colab GPU chat), embeddings
+ * remain bound to the separate local `embeddingBaseUrl` rather than following the chat URL.
+ */
+export function resolveLlamaCppEmbeddingServer(config: ProviderConfig | null | undefined): LlamaCppServer {
+  if (config?.llamacpp?.embeddingDecoupled) {
+    return {
+      baseUrl: normalizeLlamaCppUrl(config.llamacpp.embeddingBaseUrl) ?? DEFAULT_LLAMACPP_URL,
+      apiKey: (config.llamacpp.embeddingApiKey ?? '').trim(),
+    };
+  }
+  return resolveLlamaCppServer(config);
 }
 
 // ─── Tool parameter schemas ─────────────────────────────────────────────────

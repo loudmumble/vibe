@@ -14,7 +14,7 @@ import type * as tls from 'tls';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as net from 'net';
-import { resolve as resolvePath, sep as pathSep } from 'path';
+import { isAbsolute as isAbsolutePath, resolve as resolvePath, sep as pathSep } from 'path';
 import { timingSafeEqual, randomBytes } from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import * as pty from 'node-pty';
@@ -23,6 +23,7 @@ import type { OrchestratorStreamEvent } from './orchestrator/types';
 import { dispatchInvoke, dispatchSend, hasChannel, hasSendChannel, listChannels, onClientEmit } from './ipc-bridge';
 import { resolveOllamaUrl } from './ollama-client';
 import { realpathOfTarget } from './orchestrator/tools/path-jail';
+import { workspaceManager } from './workspace-manager';
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
@@ -508,7 +509,13 @@ function handleSSEStream(req: http.IncomingMessage, res: http.ServerResponse): v
 
 // ─── Generic IPC bridge (all 371 invoke channels + all push events) ──────────────
 
-const BLOCKED_RPC_EXACT = new Set(['ai:get-provider-key', 'config:export', 'config:import']);
+const BLOCKED_RPC_EXACT = new Set([
+  'ai:get-provider-key',
+  'config:export',
+  'config:import',
+  'media:start-local',
+  'media:stop-local',
+]);
 
 const RPC_FILE_PATH_CHANNELS = new Set([
   'file:read',
@@ -522,6 +529,9 @@ const RPC_FILE_PATH_CHANNELS = new Set([
   'agent:read-file',
   'agent:write-file',
   'orchestrator:pinned-context:add',
+  'media:read-asset',
+  'media:delete-asset',
+  'media:probe',
 ]);
 
 export function isBlockedRpcChannel(channel: string): boolean {
@@ -538,11 +548,16 @@ function isWithinDir(target: string, root: string): boolean {
 }
 
 /**
- * Validate file paths invoked over /api/rpc:
- * - Must stay within the user's home directory (both resolved and realpath)
- * - Must never target hard-blocked sensitive paths (~/.vibe, ~/.vibe_config.json, ~/.ssh, ~/.gnupg, ~/.aws, /etc/*)
+ * Internal shared path validator:
+ * - Resolves relative paths against `baseDir` (or process cwd) and expands `~`
+ * - Enforces hard-blocked sensitive paths (~/.vibe, ~/.vibe_config.json, ~/.ssh, ~/.gnupg, ~/.aws, /etc/*)
+ *   on both resolved and canonical realpath
+ * - Optionally enforces home-directory containment (always true for HTTP RPC)
  */
-export function validateRpcFilePath(rawPath: unknown): string | null {
+function validatePathPolicy(
+  rawPath: unknown,
+  opts: { requireWithinHome: boolean; baseDir?: string; contextLabel: string },
+): string | null {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     return 'Missing or invalid file path';
   }
@@ -554,14 +569,18 @@ export function validateRpcFilePath(rawPath: unknown): string | null {
   } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
     expanded = resolvePath(home, expanded.slice(2));
   }
-  const resolved = resolvePath(expanded);
+  const resolved = opts.baseDir && !isAbsolutePath(expanded)
+    ? resolvePath(opts.baseDir, expanded)
+    : resolvePath(expanded);
   const real = realpathOfTarget(resolved);
 
-  const inHome =
-    (isWithinDir(resolved, home) || isWithinDir(resolved, realHome)) &&
-    (isWithinDir(real, home) || isWithinDir(real, realHome));
-  if (!inHome) {
-    return 'Path must be within the user home directory';
+  if (opts.requireWithinHome) {
+    const inHome =
+      (isWithinDir(resolved, home) || isWithinDir(resolved, realHome)) &&
+      (isWithinDir(real, home) || isWithinDir(real, realHome));
+    if (!inHome) {
+      return 'Path must be within the user home directory';
+    }
   }
 
   const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -584,16 +603,146 @@ export function validateRpcFilePath(rawPath: unknown): string | null {
   for (const candidate of candidates) {
     for (const { pattern, label } of sensitivePatterns) {
       if (pattern.test(candidate)) {
-        return `Access to sensitive path ${label} is blocked over HTTP RPC`;
+        return `Access to sensitive path ${label} is blocked${opts.contextLabel ? ` ${opts.contextLabel}` : ''}`;
       }
     }
   }
   return null;
 }
 
+/**
+ * Validate file paths invoked over /api/rpc:
+ * - Must stay within the user's home directory (both resolved and realpath)
+ * - Must never target hard-blocked sensitive paths (~/.vibe, ~/.vibe_config.json, ~/.ssh, ~/.gnupg, ~/.aws, /etc/*)
+ */
+export function validateRpcFilePath(rawPath: unknown, baseDir?: string): string | null {
+  return validatePathPolicy(rawPath, {
+    requireWithinHome: true,
+    baseDir,
+    contextLabel: 'over HTTP RPC',
+  });
+}
+
+/**
+ * Validate desktop export paths: preserves sensitive-directory and symlink checks
+ * without restricting local desktop users to $HOME.
+ */
+export function validateDesktopExportPath(rawPath: unknown): string | null {
+  return validatePathPolicy(rawPath, {
+    requireWithinHome: false,
+    contextLabel: 'for export',
+  });
+}
+
 /** GET /api/channels → the list of invokable channel names. */
 function handleChannels(res: http.ServerResponse): void {
   jsonResponse(res, 200, { success: true, channels: listChannels().filter((c) => !isBlockedRpcChannel(c)) });
+}
+
+const MEDIA_ASSET_CHANNELS = new Set(['media:read-asset', 'media:delete-asset', 'media:probe']);
+const MEDIA_WORKSPACE_PAYLOAD_CHANNELS = new Set([
+  'media:run-builtin',
+  'media:run-custom-workflow',
+  'media:extract-frame',
+  'media:trim-video',
+  'media:concat-videos',
+  'media:transform-video',
+  'media:edit-image-basic',
+]);
+
+function isPrivateWorktreePath(canonicalPath: string): boolean {
+  const norm = canonicalPath.replace(/\\/g, '/');
+  return /(?:^|\/)\.vibe\/(?:worktrees|autoresearch)(?:\/|$)/.test(norm);
+}
+
+/**
+ * Enforce active-workspace binding, canonical relative-path resolution, and
+ * desktop-only local-launch boundaries for media:* channels over HTTP RPC.
+ */
+function validateMediaRpcArgs(channel: string, args: unknown[]): string | null {
+  if (channel === 'media:save-config') {
+    const patch = args[0];
+    if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+      const p = patch as Record<string, unknown>;
+      if ('localComfyDir' in p || 'localPythonPath' in p) {
+        return 'Local ComfyUI launch configuration can only be modified from the desktop app';
+      }
+    }
+    return null;
+  }
+
+  const activeRoot = resolvePath(workspaceManager.getCwd());
+  const realActiveRoot = realpathOfTarget(activeRoot);
+
+  const checkWorkspaceMatch = (supplied: unknown): string | null => {
+    if (supplied === undefined || supplied === null || supplied === '') return null;
+    if (typeof supplied !== 'string' || !supplied.trim()) {
+      return 'Invalid workspaceRoot';
+    }
+    const suppliedCanonical = realpathOfTarget(resolvePath(supplied.trim()));
+    if (isPrivateWorktreePath(suppliedCanonical)) {
+      return 'Remote media operations cannot target a private worktree';
+    }
+    if (suppliedCanonical !== realActiveRoot) {
+      return 'Remote media operations are restricted to the active desktop workspace';
+    }
+    return validateRpcFilePath(suppliedCanonical);
+  };
+
+  if (MEDIA_ASSET_CHANNELS.has(channel)) {
+    const rootErr = checkWorkspaceMatch(args[1]);
+    if (rootErr) return rootErr;
+    const base = typeof args[1] === 'string' && args[1].trim() ? resolvePath(args[1].trim()) : activeRoot;
+    return validateRpcFilePath(args[0], base);
+  }
+
+  if (channel === 'media:list-gallery') {
+    return checkWorkspaceMatch(args[0]);
+  }
+
+  if (MEDIA_WORKSPACE_PAYLOAD_CHANNELS.has(channel)) {
+    const payload = args[0];
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return 'Invalid media payload';
+    }
+    const p = payload as Record<string, unknown>;
+    const rootErr = checkWorkspaceMatch(p.workspaceRoot);
+    if (rootErr) return rootErr;
+    if (isPrivateWorktreePath(realActiveRoot)) {
+      return 'Remote media operations cannot target a private worktree';
+    }
+
+    const checkOptionalPath = (val: unknown): string | null => {
+      if (val === undefined || val === null || val === '') return null;
+      return validateRpcFilePath(val, activeRoot);
+    };
+
+    const directPaths = [p.inputPath, p.outputPath];
+    for (const candidate of directPaths) {
+      const err = checkOptionalPath(candidate);
+      if (err) return err;
+    }
+    if (Array.isArray(p.inputPaths)) {
+      for (const candidate of p.inputPaths) {
+        const err = validateRpcFilePath(candidate, activeRoot);
+        if (err) return err;
+      }
+    }
+    const imgParams = p.imageParams as Record<string, unknown> | undefined;
+    if (imgParams && typeof imgParams === 'object') {
+      for (const candidate of [imgParams.sourceImagePath, imgParams.controlNetImagePath]) {
+        const err = checkOptionalPath(candidate);
+        if (err) return err;
+      }
+    }
+    const vidParams = p.videoParams as Record<string, unknown> | undefined;
+    if (vidParams && typeof vidParams === 'object') {
+      const err = checkOptionalPath(vidParams.sourceImagePath);
+      if (err) return err;
+    }
+  }
+
+  return null;
 }
 
 /** POST /api/rpc { channel, args? } → invoke any captured ipcMain.handle (or ipcMain.on) handler. */
@@ -609,7 +758,14 @@ async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): P
     jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is restricted to the desktop app` });
     return;
   }
-  if (RPC_FILE_PATH_CHANNELS.has(channel)) {
+  if (channel.startsWith('media:')) {
+    const mediaErr = validateMediaRpcArgs(channel, args);
+    if (mediaErr) {
+      jsonResponse(res, 403, { success: false, error: mediaErr });
+      return;
+    }
+  }
+  if (RPC_FILE_PATH_CHANNELS.has(channel) && !MEDIA_ASSET_CHANNELS.has(channel)) {
     const deniedReason = validateRpcFilePath(args[0]);
     if (deniedReason) {
       jsonResponse(res, 403, { success: false, error: deniedReason });

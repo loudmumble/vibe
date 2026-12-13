@@ -1,0 +1,291 @@
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import type { MediaComfyConfig, MediaComfyHealth, MediaLocalProcessStatus } from '../../types/electron';
+
+export interface ComfyUISettingsHandle {
+  savePending: () => Promise<{ success: boolean; error?: string }>;
+}
+
+/**
+ * Compact ComfyUI & Media Studio backend settings card rendered inside Settings -> Providers.
+ * Supports local ComfyUI, LAN/Tailscale remote servers, optional local Start/Stop process,
+ * VRAM auto-release, and 1-paste Google Colab GPU connection.
+ */
+export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref) => {
+  const [config, setConfig] = useState<MediaComfyConfig | null>(null);
+  const [health, setHealth] = useState<MediaComfyHealth | null>(null);
+  const [ffmpegOk, setFfmpegOk] = useState<boolean>(false);
+  const [localProc, setLocalProc] = useState<MediaLocalProcessStatus | null>(null);
+  const [colabUrl, setColabUrl] = useState('https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-comfyui-server.ipynb');
+
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:8188');
+  const [apiKey, setApiKey] = useState('');
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [outputDir, setOutputDir] = useState('.vibe/media');
+  const [localComfyDir, setLocalComfyDir] = useState('');
+  const [autoFreeVram, setAutoFreeVram] = useState(true);
+  const [colabConnect, setColabConnect] = useState('');
+  const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const initializedRef = useRef(false);
+
+  const applyConfigToDraft = useCallback((cfg: MediaComfyConfig) => {
+    setConfig(cfg);
+    setBaseUrl(cfg.baseUrl);
+    setOutputDir(cfg.outputDir);
+    setLocalComfyDir(cfg.localComfyDir || '');
+    setAutoFreeVram(cfg.autoFreeVram);
+    initializedRef.current = true;
+  }, []);
+
+  const refreshStatus = useCallback(async (syncDraft = false) => {
+    const [cfgRes, healthRes] = await Promise.all([
+      window.electronAPI.mediaGetConfig(),
+      window.electronAPI.mediaHealth(),
+    ]);
+    if (cfgRes.success && cfgRes.config) {
+      setConfig(cfgRes.config);
+      if (syncDraft || !initializedRef.current) {
+        applyConfigToDraft(cfgRes.config);
+      }
+      if (cfgRes.colabNotebookUrl) setColabUrl(cfgRes.colabNotebookUrl);
+      if (cfgRes.localProcess) setLocalProc(cfgRes.localProcess);
+    }
+    if (healthRes.success) {
+      if (healthRes.health) setHealth(healthRes.health);
+      if (healthRes.ffmpeg) setFfmpegOk(healthRes.ffmpeg.ffmpeg);
+      if (healthRes.localProcess) setLocalProc(healthRes.localProcess);
+    }
+  }, [applyConfigToDraft]);
+
+  useEffect(() => {
+    void refreshStatus(true);
+  }, [refreshStatus]);
+
+  const hasPendingChanges = useCallback((): boolean => {
+    if (!initializedRef.current || !config) return false;
+    return (
+      baseUrl.trim() !== config.baseUrl ||
+      (outputDir.trim() || '.vibe/media') !== config.outputDir ||
+      localComfyDir.trim() !== (config.localComfyDir || '') ||
+      autoFreeVram !== config.autoFreeVram ||
+      apiKey.trim().length > 0 ||
+      clearApiKey
+    );
+  }, [config, baseUrl, outputDir, localComfyDir, autoFreeVram, apiKey, clearApiKey]);
+
+  const handleSave = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
+    setSaving(true);
+    setStatus(null);
+    try {
+      const res = await window.electronAPI.mediaSaveConfig({
+        baseUrl: baseUrl.trim(),
+        ...(apiKey.trim() ? { apiKey: apiKey.trim(), authScheme: 'bearer' as const } : {}),
+        ...(clearApiKey ? { clearApiKey: true } : {}),
+        outputDir: outputDir.trim() || '.vibe/media',
+        localComfyDir: localComfyDir.trim(),
+        autoFreeVram,
+      });
+      if (!res.success) {
+        const errMsg = res.error || 'Failed to save ComfyUI settings';
+        setStatus({ ok: false, text: errMsg });
+        return { success: false, error: errMsg };
+      }
+      setApiKey('');
+      setClearApiKey(false);
+      if (res.config) {
+        applyConfigToDraft(res.config);
+      }
+      setStatus({ ok: true, text: 'ComfyUI & Media settings saved.' });
+      await refreshStatus(false);
+      return { success: true };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Failed to save ComfyUI settings';
+      setStatus({ ok: false, text: errMsg });
+      return { success: false, error: errMsg };
+    } finally {
+      setSaving(false);
+    }
+  }, [baseUrl, apiKey, clearApiKey, outputDir, localComfyDir, autoFreeVram, applyConfigToDraft, refreshStatus]);
+
+  useImperativeHandle(ref, () => ({
+    savePending: async () => {
+      if (!hasPendingChanges()) return { success: true };
+      return handleSave();
+    },
+  }), [hasPendingChanges, handleSave]);
+
+  const handleApplyColab = async () => {
+    setSaving(true);
+    setStatus(null);
+    const res = await window.electronAPI.mediaApplyColabConnect(colabConnect);
+    setSaving(false);
+    if (!res.success) {
+      setStatus({ ok: false, text: res.error || 'Invalid Colab connect string' });
+      return;
+    }
+    setColabConnect('');
+    setStatus({
+      ok: true,
+      text: `Colab ComfyUI configured${res.preset ? ` (${res.preset})` : ''} — ${res.health?.online ? 'Online' : 'Saved'}`,
+    });
+    await refreshStatus(true);
+  };
+
+  return (
+    <div className="bg-surface0/40 border border-surface1 rounded-lg p-3 space-y-2.5 mt-3">
+      <div className="flex items-center justify-between">
+        <div>
+          <h4 className="text-xs font-semibold text-text flex items-center gap-1.5">
+            🎬 ComfyUI &amp; Media Studio
+            <span className={`text-[10px] px-1.5 py-0.5 rounded ${health?.online ? 'bg-green/20 text-green' : 'bg-surface1 text-subtext0'}`}>
+              {health?.online ? '● Online' : '○ Offline'}
+            </span>
+            <span className={`text-[10px] px-1.5 py-0.5 rounded ${ffmpegOk ? 'bg-blue/15 text-blue' : 'bg-yellow/15 text-yellow'}`}>
+              {ffmpegOk ? 'FFmpeg ✓' : 'FFmpeg missing'}
+            </span>
+          </h4>
+          <p className="text-[10px] text-subtext0 mt-0.5">
+            Image &amp; video generation via local, LAN/Tailscale, or Google Colab ComfyUI + FFmpeg editing.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshStatus(false)}
+          className="text-[11px] px-2 py-0.5 rounded bg-surface1 text-subtext1 hover:text-text"
+        >
+          ↻ Check
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <label className="block col-span-2">
+          <span className="text-xs text-subtext0">ComfyUI Server URL</span>
+          <input
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            placeholder="http://127.0.0.1:8188"
+            className="input text-xs w-full mt-0.5"
+          />
+        </label>
+
+        <label className="block">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-subtext0">API Key (Optional)</span>
+            {config?.hasApiKey && !clearApiKey && (
+              <button type="button" onClick={() => setClearApiKey(true)} className="text-[10px] text-red hover:underline">
+                Clear
+              </button>
+            )}
+          </div>
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(e) => { setApiKey(e.target.value); setClearApiKey(false); }}
+            placeholder={config?.hasApiKey && !clearApiKey ? 'Configured — enter new key' : 'Bearer token for remote/Colab'}
+            autoComplete="off"
+            className="input text-xs w-full mt-0.5"
+          />
+        </label>
+
+        <label className="block">
+          <span className="text-xs text-subtext0">Default Output Folder</span>
+          <input
+            value={outputDir}
+            onChange={(e) => setOutputDir(e.target.value)}
+            placeholder=".vibe/media"
+            className="input text-xs w-full mt-0.5"
+          />
+        </label>
+
+        <label className="block col-span-2">
+          <span className="text-xs text-subtext0">Local ComfyUI Directory (Optional — Start/Stop)</span>
+          <div className="flex gap-1.5 mt-0.5">
+            <input
+              value={localComfyDir}
+              onChange={(e) => setLocalComfyDir(e.target.value)}
+              placeholder="/path/to/ComfyUI (contains main.py)"
+              className="input text-xs flex-1"
+            />
+            {localProc?.running ? (
+              <button
+                type="button"
+                onClick={async () => { await window.electronAPI.mediaStopLocal(); await refreshStatus(false); }}
+                className="px-2.5 py-1 text-xs rounded bg-red/20 text-red hover:bg-red/30"
+              >
+                Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  const r = await window.electronAPI.mediaStartLocal(localComfyDir || undefined);
+                  setStatus({ ok: r.success, text: r.success ? 'Local ComfyUI starting…' : (r.error || 'Failed to start') });
+                  setTimeout(() => void refreshStatus(false), 2500);
+                }}
+                className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30"
+              >
+                Start
+              </button>
+            )}
+          </div>
+        </label>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <label className="flex items-center gap-1.5 text-[11px] text-subtext1">
+          <input
+            type="checkbox"
+            checked={autoFreeVram}
+            onChange={(e) => setAutoFreeVram(e.target.checked)}
+            className="accent-mauve"
+          />
+          Auto-free ComfyUI VRAM after local jobs (avoids LLM OOM)
+        </label>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void handleSave()}
+          className="px-3 py-1 text-xs rounded bg-mauve/25 text-mauve hover:bg-mauve/35 font-medium"
+        >
+          {saving ? 'Saving…' : 'Save Media Config'}
+        </button>
+      </div>
+
+      <div className="p-2 rounded border border-surface1 bg-mantle/60 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-text">☁ Google Colab ComfyUI GPU Backend</span>
+          <button
+            type="button"
+            onClick={() => void window.electronAPI.openExternal(colabUrl)}
+            className="px-2 py-0.5 text-[11px] rounded bg-blue/20 text-blue hover:bg-blue/30 font-medium"
+          >
+            Open Colab Notebook ↗
+          </button>
+        </div>
+        <div className="flex gap-1.5">
+          <input
+            type="password"
+            value={colabConnect}
+            onChange={(e) => setColabConnect(e.target.value)}
+            placeholder="vibe-colab://connect?url=https://...&key=..."
+            autoComplete="off"
+            className="input text-xs flex-1"
+          />
+          <button
+            type="button"
+            disabled={saving || !colabConnect.trim()}
+            onClick={() => void handleApplyColab()}
+            className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30 disabled:opacity-40 font-medium"
+          >
+            Connect
+          </button>
+        </div>
+      </div>
+
+      {status && (
+        <p className={`text-[11px] ${status.ok ? 'text-green' : 'text-red'}`}>{status.text}</p>
+      )}
+    </div>
+  );
+});
+ComfyUISettingsSection.displayName = 'ComfyUISettingsSection';

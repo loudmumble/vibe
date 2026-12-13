@@ -8,6 +8,7 @@ import {
   sanitizeThemeId,
   type VibeThemeId,
 } from '../utils/theme';
+import { isMediaFilePath } from '../utils/mediaFiles';
 
 export interface FileTab {
   id: string;
@@ -270,6 +271,21 @@ export const useEditorStore = create<EditorState>()(
           set({ activeFileId: existing.id });
           return;
         }
+        if (isMediaFilePath(filePath)) {
+          const exists = await window.electronAPI.fileExists(filePath).catch(() => false);
+          if (!exists) {
+            log.warn('Media file no longer exists:', filePath);
+            return;
+          }
+          state.addFile({
+            path: filePath,
+            name: filePath.split(/[\\/]/).pop() || 'Media',
+            content: '',
+            language: 'plaintext',
+            isModified: false,
+          });
+          return;
+        }
         const result = await window.electronAPI.readFile(filePath);
         if (!result.success || result.content === undefined) {
           log.error('Failed to open file:', result.error);
@@ -306,6 +322,10 @@ export const useEditorStore = create<EditorState>()(
       saveFile: async (id: string): Promise<boolean> => {
         const file = get().files.find(f => f.id === id);
         if (!file || !file.path || !file.isModified) return false;
+        if (file.binaryInfo || isMediaFilePath(file.path)) {
+          log.warn('[editorStore] Refusing to save read-only media/binary tab:', file.path);
+          return false;
+        }
         try {
           const result = await window.electronAPI.writeFile(file.path, file.content);
           if (result.success) {

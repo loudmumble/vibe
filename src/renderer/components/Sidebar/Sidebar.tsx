@@ -16,6 +16,8 @@ const FILE_ICONS: Record<string, string> = {
   rs: '🦀', c: '🔧', cpp: '🔧', h: '📝', java: '☕', html: '🌐', css: '🎨',
   json: '📋', md: '📝', yml: '⚙️', yaml: '⚙️', sh: '🖥️', elf: '⚡', exe: '💻',
   bin: '📦', lua: '🌙', sql: '🗄️', toml: '⚙️', lock: '🔒',
+  png: '🖼️', jpg: '🖼️', jpeg: '🖼️', webp: '🖼️', gif: '🖼️', bmp: '🖼️', svg: '🎨',
+  mp4: '🎬', webm: '🎬', mov: '🎬', mkv: '🎬',
 };
 
 const filterAndSortEntries = (entries: DirEntry[]): DirEntry[] =>

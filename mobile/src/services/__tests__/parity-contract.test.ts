@@ -261,8 +261,12 @@ describe('Mobile Google Colab GPU Backend (positive & negative)', () => {
 
     expect(isProtectedDesktopTransport('192.168.1.42', false)).toBe(false);
     expect(isProtectedDesktopTransport('192.168.1.42', true)).toBe(true);
-    expect(isProtectedDesktopTransport('100.88.12.34', false)).toBe(true);
+    expect(isProtectedDesktopTransport('100.88.12.34', false)).toBe(false);
+    expect(isProtectedDesktopTransport('100.88.12.34', true)).toBe(true);
+    expect(isProtectedDesktopTransport('desktop.tail1234.ts.net', false)).toBe(false);
     expect(isProtectedDesktopTransport('127.0.0.1', false)).toBe(true);
+    expect(isProtectedDesktopTransport('localhost', false)).toBe(true);
+    expect(isProtectedDesktopTransport('::1', false)).toBe(true);
   });
 });
 
@@ -299,5 +303,41 @@ describe('Mobile llama.cpp Binary Mode Extra CLI Args & Qwen4 Engram (positive &
     expect(parseLlamaCliArgs('--load-mode mmap\n-ot per_layer_token_embd=CPU').ok).toBe(false);
     expect(parseLlamaCliArgs('--ple \u0000bad').ok).toBe(false);
     expect(parseLlamaCliArgs('--ple ""').ok).toBe(false);
+  });
+});
+
+describe('Mobile ComfyUI Media Studio Contract (positive & negative)', () => {
+  it('POSITIVE: routes media health, inventory, Colab connect, generation, gallery, and free VRAM to exact media:* channels', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true, result: { success: true } }),
+    });
+
+    await vibeApi.mediaHealth();
+    await vibeApi.mediaInventory();
+    await vibeApi.mediaApplyColabConnect('vibe-colab://connect?url=https%3A%2F%2Fa100.trycloudflare.com&key=abcdef0123456789');
+    await vibeApi.mediaRunBuiltin({ kind: 'image-txt2img', workspaceRoot: '/home/user/proj', imageParams: { prompt: 'neon logo', checkpoint: 'sdxl.safetensors' } });
+    await vibeApi.mediaListGallery('/home/user/proj');
+    await vibeApi.mediaFreeVram();
+
+    const channels = (global.fetch as jest.Mock).mock.calls.map((c) => JSON.parse(c[1].body).channel);
+    expect(channels).toEqual([
+      'media:health',
+      'media:inventory',
+      'media:apply-colab-connect',
+      'media:run-builtin',
+      'media:list-gallery',
+      'media:free-vram',
+    ]);
+  });
+
+  it('NEGATIVE: blocks desktop-only local ComfyUI process spawn/stop channels locally without network I/O', async () => {
+    for (const ch of ['media:start-local', 'media:stop-local']) {
+      expect(isDesktopOnlyChannel(ch)).toBe(true);
+      const res = await safeRpc(ch, []);
+      expect(res.success).toBe(false);
+      expect(res.error).toMatch(/restricted to the desktop app/i);
+    }
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 });

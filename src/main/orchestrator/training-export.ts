@@ -9,11 +9,25 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, readFileSync, lstatSync, realpathSync, writeFileSync } from 'fs';
-import { basename, join, relative, extname, resolve } from 'path';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeSync,
+} from 'fs';
+import { basename, dirname, extname, join, relative, resolve } from 'path';
 import log from 'electron-log';
 import { redactSecrets } from './secret-redactor';
-import { validatePinnedContextDir } from './pinned-context';
+import { readAnchoredRegularFile, validatePinnedContextDir } from './pinned-context';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -201,7 +215,7 @@ export class TrainingExporter {
 
     if (pairs.length > 0) {
       const lines = pairs.map((pair) => JSON.stringify(pair)).join('\n');
-      appendFileSync(filePath, lines + '\n', { encoding: 'utf-8', mode: 0o600 });
+      this.writeThroughSafeFd(filePath, lines + '\n', 'append');
     }
 
     log.info(
@@ -328,18 +342,6 @@ export class TrainingExporter {
           continue;
         }
 
-        let st;
-        try {
-          st = statSync(realFull);
-        } catch {
-          skippedCount++;
-          continue;
-        }
-        if (!st.isFile() || st.size === 0 || st.size > MAX_CORPUS_FILE_BYTES) {
-          skippedCount++;
-          continue;
-        }
-
         const ext = extname(canonicalBase).toLowerCase() || extname(entry.name).toLowerCase();
         const language = CORPUS_EXT_LANG[ext];
         if (!language) {
@@ -347,10 +349,14 @@ export class TrainingExporter {
           continue;
         }
 
-        let buf: Buffer;
+        let buf: Buffer | null;
         try {
-          buf = readFileSync(realFull);
+          buf = readAnchoredRegularFile(rootDir, realFull, MAX_CORPUS_FILE_BYTES);
         } catch {
+          skippedCount++;
+          continue;
+        }
+        if (!buf || buf.length === 0) {
           skippedCount++;
           continue;
         }
@@ -388,7 +394,16 @@ export class TrainingExporter {
     }
 
     const payload = rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
-    writeFileSync(filePath, payload, { encoding: 'utf-8', mode: 0o600 });
+    try {
+      this.writeThroughSafeFd(filePath, payload, 'truncate');
+    } catch (err: unknown) {
+      return {
+        success: false,
+        rowCount: 0,
+        skippedCount,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
 
     log.info(
       `[TrainingExporter] Exported ${rows.length} corpus documents (${skippedCount} skipped) to ${filePath}`,
@@ -436,9 +451,24 @@ export class TrainingExporter {
   // Private Helpers
   // ═══════════════════════════════════════════════════════════════════════════
 
+  private resolveAnchoredDestination(filePath: string): string {
+    const parent = dirname(filePath);
+    const leaf = basename(filePath);
+    if (!leaf || leaf === '.' || leaf === '..') {
+      throw new Error(`Invalid export destination path: ${filePath}`);
+    }
+    const realParent = realpathSync(parent);
+    const parentStat = statSync(realParent);
+    if (!parentStat.isDirectory()) {
+      throw new Error(`Export destination parent is not a directory: ${parent}`);
+    }
+    return join(realParent, leaf);
+  }
+
   private assertSafeWriteTarget(filePath: string): void {
+    const anchored = this.resolveAnchoredDestination(filePath);
     try {
-      const lst = lstatSync(filePath);
+      const lst = lstatSync(anchored);
       if (lst.isSymbolicLink() || !lst.isFile()) {
         throw new Error(`Refused to write JSONL export to symlink or non-regular file: ${filePath}`);
       }
@@ -446,6 +476,38 @@ export class TrainingExporter {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
         throw err;
       }
+    }
+  }
+
+  private writeThroughSafeFd(filePath: string, payload: string, mode: 'truncate' | 'append'): void {
+    const anchored = this.resolveAnchoredDestination(filePath);
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (mode === 'append' ? fsConstants.O_APPEND : 0);
+
+    const fd = openSync(anchored, flags, 0o600);
+    try {
+      const fst = fstatSync(fd);
+      if (!fst.isFile()) {
+        throw new Error(`Refused to write JSONL export to non-regular file: ${filePath}`);
+      }
+      const buf = Buffer.from(payload, 'utf-8');
+      if (mode === 'truncate') {
+        ftruncateSync(fd, 0);
+        let written = 0;
+        while (written < buf.length) {
+          written += writeSync(fd, buf, written, buf.length - written, written);
+        }
+      } else {
+        let written = 0;
+        while (written < buf.length) {
+          written += writeSync(fd, buf, written, buf.length - written);
+        }
+      }
+    } finally {
+      closeSync(fd);
     }
   }
 

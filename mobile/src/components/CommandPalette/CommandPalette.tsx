@@ -80,6 +80,7 @@ export function CommandPalette({ visible, onClose, onSwitchTab }: CommandPalette
       { id: 'files',     icon: '📁', label: 'File Browser',       desc: 'Browse local & desktop host files', tab: 'files' },
       { id: 'terminal',  icon: '⌨️',  label: 'Terminal',          desc: 'Remote terminal session',    tab: 'terminal' },
       { id: 'workflows', icon: '🧭', label: 'Workflows',          desc: 'Spec-Kit, ICM Architect, Engineering', tab: 'workflows' },
+      { id: 'media',     icon: '🎬', label: 'Media Studio',       desc: 'ComfyUI Image & Video generation + Gallery + Colab GPU', tab: 'media' },
       { id: 'tickets',   icon: '📋', label: 'TaskTracker',        desc: 'Desktop tickets CRUD & execution', tab: 'tickets' },
       { id: 'memory',    icon: '🧠', label: 'Persistent Memory',  desc: 'OpenBrain memories & compile', tab: 'memory' },
       { id: 'hub',       icon: '🔬', label: 'Remote Hub',         desc: 'AutoResearch, Code Auditor, Benchmarks', tab: 'hub' },

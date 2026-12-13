@@ -39,6 +39,10 @@ const GLYPHS: Record<string, Glyph> = {
     <path d="M13.5 3v4h4" />
     <path d="M9 13l2 2 3.5-3.5" />
   </>),
+  media: (<>
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <polygon points="10,9.5 15.5,12 10,14.5" fill="currentColor" stroke="none" />
+  </>),
   // Library: an open book.
   library: (<>
     <path d="M12 6.5C10.2 5 7.6 4.5 4 4.5v13.5c3.6 0 6.2.5 8 2 1.8-1.5 4.4-2 8-2V4.5c-3.6 0-6.2.5-8 2z" />

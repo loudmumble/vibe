@@ -95,9 +95,20 @@ export function createDefaultProviderSettings(): ProviderSettings {
 export class ProviderRegistry {
   private providers: Map<ProviderId, AIProvider> = new Map();
   private cachedModels: Map<ProviderId, ProviderModelInfo[]> = new Map();
+  private providerGeneration: Map<ProviderId, number> = new Map();
   private settings: ProviderSettings;
   private gpuPoolRouter: GPUPoolRouter | null = null;
   private settingsReconciled: boolean = false;
+
+  private bumpGeneration(providerId: ProviderId): number {
+    const next = (this.providerGeneration.get(providerId) ?? 0) + 1;
+    this.providerGeneration.set(providerId, next);
+    return next;
+  }
+
+  getProviderGeneration(providerId: ProviderId): number {
+    return this.providerGeneration.get(providerId) ?? 0;
+  }
 
   constructor(settings?: ProviderSettings) {
     this.settings = settings ?? createDefaultProviderSettings();
@@ -155,6 +166,7 @@ export class ProviderRegistry {
   }
 
   configureProvider(providerId: ProviderId, config: ProviderConfig): void {
+    this.bumpGeneration(providerId);
     this.settings.providers[providerId] = config;
     const provider = this.providers.get(providerId);
     if (provider) {
@@ -171,6 +183,7 @@ export class ProviderRegistry {
     this.cachedModels.clear();
     providerFailover.clearProviderHealth();
     for (const providerId of ALL_PROVIDER_IDS) {
+      this.bumpGeneration(providerId);
       const config = settings.providers[providerId];
       if (config) {
         const provider = this.providers.get(providerId);
@@ -265,19 +278,24 @@ export class ProviderRegistry {
   }
 
   async refreshAllModels(): Promise<ProviderModelInfo[]> {
-    this.cachedModels.clear();
     const allModels: ProviderModelInfo[] = [];
 
     const tasks = this.getEnabledProviderIds().map(async (providerId) => {
       const provider = this.providers.get(providerId);
       if (!provider) return;
+      const gen = this.getProviderGeneration(providerId);
       try {
         const models = await provider.listModels();
+        if (this.getProviderGeneration(providerId) !== gen) {
+          log.info(`[ProviderRegistry] Discarding stale refreshAllModels result for ${providerId} (superseded)`);
+          return;
+        }
         this.cachedModels.set(providerId, models);
         this.reconcileStaleLocalModels(providerId);
         allModels.push(...models);
         log.info('[ProviderRegistry] ' + providerId + ': ' + models.length + ' models');
       } catch (err: unknown) {
+        if (this.getProviderGeneration(providerId) !== gen) return;
         const msg = err instanceof Error ? err.message : String(err);
         log.error('[ProviderRegistry] ' + providerId + ' model refresh failed: ' + msg);
         this.cachedModels.set(providerId, []);
@@ -295,12 +313,20 @@ export class ProviderRegistry {
       this.cachedModels.set(providerId, []);
       return [];
     }
+    const gen = this.getProviderGeneration(providerId);
     try {
       const models = await provider.listModels();
+      if (this.getProviderGeneration(providerId) !== gen) {
+        log.info(`[ProviderRegistry] Discarding stale refreshProviderModels result for ${providerId} (superseded)`);
+        return this.cachedModels.get(providerId) ?? [];
+      }
       this.cachedModels.set(providerId, models);
       this.reconcileStaleLocalModels(providerId);
       return models;
     } catch (err: unknown) {
+      if (this.getProviderGeneration(providerId) !== gen) {
+        return this.cachedModels.get(providerId) ?? [];
+      }
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[ProviderRegistry] ' + providerId + ' refresh failed: ' + msg);
       return [];

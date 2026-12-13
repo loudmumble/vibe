@@ -1,0 +1,578 @@
+/**
+ * ipc/media.ts — Main-process IPC handlers for ComfyUI Media Studio, FFmpeg
+ * image/video editing, project Media Gallery, and optional local ComfyUI process control.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { ipcMain, type BrowserWindow } from 'electron';
+import {
+  comfyUIClient,
+  extractPngMetadata,
+  type ComfyJobProgressEvent,
+} from '../media/comfyui-client';
+import {
+  COMFYUI_COLAB_NOTEBOOK_URL,
+  getPublicComfyUIConfig,
+  loadComfyUIConfig,
+  parseComfyColabConnectString,
+  sanitizeRelativeOutputDir,
+  saveComfyUIConfig,
+  type ComfyUIConfig,
+} from '../media/comfyui-config';
+import {
+  applyCustomWorkflowParams,
+  buildImg2ImgWorkflow,
+  buildInpaintWorkflow,
+  buildRembgWorkflow,
+  buildTxt2ImgWorkflow,
+  buildUpscaleWorkflow,
+  buildVideoWorkflow,
+  inspectCustomWorkflow,
+  validateCustomWorkflowJson,
+  type BuiltinWorkflowKind,
+  type ImageGenerationParams,
+  type VideoGenerationParams,
+} from '../media/workflow-registry';
+import {
+  checkFfmpegAvailability,
+  concatVideos,
+  editImageBasic,
+  extractVideoFrame,
+  probeMedia,
+  transformVideo,
+  trimVideo,
+  type ImageBasicEditOptions,
+  type VideoTransformOptions,
+} from '../media/ffmpeg-service';
+import { localComfyProcess } from '../media/local-comfy-process';
+import { isPathAllowed, realpathOfTarget } from '../orchestrator/tools/path-jail';
+import { isRpcInvokeEvent } from '../ipc-bridge';
+import { workspaceManager } from '../workspace-manager';
+
+const MEDIA_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.svg',
+  '.mp4',
+  '.webm',
+  '.mov',
+  '.mkv',
+]);
+
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv']);
+const MAX_INLINE_PREVIEW_BYTES = 25 * 1024 * 1024; // 25 MB data URL safety cap
+
+export interface MediaGalleryItem {
+  filePath: string;
+  relativePath: string;
+  filename: string;
+  mediaType: 'image' | 'video';
+  mimeType: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  hasComfyMetadata: boolean;
+  promptPreview?: string;
+}
+
+function getMimeType(filePath: string): string {
+  switch (path.extname(filePath).toLowerCase()) {
+    case '.png': return 'image/png';
+    case '.jpg':
+    case '.jpeg': return 'image/jpeg';
+    case '.webp': return 'image/webp';
+    case '.gif': return 'image/gif';
+    case '.bmp': return 'image/bmp';
+    case '.svg': return 'image/svg+xml';
+    case '.mp4': return 'video/mp4';
+    case '.webm': return 'video/webm';
+    case '.mov': return 'video/quicktime';
+    case '.mkv': return 'video/x-matroska';
+    default: return 'application/octet-stream';
+  }
+}
+
+function extractPromptSnippet(meta: { prompt?: Record<string, unknown> }): string | undefined {
+  if (!meta.prompt) return undefined;
+  for (const node of Object.values(meta.prompt)) {
+    if (!node || typeof node !== 'object') continue;
+    const n = node as { class_type?: string; inputs?: Record<string, unknown> };
+    if (n.class_type === 'CLIPTextEncode' && typeof n.inputs?.text === 'string' && n.inputs.text.trim()) {
+      return n.inputs.text.trim().slice(0, 160);
+    }
+  }
+  return undefined;
+}
+
+function isPrivateWorktree(dir: string): boolean {
+  const norm = realpathOfTarget(path.resolve(dir)).replace(/\\/g, '/');
+  return /(?:^|\/)\.vibe\/(?:worktrees|autoresearch)(?:\/|$)/.test(norm);
+}
+
+function resolveWorkspaceRoot(event: unknown, cwd?: string): string {
+  const active = path.resolve(workspaceManager.getCwd());
+  if (isRpcInvokeEvent(event)) {
+    const realActive = realpathOfTarget(active);
+    if (isPrivateWorktree(realActive)) {
+      throw new Error('Remote media operations cannot target a private worktree');
+    }
+    if (cwd && cwd.trim()) {
+      const requested = realpathOfTarget(path.resolve(cwd.trim()));
+      if (requested !== realActive) {
+        throw new Error('Remote media operations are restricted to the active desktop workspace');
+      }
+    }
+    return active;
+  }
+  return path.resolve(cwd && cwd.trim() ? cwd.trim() : active);
+}
+
+export function registerMediaHandlers(mainWindow: BrowserWindow): void {
+  const emitProgress = (ev: ComfyJobProgressEvent) => {
+    try {
+      if (!mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('media:progress', ev);
+      }
+    } catch {
+      // ignore window closed
+    }
+  };
+
+  ipcMain.handle('media:get-config', () => {
+    return {
+      success: true,
+      config: getPublicComfyUIConfig(),
+      colabNotebookUrl: COMFYUI_COLAB_NOTEBOOK_URL,
+      localProcess: localComfyProcess.getStatus(),
+    };
+  });
+
+  ipcMain.handle(
+    'media:save-config',
+    (event, patch: Partial<ComfyUIConfig> & { clearApiKey?: boolean }) => {
+      const safePatch = patch ?? {};
+      if (isRpcInvokeEvent(event) && ('localComfyDir' in safePatch || 'localPythonPath' in safePatch)) {
+        return {
+          success: false,
+          error: 'Local ComfyUI launch configuration can only be modified from the desktop app',
+        };
+      }
+      const res = saveComfyUIConfig(safePatch);
+      if (!res.ok) return { success: false, error: res.error };
+      return { success: true, config: res.config };
+    },
+  );
+
+  ipcMain.handle('media:apply-colab-connect', async (_event, rawConnect: string) => {
+    const parsed = parseComfyColabConnectString(rawConnect);
+    if (!parsed.ok) return { success: false, error: parsed.error };
+    const saved = saveComfyUIConfig({
+      baseUrl: parsed.config.url,
+      apiKey: parsed.config.apiKey,
+      authScheme: 'bearer',
+    });
+    if (!saved.ok) return { success: false, error: saved.error };
+    const health = await comfyUIClient.health();
+    return {
+      success: true,
+      config: saved.config,
+      preset: parsed.config.preset,
+      health,
+    };
+  });
+
+  ipcMain.handle('media:health', async () => {
+    const [health, ffmpeg] = await Promise.all([
+      comfyUIClient.health(),
+      checkFfmpegAvailability(),
+    ]);
+    return {
+      success: true,
+      health,
+      ffmpeg,
+      localProcess: localComfyProcess.getStatus(),
+    };
+  });
+
+  ipcMain.handle('media:inventory', async () => {
+    try {
+      const inventory = await comfyUIClient.getInventory();
+      return { success: true, inventory };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('media:free-vram', async () => {
+    const ok = await comfyUIClient.freeVram(true);
+    return { success: ok, ...(ok ? {} : { error: 'Failed to free ComfyUI VRAM' }) };
+  });
+
+  ipcMain.handle('media:cancel-job', async (_event, jobId?: string) => {
+    if (jobId) {
+      const ok = await comfyUIClient.cancelJob(jobId);
+      return { success: ok, ...(ok ? {} : { error: 'Active job not found or backend did not confirm cancellation' }) };
+    }
+    const ok = await comfyUIClient.interrupt();
+    return { success: ok, ...(ok ? {} : { error: 'ComfyUI server did not confirm interrupt' }) };
+  });
+
+  ipcMain.handle('media:start-local', async (_event, dir?: string, pythonPath?: string) => {
+    const res = await localComfyProcess.start(dir, pythonPath);
+    if (!res.ok) return { success: false, error: res.error };
+    return { success: true, status: res.status };
+  });
+
+  ipcMain.handle('media:stop-local', () => {
+    return { success: true, status: localComfyProcess.stop() };
+  });
+
+  ipcMain.handle(
+    'media:run-builtin',
+    async (
+      event,
+      payload: {
+        kind: BuiltinWorkflowKind;
+        workspaceRoot: string;
+        outputSubdir?: string;
+        imageParams?: ImageGenerationParams & {
+          sourceImagePath?: string;
+          maskPngBase64?: string;
+          controlNetImagePath?: string;
+        };
+        videoParams?: VideoGenerationParams & {
+          sourceImagePath?: string;
+        };
+      },
+    ) => {
+      try {
+        const workspaceRoot = resolveWorkspaceRoot(event, payload.workspaceRoot);
+        let graph;
+        let label = 'ComfyUI Generation';
+
+        if (payload.kind.startsWith('image-')) {
+          const p = { ...(payload.imageParams ?? ({} as ImageGenerationParams)) };
+          if (payload.imageParams?.sourceImagePath) {
+            const uploaded = await comfyUIClient.uploadWorkspaceImage(payload.imageParams.sourceImagePath, workspaceRoot);
+            p.inputImageName = uploaded.name;
+          }
+          if (payload.imageParams?.maskPngBase64) {
+            const cleanB64 = payload.imageParams.maskPngBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+            const buf = Buffer.from(cleanB64, 'base64');
+            const uploadedMask = await comfyUIClient.uploadImageBuffer(buf, `vibe_mask_${Date.now()}.png`);
+            p.maskImageName = uploadedMask.name;
+          }
+          if (payload.imageParams?.controlNetImagePath) {
+            const uploadedCn = await comfyUIClient.uploadWorkspaceImage(payload.imageParams.controlNetImagePath, workspaceRoot);
+            p.controlNetImageName = uploadedCn.name;
+          }
+
+          switch (payload.kind) {
+            case 'image-txt2img':
+              label = 'ComfyUI Text-to-Image';
+              graph = buildTxt2ImgWorkflow(p);
+              break;
+            case 'image-img2img':
+              label = 'ComfyUI Image-to-Image';
+              graph = buildImg2ImgWorkflow(p);
+              break;
+            case 'image-inpaint':
+              label = 'ComfyUI Mask Inpaint';
+              graph = buildInpaintWorkflow(p);
+              break;
+            case 'image-upscale':
+              label = 'ComfyUI Upscale';
+              graph = buildUpscaleWorkflow(p);
+              break;
+            case 'image-rembg':
+              label = 'ComfyUI Remove BG';
+              graph = buildRembgWorkflow(p);
+              break;
+            default:
+              return { success: false, error: `Unsupported image workflow kind: ${payload.kind}` };
+          }
+        } else {
+          const vp = { ...(payload.videoParams ?? ({} as VideoGenerationParams)) };
+          if (payload.videoParams?.sourceImagePath) {
+            const uploaded = await comfyUIClient.uploadWorkspaceImage(payload.videoParams.sourceImagePath, workspaceRoot);
+            vp.inputImageName = uploaded.name;
+          }
+          label = payload.kind === 'video-img2vid' ? 'ComfyUI Image-to-Video' : 'ComfyUI Text-to-Video';
+          graph = buildVideoWorkflow(vp);
+        }
+
+        const result = await comfyUIClient.runWorkflow(graph, {
+          workspaceRoot,
+          outputSubdir: payload.outputSubdir,
+          label,
+          onProgress: emitProgress,
+        });
+        if (!result.ok) {
+          return { success: false, jobId: result.jobId, error: result.error, cancelled: result.cancelled };
+        }
+        return { success: true, jobId: result.jobId, promptId: result.promptId, outputs: result.outputs };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle('media:inspect-workflow', (_event, rawJson: string) => {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      const valid = validateCustomWorkflowJson(parsed);
+      if (!valid.ok) return { success: false, error: valid.error };
+      return {
+        success: true,
+        nodeCount: Object.keys(valid.graph).length,
+        params: inspectCustomWorkflow(valid.graph),
+      };
+    } catch (err) {
+      return { success: false, error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  });
+
+  ipcMain.handle(
+    'media:run-custom-workflow',
+    async (
+      event,
+      payload: {
+        rawJson: string;
+        overrides?: Record<string, string | number | boolean>;
+        workspaceRoot: string;
+        outputSubdir?: string;
+        label?: string;
+      },
+    ) => {
+      try {
+        const parsed = JSON.parse(payload.rawJson) as unknown;
+        const valid = validateCustomWorkflowJson(parsed);
+        if (!valid.ok) return { success: false, error: valid.error };
+        const graph = payload.overrides ? applyCustomWorkflowParams(valid.graph, payload.overrides) : valid.graph;
+        const res = await comfyUIClient.runWorkflow(graph, {
+          workspaceRoot: resolveWorkspaceRoot(event, payload.workspaceRoot),
+          outputSubdir: payload.outputSubdir,
+          label: payload.label || 'ComfyUI Custom Workflow',
+          onProgress: emitProgress,
+        });
+        if (!res.ok) return { success: false, jobId: res.jobId, error: res.error, cancelled: res.cancelled };
+        return { success: true, jobId: res.jobId, promptId: res.promptId, outputs: res.outputs };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle('media:list-gallery', (event, workspaceRootRaw: string, subdir?: string) => {
+    try {
+      const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
+      const cfg = loadComfyUIConfig();
+      const relDir = sanitizeRelativeOutputDir(subdir ?? cfg.outputDir);
+      const absDir = path.resolve(workspaceRoot, relDir);
+      if (!isPathAllowed(absDir, { cwd: workspaceRoot }, 'read')) {
+        return { success: false, error: 'Gallery directory outside workspace boundary' };
+      }
+      if (!fs.existsSync(absDir)) {
+        return { success: true, items: [], outputDir: relDir };
+      }
+      const entries = fs.readdirSync(absDir, { withFileTypes: true });
+      const items: MediaGalleryItem[] = [];
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!MEDIA_EXTS.has(ext)) continue;
+        const full = path.join(absDir, entry.name);
+        const stat = fs.statSync(full);
+        const meta = ext === '.png' ? extractPngMetadata(full) : {};
+        items.push({
+          filePath: full,
+          relativePath: path.relative(workspaceRoot, full).replace(/\\/g, '/'),
+          filename: entry.name,
+          mediaType: VIDEO_EXTS.has(ext) ? 'video' : 'image',
+          mimeType: getMimeType(full),
+          sizeBytes: stat.size,
+          mtimeMs: stat.mtimeMs,
+          hasComfyMetadata: Boolean(meta.prompt || meta.workflow),
+          promptPreview: extractPromptSnippet(meta),
+        });
+      }
+      items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return { success: true, items: items.slice(0, 200), outputDir: relDir };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('media:read-asset', (event, filePathRaw: string, workspaceRootRaw?: string) => {
+    try {
+      const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
+      const resolved = path.resolve(workspaceRoot, filePathRaw);
+      if (!isPathAllowed(resolved, { cwd: workspaceRoot }, 'read')) {
+        return { success: false, error: 'Refused to read media asset outside workspace' };
+      }
+      const real = realpathOfTarget(resolved);
+      if (!isPathAllowed(real, { cwd: workspaceRoot }, 'read')) {
+        return { success: false, error: 'Refused to follow symlink outside workspace' };
+      }
+      const stat = fs.statSync(real);
+      if (!stat.isFile()) {
+        return { success: false, error: 'Target is not a regular file' };
+      }
+      const ext = path.extname(real).toLowerCase();
+      if (!MEDIA_EXTS.has(ext)) {
+        return { success: false, error: `Unsupported media file extension: ${ext}` };
+      }
+      if (stat.size > MAX_INLINE_PREVIEW_BYTES) {
+        return {
+          success: false,
+          error: `File is ${Math.round(stat.size / (1024 * 1024))} MB (exceeds 25 MB inline preview cap)`,
+        };
+      }
+      const mimeType = getMimeType(real);
+      const b64 = fs.readFileSync(real).toString('base64');
+      const metadata = ext === '.png' ? extractPngMetadata(real) : {};
+      return {
+        success: true,
+        filePath: real,
+        filename: path.basename(real),
+        mediaType: VIDEO_EXTS.has(ext) ? 'video' : 'image',
+        mimeType,
+        sizeBytes: stat.size,
+        dataUrl: `data:${mimeType};base64,${b64}`,
+        metadata,
+      };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('media:delete-asset', (event, filePathRaw: string, workspaceRootRaw?: string) => {
+    try {
+      const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
+      const resolved = path.resolve(workspaceRoot, filePathRaw);
+      if (!isPathAllowed(resolved, { cwd: workspaceRoot }, 'write')) {
+        return { success: false, error: 'Refused to delete media asset outside workspace' };
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      if (!MEDIA_EXTS.has(ext)) {
+        return { success: false, error: 'Refused to delete non-media file via media:delete-asset' };
+      }
+      fs.unlinkSync(resolved);
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // ── FFmpeg / FFprobe deterministic editing handlers ─────────────────────
+
+  ipcMain.handle('media:probe', async (event, filePathRaw: string, workspaceRootRaw: string) => {
+    try {
+      const info = await probeMedia(filePathRaw, resolveWorkspaceRoot(event, workspaceRootRaw));
+      return { success: true, info };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'media:extract-frame',
+    async (event, payload: { inputPath: string; timestampSec: number; outputPath?: string; workspaceRoot: string }) => {
+      try {
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
+        const cfg = loadComfyUIConfig();
+        const out =
+          payload.outputPath ||
+          path.join(cfg.outputDir, `frame_${path.basename(payload.inputPath, path.extname(payload.inputPath))}_${Date.now()}.png`);
+        const res = await extractVideoFrame(payload.inputPath, payload.timestampSec, out, root);
+        return { success: true, ...res, relativePath: path.relative(root, res.outputPath).replace(/\\/g, '/') };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'media:trim-video',
+    async (
+      event,
+      payload: { inputPath: string; startSec: number; endSec: number; outputPath?: string; reencode?: boolean; workspaceRoot: string },
+    ) => {
+      try {
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
+        const cfg = loadComfyUIConfig();
+        const reencode = payload.reencode ?? true;
+        const inputExt = path.extname(payload.inputPath).toLowerCase() || '.mp4';
+        const defaultExt = reencode && inputExt !== '.webm' && inputExt !== '.mp4' && inputExt !== '.mov' && inputExt !== '.mkv'
+          ? '.mp4'
+          : inputExt;
+        const out =
+          payload.outputPath ||
+          path.join(cfg.outputDir, `trim_${path.basename(payload.inputPath, path.extname(payload.inputPath))}_${Date.now()}${defaultExt}`);
+        const res = await trimVideo(payload.inputPath, payload.startSec, payload.endSec, out, root, reencode);
+        return { success: true, ...res, relativePath: path.relative(root, res.outputPath).replace(/\\/g, '/') };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'media:concat-videos',
+    async (event, payload: { inputPaths: string[]; outputPath?: string; workspaceRoot: string }) => {
+      try {
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
+        const cfg = loadComfyUIConfig();
+        const out = payload.outputPath || path.join(cfg.outputDir, `merged_${Date.now()}.mp4`);
+        const res = await concatVideos(payload.inputPaths, out, root);
+        return { success: true, ...res, relativePath: path.relative(root, res.outputPath).replace(/\\/g, '/') };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'media:transform-video',
+    async (event, payload: { inputPath: string; options: VideoTransformOptions; outputPath?: string; workspaceRoot: string }) => {
+      try {
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
+        const cfg = loadComfyUIConfig();
+        const fmt = payload.options?.format ?? 'mp4';
+        const out =
+          payload.outputPath ||
+          path.join(cfg.outputDir, `edit_${path.basename(payload.inputPath, path.extname(payload.inputPath))}_${Date.now()}.${fmt}`);
+        const res = await transformVideo(payload.inputPath, payload.options ?? {}, out, root);
+        return { success: true, ...res, relativePath: path.relative(root, res.outputPath).replace(/\\/g, '/') };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'media:edit-image-basic',
+    async (event, payload: { inputPath: string; options: ImageBasicEditOptions; outputPath?: string; workspaceRoot: string }) => {
+      try {
+        const root = resolveWorkspaceRoot(event, payload.workspaceRoot);
+        const cfg = loadComfyUIConfig();
+        const fmt = payload.options?.format ?? 'png';
+        const out =
+          payload.outputPath ||
+          path.join(cfg.outputDir, `img_${path.basename(payload.inputPath, path.extname(payload.inputPath))}_${Date.now()}.${fmt}`);
+        const res = await editImageBasic(payload.inputPath, payload.options ?? {}, out, root);
+        return { success: true, ...res, relativePath: path.relative(root, res.outputPath).replace(/\\/g, '/') };
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+}
+
+export function teardownMediaHandlers(): void {
+  localComfyProcess.stop();
+}
