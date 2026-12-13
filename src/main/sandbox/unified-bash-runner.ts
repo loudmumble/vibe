@@ -161,6 +161,20 @@ export function resolveEffectiveUnifiedBackend(options?: {
   const profile: SandboxProfile = options?.profile ?? 'agent-workspace';
   let resolvedBackend = resolveSandboxBackend(configuredBackend);
 
+  // `vibe-agent` requires service delegation via ToolRunnerClient and cannot run via
+  // direct local spawn. When configured in `auto` mode, prefer the next available
+  // locally-executable sandbox backend (bwrap, or podman/docker unless preferHostToolchain).
+  if (configuredBackend === 'auto' && resolvedBackend === 'vibe-agent') {
+    const det = detectSandboxBackends();
+    const localCandidates: ResolvedSandboxBackend[] = options?.preferHostToolchain
+      ? ['bwrap']
+      : ['bwrap', 'podman', 'docker'];
+    const fallbackSandbox = localCandidates.find((b) => det.details[b]?.available);
+    if (fallbackSandbox) {
+      resolvedBackend = fallbackSandbox;
+    }
+  }
+
   if (
     options?.preferHostToolchain &&
     configuredBackend === 'auto' &&
@@ -380,6 +394,12 @@ export function buildUnifiedSpawnSpec(
   let env: NodeJS.ProcessEnv;
   let isolated = false;
 
+  const preScrubbedExtraEnv = options.env
+    ? (Object.fromEntries(
+        Object.entries(scrubUnifiedEnv(options.env)).filter(([, v]) => typeof v === 'string'),
+      ) as Record<string, string>)
+    : undefined;
+
   if (useSandbox) {
     const built = buildSandboxCommand('/bin/bash', bashArgs, {
       profile,
@@ -390,7 +410,7 @@ export function buildUnifiedSpawnSpec(
       readOnlyGrantedPaths: options.readOnlyGrantedPaths,
       interactiveStdin: Boolean(options.interactiveStdin || options.input !== undefined),
       containerImage: cfg.containerImage,
-      env: options.env,
+      env: preScrubbedExtraEnv,
     });
     innerExecutable = built.executable;
     innerArgs = built.args;
@@ -400,7 +420,7 @@ export function buildUnifiedSpawnSpec(
     // Only explicit/fallback `host` reaches direct local execution.
     innerExecutable = '/bin/bash';
     innerArgs = [...bashArgs];
-    env = scrubUnifiedEnv(buildScrubbedEnv(options.env));
+    env = scrubUnifiedEnv(buildScrubbedEnv(preScrubbedExtraEnv));
     isolated = false;
   }
 
@@ -452,7 +472,9 @@ async function executeUnifiedBashArgs(
   try {
     spec = buildUnifiedSpawnSpec(bashArgs, { ...options, cwd: resolvedCwd });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    const refusalErr: NodeJS.ErrnoException =
+      err instanceof Error ? (err as NodeJS.ErrnoException) : new Error(String(err));
+    const message = refusalErr.message;
     const { resolvedBackend } = resolveEffectiveUnifiedBackend({
       backend: options.backend,
       profile,
@@ -491,6 +513,7 @@ async function executeUnifiedBashArgs(
       backend: resolvedBackend,
       isolated: false,
       systemdScoped: false,
+      error: refusalErr,
     };
   }
 
@@ -546,6 +569,7 @@ async function executeUnifiedBashArgs(
     }
     if (!isDir) {
       const msg = `Working directory does not exist or is not a directory: ${resolvedCwd}`;
+      const cwdErr = new Error(msg) as NodeJS.ErrnoException;
       const durationMs = Date.now() - startedAt;
       recordAuditEntry(
         {
@@ -580,6 +604,7 @@ async function executeUnifiedBashArgs(
         backend: spec.backend,
         isolated: false,
         systemdScoped: false,
+        error: cwdErr,
       };
     }
     spawnCwd = resolvedCwd;
@@ -678,9 +703,14 @@ async function executeUnifiedBashArgs(
       if (!killEscalationTimer) {
         // Keep the escalation timer running even if the outer wrapper exits early
         // so surviving descendants in the detached process group still receive SIGKILL.
+        // If a surviving host-backend descendant kept stdout/stderr open and prevented
+        // `close`, destroy the pipes and settle cleanly via idempotent `finish`.
         killEscalationTimer = setTimeout(() => {
           killGroup('SIGKILL');
+          child.stdout?.destroy();
+          child.stderr?.destroy();
           processRegistry.unregister(child);
+          finish(child.exitCode);
         }, 400);
         if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
       }

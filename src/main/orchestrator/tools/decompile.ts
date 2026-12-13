@@ -146,9 +146,8 @@ export const decompileTool: ToolDefinition = {
 
     if (ctx.abort?.aborted) return abortedResult();
 
-    const binaryDir = path.dirname(binaryPath);
-    const rel = path.relative(ctx.cwd, binaryDir);
-    const baseRoGranted = rel.startsWith('..') || path.isAbsolute(rel) ? [binaryDir] : [];
+    const rel = path.relative(ctx.cwd, binaryPath);
+    const baseRoGranted = rel.startsWith('..') || path.isAbsolute(rel) ? [binaryPath] : [];
     const roGrantedOpt = baseRoGranted.length > 0 ? baseRoGranted : undefined;
 
     const ghidraHeadless = findGhidraHeadless(ctx?.env?.GHIDRA_HOME);

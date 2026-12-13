@@ -205,6 +205,27 @@ class BgProcessManager {
     };
     this.processes.set(id, rec);
 
+    // Record startup audit entry immediately so running background processes are
+    // visible in the audit log right away without suppressing the close-time entry.
+    if (typeof child.pid === 'number' && child.pid > 0) {
+      recordExternalUnifiedAudit({
+        sessionId: options.sessionId,
+        toolId: 'process_start',
+        started: true,
+        unit: spec.unitName,
+        slice: spec.systemdScoped ? 'vibe-agent.slice' : undefined,
+        backend: spec.backend,
+        isolated: spec.isolated,
+        systemdScoped: spec.systemdScoped,
+        cwd: options.cwd,
+        command: options.command,
+        exitCode: null,
+        durationMs: 0,
+        timedOut: false,
+        aborted: false,
+      });
+    }
+
     let auditedClose = false;
     const auditOnce = (exitCode: number | null, error?: string): void => {
       if (auditedClose) return;

@@ -24,7 +24,7 @@ import { permissionStore } from '../permission-store';
 import { toolRunnerClient } from '../tool-runner-client';
 import { writeFileTool } from './write';
 import { bashTool } from './bash';
-import { canUnifiedRunnerEnforceOffline, runUnifiedCommand } from '../../sandbox/unified-bash-runner';
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 export type { IcmWorkspaceStatus, IcmGraphNode, IcmGraphEdge, IcmGraphData, IcmReadFileIpcResult };
 
@@ -138,13 +138,12 @@ async function runPythonScriptLocal(
   timeoutMs = DEFAULT_TIMEOUT_MS,
   audit?: { toolId?: string; sessionId?: string; agentId?: string },
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const enforceOffline = canUnifiedRunnerEnforceOffline({ preferHostToolchain: true });
   const res = await runUnifiedCommand('python3', [scriptPath, ...args], {
     toolId: audit?.toolId ?? 'icm_validate',
     cwd,
     sessionId: audit?.sessionId,
     agentId: audit?.agentId,
-    ...(enforceOffline ? { allowNetwork: false } : {}),
+    allowNetwork: false,
     readOnlyGrantedPaths: [path.dirname(scriptPath)],
     env: { PYTHONUTF8: '1' },
     timeoutMs,

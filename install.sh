@@ -1012,9 +1012,18 @@ setup_tool_runner() {
 
     local has_bwrap="false"
     if command -v bwrap &>/dev/null; then
-        has_bwrap="true"
-        success "Bubblewrap (bwrap) detected — zero-root workspace isolation active by default"
-        substep "Agent commands run under your UID with native workspace permissions, systemd user slice (vibe-agent.slice), and ~/.vibe/logs/agent-exec-audit.jsonl"
+        if bwrap --unshare-pid --unshare-net --die-with-parent --new-session \
+            --proc /proc --dev /dev --tmpfs /tmp \
+            --ro-bind /usr /usr --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 \
+            --ro-bind-try /bin /bin --ro-bind-try /sbin /sbin \
+            -- /bin/true &>/dev/null; then
+            has_bwrap="true"
+            success "Bubblewrap (bwrap) verified — zero-root namespace isolation active by default"
+            substep "Agent commands run under your UID with native workspace permissions, systemd user slice (vibe-agent.slice), and ~/.vibe/logs/agent-exec-audit.jsonl"
+        else
+            warn "Bubblewrap (bwrap) is installed but failed to create namespaces (check AppArmor / unprivileged userns policy)"
+            substep "Without working bwrap, Podman/Docker, or vibe-agent, agent commands will run unsandboxed as your user"
+        fi
     else
         warn "Bubblewrap (bwrap) is NOT installed — without bwrap, Podman/Docker, or vibe-agent, agent commands will run unsandboxed as your user"
         substep "Install 'bubblewrap' for zero-root workspace isolation, or re-run with --service-account"

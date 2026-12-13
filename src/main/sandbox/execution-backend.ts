@@ -113,6 +113,66 @@ function probeVibeAgentSocket(): { available: boolean; reason?: string } {
   };
 }
 
+function probeBwrap(): { available: boolean; reason?: string } {
+  const versionCheck = probeCliVersion('bwrap');
+  if (!versionCheck.available) return versionCheck;
+  try {
+    const res = spawnSync(
+      'bwrap',
+      [
+        '--unshare-pid',
+        '--unshare-net',
+        '--die-with-parent',
+        '--new-session',
+        '--proc',
+        '/proc',
+        '--dev',
+        '/dev',
+        '--tmpfs',
+        '/tmp',
+        '--ro-bind',
+        '/usr',
+        '/usr',
+        '--ro-bind-try',
+        '/lib',
+        '/lib',
+        '--ro-bind-try',
+        '/lib64',
+        '/lib64',
+        '--ro-bind-try',
+        '/bin',
+        '/bin',
+        '--ro-bind-try',
+        '/sbin',
+        '/sbin',
+        '--',
+        '/bin/true',
+      ],
+      {
+        timeout: 2_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf-8',
+      },
+    );
+    if (res.error) {
+      return { available: false, reason: res.error.message };
+    }
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      return {
+        available: false,
+        reason: detail || `bwrap namespace probe exited with code ${res.status}`,
+      };
+    }
+    return { available: true };
+  } catch (err: unknown) {
+    return {
+      available: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function probeContainerRuntime(cmd: 'docker' | 'podman'): { available: boolean; reason?: string } {
   const versionCheck = probeCliVersion(cmd);
   if (!versionCheck.available) return versionCheck;
@@ -150,7 +210,7 @@ export function detectSandboxBackends(forceRefresh = false): SandboxDetectionRes
   }
 
   const details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string }> = {
-    bwrap: probeCliVersion('bwrap'),
+    bwrap: probeBwrap(),
     'vibe-agent': probeVibeAgentSocket(),
     podman: probeContainerRuntime('podman'),
     docker: probeContainerRuntime('docker'),
@@ -213,12 +273,21 @@ function isSensitiveEnvKey(key: string): boolean {
   return false;
 }
 
+const SENSITIVE_ENV_VALUE_RE = /^(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})$/;
+
+function isSensitiveEnvValue(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return SENSITIVE_ENV_VALUE_RE.test(trimmed);
+}
+
 export function buildScrubbedEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   const merged: NodeJS.ProcessEnv = { ...process.env, ...(extraEnv ?? {}) };
   const scrubbed: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(merged)) {
     if (value === undefined) continue;
     if (isSensitiveEnvKey(key)) continue;
+    if (isSensitiveEnvValue(value)) continue;
     scrubbed[key] = value;
   }
   return scrubbed;
@@ -332,7 +401,7 @@ function collectScrubbedExtraEnv(extraEnv?: Record<string, string>): Array<[stri
     if (typeof value !== 'string') continue;
     if (!SAFE_ENV_KEY_RE.test(key)) continue;
     if (PROTECTED_BWRAP_ENV_KEYS.has(key) || isSensitiveEnvKey(key)) continue;
-    if (value.includes('\0')) continue;
+    if (value.includes('\0') || isSensitiveEnvValue(value)) continue;
     entries.push([key, value]);
   }
   return entries;

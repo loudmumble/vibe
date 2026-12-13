@@ -317,4 +317,35 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     expect(timeoutRes.timedOut).toBe(true);
     expect(Date.now() - startTimeout).toBeLessThan(3000);
   });
+
+  it('NEGATIVE: scrubs token-shaped credential values before bwrap --setenv serialization and populates Error on runner refusals', async () => {
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('bwrap');
+    vi.spyOn(systemdScope, 'isSystemdUserScopeAvailable').mockReturnValue(false);
+
+    const leakedPat = 'ghp_' + 'Q'.repeat(38);
+    const spec = buildUnifiedSpawnSpec(['-c', 'env'], {
+      toolId: 'bash',
+      cwd: tmpDir,
+      backend: 'bwrap',
+      env: {
+        BENIGN_NAME_HOLDING_TOKEN: leakedPat,
+        SAFE_FLAG: 'enabled',
+      },
+    });
+    expect(spec.args.join(' ')).not.toContain(leakedPat);
+    expect(spec.args).toContain('SAFE_FLAG');
+    expect(spec.args).toContain('enabled');
+
+    // Explicit vibe-agent refusal must return a real Error instance (not just stderr + exitCode -1)
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('vibe-agent');
+    const refused = await runUnifiedBashCommand('echo hi', {
+      toolId: 'vibe_agent_refusal_test',
+      cwd: tmpDir,
+      backend: 'vibe-agent',
+      auditLogPath: auditFile,
+    });
+    expect(refused.exitCode).toBe(-1);
+    expect(refused.error).toBeInstanceOf(Error);
+    expect(refused.error?.message).toMatch(/vibe-tool-runner/i);
+  });
 });

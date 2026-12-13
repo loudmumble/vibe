@@ -57,7 +57,7 @@ async function runGit(
   ctx: ToolContext,
   toolId: string,
   extra?: { timeoutMs?: number; includeIdentity?: boolean },
-): Promise<{ success: boolean; output: string }> {
+): Promise<{ success: boolean; output: string; exitCode: number | null; rawStderr: string }> {
   let safeDir = path.resolve(cwd);
   try {
     safeDir = fs.realpathSync(safeDir);
@@ -81,13 +81,13 @@ async function runGit(
   );
 
   if (res.exitCode === 0) {
-    return { success: true, output: res.stdout.trim() };
+    return { success: true, output: res.stdout.trim(), exitCode: 0, rawStderr: res.stderr.trim() };
   }
   const combined = (res.stderr || res.stdout || res.error?.message || `exit code ${res.exitCode ?? 1}`).trim();
   if (combined.includes('not a git repository')) {
-    return { success: false, output: `Not a git repository: ${cwd}` };
+    return { success: false, output: `Not a git repository: ${cwd}`, exitCode: res.exitCode, rawStderr: res.stderr.trim() };
   }
-  return { success: false, output: `Git command failed: ${combined.slice(0, 500)}` };
+  return { success: false, output: `Git command failed: ${combined.slice(0, 500)}`, exitCode: res.exitCode, rawStderr: res.stderr.trim() };
 }
 
 /**
@@ -328,28 +328,104 @@ export const gitPullTool: ToolDefinition = {
 };
 
 type RemoteCheckResult =
-  | { status: 'github' }
-  | { status: 'allowed' }
+  | { status: 'github'; remote: string }
+  | { status: 'allowed'; remote: string }
   | { status: 'error'; error: string };
 
-/** Inspect whether the upstream remote resolves to a github.com URL (fails closed on lookup error). */
-async function checkUpstreamRemote(
+/**
+ * Resolve Git's effective push remote for the current branch:
+ *   1. `branch.<branch>.pushRemote`
+ *   2. `remote.pushDefault`
+ *   3. `branch.<branch>.remote` (or the remote prefix of `upstream`)
+ *   4. `'origin'`
+ *
+ * Fails closed if querying the push-remote configuration returns an unexpected
+ * Git error (exit code other than 0 or 1 "key not set").
+ */
+async function resolveEffectivePushRemote(
+  upstream: string,
+  cwd: string,
+  ctx: ToolContext,
+): Promise<{ ok: true; remote: string } | { ok: false; error: string }> {
+  const branchRes = await runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], cwd, ctx, 'git_push');
+  if (!branchRes.success && branchRes.exitCode !== 1) {
+    return {
+      ok: false,
+      error: branchRes.output || 'Failed to resolve current branch for push remote check.',
+    };
+  }
+  const branch = branchRes.success ? branchRes.output.trim() : '';
+
+  const readConfigKey = async (
+    key: string,
+  ): Promise<{ ok: true; value: string | null } | { ok: false; error: string }> => {
+    const res = await runGit(['config', '--get', key], cwd, ctx, 'git_push');
+    if (res.success) {
+      const val = res.output.trim();
+      return { ok: true, value: val || null };
+    }
+    // `git config --get` exits with code 1 and empty stderr when the key is unset.
+    if (res.exitCode === 1 && !res.rawStderr) {
+      return { ok: true, value: null };
+    }
+    return {
+      ok: false,
+      error: res.output || `Failed to inspect git config key "${key}".`,
+    };
+  };
+
+  if (branch) {
+    const branchPushRemote = await readConfigKey(`branch.${branch}.pushRemote`);
+    if (!branchPushRemote.ok) return branchPushRemote;
+    if (branchPushRemote.value) return { ok: true, remote: branchPushRemote.value };
+  }
+
+  const pushDefault = await readConfigKey('remote.pushDefault');
+  if (!pushDefault.ok) return pushDefault;
+  if (pushDefault.value) return { ok: true, remote: pushDefault.value };
+
+  if (branch) {
+    const branchRemote = await readConfigKey(`branch.${branch}.remote`);
+    if (!branchRemote.ok) return branchRemote;
+    if (branchRemote.value) return { ok: true, remote: branchRemote.value };
+  }
+
+  const upstreamRemote = upstream.split('/')[0] || 'origin';
+  return { ok: true, remote: upstreamRemote };
+}
+
+/** Inspect whether the resolved push remote resolves to a github.com push URL (fails closed on lookup error). */
+async function checkPushRemote(
   upstream: string,
   cwd: string,
   ctx: ToolContext,
 ): Promise<RemoteCheckResult> {
-  const remote = upstream.split('/')[0] || 'origin';
+  const resolved = await resolveEffectivePushRemote(upstream, cwd, ctx);
+  if (!resolved.ok) {
+    return { status: 'error', error: resolved.error };
+  }
+  const remote = resolved.remote;
   const url = await runGit(['remote', 'get-url', '--push', '--all', remote], cwd, ctx, 'git_push');
   if (!url.success || !url.output.trim()) {
     return {
       status: 'error',
-      error: url.output || `Could not resolve remote URL for "${remote}".`,
+      error: url.output || `Could not resolve push URL for remote "${remote}".`,
     };
   }
-  if (/github\.com/i.test(url.output)) {
-    return { status: 'github' };
+  const pushUrls = url.output
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (pushUrls.length === 0) {
+    return {
+      status: 'error',
+      error: `Could not resolve push URL for remote "${remote}".`,
+    };
   }
-  return { status: 'allowed' };
+  if (pushUrls.some((u) => /github\.com/i.test(u))) {
+    return { status: 'github', remote };
+  }
+  return { status: 'allowed', remote };
 }
 
 export const gitPushTool: ToolDefinition = {
@@ -368,11 +444,11 @@ export const gitPushTool: ToolDefinition = {
     if (up.status === 'error') {
       return { success: false, output: up.error };
     }
-    const remoteCheck = await checkUpstreamRemote(up.upstream, cwd, ctx);
+    const remoteCheck = await checkPushRemote(up.upstream, cwd, ctx);
     if (remoteCheck.status === 'github') {
       return {
         success: false,
-        output: 'Command blocked: this push targets a GitHub remote. Use the sanitized publish pipeline (Git ▸ Publish) for public releases.',
+        output: `Command blocked: this push targets a GitHub remote (${remoteCheck.remote}). Use the sanitized publish pipeline (Git ▸ Publish) for public releases.`,
       };
     }
     if (remoteCheck.status === 'error') {
@@ -381,7 +457,7 @@ export const gitPushTool: ToolDefinition = {
         output: `Command blocked: could not verify the push destination remote URL (${remoteCheck.error}).`,
       };
     }
-    const result = await runGit(['push'], cwd, ctx, 'git_push', { timeoutMs: 30_000 });
+    const result = await runGit(['push', remoteCheck.remote], cwd, ctx, 'git_push', { timeoutMs: 30_000 });
     return result.success
       ? { success: true, output: result.output || 'Pushed.' }
       : { success: false, output: result.output };
