@@ -110,10 +110,15 @@ export interface RemoteMemoryEntry {
 export interface RemoteProviderInfo {
   id: string;
   name?: string;
+  displayName?: string;
   enabled: boolean;
   baseUrl?: string;
   connected?: boolean;
   modelCount?: number;
+  llamacppMode?: 'binary' | 'server';
+  llamacppBinaryPath?: string;
+  llamacppContextSize?: number;
+  llamacppArgs?: string[];
 }
 
 export interface RemoteMcpServer {

@@ -22,6 +22,14 @@ import {
   type VibeThemeId,
 } from '../../utils/theme';
 import { COLAB_NOTEBOOK_URL, parseColabConnectString } from '../../utils/colabConnect';
+import {
+  formatLlamaCliArgs,
+  getEngramPlePath,
+  hasQwen4EngramOffload,
+  parseLlamaCliArgs,
+  setEngramPlePath,
+  toggleQwen4EngramOffload,
+} from '../../utils/llamaCliArgs';
 
 const ModelsPanel = React.lazy(() => import('../Agent/ModelsPanel'));
 
@@ -63,6 +71,7 @@ interface ProviderLocalState {
   geminiApiKey: string;
   mode?: 'binary' | 'server';
   binaryPath?: string;
+  argsText?: string;
   contextSize?: number;
   modelsDir?: string;
   flashAttention?: boolean;
@@ -74,7 +83,7 @@ const DEFAULT_PROVIDER_STATE: Record<ProviderId, ProviderLocalState> = {
   openai: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: false, geminiApiKey: '' },
   google: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: true, geminiApiKey: '' },
   openrouter: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: false, geminiApiKey: '' },
-  llamacpp: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: 'http://localhost:11435', googleUseAntigravity: false, geminiApiKey: '', mode: 'server', contextSize: 32768, modelsDir: '', flashAttention: true },
+  llamacpp: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: 'http://localhost:11435', googleUseAntigravity: false, geminiApiKey: '', mode: 'server', argsText: '', contextSize: 32768, modelsDir: '', flashAttention: true },
 };
 
 const PROVIDER_IDS: ProviderId[] = ['ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp'];
@@ -183,6 +192,7 @@ const SettingsPanel: React.FC = () => {
             if (p.llamacppBinaryPath !== undefined) update.binaryPath = p.llamacppBinaryPath;
             if (p.llamacppContextSize !== undefined) update.contextSize = p.llamacppContextSize;
             if (p.llamacppModelsDir !== undefined) update.modelsDir = p.llamacppModelsDir;
+            if (p.llamacppArgs !== undefined) update.argsText = formatLlamaCliArgs(p.llamacppArgs);
           }
           next[pid] = { ...next[pid], ...update };
         }
@@ -315,16 +325,21 @@ const SettingsPanel: React.FC = () => {
                 errors.push(`llama.cpp: ${llamacppResult.error}`);
               }
             } else if (effectiveMode === 'binary' && local.binaryPath) {
-              const llamacppResult = await window.electronAPI.setLlamaCppConfig({
-                mode: 'binary',
-                binaryPath: local.binaryPath,
-                args: [],
-                contextSize: local.contextSize || 32768,
-                modelsDir: local.modelsDir,
-                flashAttention: local.flashAttention ?? true,
-              });
-              if (!llamacppResult.success && llamacppResult.error) {
-                errors.push(`llama.cpp: ${llamacppResult.error}`);
+              const parsedArgs = parseLlamaCliArgs(local.argsText || '');
+              if (!parsedArgs.ok) {
+                errors.push(`llama.cpp: ${parsedArgs.error}`);
+              } else {
+                const llamacppResult = await window.electronAPI.setLlamaCppConfig({
+                  mode: 'binary',
+                  binaryPath: local.binaryPath,
+                  args: parsedArgs.args,
+                  contextSize: local.contextSize || 32768,
+                  modelsDir: local.modelsDir,
+                  flashAttention: local.flashAttention ?? true,
+                });
+                if (!llamacppResult.success && llamacppResult.error) {
+                  errors.push(`llama.cpp: ${llamacppResult.error}`);
+                }
               }
             }
           } else if (llamacppApiKey !== undefined) {
@@ -901,6 +916,83 @@ const SettingsPanel: React.FC = () => {
                                   Custom directory to scan for GGUF model files
                                 </p>
                               </label>
+
+                              {(() => {
+                                const parsed = parseLlamaCliArgs(local.argsText || '');
+                                const engramOn = parsed.ok && hasQwen4EngramOffload(parsed.args);
+                                const plePath = parsed.ok ? getEngramPlePath(parsed.args) : '';
+                                return (
+                                  <div className="p-2.5 rounded border border-surface1 bg-mantle/50 space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <label className="flex items-center gap-2 cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={engramOn}
+                                          disabled={!parsed.ok}
+                                          onChange={(e) => {
+                                            if (!parsed.ok) return;
+                                            const nextArgs = toggleQwen4EngramOffload(parsed.args, e.target.checked);
+                                            updateProviderField(pid, 'argsText', formatLlamaCliArgs(nextArgs));
+                                          }}
+                                          className="accent-blue"
+                                        />
+                                        <span className="text-xs font-medium text-text">
+                                          Qwen4 Engram SSD Offload
+                                        </span>
+                                      </label>
+                                      <span className="text-[10px] text-subtext0 font-mono">
+                                        mmap + lazy + CPU embd
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] text-surface2 italic">
+                                      Adds <span className="font-mono text-subtext0">--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU</span> so Qwen4&apos;s n-gram table streams from SSD (~30% less RAM/VRAM).
+                                    </p>
+
+                                    <label className="block">
+                                      <span className="text-xs text-subtext0">Engram Table (<span className="font-mono">--ple</span> GGUF, optional)</span>
+                                      <input
+                                        value={plePath}
+                                        disabled={!parsed.ok}
+                                        onChange={(e) => {
+                                          if (!parsed.ok) return;
+                                          const nextArgs = setEngramPlePath(parsed.args, e.target.value);
+                                          updateProviderField(pid, 'argsText', formatLlamaCliArgs(nextArgs));
+                                        }}
+                                        onBlur={(e) => {
+                                          if (!parsed.ok) return;
+                                          const trimmed = e.target.value.trim();
+                                          if (trimmed !== e.target.value) {
+                                            const nextArgs = setEngramPlePath(parsed.args, trimmed);
+                                            updateProviderField(pid, 'argsText', formatLlamaCliArgs(nextArgs));
+                                          }
+                                        }}
+                                        placeholder="/path/to/Qwen4-engram-Q8_0.gguf"
+                                        className="input text-xs w-full mt-0.5 font-mono"
+                                      />
+                                      <p className="text-[10px] text-surface2 mt-1 italic">
+                                        Optional mix-and-match Engram table (IQ4_NL, Q5_1, Q8_0, BF16) passed via <span className="font-mono">--ple</span>.
+                                      </p>
+                                    </label>
+
+                                    <label className="block">
+                                      <span className="text-xs text-subtext0">Extra CLI Arguments</span>
+                                      <input
+                                        value={local.argsText || ''}
+                                        onChange={(e) => updateProviderField(pid, 'argsText', e.target.value)}
+                                        placeholder="-ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --ple /path/to/engram.gguf"
+                                        className="input text-xs w-full mt-0.5 font-mono"
+                                      />
+                                      {!parsed.ok ? (
+                                        <p className="text-[10px] text-red mt-1">{parsed.error}</p>
+                                      ) : (
+                                        <p className="text-[10px] text-surface2 mt-1 italic">
+                                          Passed verbatim as argv tokens to <span className="font-mono">llama-cli</span> (supports quotes for paths with spaces).
+                                        </p>
+                                      )}
+                                    </label>
+                                  </div>
+                                );
+                              })()}
                             </>
                           )}
 
@@ -1160,16 +1252,16 @@ const SettingsPanel: React.FC = () => {
                         Binary Mode (Direct subprocess)
                       </div>
                       <p className="text-[10px] text-subtext0">
-                        Runs <span className="font-mono text-text bg-surface0 px-1 rounded">llama-cli</span> as a subprocess. Set the binary path above.
+                        Runs <span className="font-mono text-text bg-surface0 px-1 rounded">llama-cli</span> as a subprocess with any Extra CLI Arguments (including Qwen4 Engram SSD offload &amp; <span className="font-mono text-text bg-surface0 px-1 rounded">--ple</span>).
                       </p>
                       <div
                         className="bg-surface0 rounded p-1.5 cursor-pointer hover:bg-surface1 transition-colors"
                         onClick={() => navigator.clipboard.writeText(
-                          `llama-cli -m /path/to/model.gguf -c ${providerState.llamacpp.contextSize || 32768} -ngl 99 --flash-attn --json --log-disable`
+                          `llama-cli -m /path/to/model.gguf -c ${providerState.llamacpp.contextSize || 32768} --flash-attn --json --log-disable ${providerState.llamacpp.argsText?.trim() || '-ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU'}`
                         )}
                       >
                         <p className="text-[10px] font-mono text-text break-all">
-                          llama-cli -m /path/to/model.gguf -c {providerState.llamacpp.contextSize || 32768} -ngl 99 --flash-attn --json --log-disable
+                          llama-cli -m /path/to/model.gguf -c {providerState.llamacpp.contextSize || 32768} --flash-attn --json --log-disable {providerState.llamacpp.argsText?.trim() || '-ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU'}
                         </p>
                         <p className="text-[10px] text-subtext0 mt-0.5">click to copy (used by vibe internally)</p>
                       </div>

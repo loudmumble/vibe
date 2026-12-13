@@ -27,6 +27,14 @@ jest.mock('../identity', () => ({
 import { send } from '../transport';
 import { vibeApi, safeRpc, isDesktopOnlyChannel } from '../vibeApi';
 import { COLAB_NOTEBOOK_URL, isProtectedDesktopTransport, parseColabConnectString } from '../colabConnect';
+import {
+  formatLlamaCliArgs,
+  getEngramPlePath,
+  hasQwen4EngramOffload,
+  parseLlamaCliArgs,
+  setEngramPlePath,
+  toggleQwen4EngramOffload,
+} from '../llamaCliArgs';
 import { useConnectionStore } from '../../stores/connectionStore';
 
 beforeEach(() => {
@@ -255,5 +263,41 @@ describe('Mobile Google Colab GPU Backend (positive & negative)', () => {
     expect(isProtectedDesktopTransport('192.168.1.42', true)).toBe(true);
     expect(isProtectedDesktopTransport('100.88.12.34', false)).toBe(true);
     expect(isProtectedDesktopTransport('127.0.0.1', false)).toBe(true);
+  });
+});
+
+describe('Mobile llama.cpp Binary Mode Extra CLI Args & Qwen4 Engram (positive & negative)', () => {
+  it('POSITIVE: toggles Engram SSD offload + --ple path, round-trips quotes, and saves via configureProvider RPC', async () => {
+    const withOffload = toggleQwen4EngramOffload(['-ngl', '99'], true);
+    expect(hasQwen4EngramOffload(withOffload)).toBe(true);
+
+    const withPle = setEngramPlePath(withOffload, '/mnt/ssd/my models/engram-Q8_0.gguf');
+    expect(getEngramPlePath(withPle)).toBe('/mnt/ssd/my models/engram-Q8_0.gguf');
+
+    const formatted = formatLlamaCliArgs(withPle);
+    const parsed = parseLlamaCliArgs(formatted);
+    expect(parsed).toEqual({ ok: true, args: withPle });
+
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ success: true, result: { success: true, persisted: true } }),
+    });
+    const res = await vibeApi.configureProvider('llamacpp', {
+      skipEmbeddingSync: true,
+      llamacpp: { args: withPle },
+    });
+    expect(res.success).toBe(true);
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+    expect(body).toEqual({
+      channel: 'orchestrator:configure-provider',
+      args: ['llamacpp', { skipEmbeddingSync: true, llamacpp: { args: withPle } }],
+    });
+  });
+
+  it('NEGATIVE: rejects unclosed quotes, newlines, NUL bytes, and empty quoted tokens', () => {
+    expect(parseLlamaCliArgs('--ple "/unclosed').ok).toBe(false);
+    expect(parseLlamaCliArgs('--load-mode mmap\n-ot per_layer_token_embd=CPU').ok).toBe(false);
+    expect(parseLlamaCliArgs('--ple \u0000bad').ok).toBe(false);
+    expect(parseLlamaCliArgs('--ple ""').ok).toBe(false);
   });
 });

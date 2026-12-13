@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { View, Text, TouchableOpacity, TextInput, Linking, StyleSheet, ActivityIndicator } from 'react-native';
 import { vibeApi, type RemoteMcpServer, type RemoteProviderInfo } from '../../services/vibeApi';
 import {
@@ -6,6 +6,14 @@ import {
   isProtectedDesktopTransport,
   parseColabConnectString,
 } from '../../services/colabConnect';
+import {
+  formatLlamaCliArgs,
+  getEngramPlePath,
+  hasQwen4EngramOffload,
+  parseLlamaCliArgs,
+  setEngramPlePath,
+  toggleQwen4EngramOffload,
+} from '../../services/llamaCliArgs';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
 
@@ -28,8 +36,13 @@ export function RemoteSettingsPanel() {
   const [colabInput, setColabInput] = useState('');
   const [colabBusy, setColabBusy] = useState(false);
   const [colabMsg, setColabMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [llamaArgsOpen, setLlamaArgsOpen] = useState(false);
+  const [llamaArgsText, setLlamaArgsText] = useState('');
+  const llamaArgsDirtyRef = useRef(false);
+  const [llamaArgsBusy, setLlamaArgsBusy] = useState(false);
+  const [llamaArgsMsg, setLlamaArgsMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceSyncArgs = false) => {
     setLoading(true);
     const [provRes, permRes, sbRes, mcpRes, stRes] = await Promise.all([
       vibeApi.listProviders(),
@@ -41,6 +54,15 @@ export function RemoteSettingsPanel() {
 
     if (provRes.success && Array.isArray(provRes.result?.providers)) {
       setProviders(provRes.result.providers);
+      const llamaProv = provRes.result.providers.find((p) => p.id === 'llamacpp');
+      if (llamaProv) {
+        if (llamaProv.llamacppMode === 'binary') {
+          setLlamaArgsOpen(true);
+        }
+        if ((forceSyncArgs || !llamaArgsDirtyRef.current) && Array.isArray(llamaProv.llamacppArgs)) {
+          setLlamaArgsText(formatLlamaCliArgs(llamaProv.llamacppArgs));
+        }
+      }
     }
     if (permRes.success && permRes.result) {
       if (permRes.result.mode) setPermMode(permRes.result.mode);
@@ -175,6 +197,42 @@ export function RemoteSettingsPanel() {
     setColabBusy(false);
   };
 
+  const handleSaveLlamaArgs = async () => {
+    const parsed = parseLlamaCliArgs(llamaArgsText);
+    if (!parsed.ok) {
+      setLlamaArgsMsg({ ok: false, text: parsed.error });
+      return;
+    }
+    setLlamaArgsBusy(true);
+    setLlamaArgsMsg(null);
+    const res = await vibeApi.configureProvider('llamacpp', {
+      skipEmbeddingSync: true,
+      llamacpp: { args: parsed.args },
+    });
+    if (!res.success || res.result?.success === false) {
+      setLlamaArgsMsg({
+        ok: false,
+        text: res.result?.error || res.error || 'Failed to save llama.cpp binary CLI args',
+      });
+      setLlamaArgsBusy(false);
+      return;
+    }
+    llamaArgsDirtyRef.current = false;
+    setLlamaArgsMsg({
+      ok: true,
+      text: parsed.args.length > 0
+        ? `Saved ${parsed.args.length} binary CLI arg${parsed.args.length === 1 ? '' : 's'} on desktop`
+        : 'Cleared extra binary CLI args on desktop',
+    });
+    await load(true);
+    setLlamaArgsBusy(false);
+  };
+
+  const llamaProvider = providers.find((p) => p.id === 'llamacpp');
+  const parsedLlamaArgs = parseLlamaCliArgs(llamaArgsText);
+  const engramOffloadOn = parsedLlamaArgs.ok && hasQwen4EngramOffload(parsedLlamaArgs.args);
+  const engramPlePath = parsedLlamaArgs.ok ? getEngramPlePath(parsedLlamaArgs.args) : '';
+
   return (
     <View style={styles.section}>
       <View style={styles.rowBetween}>
@@ -246,6 +304,82 @@ export function RemoteSettingsPanel() {
           </Text>
         ) : null}
       </View>
+
+      {llamaProvider && (
+        <View style={styles.subBlock}>
+          <TouchableOpacity
+            style={styles.rowBetween}
+            onPress={() => setLlamaArgsOpen((v) => !v)}
+          >
+            <Text style={styles.subTitle}>
+              ⚙ llama.cpp Binary · Engram &amp; Extra CLI Args ({llamaProvider.llamacppMode ?? 'server'})
+            </Text>
+            <Text style={styles.linkText}>{llamaArgsOpen ? 'Hide ▲' : 'Edit ▼'}</Text>
+          </TouchableOpacity>
+          {llamaArgsOpen && (
+            <>
+              <TouchableOpacity
+                style={styles.row}
+                disabled={!parsedLlamaArgs.ok}
+                onPress={() => {
+                  if (!parsedLlamaArgs.ok) return;
+                  const next = toggleQwen4EngramOffload(parsedLlamaArgs.args, !engramOffloadOn);
+                  setLlamaArgsText(formatLlamaCliArgs(next));
+                  llamaArgsDirtyRef.current = true;
+                }}
+              >
+                <Text style={styles.label}>Qwen4 Engram SSD Offload</Text>
+                <Text style={[styles.value, { color: engramOffloadOn ? colors.green : colors.overlay1 }]}>
+                  {engramOffloadOn ? 'ON' : 'OFF'}
+                </Text>
+              </TouchableOpacity>
+              <TextInput
+                style={styles.colabInput}
+                value={engramPlePath}
+                editable={parsedLlamaArgs.ok}
+                onChangeText={(val) => {
+                  if (!parsedLlamaArgs.ok) return;
+                  const next = setEngramPlePath(parsedLlamaArgs.args, val);
+                  setLlamaArgsText(formatLlamaCliArgs(next));
+                  llamaArgsDirtyRef.current = true;
+                }}
+                placeholder="Engram Table --ple path (e.g. /path/to/engram-Q8_0.gguf)"
+                placeholderTextColor={colors.overlay0}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <View style={styles.colabRow}>
+                <TextInput
+                  style={styles.colabInput}
+                  value={llamaArgsText}
+                  onChangeText={(val) => {
+                    setLlamaArgsText(val);
+                    llamaArgsDirtyRef.current = true;
+                  }}
+                  placeholder="-ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU"
+                  placeholderTextColor={colors.overlay0}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <TouchableOpacity
+                  style={[styles.colabBtn, (llamaArgsBusy || !parsedLlamaArgs.ok) && styles.colabBtnDisabled]}
+                  disabled={llamaArgsBusy || !parsedLlamaArgs.ok}
+                  onPress={handleSaveLlamaArgs}
+                >
+                  <Text style={styles.colabBtnText}>{llamaArgsBusy ? '…' : 'Save'}</Text>
+                </TouchableOpacity>
+              </View>
+              {!parsedLlamaArgs.ok ? (
+                <Text style={[styles.colabMsg, { color: colors.red }]}>{parsedLlamaArgs.error}</Text>
+              ) : llamaArgsMsg ? (
+                <Text style={[styles.colabMsg, { color: llamaArgsMsg.ok ? colors.green : colors.red }]}>
+                  {llamaArgsMsg.text}
+                </Text>
+              ) : null}
+            </>
+          )}
+        </View>
+      )}
 
       {providers.length > 0 && (
         <View style={styles.subBlock}>

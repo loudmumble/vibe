@@ -156,6 +156,11 @@ describe('colab/vibe-llm-server.ipynb artifact integrity & security', () => {
     expect(allSource).toContain('runtime.unassign()');
     expect(allSource).toContain('tailscale", "serve"');
     expect(allSource).toContain('if not os.path.isdir(LLAMA_SRC_DIR):');
+    expect(allSource).toContain('ENABLE_ENGRAM_SSD_OFFLOAD');
+    expect(allSource).toContain('ENGRAM_PLE_PATH');
+    expect(allSource).toContain('EXTRA_LLAMA_ARGS');
+    expect(allSource).toContain('FORBIDDEN_OVERRIDE_FLAGS');
+    expect(allSource).toContain('per_layer_token_embd=CPU');
 
     // Negative check: ensure no accidental hardcoded API keys or tokens were committed
     expect(allSource).not.toMatch(/\bsk-[A-Za-z0-9]{16,}\b/);

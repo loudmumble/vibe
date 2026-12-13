@@ -152,4 +152,66 @@ describe('Qwen4-35B-A3B (Unsloth Q8_0) full compatibility', () => {
     );
     expect(imageFollowup).toBeDefined();
   });
+
+  it('forwards binary-mode extra CLI args for Qwen4 Engram SSD offload & --ple without duplicating --flash-attn', () => {
+    const provider = new LlamaCppProvider();
+    provider.configure({
+      id: 'llamacpp',
+      enabled: true,
+      llamacpp: {
+        mode: 'binary',
+        binaryPath: '/usr/local/bin/llama-cli',
+        contextSize: 65536,
+        flashAttention: true,
+        args: [
+          '-ngl', '99',
+          '--flash-attn', 'on',
+          '--load-mode', 'mmap',
+          '--lazy-mode', 'on',
+          '-ot', 'per_layer_token_embd=CPU',
+          '--ple', '/mnt/ssd/my models/Qwen4-engram-Q8_0.gguf',
+        ],
+      },
+    });
+
+    const argv = provider.buildBinaryArgs(
+      {
+        model: 'Qwen4-35B-A3B-Q8_0',
+        enableThinking: false,
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      '/mnt/ssd/Qwen4-35B-A3B.gguf',
+    );
+
+    expect(argv).toContain('--load-mode');
+    expect(argv).toContain('mmap');
+    expect(argv).toContain('--lazy-mode');
+    expect(argv).toContain('on');
+    expect(argv).toContain('-ot');
+    expect(argv).toContain('per_layer_token_embd=CPU');
+    expect(argv).toContain('--ple');
+    expect(argv).toContain('/mnt/ssd/my models/Qwen4-engram-Q8_0.gguf');
+    // Non-thinking Qwen4 temp (0.7) forwarded from request.enableThinking = false
+    expect(argv[argv.indexOf('--temp') + 1]).toBe('0.7');
+    // Avoid duplicate --flash-attn when user explicitly supplied --flash-attn on
+    expect(argv.filter((a) => a === '--flash-attn')).toHaveLength(1);
+  });
+
+  it('sanitizes llama.cpp extra CLI args in main process and rejects malformed or control-char inputs', async () => {
+    const { sanitizeLlamaCliArgs } = await import('./llama-cli-args');
+    expect(sanitizeLlamaCliArgs(undefined)).toEqual({ ok: true, args: undefined });
+    expect(
+      sanitizeLlamaCliArgs(['--load-mode', 'mmap', '--lazy-mode', 'on', '-ot', 'per_layer_token_embd=CPU', '--ple', '/models/e.gguf']),
+    ).toEqual({
+      ok: true,
+      args: ['--load-mode', 'mmap', '--lazy-mode', 'on', '-ot', 'per_layer_token_embd=CPU', '--ple', '/models/e.gguf'],
+    });
+
+    expect(sanitizeLlamaCliArgs('--load-mode mmap').ok).toBe(false);
+    expect(sanitizeLlamaCliArgs(['']).ok).toBe(false);
+    expect(sanitizeLlamaCliArgs(['--ple', '/bad\npath']).ok).toBe(false);
+    expect(sanitizeLlamaCliArgs(['--ple', '/bad\u0000path']).ok).toBe(false);
+    expect(sanitizeLlamaCliArgs([123]).ok).toBe(false);
+    expect(sanitizeLlamaCliArgs(Array.from({ length: 129 }, (_, i) => `-x${i}`)).ok).toBe(false);
+  });
 });

@@ -1420,6 +1420,7 @@ export interface ProviderInfo {
   llamacppBinaryPath?: string;
   llamacppContextSize?: number;
   llamacppModelsDir?: string;
+  llamacppArgs?: string[];
 }
 
 export interface OrchestratorProvidersResponse {
@@ -1439,10 +1440,14 @@ export interface ProviderConfigUpdate {
     geminiApiKey?: string;
   };
   llamacpp?: {
-    binaryPath: string;
+    mode?: 'binary' | 'server';
+    baseUrl?: string;
+    binaryPath?: string;
     args?: string[];
     cwd?: string;
     contextSize?: number;
+    modelsDir?: string;
+    flashAttention?: boolean;
   };
 }
 

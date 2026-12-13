@@ -81,6 +81,7 @@ import {
   type CustomPersonaConfig,
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
+import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
 import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
 import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
@@ -1931,7 +1932,22 @@ function registerOrchestratorHandlers(): void {
     if (mode === 'binary' && !config.binaryPath?.trim()) {
       return { success: false, error: 'Binary path is required when using binary mode' };
     }
+    const argsCheck = sanitizeLlamaCliArgs(config.args);
+    if (!argsCheck.ok) {
+      return { success: false, error: argsCheck.error };
+    }
     const settings = providerRegistry.getSettings();
+    const prevProvider: ProviderConfig | undefined = settings.providers.llamacpp
+      ? {
+          ...settings.providers.llamacpp,
+          llamacpp: settings.providers.llamacpp.llamacpp
+            ? {
+                ...settings.providers.llamacpp.llamacpp,
+                args: [...(settings.providers.llamacpp.llamacpp.args ?? [])],
+              }
+            : undefined,
+        }
+      : undefined;
     if (!settings.providers.llamacpp) {
       settings.providers.llamacpp = { id: 'llamacpp', enabled: false };
     }
@@ -1949,7 +1965,7 @@ function registerOrchestratorHandlers(): void {
       mode: config.mode ?? 'binary',
       baseUrl: serverUrl ?? config.baseUrl,
       binaryPath: config.binaryPath ?? '',
-      args: config.args ?? [],
+      args: argsCheck.args !== undefined ? argsCheck.args : (prevProvider?.llamacpp?.args ?? []),
       cwd: config.cwd,
       contextSize: config.contextSize ?? settings.providers.llamacpp.llamacpp?.contextSize ?? 32768,
       flashAttention: config.flashAttention ?? true,
@@ -1967,7 +1983,20 @@ function registerOrchestratorHandlers(): void {
     }
     const tiers = [config.tier1Model, config.tier2Model, config.tier3Model].filter(Boolean);
     const tieringNote = config.tierRoutingEnabled && tiers.length > 0 ? ` [3-tier: ${tiers.join(' + ')}]` : '';
-    saveProviderSettings(settings);
+    const persisted = saveProviderSettings(settings);
+    if (!persisted) {
+      if (prevProvider) {
+        settings.providers.llamacpp = prevProvider;
+        if (llamacppProvider && 'configure' in llamacppProvider) {
+          llamacppProvider.configure(prevProvider);
+        }
+      }
+      return {
+        success: false,
+        persisted: false,
+        error: 'Failed to persist llama.cpp settings to disk; live provider configuration was rolled back',
+      };
+    }
     const llamacppServer = resolveLlamaCppServer(settings.providers.llamacpp);
     getEmbeddingService()?.setLlamaCppServer(llamacppServer.baseUrl, llamacppServer.apiKey);
     log.info('[orchestrator:set-llamacpp-config] mode=' + (config.mode ?? 'binary') + ' baseUrl=' + (config.baseUrl ?? 'local') + ' binary=' + (config.binaryPath ?? '') + tieringNote);
@@ -2993,6 +3022,7 @@ function registerOrchestratorHandlers(): void {
         llamacppBinaryPath: pid === 'llamacpp' ? (config.llamacpp?.binaryPath ?? '') : undefined,
         llamacppContextSize: pid === 'llamacpp' ? (config.llamacpp?.contextSize ?? 32768) : undefined,
         llamacppModelsDir: pid === 'llamacpp' ? (config.llamacpp?.modelsDir ?? '') : undefined,
+        llamacppArgs: pid === 'llamacpp' ? [...(config.llamacpp?.args ?? [])] : undefined,
       };
     });
 
@@ -3074,15 +3104,21 @@ function registerOrchestratorHandlers(): void {
       }
 
       if (pid === 'llamacpp') {
+        const argsCheck = sanitizeLlamaCliArgs(update.llamacpp?.args);
+        if (!argsCheck.ok) {
+          return { success: false, error: argsCheck.error };
+        }
+        const prevLlama = current.llamacpp ?? {
+          mode: 'server' as const,
+          baseUrl: 'http://localhost:11435',
+          binaryPath: '',
+          args: [],
+          contextSize: 32768,
+        };
         merged.llamacpp = {
-          ...(current.llamacpp ?? {
-            mode: 'server',
-            baseUrl: 'http://localhost:11435',
-            binaryPath: '',
-            args: [],
-            contextSize: 32768,
-          }),
+          ...prevLlama,
           ...(update.llamacpp ?? {}),
+          args: argsCheck.args !== undefined ? argsCheck.args : [...(prevLlama.args ?? [])],
         };
         // One server, two URL fields: an explicit outer URL in this update moves
         // the nested one too, then both are stored in the same normalised form.
