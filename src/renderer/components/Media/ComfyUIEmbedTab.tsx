@@ -47,7 +47,10 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
   } = useMediaStore();
 
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const activeWorkspaceRef = useRef(workspaceRoot);
+  activeWorkspaceRef.current = workspaceRoot;
   const [embedError, setEmbedError] = useState<string | null>(null);
+  const [pendingApprovalOrigin, setPendingApprovalOrigin] = useState<string | null>(null);
   const [embedLoading, setEmbedLoading] = useState(false);
   const [selectedPreset, setSelectedPreset] = useState('image-txt2img');
   const [running, setRunning] = useState(false);
@@ -87,6 +90,7 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
     const syncShowOrBounds = async () => {
       const bounds = readHostBounds();
       if (!bounds || bounds.width < 10 || bounds.height < 10) {
+        shownOnce = false;
         await window.electronAPI.mediaEmbedHide();
         return;
       }
@@ -94,11 +98,16 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
         shownOnce = true;
         setEmbedLoading(true);
         setEmbedError(null);
+        setPendingApprovalOrigin(null);
         const res = await window.electronAPI.mediaEmbedShow(bounds);
         if (cancelled) return;
         setEmbedLoading(false);
         if (!res.success) {
+          shownOnce = false;
           setEmbedError(res.error || 'Could not load embedded ComfyUI graph');
+          if (res.needsOriginApproval && res.pendingOrigin) {
+            setPendingApprovalOrigin(res.pendingOrigin);
+          }
         }
       } else {
         await window.electronAPI.mediaEmbedBounds(bounds);
@@ -134,11 +143,38 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
 
   const handleReloadEmbed = async () => {
     setEmbedError(null);
+    setPendingApprovalOrigin(null);
     setEmbedLoading(true);
     const res = await window.electronAPI.mediaEmbedReload();
     setEmbedLoading(false);
     if (!res.success) {
       setEmbedError(res.error || 'Failed to reload ComfyUI');
+      if (res.needsOriginApproval && res.pendingOrigin) {
+        setPendingApprovalOrigin(res.pendingOrigin);
+      }
+    }
+  };
+
+  const handleApprovePendingOrigin = async () => {
+    if (!pendingApprovalOrigin) return;
+    setEmbedLoading(true);
+    setEmbedError(null);
+    const approveRes = await window.electronAPI.mediaEmbedApproveOrigin(pendingApprovalOrigin);
+    if (!approveRes.success) {
+      setEmbedLoading(false);
+      setEmbedError(approveRes.error || 'Failed to approve ComfyUI origin');
+      return;
+    }
+    setPendingApprovalOrigin(null);
+    const bounds = readHostBounds();
+    if (bounds && bounds.width >= 10 && bounds.height >= 10) {
+      const showRes = await window.electronAPI.mediaEmbedShow(bounds);
+      setEmbedLoading(false);
+      if (!showRes.success) {
+        setEmbedError(showRes.error || 'Could not load approved ComfyUI origin');
+      }
+    } else {
+      setEmbedLoading(false);
     }
   };
 
@@ -186,11 +222,13 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
   };
 
   const handleRunCanvasWorkflow = async () => {
-    if (!workspaceRoot) {
+    const submittedWorkspace = workspaceRoot;
+    if (!submittedWorkspace) {
       setStatusBanner({ ok: false, text: 'Open a workspace folder first so outputs can be saved.' });
       return;
     }
-    if (!customWorkflowJson.trim()) {
+    const { customWorkflowJson: currentJson, customWorkflowOverrides: currentOverrides } = useMediaStore.getState();
+    if (!currentJson.trim()) {
       setStatusBanner({ ok: false, text: 'Load a preset or workflow_api.json first.' });
       return;
     }
@@ -198,9 +236,9 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
     setStatusBanner(null);
     try {
       const res = await window.electronAPI.mediaRunCustomWorkflow({
-        rawJson: customWorkflowJson,
-        overrides: customWorkflowOverrides,
-        workspaceRoot,
+        rawJson: currentJson,
+        overrides: currentOverrides,
+        workspaceRoot: submittedWorkspace,
       });
       if (!res.success) {
         setStatusBanner({ ok: false, text: res.error || 'Workflow run failed' });
@@ -210,9 +248,11 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
           ok: true,
           text: `Saved ${res.outputs?.length ?? 0} output(s)${first ? ` → ${first.relativePath}` : ''}`,
         });
-        await refreshGallery(workspaceRoot);
-        if (first && onOpenAssetInEditor) {
-          onOpenAssetInEditor(first.filePath);
+        if (activeWorkspaceRef.current === submittedWorkspace) {
+          await refreshGallery(submittedWorkspace);
+          if (first && onOpenAssetInEditor && activeWorkspaceRef.current === submittedWorkspace) {
+            onOpenAssetInEditor(first.filePath);
+          }
         }
       }
     } catch (err) {
@@ -364,18 +404,35 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
           ) : embedError ? (
             <div className="max-w-md text-center space-y-2 p-4">
               <div className="text-xs text-red">{embedError}</div>
-              <p className="text-[11px] text-subtext0">
-                Make sure ComfyUI is running (or connected via Google Colab in Media Studio Setup), or switch to{' '}
-                <strong className="text-mauve">Vibe Node Canvas</strong> to inspect and edit workflows offline.
-              </p>
-              <div className="flex justify-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void handleReloadEmbed()}
-                  className="px-3 py-1 rounded bg-surface0 text-text text-xs hover:bg-surface1"
-                >
-                  ↻ Retry Live ComfyUI
-                </button>
+              {pendingApprovalOrigin ? (
+                <p className="text-[11px] text-subtext0">
+                  Confirm that you trust <code className="text-text">{pendingApprovalOrigin}</code> before Vibe loads it
+                  inside the embedded ComfyUI view.
+                </p>
+              ) : (
+                <p className="text-[11px] text-subtext0">
+                  Make sure ComfyUI is running (or connected via Google Colab in Media Studio Setup), or switch to{' '}
+                  <strong className="text-mauve">Vibe Node Canvas</strong> to inspect and edit workflows offline.
+                </p>
+              )}
+              <div className="flex justify-center flex-wrap gap-2 pt-1">
+                {pendingApprovalOrigin ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleApprovePendingOrigin()}
+                    className="px-3 py-1 rounded bg-green/25 text-green text-xs font-medium hover:bg-green/35"
+                  >
+                    ✓ Approve &amp; Load {pendingApprovalOrigin}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleReloadEmbed()}
+                    className="px-3 py-1 rounded bg-surface0 text-text text-xs hover:bg-surface1"
+                  >
+                    ↻ Retry Live ComfyUI
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setVisualGraphMode('canvas')}

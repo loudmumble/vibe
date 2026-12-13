@@ -31,6 +31,7 @@ import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   runLifecycleHook,
+  runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
 } from '../harness-middleware';
 import {
@@ -643,6 +644,53 @@ export class MythosAgentLoop {
       }
     }
 
+    const postRunGoal = options.goalContract ?? this.sessionManager.getGoalContract();
+    if (postRunGoal && !planMode && !signal?.aborted) {
+      const latestAssistant = [...this.sessionManager.buildSessionContext().messages]
+        .reverse()
+        .find((m) => m.role === 'assistant')?.content ?? '';
+      await runSharedGoalVerificationGate({
+        cwd: this.cwd,
+        requestId,
+        contract: postRunGoal,
+        config: options.goalWorkflowConfig,
+        assistantSummary: latestAssistant,
+        sessionManager: this.sessionManager,
+        providerRegistry: this.providerRegistry,
+        authorProvider: providerId,
+        authorModel: modelName,
+        signal,
+        runAuthorTurn: async (remediationPrompt) => {
+          const prevLen = this.sessionManager.buildSessionContext().messages.length;
+          await this.run({
+            ...options,
+            requestId: `${requestId}-goalrem-${Date.now()}`,
+            userMessage: remediationPrompt,
+            autoAudit: false,
+            ralphLoop: false,
+            goalWorkflowConfig: {
+              ...options.goalWorkflowConfig,
+              pinGoalInCompaction: options.goalWorkflowConfig?.pinGoalInCompaction ?? true,
+              autoEnrichContext: false,
+              icmKickoffEnabled: options.goalWorkflowConfig?.icmKickoffEnabled ?? false,
+              strictDeterministicTools: options.goalWorkflowConfig?.strictDeterministicTools ?? true,
+              geometricGateEnabled: false,
+              deterministicVerifyFirst: false,
+              maxRemediationRetries: 0,
+              gateStrictness: options.goalWorkflowConfig?.gateStrictness ?? 'balanced',
+              verifyCommand: options.goalWorkflowConfig?.verifyCommand ?? '',
+            },
+            maxIterOverride: Math.min(8, effectiveMaxIter),
+          });
+          const msgs = this.sessionManager.buildSessionContext().messages.slice(prevLen);
+          const lastAsst = [...msgs].reverse().find((m) => m.role === 'assistant');
+          return lastAsst?.content ?? '';
+        },
+        emit: (ev) => this.emit(ev),
+        logPrefix: '[OpenMythos]',
+      });
+    }
+
     if (autoAudit && !planMode && !signal?.aborted) {
       await runSharedPostTurnAudit({
         cwd: this.cwd,
@@ -746,6 +794,8 @@ export class MythosAgentLoop {
       allTools: [],
       agent,
       planMode,
+      goalContract: this.sessionManager.getGoalContract(),
+      goalEnrichmentBlock: null,
     });
     // CRITICAL: Strip tool calls from reasoning pass history. The model sees previous
     // tool calls and re-generates them, causing the recurrence loop to repeat the same
@@ -902,6 +952,7 @@ export class MythosAgentLoop {
     const contextUsagePct = this.currentContextLimit > 0
       ? Math.round((this.sessionManager.getTokenUsage() / this.currentContextLimit) * 100)
       : 0;
+    const mythosGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
     const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
       cwd: this.cwd,
       sessionId: this.sessionManager.getSessionId(),
@@ -910,6 +961,8 @@ export class MythosAgentLoop {
       planMode,
       compactionMode,
       contextUsagePct,
+      goalContract: this.sessionManager.getGoalContract(),
+      goalWorkflowConfig: mythosGoalConfig,
     });
     if (this.currentUltrawork) {
       supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');

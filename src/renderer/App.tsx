@@ -274,6 +274,7 @@ const App: React.FC = () => {
   const rightPanelRef = useRef<RightPanel>('agent');
   const [currentPath,       setCurrentPath]       = useState<string | null>(null);
   const [showQuickOpen,     setShowQuickOpen]     = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showShortcuts,     setShowShortcuts]     = useState(false);
   const [firstRunDismissed, setFirstRunDismissed] = useState(() => {
     try { return localStorage.getItem('vibe_setup_complete_v1') === 'true'; }
@@ -1444,7 +1445,7 @@ const App: React.FC = () => {
                     <ErrorBoundary name="ComfyUI Graph">
                       <ComfyUIEmbedTab
                         workspaceRoot={currentPath || orchestratorCwd || ''}
-                        suspendEmbed={showQuickOpen || showShortcuts || orchExpanded || !firstRunComplete}
+                        suspendEmbed={showQuickOpen || showCommandPalette || showShortcuts || orchExpanded || !firstRunComplete}
                         onOpenAssetInEditor={(p) => void handleFileOpen(p)}
                       />
                     </ErrorBoundary>
@@ -1564,7 +1565,7 @@ const App: React.FC = () => {
                       <ErrorBoundary name="ComfyUI Graph">
                         <ComfyUIEmbedTab
                           workspaceRoot={currentPath || orchestratorCwd || ''}
-                          suspendEmbed={showQuickOpen || showShortcuts || !firstRunComplete}
+                          suspendEmbed={showQuickOpen || showCommandPalette || showShortcuts || !firstRunComplete}
                           onOpenAssetInEditor={(p) => void handleFileOpen(p)}
                         />
                       </ErrorBoundary>
@@ -1696,6 +1697,7 @@ const App: React.FC = () => {
       )}
 
       <CommandPalette
+        onOpenChange={setShowCommandPalette}
         onSwitchBottomPanel={(p) => switchBottomPanel(p as BottomPanel)}
         onSwitchRightPanel={(p) => switchRightPanel(p as RightPanel)}
         onShowBottom={() => setShowBottom(true)}

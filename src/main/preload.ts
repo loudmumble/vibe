@@ -353,6 +353,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorStopAllBackgroundActivities: ()                  => ipcRenderer.invoke('orchestrator:background-activity-stop-all'),
   orchestratorSetBackgroundPreferences: (prefs: { passiveOptimizationEnabled?: boolean; llmMemoryExtractionEnabled?: boolean }) =>
     ipcRenderer.invoke('orchestrator:set-background-preferences', prefs),
+  orchestratorGetGoalWorkflowConfig: () =>
+    ipcRenderer.invoke('orchestrator:get-goal-workflow-config'),
+  orchestratorSetGoalWorkflowConfig: (patch: Record<string, unknown>) =>
+    ipcRenderer.invoke('orchestrator:set-goal-workflow-config', patch),
+  orchestratorGetGoalContract: () =>
+    ipcRenderer.invoke('orchestrator:get-goal-contract'),
+  orchestratorClearGoalContract: () =>
+    ipcRenderer.invoke('orchestrator:clear-goal-contract'),
   onOrchestratorBackgroundActivities: (cb: (activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number; status?: 'running' | 'stopping' | 'stop_failed'; stopError?: string }>) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number; status?: 'running' | 'stopping' | 'stop_failed'; stopError?: string }>) => cb(activities);
     ipcRenderer.on('orchestrator:background-activities', handler);
@@ -964,6 +972,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   mediaInventory:         () => ipcRenderer.invoke('media:inventory'),
   mediaFreeVram:          () => ipcRenderer.invoke('media:free-vram'),
   mediaCancelJob:         (jobId?: string) => ipcRenderer.invoke('media:cancel-job', jobId),
+  mediaJobStatus:         (jobId: string) => ipcRenderer.invoke('media:job-status', jobId),
   mediaStartLocal:        (dir?: string, pythonPath?: string) => ipcRenderer.invoke('media:start-local', dir, pythonPath),
   mediaStopLocal:         () => ipcRenderer.invoke('media:stop-local'),
   mediaRunBuiltin:        (payload: Record<string, unknown>) => ipcRenderer.invoke('media:run-builtin', payload),
@@ -975,6 +984,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   mediaEmbedHide:         () => ipcRenderer.invoke('media:embed-hide'),
   mediaEmbedReload:       () => ipcRenderer.invoke('media:embed-reload'),
   mediaEmbedStatus:       () => ipcRenderer.invoke('media:embed-status'),
+  mediaEmbedApproveOrigin:(origin: string) => ipcRenderer.invoke('media:embed-approve-origin', origin),
   mediaListGallery:       (workspaceRoot: string, subdir?: string) => ipcRenderer.invoke('media:list-gallery', workspaceRoot, subdir),
   mediaReadAsset:         (filePath: string, workspaceRoot?: string) => ipcRenderer.invoke('media:read-asset', filePath, workspaceRoot),
   mediaDeleteAsset:       (filePath: string, workspaceRoot?: string) => ipcRenderer.invoke('media:delete-asset', filePath, workspaceRoot),

@@ -45,6 +45,7 @@ import { DESTRUCTIVE_TOOLS, resolveLlamaCppEmbeddingServer } from '../orchestrat
 import { permissionStore } from '../orchestrator/permission-store';
 import { isBlockedRpcChannel } from '../api-server';
 import { clampEmbedBounds, isComfyEmbedOriginMatch } from './comfyui-embed-view';
+import { localInferenceScheduler } from '../orchestrator/local-inference-scheduler';
 
 const VALID_KEY = 'vibe_comfy_colab_secret_0123456789abcdef';
 
@@ -629,9 +630,105 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       height: 0,
     });
 
-    // Embed channels must be blocked on HTTP RPC
-    for (const ch of ['media:embed-show', 'media:embed-bounds', 'media:embed-hide', 'media:embed-reload', 'media:embed-status']) {
+    // Embed channels (including desktop-only origin approval) must be blocked on HTTP RPC
+    for (const ch of [
+      'media:embed-show',
+      'media:embed-bounds',
+      'media:embed-hide',
+      'media:embed-reload',
+      'media:embed-status',
+      'media:embed-approve-origin',
+    ]) {
       expect(isBlockedRpcChannel(ch)).toBe(true);
+    }
+  });
+
+  it('enforces synchronous non-blocking local GPU mutual exclusion via localInferenceScheduler.tryAcquire', () => {
+    const first = localInferenceScheduler.tryAcquire({
+      slotId: 'comfyui-embed-1',
+      provider: 'comfyui',
+      model: 'embedded-ui',
+    });
+    expect(first).not.toBeNull();
+
+    // Second local job must be refused synchronously while the first holds the GPU slot
+    const blocked = localInferenceScheduler.tryAcquire({
+      slotId: 'comfyui-embed-2',
+      provider: 'comfyui',
+      model: 'embedded-ui-2',
+    });
+    expect(blocked).toBeNull();
+
+    first?.release();
+
+    // Once released, the next tryAcquire succeeds cleanly
+    const afterRelease = localInferenceScheduler.tryAcquire({
+      slotId: 'comfyui-embed-3',
+      provider: 'comfyui',
+      model: 'embedded-ui-3',
+    });
+    expect(afterRelease).not.toBeNull();
+    afterRelease?.release();
+  });
+
+  it('tracks job-scoped ComfyUI status snapshots for reconnect recovery via getJobStatus', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-job-status-'));
+    try {
+      const client = new ComfyUIClient();
+      expect(client.getJobStatus('unknown-job-id')).toEqual({
+        jobId: 'unknown-job-id',
+        status: 'not_found',
+        updatedAt: expect.any(Number),
+      });
+
+      const pngBytes = makeMinimalPng();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const url = String(input);
+          if (url.endsWith('/prompt')) {
+            return new Response(JSON.stringify({ prompt_id: 'pid-status-1' }), { status: 200 });
+          }
+          if (url.includes('/history/pid-status-1')) {
+            return new Response(
+              JSON.stringify({
+                'pid-status-1': {
+                  status: { completed: true, status_str: 'success' },
+                  outputs: { '7': { images: [{ filename: 'recovered_00001.png', subfolder: '', type: 'output' }] } },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes('/view?')) {
+            return new Response(new Uint8Array(pngBytes), { status: 200 });
+          }
+          return new Response('{}', { status: 200 });
+        }),
+      );
+
+      const graph = buildTxt2ImgWorkflow({ prompt: 'status test', checkpoint: 'sdxl.safetensors' });
+      const res = await client.runWorkflow(graph, {
+        jobId: 'mobile-graph-job-42',
+        workspaceRoot: tmpDir,
+        configOverride: {
+          baseUrl: 'http://127.0.0.1:8188',
+          authScheme: 'none',
+          outputDir: '.vibe/media',
+          autoFreeVram: false,
+          allowLanHttp: true,
+        },
+      });
+
+      expect(res.ok).toBe(true);
+      const snapshot = client.getJobStatus('mobile-graph-job-42');
+      expect(snapshot.jobId).toBe('mobile-graph-job-42');
+      expect(snapshot.status).toBe('completed');
+      expect(snapshot.outputs).toHaveLength(1);
+      expect(snapshot.outputs?.[0].relativePath).toBe('.vibe/media/recovered_00001.png');
+    } finally {
+      vi.unstubAllGlobals();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

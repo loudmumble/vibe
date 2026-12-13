@@ -27,6 +27,7 @@ interface MediaStoreState {
   visualGraphMode: 'live' | 'canvas';
   customWorkflowJson: string;
   customWorkflowOverrides: Record<string, string | number | boolean>;
+  customWorkflowRevision: number;
 
   config: MediaComfyConfig | null;
   colabNotebookUrl: string;
@@ -47,8 +48,16 @@ interface MediaStoreState {
   setSelectedSourceImage: (filePath: string) => void;
   setSelectedSourceVideo: (filePath: string) => void;
   setVisualGraphMode: (mode: 'live' | 'canvas') => void;
-  setCustomWorkflowDraft: (json: string, overrides?: Record<string, string | number | boolean>) => void;
-  setCustomWorkflowOverride: (compoundKey: string, value: string | number | boolean) => void;
+  setCustomWorkflowDraft: (json: string, overrides?: Record<string, string | number | boolean>) => number;
+  setCustomWorkflowOverridesForRevision: (
+    expectedRevision: number,
+    overrides: Record<string, string | number | boolean>,
+  ) => boolean;
+  setCustomWorkflowOverride: (
+    compoundKey: string,
+    value: string | number | boolean,
+    expectedRevision?: number,
+  ) => void;
   applyRemix: (prompt: string, negativePrompt?: string, seed?: string) => void;
   setActiveJob: (ev: MediaProgressEvent | null) => void;
   sendToImageStudio: (filePath: string, mode: ImageStudioMode) => void;
@@ -79,6 +88,7 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   visualGraphMode: 'live',
   customWorkflowJson: '',
   customWorkflowOverrides: {},
+  customWorkflowRevision: 0,
 
   config: null,
   colabNotebookUrl: 'https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-comfyui-server.ipynb',
@@ -99,12 +109,25 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   setSelectedSourceImage: (selectedSourceImage) => set({ selectedSourceImage }),
   setSelectedSourceVideo: (selectedSourceVideo) => set({ selectedSourceVideo }),
   setVisualGraphMode: (visualGraphMode) => set({ visualGraphMode }),
-  setCustomWorkflowDraft: (customWorkflowJson, customWorkflowOverrides = {}) =>
-    set({ customWorkflowJson, customWorkflowOverrides }),
-  setCustomWorkflowOverride: (compoundKey, value) =>
-    set((s) => ({
-      customWorkflowOverrides: { ...s.customWorkflowOverrides, [compoundKey]: value },
-    })),
+  setCustomWorkflowDraft: (customWorkflowJson, customWorkflowOverrides = {}) => {
+    const nextRevision = get().customWorkflowRevision + 1;
+    set({ customWorkflowJson, customWorkflowOverrides, customWorkflowRevision: nextRevision });
+    return nextRevision;
+  },
+  setCustomWorkflowOverridesForRevision: (expectedRevision, overrides) => {
+    if (get().customWorkflowRevision !== expectedRevision) return false;
+    set({ customWorkflowOverrides: overrides });
+    return true;
+  },
+  setCustomWorkflowOverride: (compoundKey, value, expectedRevision) =>
+    set((s) => {
+      if (expectedRevision !== undefined && s.customWorkflowRevision !== expectedRevision) {
+        return s;
+      }
+      return {
+        customWorkflowOverrides: { ...s.customWorkflowOverrides, [compoundKey]: value },
+      };
+    }),
   applyRemix: (remixPrompt, remixNegativePrompt = '', remixSeed = '') =>
     set((s) => ({
       activeSubTab: 'image',

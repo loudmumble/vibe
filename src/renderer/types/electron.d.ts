@@ -828,6 +828,28 @@ export interface ElectronAPI {
     llmMemoryExtractionEnabled?: boolean;
     error?: string;
   }>;
+  orchestratorGetGoalWorkflowConfig: () => Promise<{
+    success: boolean;
+    config?: import('../../main/orchestrator/goal-types').GoalWorkflowConfig;
+    error?: string;
+  }>;
+  orchestratorSetGoalWorkflowConfig: (
+    patch: Partial<import('../../main/orchestrator/goal-types').GoalWorkflowConfig>,
+  ) => Promise<{
+    success: boolean;
+    config?: import('../../main/orchestrator/goal-types').GoalWorkflowConfig;
+    error?: string;
+  }>;
+  orchestratorGetGoalContract: () => Promise<{
+    success: boolean;
+    contract?: import('../../main/orchestrator/goal-types').GoalContract | null;
+    error?: string;
+  }>;
+  orchestratorClearGoalContract: () => Promise<{
+    success: boolean;
+    contract?: null;
+    error?: string;
+  }>;
   onOrchestratorBackgroundActivities: (
     cb: (
       activities: Array<{
@@ -1158,17 +1180,19 @@ export interface ElectronAPI {
   mediaInventory:         () => Promise<{ success: boolean; inventory?: MediaComfyInventory; error?: string }>;
   mediaFreeVram:          () => Promise<{ success: boolean; error?: string }>;
   mediaCancelJob:         (jobId?: string) => Promise<{ success: boolean; error?: string }>;
+  mediaJobStatus:         (jobId: string) => Promise<{ success: boolean; job?: { jobId: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'not_found'; promptId?: string; outputs?: MediaSavedOutput[]; error?: string; updatedAt: number }; error?: string }>;
   mediaStartLocal:        (dir?: string, pythonPath?: string) => Promise<{ success: boolean; status?: MediaLocalProcessStatus; error?: string }>;
   mediaStopLocal:         () => Promise<{ success: boolean; status?: MediaLocalProcessStatus; error?: string }>;
   mediaRunBuiltin:        (payload: Record<string, unknown>) => Promise<{ success: boolean; jobId?: string; promptId?: string; outputs?: MediaSavedOutput[]; cancelled?: boolean; error?: string }>;
   mediaInspectWorkflow:   (rawJson: string) => Promise<{ success: boolean; nodeCount?: number; params?: MediaWorkflowParam[]; error?: string }>;
   mediaBuildBuiltinGraph: (payload: Record<string, unknown>) => Promise<{ success: boolean; json?: string; nodeCount?: number; params?: MediaWorkflowParam[]; error?: string }>;
   mediaRunCustomWorkflow: (payload: Record<string, unknown>) => Promise<{ success: boolean; jobId?: string; promptId?: string; outputs?: MediaSavedOutput[]; cancelled?: boolean; error?: string }>;
-  mediaEmbedShow:         (bounds: { x: number; y: number; width: number; height: number }) => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedShow:         (bounds: { x: number; y: number; width: number; height: number }) => Promise<{ success: boolean; status?: MediaEmbedStatus; needsOriginApproval?: boolean; pendingOrigin?: string; error?: string }>;
   mediaEmbedBounds:       (bounds: { x: number; y: number; width: number; height: number }) => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
   mediaEmbedHide:         () => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
-  mediaEmbedReload:       () => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedReload:       () => Promise<{ success: boolean; status?: MediaEmbedStatus; needsOriginApproval?: boolean; pendingOrigin?: string; error?: string }>;
   mediaEmbedStatus:       () => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedApproveOrigin:(origin: string) => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
   mediaListGallery:       (workspaceRoot: string, subdir?: string) => Promise<{ success: boolean; items?: MediaGalleryItemInfo[]; outputDir?: string; error?: string }>;
   mediaReadAsset:         (filePath: string, workspaceRoot?: string) => Promise<{ success: boolean; filePath?: string; filename?: string; mediaType?: 'image' | 'video'; mimeType?: string; sizeBytes?: number; dataUrl?: string; metadata?: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> }; error?: string }>;
   mediaDeleteAsset:       (filePath: string, workspaceRoot?: string) => Promise<{ success: boolean; error?: string }>;

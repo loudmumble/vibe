@@ -16,6 +16,7 @@ import { PermissionsSettingsPanel } from './PermissionsSettingsPanel';
 import { McpSettingsPanel } from './McpSettingsPanel';
 import { RemoteSshPanel } from './RemoteSshPanel';
 import { ComfyUISettingsSection, type ComfyUISettingsHandle } from './ComfyUISettingsSection';
+import { GoalWorkflowSettingsSection } from './GoalWorkflowSettingsSection';
 import {
   CATPPUCCIN_THEMES,
   PRESET_ACCENT_COLORS,
@@ -523,7 +524,7 @@ const SettingsPanel: React.FC = () => {
   const TABS: { id: Tab; label: string; icon: string }[] = [
     { id: 'provider', label: 'Provider', icon: '\u{1F527}' },
     { id: 'models',   label: 'Models',   icon: '🎛️' },
-    { id: 'prompts',  label: 'Prompts',  icon: '\u{1F4AC}' },
+    { id: 'prompts',  label: 'Goals & Prompts',  icon: '\u{1F3AF}' },
     { id: 'editor',   label: 'Editor',   icon: '\u{1F4DD}' },
     { id: 'terminal', label: 'Terminal', icon: '📟' },
     { id: 'accounts', label: 'Accounts', icon: '\uD83D\uDCEC' },
@@ -1390,6 +1391,9 @@ const SettingsPanel: React.FC = () => {
         )}
 
         {activeTab === 'prompts' && <>
+          {/* ── Goal Workflow & Geometric Reasoner Gate ────────────────── */}
+          <GoalWorkflowSettingsSection />
+
           {/* ── System Prompt Presets ──────────────────────────────────── */}
           <div className="panel p-3 space-y-3">
             <div className="flex items-center justify-between">

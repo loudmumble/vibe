@@ -36,6 +36,18 @@ import {
 import { isToolAllowedForAgent } from './tool-registry';
 import { isPlanModeAllowedTool } from './tool-pipeline';
 import { estimateCost } from './pricing-table';
+import {
+  buildAutoEnrichmentBundle,
+  buildGoalExecutionProtocol,
+  formatPinnedGoalBlock,
+  isGoalStrictAllowedTool,
+  normalizeGoalWorkflowConfig,
+  type GeometricReasonerVerdict,
+  type GoalContract,
+  type GoalWorkflowConfig,
+} from './goal-contract';
+import { runGoalVerificationLoop } from './geometric-reasoner';
+import type { SessionManager } from './session-manager';
 
 export const PLAN_MODE_PROMPT_BLOCK =
   '<plan_mode>\nPlan Mode (read-only) is active. Mutating tools are blocked by the harness until Plan Mode is exited.\n</plan_mode>';
@@ -178,6 +190,9 @@ export interface HarnessPromptContextParams<
   planMode?: boolean;
   compactionMode?: 'deterministic' | 'hybrid' | 'model';
   contextUsagePct?: number;
+  goalContract?: GoalContract | null;
+  goalWorkflowConfig?: Partial<GoalWorkflowConfig>;
+  goalEnrichmentBlock?: string | null;
 }
 
 export interface HarnessPromptContextResult<
@@ -290,6 +305,19 @@ export function buildHarnessPromptContext<
     supplementaryBlocks.push(workspaceBlock);
   }
 
+  const goalConfig = normalizeGoalWorkflowConfig(params.goalWorkflowConfig);
+  if (params.goalContract) {
+    supplementaryBlocks.push(formatPinnedGoalBlock(params.goalContract));
+    supplementaryBlocks.push(buildGoalExecutionProtocol(params.goalContract, goalConfig));
+    const enrichment =
+      params.goalEnrichmentBlock !== undefined
+        ? params.goalEnrichmentBlock
+        : buildAutoEnrichmentBundle(params.cwd, params.goalContract, goalConfig);
+    if (enrichment) {
+      supplementaryBlocks.push(enrichment);
+    }
+  }
+
   const pinnedBlock = buildPinnedContextBlock(getPinnedContextFolders(params.cwd));
   if (pinnedBlock) {
     supplementaryBlocks.push(pinnedBlock);
@@ -322,6 +350,9 @@ export function buildHarnessPromptContext<
   }
   if (params.planMode) {
     eligibleTools = eligibleTools.filter((t) => isPlanModeAllowedTool(t.id));
+  }
+  if (params.goalContract && goalConfig.strictDeterministicTools) {
+    eligibleTools = eligibleTools.filter((t) => isGoalStrictAllowedTool(t.id));
   }
 
   const { activeTools, deferredTools } = partitionToolsForSession(
@@ -524,5 +555,124 @@ export async function runSharedPostTurnAudit(
       totalCostUsd: 0,
     };
     emit({ type: 'audit_report', requestId, report: errorReport });
+  }
+}
+
+// ─── Shared Post-Turn Geometric Reasoner Goal Gate ───────────────────────────
+
+export interface SharedGoalVerificationGateParams {
+  cwd: string;
+  requestId: string;
+  contract: GoalContract;
+  config?: Partial<GoalWorkflowConfig>;
+  assistantSummary: string;
+  sessionManager: SessionManager;
+  providerRegistry: ProviderRegistry;
+  authorProvider: string;
+  authorModel: string;
+  signal?: AbortSignal;
+  runAuthorTurn?: (remediationPrompt: string) => Promise<string>;
+  emit: (ev: OrchestratorStreamEvent) => void;
+  logPrefix?: string;
+}
+
+/**
+ * Shared post-turn Geometric Reasoner verification gate for active `/goal` runs.
+ * Uses only the caller's active author provider/model (never switches to an unapproved
+ * external provider), persists updated contract phase/verdict to `SessionManager`,
+ * and emits live `goal_update` stream events.
+ */
+export async function runSharedGoalVerificationGate(
+  params: SharedGoalVerificationGateParams,
+): Promise<GeometricReasonerVerdict | null> {
+  const {
+    cwd,
+    requestId,
+    contract,
+    assistantSummary,
+    sessionManager,
+    providerRegistry,
+    authorProvider,
+    authorModel,
+    signal,
+    runAuthorTurn,
+    emit,
+    logPrefix = '[Harness]',
+  } = params;
+
+  const settings = providerRegistry.getSettings() as ProviderSettings & {
+    goalWorkflowConfig?: Partial<GoalWorkflowConfig>;
+  };
+  const config = normalizeGoalWorkflowConfig(params.config ?? settings.goalWorkflowConfig);
+  if (!config.geometricGateEnabled || signal?.aborted) {
+    return null;
+  }
+
+  try {
+    const provider = providerRegistry.getProvider(authorProvider as ProviderId);
+    const canUseLlm = Boolean(provider && provider.isConfigured() && authorModel);
+
+    const { contract: finalContract, verdict } = await runGoalVerificationLoop({
+      cwd,
+      contract,
+      config,
+      assistantSummary,
+      signal,
+      callReasonerLlm: canUseLlm
+        ? async (req) => {
+            if (!provider || req.signal?.aborted) return '';
+            const gpuPermit = isLocalInferenceProvider(authorProvider)
+              ? await localInferenceScheduler.acquire({
+                  slotId: `goal-gate:${requestId}`,
+                  provider: authorProvider,
+                  model: authorModel,
+                  singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
+                  maxLocalParallelSlots: settings.ollamaParallelSlots,
+                  maxLoadedModels:
+                    settings.ollamaMaxLoadedModels ??
+                    (settings as { maxLoadedModels?: number }).maxLoadedModels,
+                  signal: req.signal,
+                })
+              : null;
+            try {
+              let text = '';
+              for await (const chunk of provider.stream({
+                model: authorModel,
+                messages: [
+                  { role: 'system', content: req.systemPrompt },
+                  { role: 'user', content: req.userPrompt },
+                ],
+                format: req.responseSchema,
+                temperature: 0.1,
+                enableThinking: false,
+                signal: req.signal,
+              })) {
+                if (req.signal?.aborted) break;
+                if (chunk.type === 'text') text += chunk.text;
+                else if (chunk.type === 'error') throw new Error(chunk.error || 'Geometric Reasoner stream error');
+              }
+              return text;
+            } finally {
+              gpuPermit?.release();
+            }
+          }
+        : undefined,
+      runAuthorTurn,
+      onUpdate: (updated, latestVerdict) => {
+        sessionManager.setGoalContract(updated);
+        emit({ type: 'goal_update', requestId, contract: updated, verdict: latestVerdict });
+      },
+    });
+
+    sessionManager.setGoalContract(finalContract);
+    emit({ type: 'goal_update', requestId, contract: finalContract, verdict });
+    console.info(
+      `${logPrefix} Geometric Reasoner gate: status=${verdict.status}, overall=${verdict.overallScore.toFixed(2)} (cov=${verdict.coverageScore.toFixed(2)}, con=${verdict.constraintScore.toFixed(2)}, coh=${verdict.coherenceScore.toFixed(2)}), rounds=${verdict.round}/${verdict.maxRounds}`,
+    );
+    return verdict;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`${logPrefix} Geometric Reasoner gate error (non-fatal): ${msg}`);
+    return null;
   }
 }

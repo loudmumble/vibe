@@ -97,6 +97,7 @@ import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   runLifecycleHook,
+  runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
 } from '../harness-middleware';
 import { StreamingToolExecutor } from '../streaming-tool-executor';
@@ -581,6 +582,7 @@ export class PiAgentLoop {
         ? [...baseAgentTools, compactTool]
         : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
       const contextUsagePct = contextLimit > 0 ? Math.round((currentTokenEstimate / contextLimit) * 100) : 0;
+      const activeGoalContract = options.goalContract ?? this.sessionManager.getGoalContract();
       const harnessPrompt = buildHarnessPromptContext({
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
@@ -589,6 +591,9 @@ export class PiAgentLoop {
         planMode,
         compactionMode,
         contextUsagePct,
+        goalContract: activeGoalContract,
+        goalWorkflowConfig: options.goalWorkflowConfig,
+        goalEnrichmentBlock: iteration === 0 ? options.goalEnrichmentBlock : null,
       });
       const { activeTools } = harnessPrompt;
 
@@ -1353,6 +1358,44 @@ export class PiAgentLoop {
 
     if (iteration >= maxIterations) {
       log.warn(`[PiAgent] Hit maxIterations (${maxIterations}) — stopping`);
+    }
+
+    const postRunGoal = options.goalContract ?? this.sessionManager.getGoalContract();
+    if (postRunGoal && !planMode && !signal?.aborted) {
+      const latestAssistant = [...this.sessionManager.buildSessionContext().messages]
+        .reverse()
+        .find((m) => m.role === 'assistant')?.content ?? '';
+      await runSharedGoalVerificationGate({
+        cwd: this.cwd,
+        requestId,
+        contract: postRunGoal,
+        config: options.goalWorkflowConfig,
+        assistantSummary: latestAssistant,
+        sessionManager: this.sessionManager,
+        providerRegistry: this.providerRegistry,
+        authorProvider: providerId,
+        authorModel: lastEmittedModel,
+        signal,
+        runAuthorTurn: async (remediationPrompt) => {
+          const res = await this.runAuditRemediationTurn({
+            requestId,
+            agentId,
+            agent,
+            authorProvider: provider,
+            authorModel: lastEmittedModel,
+            remediationPrompt,
+            approvalMode,
+            contextLimit,
+            enableWebSearch,
+            forceFullPrompt,
+            traceToolCalls,
+            signal,
+          });
+          return res.text;
+        },
+        emit: (ev) => this.emit(ev),
+        logPrefix: '[PiAgent]',
+      });
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {

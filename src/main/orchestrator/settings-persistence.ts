@@ -24,9 +24,11 @@ import { createDefaultProviderSettings } from './providers/registry';
 import type { ProviderId, ProviderSettings, ProviderConfig } from './types';
 import type { AutoAuditorConfig } from './auditor-types';
 import { normalizeAutoAuditorConfig } from './auto-auditor';
+import { normalizeGoalWorkflowConfig, type GoalWorkflowConfig } from './goal-contract';
 
 export type ProviderSettingsFile = ProviderSettings & {
   autoAuditorConfig?: AutoAuditorConfig;
+  goalWorkflowConfig?: GoalWorkflowConfig;
 };
 
 export const PROVIDER_SETTINGS_PATH = join(homedir(), '.vibe', 'provider_settings.json');
@@ -212,6 +214,7 @@ export function loadProviderSettings(): ProviderSettingsFile {
         parsed.maxIterOverrideVersion = 2;
       }
       parsed.autoAuditorConfig = normalizeAutoAuditorConfig(parsed.autoAuditorConfig);
+      parsed.goalWorkflowConfig = normalizeGoalWorkflowConfig(parsed.goalWorkflowConfig);
       return openProviderSecrets(parsed);
     }
   } catch (err: unknown) {
@@ -221,6 +224,7 @@ export function loadProviderSettings(): ProviderSettingsFile {
   return {
     ...createDefaultProviderSettings(),
     autoAuditorConfig: normalizeAutoAuditorConfig(),
+    goalWorkflowConfig: normalizeGoalWorkflowConfig(),
   };
 }
 
@@ -235,6 +239,9 @@ export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
     sealed.maxIterOverrideVersion = 2;
     if (sealed.autoAuditorConfig !== undefined) {
       sealed.autoAuditorConfig = normalizeAutoAuditorConfig(sealed.autoAuditorConfig);
+    }
+    if (sealed.goalWorkflowConfig !== undefined) {
+      sealed.goalWorkflowConfig = normalizeGoalWorkflowConfig(sealed.goalWorkflowConfig);
     }
     writeFileSync(PROVIDER_SETTINGS_PATH, JSON.stringify(sealed, null, 2), { encoding: 'utf-8', mode: 0o600 });
     return true;

@@ -224,6 +224,28 @@ export const vibeApi = {
   setSecretRedaction: (enabled: boolean) =>
     safeRpc<{ success: boolean; enabled?: boolean }>('orchestrator:set-secret-redaction', [enabled]),
 
+  // Goal Workflow & Geometric Reasoner
+  getGoalWorkflowConfig: () =>
+    safeRpc<{ success?: boolean; config?: Record<string, unknown>; error?: string }>(
+      'orchestrator:get-goal-workflow-config',
+    ),
+
+  setGoalWorkflowConfig: (patch: Record<string, unknown>) =>
+    safeRpc<{ success?: boolean; config?: Record<string, unknown>; error?: string }>(
+      'orchestrator:set-goal-workflow-config',
+      [patch],
+    ),
+
+  getGoalContract: () =>
+    safeRpc<{ success?: boolean; contract?: Record<string, unknown> | null; error?: string }>(
+      'orchestrator:get-goal-contract',
+    ),
+
+  clearGoalContract: () =>
+    safeRpc<{ success?: boolean; contract?: null; error?: string }>(
+      'orchestrator:clear-goal-contract',
+    ),
+
   // Approvals (uses POST /api/send -> ipcMain.on('orchestrator:approval_response'))
   respondApproval: (
     approvalId: string,
@@ -447,7 +469,21 @@ export const vibeApi = {
     safeRpc<{ success?: boolean; error?: string }>('media:free-vram'),
 
   mediaCancelJob: (jobId?: string) =>
-    safeRpc<{ success?: boolean }>('media:cancel-job', jobId ? [jobId] : []),
+    safeRpc<{ success?: boolean; error?: string }>('media:cancel-job', jobId ? [jobId] : []),
+
+  mediaJobStatus: (jobId: string) =>
+    safeRpc<{
+      success?: boolean;
+      job?: {
+        jobId: string;
+        status: 'running' | 'completed' | 'failed' | 'cancelled' | 'not_found';
+        promptId?: string;
+        outputs?: Array<{ filePath: string; relativePath: string; filename: string; mediaType: 'image' | 'video' }>;
+        error?: string;
+        updatedAt: number;
+      };
+      error?: string;
+    }>('media:job-status', [jobId]),
 
   mediaApplyColabConnect: (rawConnect: string) =>
     safeRpc<{ success?: boolean; preset?: string; error?: string }>('media:apply-colab-connect', [rawConnect]),
