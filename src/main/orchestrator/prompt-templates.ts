@@ -530,6 +530,15 @@ Follow the 7-step safe migration protocol strictly (load \`references/core.md\` 
   loadWorkflowTemplates(): void {
     const workflowTemplates: PromptTemplate[] = [
       {
+        name: 'goal',
+        description: 'Pin a compact Goal Contract across compactions with auto context enrichment & Geometric Reasoner gate',
+        category: 'design',
+        composerButton: true,
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Goal Contract: $ARGUMENTS`,
+      },
+      {
         name: 'review',
         description: 'Get your changes reviewed by a fresh zero-history agent, then address findings commit-by-commit',
         category: 'review',

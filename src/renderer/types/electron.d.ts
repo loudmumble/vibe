@@ -828,6 +828,28 @@ export interface ElectronAPI {
     llmMemoryExtractionEnabled?: boolean;
     error?: string;
   }>;
+  orchestratorGetGoalWorkflowConfig: () => Promise<{
+    success: boolean;
+    config?: import('../../main/orchestrator/goal-types').GoalWorkflowConfig;
+    error?: string;
+  }>;
+  orchestratorSetGoalWorkflowConfig: (
+    patch: Partial<import('../../main/orchestrator/goal-types').GoalWorkflowConfig>,
+  ) => Promise<{
+    success: boolean;
+    config?: import('../../main/orchestrator/goal-types').GoalWorkflowConfig;
+    error?: string;
+  }>;
+  orchestratorGetGoalContract: () => Promise<{
+    success: boolean;
+    contract?: import('../../main/orchestrator/goal-types').GoalContract | null;
+    error?: string;
+  }>;
+  orchestratorClearGoalContract: () => Promise<{
+    success: boolean;
+    contract?: null;
+    error?: string;
+  }>;
   onOrchestratorBackgroundActivities: (
     cb: (
       activities: Array<{

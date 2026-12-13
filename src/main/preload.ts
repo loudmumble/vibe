@@ -353,6 +353,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorStopAllBackgroundActivities: ()                  => ipcRenderer.invoke('orchestrator:background-activity-stop-all'),
   orchestratorSetBackgroundPreferences: (prefs: { passiveOptimizationEnabled?: boolean; llmMemoryExtractionEnabled?: boolean }) =>
     ipcRenderer.invoke('orchestrator:set-background-preferences', prefs),
+  orchestratorGetGoalWorkflowConfig: () =>
+    ipcRenderer.invoke('orchestrator:get-goal-workflow-config'),
+  orchestratorSetGoalWorkflowConfig: (patch: Record<string, unknown>) =>
+    ipcRenderer.invoke('orchestrator:set-goal-workflow-config', patch),
+  orchestratorGetGoalContract: () =>
+    ipcRenderer.invoke('orchestrator:get-goal-contract'),
+  orchestratorClearGoalContract: () =>
+    ipcRenderer.invoke('orchestrator:clear-goal-contract'),
   onOrchestratorBackgroundActivities: (cb: (activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number; status?: 'running' | 'stopping' | 'stop_failed'; stopError?: string }>) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, activities: Array<{ id: string; kind: string; label: string; detail?: string; startedAt: number; status?: 'running' | 'stopping' | 'stop_failed'; stopError?: string }>) => cb(activities);
     ipcRenderer.on('orchestrator:background-activities', handler);

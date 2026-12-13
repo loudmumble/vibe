@@ -41,6 +41,13 @@ import { resolveEffectiveContextLimit } from './context-limit';
 import { SkillRegistry } from './skills';
 import { PromptTemplateRegistry, parseCommandArgs } from './prompt-templates';
 import { expandSlashCommand } from './slash-expander';
+import {
+  buildAutoEnrichmentBundle,
+  formatPinnedGoalBlock,
+  normalizeGoalWorkflowConfig,
+  parseGoalCommand,
+  type GoalWorkflowConfig,
+} from './goal-contract';
 import { getPromptFeedbackEngine, type FrameworkType, type PromptCategory } from './prompt-feedback-engine';
 import { getTicketSystem, resetTicketSystem, type SessionRecord } from './ticket-system';
 import { workspaceManager } from '../workspace-manager';
@@ -1165,9 +1172,81 @@ function registerOrchestratorHandlers(): void {
         const approvalMode: import('./providers/types').ApprovalMode =
           autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
+        const providerSettingsSnapshot = (providerRegistry?.getSettings() ?? {}) as {
+          goalWorkflowConfig?: Partial<GoalWorkflowConfig>;
+        };
+        const goalWorkflowConfig = normalizeGoalWorkflowConfig(providerSettingsSnapshot.goalWorkflowConfig);
+        const parsedGoal = parseGoalCommand(message, goalWorkflowConfig);
+        if (parsedGoal.matched) {
+          const emitQuickReply = (text: string) => {
+            if (orchestratorWindow && !orchestratorWindow.isDestroyed() && requestId) {
+              orchestratorWindow.webContents.send('orchestrator:stream', {
+                type: 'text',
+                requestId,
+                delta: text,
+                accumulated: text,
+              });
+              orchestratorWindow.webContents.send('orchestrator:stream', {
+                type: 'done',
+                requestId,
+                doneReason: 'stop',
+                contextUsage: sessionManager?.getTokenUsage(),
+              });
+            }
+          };
+
+          if (parsedGoal.action === 'help') {
+            emitQuickReply(parsedGoal.message);
+            return { success: true, requestId };
+          }
+          if (parsedGoal.action === 'clear') {
+            sessionManager.setGoalContract(null);
+            if (orchestratorWindow && !orchestratorWindow.isDestroyed() && requestId) {
+              orchestratorWindow.webContents.send('orchestrator:stream', {
+                type: 'goal_update',
+                requestId,
+                contract: null,
+              });
+            }
+            emitQuickReply('Cleared the active `/goal` contract for this session.');
+            return { success: true, requestId };
+          }
+          if (parsedGoal.action === 'status') {
+            const existingGoal = sessionManager.getGoalContract();
+            emitQuickReply(
+              existingGoal
+                ? `Active \`/goal\` contract:\n\n\`\`\`\n${formatPinnedGoalBlock(existingGoal)}\n\`\`\``
+                : 'No active `/goal` contract in this session. Start one with `/goal <objective>`.',
+            );
+            return { success: true, requestId };
+          }
+          if (parsedGoal.action === 'start') {
+            sessionManager.setGoalContract(parsedGoal.contract);
+            if (orchestratorWindow && !orchestratorWindow.isDestroyed() && requestId) {
+              orchestratorWindow.webContents.send('orchestrator:stream', {
+                type: 'goal_update',
+                requestId,
+                contract: parsedGoal.contract,
+              });
+            }
+          }
+        }
+
+        const activeGoalContract =
+          parsedGoal.matched && parsedGoal.action === 'start'
+            ? parsedGoal.contract
+            : sessionManager.getGoalContract();
+
         const runSkillRegistry = skillRegistry;
-        const slashResult = expandSlashCommand(message, templateRegistry, runSkillRegistry);
-        const effectiveUserMessage = slashResult.matched ? slashResult.expanded : message;
+        const rawPromptMessage =
+          parsedGoal.matched && parsedGoal.action === 'start'
+            ? parsedGoal.rawArgs
+            : message;
+        const slashResult =
+          parsedGoal.matched
+            ? { expanded: rawPromptMessage, matched: false }
+            : expandSlashCommand(rawPromptMessage, templateRegistry, runSkillRegistry);
+        const effectiveUserMessage = slashResult.matched ? slashResult.expanded : rawPromptMessage;
         if (slashResult.matched) {
           log.info(`[orchestrator:prompt] Expanded /${slashResult.name} (${slashResult.kind})`);
           if (slashResult.name === 'land') {
@@ -1178,6 +1257,10 @@ function registerOrchestratorHandlers(): void {
         if (runSkillRegistry && requestId) {
           bindSkillRegistryForRun(requestId, runSkillRegistry, orchestratorCwd);
         }
+
+        const goalEnrichmentBlock = activeGoalContract
+          ? buildAutoEnrichmentBundle(orchestratorCwd, activeGoalContract, goalWorkflowConfig) ?? undefined
+          : undefined;
 
         const runOptions: EngineRunOptions = {
           userMessage: effectiveUserMessage,
@@ -1205,6 +1288,9 @@ function registerOrchestratorHandlers(): void {
           approvalMode,
           approvalFollowsToggle: true,
           mythosLoopCount,
+          goalContract: activeGoalContract ?? undefined,
+          goalWorkflowConfig,
+          goalEnrichmentBlock,
         };
 
         await selectedLoop.run(runOptions);
@@ -1875,6 +1961,66 @@ function registerOrchestratorHandlers(): void {
       };
     },
   );
+
+  // ── Goal Workflow & Geometric Reasoner dedicated config / contract IPC ──
+  ipcMain.handle('orchestrator:get-goal-workflow-config', async () => {
+    const raw = (providerRegistry?.getSettings() as { goalWorkflowConfig?: Partial<GoalWorkflowConfig> } | undefined)?.goalWorkflowConfig;
+    return {
+      success: true,
+      config: normalizeGoalWorkflowConfig(raw),
+    };
+  });
+
+  ipcMain.handle(
+    'orchestrator:set-goal-workflow-config',
+    async (_event, patch: Partial<GoalWorkflowConfig>) => {
+      if (!providerRegistry) {
+        return { success: false, error: 'Orchestrator not initialized' };
+      }
+      const settings = providerRegistry.getSettings() as import('./settings-persistence').ProviderSettingsFile;
+      const prevConfig = normalizeGoalWorkflowConfig(settings.goalWorkflowConfig);
+      const nextConfig = normalizeGoalWorkflowConfig({
+        ...prevConfig,
+        ...(patch && typeof patch === 'object' ? patch : {}),
+      });
+      settings.goalWorkflowConfig = nextConfig;
+      const saved = saveProviderSettings(settings);
+      if (!saved) {
+        settings.goalWorkflowConfig = prevConfig;
+        return {
+          success: false,
+          error: 'Failed to save goal workflow settings to disk',
+          config: prevConfig,
+        };
+      }
+      log.info(
+        `[orchestrator:set-goal-workflow-config] pin=${nextConfig.pinGoalInCompaction}, enrich=${nextConfig.autoEnrichContext}, icm=${nextConfig.icmKickoffEnabled}, strictTools=${nextConfig.strictDeterministicTools}, gate=${nextConfig.geometricGateEnabled} (${nextConfig.gateStrictness}, retries=${nextConfig.maxRemediationRetries})`,
+      );
+      return { success: true, config: nextConfig };
+    },
+  );
+
+  ipcMain.handle('orchestrator:get-goal-contract', async () => {
+    return {
+      success: true,
+      contract: sessionManager?.getGoalContract() ?? null,
+    };
+  });
+
+  ipcMain.handle('orchestrator:clear-goal-contract', async () => {
+    if (!sessionManager) {
+      return { success: false, error: 'Orchestrator not initialized' };
+    }
+    sessionManager.setGoalContract(null);
+    if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
+      orchestratorWindow.webContents.send('orchestrator:stream', {
+        type: 'goal_update',
+        requestId: 'goal-clear',
+        contract: null,
+      });
+    }
+    return { success: true, contract: null };
+  });
   // ── orchestrator:set-ultrawork ──────────────────────────────────────────
   ipcMain.handle('orchestrator:set-ultrawork', async (_event, enabled: boolean) => {
     ultraworkEnabled = !!enabled;
@@ -3338,6 +3484,11 @@ function registerOrchestratorHandlers(): void {
         const prevMemExtract = existing.llmMemoryExtractionEnabled === true;
         settings.passiveOptimizationEnabled = prevPassive;
         settings.llmMemoryExtractionEnabled = prevMemExtract;
+        // Preserve live goalWorkflowConfig — managed exclusively via
+        // orchestrator:set-goal-workflow-config so stale snapshots cannot clobber it.
+        const existingWithGoal = existing as import('./settings-persistence').ProviderSettingsFile;
+        const nextWithGoal = settings as import('./settings-persistence').ProviderSettingsFile;
+        nextWithGoal.goalWorkflowConfig = normalizeGoalWorkflowConfig(existingWithGoal.goalWorkflowConfig);
 
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         const saved = saveProviderSettings(settings);

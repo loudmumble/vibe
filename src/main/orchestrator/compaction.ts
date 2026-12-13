@@ -27,6 +27,7 @@ import type { ModelManager } from './model-manager';
 import type { ProviderRegistry } from './providers/registry';
 import type { AgentId, OrchestratorStreamEvent } from './types';
 import type { ContentPart, ProviderMessage, ProviderId } from './providers/types';
+import { formatPinnedGoalBlock, stripPinnedGoalBlocks, type GoalWorkflowConfig } from './goal-contract';
 
 /** Token estimation rate — matches agent-loop.ts and session-manager.ts. */
 const CHARS_PER_TOKEN = 2.5;
@@ -237,7 +238,8 @@ export function isSyntheticHarnessMessage(text: string): boolean {
     /^Your previous response was cut off while making tool calls\b/i.test(trimmed) ||
     /^Your last response was empty\b/i.test(trimmed) ||
     /^(?:\[Ralph-Loop \d+\/\d+\]\s*)?(?:Your last response was empty\.\s*)?Continue with the next step\b/i.test(trimmed) ||
-    /^\[Observation(?:\s+from\s+[^\]]+)?\]/.test(trimmed)
+    /^\[Observation(?:\s+from\s+[^\]]+)?\]/.test(trimmed) ||
+    /^\[Geometric Reasoner Gate\b/i.test(trimmed)
   );
 }
 
@@ -764,10 +766,12 @@ export class ContextCompactor {
     for (let i = branchSnapshot.length - 1; i >= 0; i--) {
       const entry = branchSnapshot[i];
       if (entry.type === 'compaction' && entry.summary) {
-        priorSummary = entry.summary;
+        priorSummary = stripPinnedGoalBlocks(entry.summary);
         break;
       }
     }
+
+    const pinnedGoalBlock = this._getActivePinnedGoalBlock();
 
     // Safety truncate: candidate text must not exceed 60% of context limit
     // so system prompt + user prompt + output tokens fit comfortably inside n_ctx.
@@ -787,6 +791,13 @@ export class ContextCompactor {
       "Be extremely concise. ALWAYS PRESERVE: the user's original request/instructions (quote key phrases), decisions made, file paths modified, errors encountered, current task state.",
       'Omit: exploratory thoughts, verbose tool outputs, repeated attempts, pleasantries.',
     ];
+    if (pinnedGoalBlock) {
+      promptSections.push(
+        '',
+        'An immutable `/goal` contract is pinned automatically above your summary — do NOT restate it; focus strictly on progress, decisions, modified files, and remaining gaps relative to it:',
+        pinnedGoalBlock,
+      );
+    }
     if (verbatimUserRequests) {
       promptSections.push('', '## User Requests (Verbatim)', verbatimUserRequests);
     }
@@ -851,6 +862,9 @@ export class ContextCompactor {
         return { compacted: false, layer: null };
       }
 
+      // Prepend the active `/goal` contract verbatim so rolling compactions never drift.
+      const finalSummaryText = this._applyPinnedGoal(summaryText);
+
       // Find the first non-compaction entry AFTER the last candidate (the kept boundary)
       const branch = this.opts.sessionManager.getBranch();
       const lastCandidateId = candidates[candidates.length - 1]?.id;
@@ -863,15 +877,15 @@ export class ContextCompactor {
         }
       }
 
-      this.opts.sessionManager.appendCompaction(summaryText, firstKeptEntryId, tokensBefore);
-      const tokensAfter = Math.ceil(summaryText.length / CHARS_PER_TOKEN);
+      this.opts.sessionManager.appendCompaction(finalSummaryText, firstKeptEntryId, tokensBefore);
+      const tokensAfter = Math.ceil(finalSummaryText.length / CHARS_PER_TOKEN);
       const compressionRatio = tokensBefore > 0 ? (tokensAfter / tokensBefore * 100).toFixed(1) : '0';
       log.info(`[ContextCompactor] Layer 2: ~${tokensBefore} → ~${tokensAfter} tokens (${compressionRatio}% of original)`);
 
       this.opts.emit({
         type: 'compaction',
         requestId,
-        summary: summaryText,
+        summary: finalSummaryText,
         contextUsage: this.opts.sessionManager.getTokenUsage(),
         // contextLimit intentionally omitted — see Layer 1 emit comment above.
       });
@@ -916,7 +930,7 @@ export class ContextCompactor {
     for (let i = branch.length - 1; i >= 0; i--) {
       const entry = branch[i];
       if (entry.type === 'compaction' && entry.summary) {
-        priorSummary = entry.summary;
+        priorSummary = stripPinnedGoalBlocks(entry.summary);
         break;
       }
     }
@@ -1108,9 +1122,10 @@ export class ContextCompactor {
       sections.push(`Compacted tool activity: ${toolList}`);
     }
     const rawSummary = sections.join('\n');
-    const summaryText = rawSummary.length > 3500
+    const clippedBody = rawSummary.length > 3500
       ? stripLoneSurrogates(rawSummary.slice(0, 3497)) + '...'
       : rawSummary;
+    const summaryText = this._applyPinnedGoal(clippedBody);
 
     const lastCandidateId = candidates[candidates.length - 1]?.id;
     let firstKeptEntryId = '';
@@ -1135,5 +1150,28 @@ export class ContextCompactor {
     });
 
     return { compacted: true, layer: 1, tokensBefore, tokensAfter };
+  }
+
+  /** Return the formatted `<pinned_goal_contract>` block if the session has an active goal and pinning is enabled. */
+  private _getActivePinnedGoalBlock(): string | null {
+    if (typeof this.opts.sessionManager.getGoalContract !== 'function') return null;
+    const goal = this.opts.sessionManager.getGoalContract();
+    if (!goal) return null;
+    const settings =
+      typeof this.opts.providerRegistry.getSettings === 'function'
+        ? (this.opts.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<GoalWorkflowConfig> })
+        : undefined;
+    if (settings?.goalWorkflowConfig?.pinGoalInCompaction === false) {
+      return null;
+    }
+    return formatPinnedGoalBlock(goal);
+  }
+
+  /** Prepend the active `<pinned_goal_contract>` verbatim, deduplicating any prior copy. */
+  private _applyPinnedGoal(summaryText: string): string {
+    const pinned = this._getActivePinnedGoalBlock();
+    const cleaned = stripPinnedGoalBlocks(summaryText);
+    if (!pinned) return cleaned || summaryText;
+    return cleaned ? `${pinned}\n\n${cleaned}` : pinned;
   }
 }

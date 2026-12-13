@@ -578,6 +578,24 @@ export class SessionManager {
     return entry;
   }
 
+  /** Persist or clear the active branch's compaction-pinned `/goal` contract. */
+  setGoalContract(contract: import('./goal-contract').GoalContract | null): SessionEntry {
+    return this.appendCustom('goal_contract', { contract });
+  }
+
+  /** Retrieve the latest `/goal` contract on the active session branch (or null if cleared/unset). */
+  getGoalContract(): import('./goal-contract').GoalContract | null {
+    const branch = this.getBranch();
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (entry.type === 'custom' && entry.customType === 'goal_contract') {
+        const data = entry.data as { contract?: import('./goal-contract').GoalContract | null } | undefined;
+        return data?.contract ?? null;
+      }
+    }
+    return null;
+  }
+
   /** Set or clear a label on a target entry. Pass undefined to remove. */
   appendLabel(targetId: string, label: string | undefined): SessionEntry {
     if (!this.byId.has(targetId)) {

@@ -46,6 +46,7 @@ import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   runLifecycleHook,
+  runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
 } from '../harness-middleware';
 import {
@@ -389,6 +390,7 @@ export class LegacyAgentLoop {
       const contextUsagePct = contextLimit > 0
         ? Math.round((this.sessionManager.getTokenUsage() / contextLimit) * 100)
         : 0;
+      const activeGoalContract = options.goalContract ?? this.sessionManager.getGoalContract();
       const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
@@ -397,6 +399,9 @@ export class LegacyAgentLoop {
         planMode,
         compactionMode,
         contextUsagePct,
+        goalContract: activeGoalContract,
+        goalWorkflowConfig: options.goalWorkflowConfig,
+        goalEnrichmentBlock: iteration === 0 ? options.goalEnrichmentBlock : null,
       });
       if (options.ultraworkEnabled || iterSettings.ultraworkEnabled) {
         supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');
@@ -744,6 +749,55 @@ export class LegacyAgentLoop {
 
     if (iteration >= maxIterations) {
       log.warn(`[Pi] Hit maxIterations (${maxIterations}) — stopping`);
+    }
+
+    const postRunGoal = options.goalContract ?? this.sessionManager.getGoalContract();
+    if (postRunGoal && !planMode && !signal?.aborted) {
+      const latestAssistant = [...this.sessionManager.buildSessionContext().messages]
+        .reverse()
+        .find((m) => m.role === 'assistant')?.content ?? '';
+      await runSharedGoalVerificationGate({
+        cwd: this.cwd,
+        requestId,
+        contract: postRunGoal,
+        config: options.goalWorkflowConfig,
+        assistantSummary: latestAssistant,
+        sessionManager: this.sessionManager,
+        providerRegistry: this.providerRegistry,
+        authorProvider: providerId,
+        authorModel: modelName,
+        signal,
+        runAuthorTurn: async (remediationPrompt) => {
+          const prevTextLen = this.sessionManager.buildSessionContext().messages.length;
+          const remediationCap = Math.min(8, maxIterations);
+          await this.run({
+            ...options,
+            requestId: `${requestId}-goalrem-${Date.now()}`,
+            userMessage: remediationPrompt,
+            autoAudit: false,
+            ralphLoop: false,
+            goalWorkflowConfig: {
+              ...options.goalWorkflowConfig,
+              pinGoalInCompaction: options.goalWorkflowConfig?.pinGoalInCompaction ?? true,
+              autoEnrichContext: false,
+              icmKickoffEnabled: options.goalWorkflowConfig?.icmKickoffEnabled ?? false,
+              strictDeterministicTools: options.goalWorkflowConfig?.strictDeterministicTools ?? true,
+              geometricGateEnabled: false,
+              deterministicVerifyFirst: false,
+              maxRemediationRetries: 0,
+              gateStrictness: options.goalWorkflowConfig?.gateStrictness ?? 'balanced',
+              verifyCommand: options.goalWorkflowConfig?.verifyCommand ?? '',
+            },
+            maxIterOverride: remediationCap,
+            maxIterations: remediationCap,
+          });
+          const msgs = this.sessionManager.buildSessionContext().messages.slice(prevTextLen);
+          const lastAsst = [...msgs].reverse().find((m) => m.role === 'assistant');
+          return lastAsst?.content ?? '';
+        },
+        emit: (ev) => this.emit(ev),
+        logPrefix: '[Legacy]',
+      });
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {

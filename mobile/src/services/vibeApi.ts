@@ -224,6 +224,28 @@ export const vibeApi = {
   setSecretRedaction: (enabled: boolean) =>
     safeRpc<{ success: boolean; enabled?: boolean }>('orchestrator:set-secret-redaction', [enabled]),
 
+  // Goal Workflow & Geometric Reasoner
+  getGoalWorkflowConfig: () =>
+    safeRpc<{ success?: boolean; config?: Record<string, unknown>; error?: string }>(
+      'orchestrator:get-goal-workflow-config',
+    ),
+
+  setGoalWorkflowConfig: (patch: Record<string, unknown>) =>
+    safeRpc<{ success?: boolean; config?: Record<string, unknown>; error?: string }>(
+      'orchestrator:set-goal-workflow-config',
+      [patch],
+    ),
+
+  getGoalContract: () =>
+    safeRpc<{ success?: boolean; contract?: Record<string, unknown> | null; error?: string }>(
+      'orchestrator:get-goal-contract',
+    ),
+
+  clearGoalContract: () =>
+    safeRpc<{ success?: boolean; contract?: null; error?: string }>(
+      'orchestrator:clear-goal-contract',
+    ),
+
   // Approvals (uses POST /api/send -> ipcMain.on('orchestrator:approval_response'))
   respondApproval: (
     approvalId: string,

@@ -332,6 +332,15 @@ export interface OrchestratorState {
   setAutoAuditEnabled: (enabled: boolean) => void;
   latestAuditReport: AuditSummaryView | null;
   setLatestAuditReport: (report: AuditSummaryView | null) => void;
+  /** Compaction-pinned `/goal` contract & Geometric Reasoner workflow config */
+  activeGoalContract: import('../../main/orchestrator/goal-types').GoalContract | null;
+  goalWorkflowConfig: import('../../main/orchestrator/goal-types').GoalWorkflowConfig;
+  loadGoalWorkflowConfig: () => Promise<void>;
+  saveGoalWorkflowConfig: (
+    patch: Partial<import('../../main/orchestrator/goal-types').GoalWorkflowConfig>,
+  ) => Promise<{ success: boolean; error?: string }>;
+  loadGoalContract: () => Promise<void>;
+  clearGoalContract: () => Promise<void>;
   /** Hoisted ParallelSessionsBar UI state (persists across AgentPanel mode switches) */
   selectedParallelSlotId: string | null;
   setSelectedParallelSlotId: (slotId: string | null) => void;
@@ -676,6 +685,18 @@ const initialState = {
   planMode: false,
   autoAuditEnabled: false,
   latestAuditReport: null as AuditSummaryView | null,
+  activeGoalContract: null as import('../../main/orchestrator/goal-types').GoalContract | null,
+  goalWorkflowConfig: {
+    pinGoalInCompaction: true,
+    autoEnrichContext: true,
+    icmKickoffEnabled: false,
+    strictDeterministicTools: true,
+    geometricGateEnabled: true,
+    deterministicVerifyFirst: true,
+    maxRemediationRetries: 2,
+    gateStrictness: 'balanced' as const,
+    verifyCommand: '',
+  },
   selectedParallelSlotId: null as string | null,
   parallelSlotPromptDraft: '',
   parallelSlotIsolatedWorktree: true,
@@ -1114,6 +1135,55 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   setPlanMode: (enabled: boolean) => set({ planMode: enabled }),
   setAutoAuditEnabled: (enabled: boolean) => set({ autoAuditEnabled: enabled }),
   setLatestAuditReport: (report: AuditSummaryView | null) => set({ latestAuditReport: report }),
+  loadGoalWorkflowConfig: async () => {
+    try {
+      if (typeof window.electronAPI?.orchestratorGetGoalWorkflowConfig !== 'function') return;
+      const res = await window.electronAPI.orchestratorGetGoalWorkflowConfig();
+      if (res.success && res.config) {
+        set({ goalWorkflowConfig: res.config });
+      }
+    } catch (err: unknown) {
+      log.error('Failed to load goal workflow config:', err);
+    }
+  },
+  saveGoalWorkflowConfig: async (patch) => {
+    try {
+      if (typeof window.electronAPI?.orchestratorSetGoalWorkflowConfig !== 'function') {
+        return { success: false, error: 'Goal workflow IPC unavailable' };
+      }
+      const res = await window.electronAPI.orchestratorSetGoalWorkflowConfig(patch);
+      if (res.config) {
+        set({ goalWorkflowConfig: res.config });
+      }
+      return { success: Boolean(res.success), error: res.error };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error('Failed to save goal workflow config:', msg);
+      return { success: false, error: msg };
+    }
+  },
+  loadGoalContract: async () => {
+    try {
+      if (typeof window.electronAPI?.orchestratorGetGoalContract !== 'function') return;
+      const res = await window.electronAPI.orchestratorGetGoalContract();
+      if (res.success) {
+        set({ activeGoalContract: res.contract ?? null });
+      }
+    } catch (err: unknown) {
+      log.error('Failed to load goal contract:', err);
+    }
+  },
+  clearGoalContract: async () => {
+    try {
+      if (typeof window.electronAPI?.orchestratorClearGoalContract !== 'function') return;
+      const res = await window.electronAPI.orchestratorClearGoalContract();
+      if (res.success) {
+        set({ activeGoalContract: null });
+      }
+    } catch (err: unknown) {
+      log.error('Failed to clear goal contract:', err);
+    }
+  },
   setSelectedParallelSlotId: (slotId: string | null) => set({ selectedParallelSlotId: slotId }),
   setParallelSlotPromptDraft: (draft: string) => set({ parallelSlotPromptDraft: draft }),
   setParallelSlotIsolatedWorktree: (isolated: boolean) => set({ parallelSlotIsolatedWorktree: isolated }),
@@ -1544,6 +1614,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           }
           return updates;
         });
+        void get().loadGoalContract();
       }
     } catch (err: unknown) {
       log.error('Failed to load session context:', err);
@@ -2114,6 +2185,16 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         const incomingReport = (event as StreamEvent & { report?: AuditSummaryView }).report;
         if (incomingReport) {
           set({ latestAuditReport: incomingReport });
+        }
+        break;
+      }
+
+      case 'goal_update': {
+        const incomingGoal = (event as StreamEvent & {
+          contract?: import('../../main/orchestrator/goal-types').GoalContract | null;
+        }).contract;
+        if (incomingGoal !== undefined) {
+          set({ activeGoalContract: incomingGoal });
         }
         break;
       }

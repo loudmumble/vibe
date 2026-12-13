@@ -210,7 +210,17 @@ const OrchestratorScopeDrawer: React.FC<{
     setCompactionMode,
     contextUsage,
     contextLimit,
+    goalWorkflowConfig,
+    saveGoalWorkflowConfig,
+    activeGoalContract,
+    loadGoalWorkflowConfig,
+    loadGoalContract,
   } = useOrchestratorStore();
+
+  React.useEffect(() => {
+    void loadGoalWorkflowConfig();
+    void loadGoalContract();
+  }, [loadGoalWorkflowConfig, loadGoalContract]);
   const {
     temperature: storeTemperature,
     setTemperature: storeSetTemperature,
@@ -288,54 +298,95 @@ const OrchestratorScopeDrawer: React.FC<{
           </div>
         </div>
 
-        {/* Optimization Toggles */}
+        {/* Optimization Toggles — clean 2-column grid reclaiming horizontal space */}
         <div>
           <label className={labelCls}>Optimizations</label>
           <div className="space-y-1.5">
-            <label className={toggleCls(ralphLoopEnabled, 'green')}>
-              <input type="checkbox" checked={ralphLoopEnabled}
-                onChange={() => { setRalphLoopEnabled(!ralphLoopEnabled); }}
-                className="accent-green" />
-              <span>{'\uD83D\uDD04'} Ralph Loop (auto-continue until done)</span>
-            </label>
-            <label className={toggleCls(ultraworkEnabled, 'red')}>
-              <input type="checkbox" checked={ultraworkEnabled}
-                onChange={() => { setUltraworkEnabled(!ultraworkEnabled); }}
-                className="accent-red" />
-              <span>{'\uD83D\uDD25'} Ultrawork (max intensity)</span>
-            </label>
-            <label className={toggleCls(gstackEnabled, 'blue')}>
-              <input type="checkbox" checked={gstackEnabled}
-                onChange={() => { setGstackEnabled(!gstackEnabled); }}
-                className="accent-blue" />
-              <span>{'\uD83C\uDFD7\uFE0F'} gstack (review checklists)</span>
-            </label>
-            <label className={toggleCls(useFullSystemPrompt, 'purple')}>
-              <input type="checkbox" checked={useFullSystemPrompt}
-                onChange={() => { setUseFullSystemPrompt(!useFullSystemPrompt); }}
-                className="accent-purple" />
-              <span>{'\uD83D\uDCDD'} Full Prompt (override auto)</span>
-            </label>
-            <div className="flex items-center justify-between px-3 py-1.5 text-xs">
-              <span className="text-subtext0">{'\uD83D\uDD04'} Mythos Recursion Depth</span>
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className={toggleCls(ralphLoopEnabled, 'green')} title="Auto-continue until done">
+                <input type="checkbox" checked={ralphLoopEnabled}
+                  onChange={() => { setRalphLoopEnabled(!ralphLoopEnabled); }}
+                  className="accent-green shrink-0" />
+                <span className="truncate">{'\uD83D\uDD04'} Ralph Loop</span>
+              </label>
+              <label className={toggleCls(ultraworkEnabled, 'red')} title="Maximum-intensity execution directives">
+                <input type="checkbox" checked={ultraworkEnabled}
+                  onChange={() => { setUltraworkEnabled(!ultraworkEnabled); }}
+                  className="accent-red shrink-0" />
+                <span className="truncate">{'\uD83D\uDD25'} Ultrawork</span>
+              </label>
+              <label className={toggleCls(gstackEnabled, 'blue')} title="Review checklists & quality directives">
+                <input type="checkbox" checked={gstackEnabled}
+                  onChange={() => { setGstackEnabled(!gstackEnabled); }}
+                  className="accent-blue shrink-0" />
+                <span className="truncate">{'\uD83C\uDFD7\uFE0F'} gstack</span>
+              </label>
+              <label className={toggleCls(useFullSystemPrompt, 'purple')} title="Override condensed prompt auto-detection">
+                <input type="checkbox" checked={useFullSystemPrompt}
+                  onChange={() => { setUseFullSystemPrompt(!useFullSystemPrompt); }}
+                  className="accent-purple shrink-0" />
+                <span className="truncate">{'\uD83D\uDCDD'} Full Prompt</span>
+              </label>
+              <label className={`${toggleCls(autoGitCommit, 'teal')} col-span-2`} title="Automatically create a local git commit on completion">
+                <input type="checkbox" checked={autoGitCommit}
+                  onChange={() => setAGC(!autoGitCommit)}
+                  className="accent-teal shrink-0" />
+                <span className="truncate">Auto git commit on completion</span>
+              </label>
+            </div>
+            <div className="flex items-center justify-between px-2 py-1 text-xs bg-surface0/50 rounded border border-surface1/60">
+              <span className="text-subtext0">{'\uD83D\uDD04'} Mythos Depth</span>
               <div className="flex items-center gap-1">
                 <button
                   onClick={() => setMythosLoopCount(Math.max(1, mythosLoopCount - 1))}
-                  className="w-6 h-6 rounded bg-surface1 text-subtext0 hover:text-text flex items-center justify-center"
+                  className="w-5 h-5 rounded bg-surface1 text-subtext0 hover:text-text flex items-center justify-center"
                 >−</button>
-                <span className="w-8 text-center font-mono text-sm text-mauve">{mythosLoopCount}</span>
+                <span className="w-7 text-center font-mono text-xs text-mauve">{mythosLoopCount}</span>
                 <button
                   onClick={() => setMythosLoopCount(Math.min(50, mythosLoopCount + 1))}
-                  className="w-6 h-6 rounded bg-surface1 text-subtext0 hover:text-text flex items-center justify-center"
+                  className="w-5 h-5 rounded bg-surface1 text-subtext0 hover:text-text flex items-center justify-center"
                 >+</button>
               </div>
             </div>
-            <label className={toggleCls(autoGitCommit, 'teal')}>
-              <input type="checkbox" checked={autoGitCommit}
-                onChange={() => setAGC(!autoGitCommit)}
-                className="accent-teal" />
-              <span>Auto git commit on completion</span>
+          </div>
+        </div>
+
+        {/* Goal Workflow Quick Toggles */}
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <label className="text-subtext0 font-semibold">{'\uD83C\uDFAF'} /goal Pipeline</label>
+            <span className="text-[9px] font-mono text-overlay0">
+              {activeGoalContract ? activeGoalContract.phase : goalWorkflowConfig.gateStrictness}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <label
+              className={toggleCls(goalWorkflowConfig.autoEnrichContext, 'blue')}
+              title="Auto-enrich /goal runs with git state, manifests, ICM & pinned folders"
+            >
+              <input
+                type="checkbox"
+                checked={goalWorkflowConfig.autoEnrichContext}
+                onChange={() => void saveGoalWorkflowConfig({ autoEnrichContext: !goalWorkflowConfig.autoEnrichContext })}
+                className="accent-blue shrink-0"
+              />
+              <span className="truncate">Auto-Enrich</span>
             </label>
+            <label
+              className={toggleCls(goalWorkflowConfig.geometricGateEnabled, 'mauve')}
+              title="Verify /goal runs via 3-axis Geometric Reasoner gate before completion"
+            >
+              <input
+                type="checkbox"
+                checked={goalWorkflowConfig.geometricGateEnabled}
+                onChange={() => void saveGoalWorkflowConfig({ geometricGateEnabled: !goalWorkflowConfig.geometricGateEnabled })}
+                className="accent-mauve shrink-0"
+              />
+              <span className="truncate">Geo Gate</span>
+            </label>
+          </div>
+          <div className="text-[9px] text-overlay0 mt-1">
+            Full rules &amp; retries in Settings ▸ Goals &amp; Prompts.
           </div>
         </div>
 
@@ -657,6 +708,9 @@ export const OrchestratorPanel: React.FC<{
   const consumeRestoredInputDraft  = useOrchestratorStore(s => s.consumeRestoredInputDraft);
   const pendingApprovals           = useOrchestratorStore(s => s.pendingApprovals);
   const respondApproval            = useOrchestratorStore(s => s.respondApproval);
+  const activeGoalContract         = useOrchestratorStore(s => s.activeGoalContract);
+  const clearGoalContract          = useOrchestratorStore(s => s.clearGoalContract);
+  const [goalBarExpanded,        setGoalBarExpanded]        = useState(false);
   const [showScope,             setShowScope]             = useState(false);
   // Inline prompt rewind (Esc Esc when idle -> ←/→ pick turn -> Enter forks & loads into composer)
   const [rewindIndex,           setRewindIndex]           = useState<number | null>(null);
@@ -3257,6 +3311,110 @@ useEffect(() => {
                       className="px-2.5 py-1 rounded bg-sky text-crust font-semibold text-[11px] hover:opacity-90"
                     >Submit</button>
                   </div>
+                </div>
+              );
+            })()}
+
+            {/* Collapsible Active /goal Contract Bar (hidden when no goal is active) */}
+            {activeGoalContract && (() => {
+              const metCount = activeGoalContract.successCriteria.filter((c) => c.met).length;
+              const totalCount = activeGoalContract.successCriteria.length;
+              const verdict = activeGoalContract.lastVerdict;
+              const phaseTone =
+                activeGoalContract.phase === 'completed'
+                  ? 'bg-green/15 text-green border-green/40'
+                  : activeGoalContract.phase === 'verify'
+                    ? 'bg-yellow/15 text-yellow border-yellow/40'
+                    : 'bg-mauve/15 text-mauve border-mauve/40';
+              return (
+                <div className="mb-1.5 rounded-lg border border-mauve/30 bg-surface0/70 px-2.5 py-1.5 text-[11px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setGoalBarExpanded((v) => !v)}
+                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-mauve transition-colors"
+                      title="Toggle active /goal contract details"
+                    >
+                      <span className="shrink-0">{'\uD83C\uDFAF'}</span>
+                      <span className={`px-1.5 py-0.5 rounded border text-[9px] font-mono uppercase shrink-0 ${phaseTone}`}>
+                        {activeGoalContract.phase}
+                      </span>
+                      <span className="truncate font-medium text-text">{activeGoalContract.objective}</span>
+                    </button>
+                    <span className="text-[10px] font-mono text-subtext0 shrink-0" title="Criteria met">
+                      {metCount}/{totalCount}
+                    </span>
+                    {verdict && (
+                      <span
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
+                          verdict.status === 'pass'
+                            ? 'bg-green/15 text-green border-green/40'
+                            : verdict.status === 'advisory_warn'
+                              ? 'bg-yellow/15 text-yellow border-yellow/40'
+                              : 'bg-red/15 text-red border-red/40'
+                        }`}
+                        title={`Geometric Reasoner: coverage=${verdict.coverageScore.toFixed(2)}, constraints=${verdict.constraintScore.toFixed(2)}, coherence=${verdict.coherenceScore.toFixed(2)}`}
+                      >
+                        Geo {verdict.overallScore.toFixed(2)}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setGoalBarExpanded((v) => !v)}
+                      className="text-[10px] text-subtext0 hover:text-text px-1 shrink-0"
+                      aria-label={goalBarExpanded ? 'Collapse goal details' : 'Expand goal details'}
+                    >
+                      {goalBarExpanded ? '▾' : '▸'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void clearGoalContract()}
+                      className="text-[10px] text-overlay0 hover:text-red px-1 shrink-0"
+                      title="Clear active /goal contract"
+                    >
+                      {'\u2715'}
+                    </button>
+                  </div>
+                  {goalBarExpanded && (
+                    <div className="mt-2 pt-2 border-t border-surface1 space-y-1.5 text-[10px]">
+                      {activeGoalContract.successCriteria.length > 0 && (
+                        <div>
+                          <div className="text-subtext0 font-semibold mb-0.5">Success Criteria</div>
+                          <ul className="space-y-0.5">
+                            {activeGoalContract.successCriteria.map((c) => (
+                              <li key={c.id} className="flex items-start gap-1.5 text-text">
+                                <span className={c.met ? 'text-green' : 'text-overlay0'}>{c.met ? '✓' : '○'}</span>
+                                <span>
+                                  <span className="font-mono text-subtext0 mr-1">{c.id}</span>
+                                  {c.text}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {activeGoalContract.constraints.length > 0 && (
+                        <div>
+                          <div className="text-subtext0 font-semibold mb-0.5">Constraints</div>
+                          <div className="text-subtext1">{activeGoalContract.constraints.join(' · ')}</div>
+                        </div>
+                      )}
+                      {activeGoalContract.nonGoals.length > 0 && (
+                        <div>
+                          <div className="text-subtext0 font-semibold mb-0.5">Non-Goals</div>
+                          <div className="text-red/90">{activeGoalContract.nonGoals.join(' · ')}</div>
+                        </div>
+                      )}
+                      {verdict && (
+                        <div className="flex items-center gap-3 pt-1 text-subtext0 font-mono">
+                          <span>Coverage: {verdict.coverageScore.toFixed(2)}</span>
+                          <span>Constraints: {verdict.constraintScore.toFixed(2)}</span>
+                          <span>Coherence: {verdict.coherenceScore.toFixed(2)}</span>
+                          <span>Round: {verdict.round}/{verdict.maxRounds}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })()}

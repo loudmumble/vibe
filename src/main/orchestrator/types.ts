@@ -623,6 +623,14 @@ export interface EngineRunOptions {
   /** @deprecated Use mythosLoopCount instead */
   n_loops?: number;
 
+  // ── Compaction-pinned /goal workflow (All engines) ──────────────────
+  /** Active session /goal contract pinned into prompts and compactions */
+  goalContract?: import('./goal-contract').GoalContract;
+  /** Normalized Goal Workflow & Geometric Reasoner configuration */
+  goalWorkflowConfig?: import('./goal-contract').GoalWorkflowConfig;
+  /** Pre-computed deterministic workspace enrichment bundle for kickoff/research */
+  goalEnrichmentBlock?: string;
+
   // ── Ticket system (AgentLoop internal) ─────────────────────────────
   /** Ticket ID for task completion tracking */
   ticketId?: string;
@@ -886,6 +894,13 @@ export interface StreamEventProviderFallback {
   keyRotated: boolean;
 }
 
+export interface StreamEventGoalUpdate {
+  type: 'goal_update';
+  requestId: string;
+  contract: import('./goal-contract').GoalContract | null;
+  verdict?: import('./goal-contract').GeometricReasonerVerdict;
+}
+
 export type OrchestratorStreamEvent =
   | StreamEventRunStart
   | StreamEventText
@@ -906,7 +921,8 @@ export type OrchestratorStreamEvent =
   | StreamEventCitations
   | StreamEventAuditReport
   | StreamEventCacheClock
-  | StreamEventProviderFallback;
+  | StreamEventProviderFallback
+  | StreamEventGoalUpdate;
 
 // ─── Benchmark Types ────────────────────────────────────────────────────────
 
