@@ -169,4 +169,50 @@ describe('MCP notifications/tools/list_changed (colab-mcp compatibility)', () =>
 
     await mgr.disconnectServer('colab-mcp');
   });
+
+  it('NEGATIVE (Security): strips headers and env secrets from status broadcasts and does not retain stale early-return refresh promises', async () => {
+    const registry = new ToolRegistry();
+    const mgr = new McpClientManager();
+    mgr.bindToolRegistry(registry);
+
+    const broadcasts: Array<Array<{ config: { id: string; headers?: unknown; env?: unknown } }>> = [];
+    mgr.setStatusBroadcaster((s) => broadcasts.push(s as typeof broadcasts[number]));
+
+    // Early refresh before connect must return null and NOT poison future refreshes
+    expect(await mgr.refreshServerTools('colab-secret-test')).toBeNull();
+
+    upsertMcpServer({
+      id: 'colab-secret-test',
+      name: 'Secret MCP',
+      transport: 'stdio',
+      enabled: true,
+      trusted: true,
+      command: 'uvx',
+      args: ['demo'],
+      env: { API_TOKEN: 'super-secret-env-value' },
+      headers: { Authorization: 'Bearer super-secret-header-value' },
+    });
+
+    mockState.tools = [
+      {
+        name: 'run_task',
+        description: 'Run task',
+        inputSchema: { type: 'object', properties: {} },
+      },
+    ];
+    await mgr.connectServer('colab-secret-test');
+    expect(broadcasts.length).toBeGreaterThanOrEqual(1);
+    const pushed = broadcasts[broadcasts.length - 1].find((s) => s.config.id === 'colab-secret-test');
+    expect(pushed?.config.headers).toBeUndefined();
+    expect(pushed?.config.env).toBeUndefined();
+
+    // Live disable must survive subsequent refresh
+    mgr.setToolEnabled('colab-secret-test', 'run_task', false);
+    expect(registry.has('mcp__colab-secret-test__run_task')).toBe(false);
+    await mgr.refreshServerTools('colab-secret-test');
+    expect(registry.has('mcp__colab-secret-test__run_task')).toBe(false);
+
+    await mgr.disconnectServer('colab-secret-test');
+    expect(await mgr.refreshServerTools('colab-secret-test')).toBeNull();
+  });
 });

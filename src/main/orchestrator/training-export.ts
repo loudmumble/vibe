@@ -10,7 +10,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, readFileSync, lstatSync, realpathSync, writeFileSync } from 'fs';
-import { join, relative, extname, resolve } from 'path';
+import { basename, join, relative, extname, resolve } from 'path';
 import log from 'electron-log';
 import { redactSecrets } from './secret-redactor';
 import { validatePinnedContextDir } from './pinned-context';
@@ -79,7 +79,6 @@ export class TrainingExporter {
 
   constructor(outputDir: string = join(process.cwd(), '.vibe', 'training')) {
     this.outputDir = outputDir;
-    this.ensureDirectory();
   }
 
   /**
@@ -309,16 +308,22 @@ export class TrainingExporter {
           continue;
         }
 
+        // Evaluate canonical target basename & directory segments against exclusions so
+        // symlink aliases cannot bypass CORPUS_SKIP_FILES / CORPUS_SKIP_DIRS / dotfiles.
+        const relSegments = rel.split(/[\\/]/).filter(Boolean);
+        const canonicalBase = basename(realFull);
+        const dirSegments = entry.isDirectory() ? relSegments : relSegments.slice(0, -1);
+        if (dirSegments.some((seg) => seg.startsWith('.') || CORPUS_SKIP_DIRS.has(seg))) {
+          skippedCount++;
+          continue;
+        }
+
         if (entry.isDirectory()) {
-          if (CORPUS_SKIP_DIRS.has(entry.name)) {
-            skippedCount++;
-            continue;
-          }
           walk(rootDir, realFull);
           continue;
         }
 
-        if (CORPUS_SKIP_FILES.has(entry.name)) {
+        if (canonicalBase.startsWith('.') || CORPUS_SKIP_FILES.has(canonicalBase) || CORPUS_SKIP_FILES.has(entry.name)) {
           skippedCount++;
           continue;
         }
@@ -335,7 +340,7 @@ export class TrainingExporter {
           continue;
         }
 
-        const ext = extname(entry.name).toLowerCase();
+        const ext = extname(canonicalBase).toLowerCase() || extname(entry.name).toLowerCase();
         const language = CORPUS_EXT_LANG[ext];
         if (!language) {
           skippedCount++;
@@ -373,7 +378,16 @@ export class TrainingExporter {
       walk(rootDir, rootDir);
     }
 
-    const payload = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length > 0 ? '\n' : '');
+    if (rows.length === 0) {
+      return {
+        success: false,
+        rowCount: 0,
+        skippedCount,
+        error: 'No eligible text files found in the selected directories (destination file was not modified)',
+      };
+    }
+
+    const payload = rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
     writeFileSync(filePath, payload, { encoding: 'utf-8', mode: 0o600 });
 
     log.info(

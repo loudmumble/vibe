@@ -893,11 +893,11 @@ export interface ElectronAPI {
   orchestratorGPUPoolStatus:     ()                                                     => Promise<IpcResult>;
   orchestratorIndexProject:       ()                                                     => Promise<IpcResult>;
   orchestratorExportTraining:     (sessionId: string, outputFilePath?: string)           => Promise<IpcResult & { path?: string; rowCount?: number }>;
-  orchestratorExportDirJsonl:     (opts?: { directories?: string[]; outputPath?: string }) => Promise<{ success: boolean; path?: string; rowCount: number; skippedCount: number; error?: string }>;
+  orchestratorExportDirJsonl:     (opts?: { directories?: string[]; outputPath?: string; expectedCwd?: string }) => Promise<{ success: boolean; path?: string; rowCount: number; skippedCount: number; error?: string }>;
   orchestratorTrainingStats:      ()                                                     => Promise<IpcResult>;
-  orchestratorPinnedContextList:  ()                                                     => Promise<{ success: boolean; folders: string[] }>;
-  orchestratorPinnedContextAdd:   (folderPath: string)                                   => Promise<{ success: boolean; folders: string[]; added?: string; error?: string }>;
-  orchestratorPinnedContextRemove: (folderPath: string)                                  => Promise<{ success: boolean; folders: string[] }>;
+  orchestratorPinnedContextList:  ()                                                     => Promise<{ success: boolean; folders: string[]; cwd?: string }>;
+  orchestratorPinnedContextAdd:   (folderPath: string, expectedCwd?: string)             => Promise<{ success: boolean; folders: string[]; added?: string; error?: string }>;
+  orchestratorPinnedContextRemove: (folderPath: string, expectedCwd?: string)            => Promise<{ success: boolean; folders: string[]; error?: string }>;
   orchestratorBenchmarkGenerateSelfplay: (config: { sourceDir?: string; taskCount?: number; categories?: string[] }) => Promise<IpcResult>;
 
   // ─── Orchestrator Custom Personas ────────────────────────────────────────

@@ -131,7 +131,7 @@ import { backgroundActivityRegistry } from './background-activity';
 import { getEmailService } from '../email/email-service';
 import { getCalendarService } from '../calendar/calendar-service';
 import type { CaldavConfig, CalendarEventCreate } from '../calendar/calendar-types';
-import { broadcastStreamEvent, wireOrchestrator } from '../api-server';
+import { broadcastStreamEvent, validateRpcFilePath, wireOrchestrator } from '../api-server';
 import { memoryMcpManager, resolveMemoryMcpLaunch } from '../memory-mcp-manager';
 import { mcpClientManager } from '../mcp/mcp-client-manager';
 import { registerPermissionsAndHooksIpc } from './ipc/permissions-hooks-ipc';
@@ -3842,6 +3842,17 @@ function registerOrchestratorHandlers(): void {
   ipcMain.handle('orchestrator:export-training', async (_event, sessionId: string, outputFilePath?: string) => {
     try {
       if (!sessionManager) return { success: false, error: 'Not initialized' };
+      const activeId = sessionManager.getSessionId();
+      if (sessionId && activeId && sessionId !== activeId && sessionId !== 'session') {
+        return {
+          success: false,
+          error: `Active session changed (requested "${sessionId}", active "${activeId}"); re-run export to avoid exporting the wrong session`,
+        };
+      }
+      if (outputFilePath !== undefined && outputFilePath !== null && outputFilePath !== '') {
+        const deniedDest = validateRpcFilePath(outputFilePath);
+        if (deniedDest) return { success: false, error: deniedDest };
+      }
       const exporter = new TrainingExporter(join(orchestratorCwd, '.vibe', 'training'));
       const entries = sessionManager.getEntries();
       const messages: Array<{ role: string; content: string }> = [];
@@ -3854,7 +3865,8 @@ function registerOrchestratorHandlers(): void {
         }
       }
       if (messages.length === 0) return { success: false, error: 'No active session' };
-      const result = await exporter.exportSession(messages, sessionId, 'build', 'unknown', outputFilePath);
+      const effectiveSessionId = activeId || sessionId || 'session';
+      const result = await exporter.exportSession(messages, effectiveSessionId, 'build', 'unknown', outputFilePath);
       return { success: true, path: result.path, rowCount: result.rowCount };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -3865,13 +3877,33 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:export-dir-jsonl ───────────────────────────────────────
   ipcMain.handle(
     'orchestrator:export-dir-jsonl',
-    async (_event, opts?: { directories?: string[]; outputPath?: string }) => {
+    async (_event, opts?: { directories?: string[]; outputPath?: string; expectedCwd?: string }) => {
       try {
+        if (opts?.expectedCwd && resolve(opts.expectedCwd) !== resolve(orchestratorCwd)) {
+          return {
+            success: false,
+            rowCount: 0,
+            skippedCount: 0,
+            error: 'Active workspace changed while preparing export; please retry from the current workspace',
+          };
+        }
+        if (opts?.outputPath !== undefined && opts.outputPath !== null && opts.outputPath !== '') {
+          const deniedDest = validateRpcFilePath(opts.outputPath);
+          if (deniedDest) {
+            return { success: false, rowCount: 0, skippedCount: 0, error: deniedDest };
+          }
+        }
         const dirs = Array.isArray(opts?.directories) && opts.directories.length > 0
           ? opts.directories
           : getPinnedContextFolders(orchestratorCwd);
         if (dirs.length === 0) {
           return { success: false, rowCount: 0, skippedCount: 0, error: 'No directories selected or pinned' };
+        }
+        for (const d of dirs) {
+          const deniedDir = validateRpcFilePath(d);
+          if (deniedDir) {
+            return { success: false, rowCount: 0, skippedCount: 0, error: deniedDir };
+          }
         }
         const exporter = new TrainingExporter(join(orchestratorCwd, '.vibe', 'training'));
         return await exporter.exportDirectoryCorpus(dirs, opts?.outputPath);
@@ -3884,14 +3916,28 @@ function registerOrchestratorHandlers(): void {
 
   // ── orchestrator:pinned-context:* ───────────────────────────────────────
   ipcMain.handle('orchestrator:pinned-context:list', async () => {
-    return { success: true, folders: getPinnedContextFolders(orchestratorCwd) };
+    return { success: true, folders: getPinnedContextFolders(orchestratorCwd), cwd: orchestratorCwd };
   });
 
-  ipcMain.handle('orchestrator:pinned-context:add', async (_event, folderPath: string) => {
+  ipcMain.handle('orchestrator:pinned-context:add', async (_event, folderPath: string, expectedCwd?: string) => {
+    if (expectedCwd && resolve(expectedCwd) !== resolve(orchestratorCwd)) {
+      return {
+        success: false,
+        folders: getPinnedContextFolders(orchestratorCwd),
+        error: 'Active workspace changed while selecting folder; please retry',
+      };
+    }
     return addPinnedContextFolder(orchestratorCwd, folderPath);
   });
 
-  ipcMain.handle('orchestrator:pinned-context:remove', async (_event, folderPath: string) => {
+  ipcMain.handle('orchestrator:pinned-context:remove', async (_event, folderPath: string, expectedCwd?: string) => {
+    if (expectedCwd && resolve(expectedCwd) !== resolve(orchestratorCwd)) {
+      return {
+        success: false,
+        folders: getPinnedContextFolders(orchestratorCwd),
+        error: 'Active workspace changed while unpinning folder; please retry',
+      };
+    }
     const folders = removePinnedContextFolder(orchestratorCwd, folderPath);
     return { success: true, folders };
   });

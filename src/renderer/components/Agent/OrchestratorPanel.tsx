@@ -565,13 +565,29 @@ export const OrchestratorPanel: React.FC<{
     if (added.length) setOrchAttachments((prev) => [...prev, ...added]);
   }, []);
 
-  const [pinnedContextFolders, setPinnedContextFolders] = useState<string[]>([]);
+  const activePinnedCwd = useOrchestratorStore((s) => s.cwd);
+  const [pinnedContextState, setPinnedContextState] = useState<{ cwd: string | null; folders: string[] }>({
+    cwd: null,
+    folders: [],
+  });
+  const pinnedListSeqRef = useRef(0);
+  const pinnedContextFolders =
+    activePinnedCwd && pinnedContextState.cwd === activePinnedCwd ? pinnedContextState.folders : [];
 
-  const refreshPinnedContextFolders = useCallback(async () => {
+  const refreshPinnedContextFolders = useCallback(async (targetCwd: string | null) => {
+    const seq = ++pinnedListSeqRef.current;
+    if (!targetCwd) {
+      setPinnedContextState({ cwd: null, folders: [] });
+      return;
+    }
+    // Immediately clear stale workspace folders while loading the new workspace
+    setPinnedContextState((prev) => (prev.cwd === targetCwd ? prev : { cwd: null, folders: [] }));
     try {
       const res = await window.electronAPI?.orchestratorPinnedContextList?.();
+      if (seq !== pinnedListSeqRef.current) return;
       if (res?.success && Array.isArray(res.folders)) {
-        setPinnedContextFolders(res.folders);
+        if (res.cwd && res.cwd !== targetCwd) return;
+        setPinnedContextState({ cwd: res.cwd ?? targetCwd, folders: res.folders });
       }
     } catch {
       // ignore if IPC unavailable
@@ -579,12 +595,14 @@ export const OrchestratorPanel: React.FC<{
   }, []);
 
   const handlePinContextFolder = useCallback(async () => {
+    const startCwd = activePinnedCwd;
+    if (!startCwd) return;
     try {
       const picked = await window.electronAPI?.openFileDialog?.({ properties: ['openDirectory'] });
       if (!picked || picked.canceled || !picked.filePaths?.[0]) return;
-      const res = await window.electronAPI?.orchestratorPinnedContextAdd?.(picked.filePaths[0]);
+      const res = await window.electronAPI?.orchestratorPinnedContextAdd?.(picked.filePaths[0], startCwd);
       if (res?.success) {
-        setPinnedContextFolders(res.folders);
+        setPinnedContextState({ cwd: startCwd, folders: res.folders });
       } else if (res?.error) {
         setOrchExportStatus(`❌ ${res.error}`);
         setTimeout(() => setOrchExportStatus(''), 5000);
@@ -593,16 +611,18 @@ export const OrchestratorPanel: React.FC<{
       setOrchExportStatus(`❌ ${err instanceof Error ? err.message : String(err)}`);
       setTimeout(() => setOrchExportStatus(''), 5000);
     }
-  }, []);
+  }, [activePinnedCwd]);
 
   const handleUnpinContextFolder = useCallback(async (folderPath: string) => {
+    const startCwd = activePinnedCwd;
+    if (!startCwd) return;
     try {
-      const res = await window.electronAPI?.orchestratorPinnedContextRemove?.(folderPath);
-      if (res?.success) setPinnedContextFolders(res.folders);
+      const res = await window.electronAPI?.orchestratorPinnedContextRemove?.(folderPath, startCwd);
+      if (res?.success) setPinnedContextState({ cwd: startCwd, folders: res.folders });
     } catch {
       // ignore
     }
-  }, []);
+  }, [activePinnedCwd]);
   const [showAgentDropdown,     setShowAgentDropdown]     = useState(false);
   const [showModelAssignments,  setShowModelAssignments]  = useState(false);
   const [editingAgent,          setEditingAgent]          = useState<string | null>(null);
@@ -1412,11 +1432,12 @@ useEffect(() => {
   };
 
   useEffect(() => {
-    void refreshPinnedContextFolders();
+    void refreshPinnedContextFolders(cwd || null);
   }, [cwd, refreshPinnedContextFolders]);
 
   const handleExportTrainingJsonl = async () => {
     setShowExportDropdown(false);
+    const startSessionId = activeSessionId || 'session';
     const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const r = await window.electronAPI.saveFileDialog({
       title: 'Export Redacted Training Trace (JSONL)',
@@ -1424,7 +1445,7 @@ useEffect(() => {
       filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
     });
     if (r.canceled || !r.filePath) return;
-    const res = await window.electronAPI.orchestratorExportTraining(activeSessionId || 'session', r.filePath);
+    const res = await window.electronAPI.orchestratorExportTraining(startSessionId, r.filePath);
     if (res.success) {
       setOrchExportStatus(`✅ Exported ${res.rowCount ?? 0} redacted training pairs to ${res.path ?? r.filePath}`);
     } else {
@@ -1435,7 +1456,8 @@ useEffect(() => {
 
   const handleExportDirsJsonl = async () => {
     setShowExportDropdown(false);
-    let dirs = pinnedContextFolders;
+    const startCwd = cwd || undefined;
+    let dirs = startCwd && pinnedContextState.cwd === startCwd ? pinnedContextState.folders : [];
     if (dirs.length === 0) {
       const picked = await window.electronAPI.openFileDialog({ properties: ['openDirectory', 'multiSelections'] });
       if (picked.canceled || !picked.filePaths?.length) return;
@@ -1451,6 +1473,7 @@ useEffect(() => {
     const res = await window.electronAPI.orchestratorExportDirJsonl({
       directories: dirs,
       outputPath: save.filePath,
+      expectedCwd: startCwd,
     });
     if (res.success) {
       setOrchExportStatus(`✅ Exported ${res.rowCount} redacted docs (${res.skippedCount} skipped) to ${res.path ?? save.filePath}`);

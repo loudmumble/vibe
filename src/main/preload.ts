@@ -446,11 +446,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorGPUPoolStatus:   ()                                               => ipcRenderer.invoke('orchestrator:gpu-pool-status'),
   orchestratorIndexProject:              ()                                                                          => ipcRenderer.invoke('orchestrator:index-project'),
   orchestratorExportTraining:            (sessionId: string, outputFilePath?: string)                                => ipcRenderer.invoke('orchestrator:export-training', sessionId, outputFilePath),
-  orchestratorExportDirJsonl:            (opts?: { directories?: string[]; outputPath?: string })                    => ipcRenderer.invoke('orchestrator:export-dir-jsonl', opts),
+  orchestratorExportDirJsonl:            (opts?: { directories?: string[]; outputPath?: string; expectedCwd?: string }) => ipcRenderer.invoke('orchestrator:export-dir-jsonl', opts),
   orchestratorTrainingStats:             ()                                                                          => ipcRenderer.invoke('orchestrator:training-stats'),
   orchestratorPinnedContextList:         ()                                                                          => ipcRenderer.invoke('orchestrator:pinned-context:list'),
-  orchestratorPinnedContextAdd:          (folderPath: string)                                                        => ipcRenderer.invoke('orchestrator:pinned-context:add', folderPath),
-  orchestratorPinnedContextRemove:       (folderPath: string)                                                        => ipcRenderer.invoke('orchestrator:pinned-context:remove', folderPath),
+  orchestratorPinnedContextAdd:          (folderPath: string, expectedCwd?: string)                                  => ipcRenderer.invoke('orchestrator:pinned-context:add', folderPath, expectedCwd),
+  orchestratorPinnedContextRemove:       (folderPath: string, expectedCwd?: string)                                  => ipcRenderer.invoke('orchestrator:pinned-context:remove', folderPath, expectedCwd),
   orchestratorBenchmarkGenerateSelfplay: (config: { sourceDir?: string; taskCount?: number; categories?: string[] }) => ipcRenderer.invoke('orchestrator:benchmark-generate-selfplay', config),
 
   // ─── Google OAuth ───────────────────────────────────────────────────────

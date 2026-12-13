@@ -208,5 +208,40 @@ describe('JSONL Training Trace & Directory Corpus Export (positive & negative/se
     expect(clobberRes.success).toBe(false);
     expect(clobberRes.error).toMatch(/symlink/i);
     expect(fs.readFileSync(victim, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+    // 4. Symlink alias pointing to an excluded file (package-lock.json or .env) MUST be skipped
+    const lockedDir = path.join(tmpRoot, 'canonical-skip');
+    fs.mkdirSync(lockedDir, { recursive: true });
+    fs.writeFileSync(path.join(lockedDir, 'package-lock.json'), '{"name":"locked"}\n', 'utf8');
+    fs.symlinkSync(path.join(lockedDir, 'package-lock.json'), path.join(lockedDir, 'alias.json'));
+    fs.writeFileSync(path.join(lockedDir, 'real.ts'), 'export const keep = 1;\n', 'utf8');
+    fs.symlinkSync(path.join(lockedDir, 'real.ts'), path.join(lockedDir, 'good-alias.ts'));
+    const canonOut = path.join(outDir, 'canonical-out.jsonl');
+    const canonRes = await exporter.exportDirectoryCorpus([lockedDir], canonOut);
+    expect(canonRes.success).toBe(true);
+    const canonRows = fs.readFileSync(canonOut, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    expect(canonRows.some((r) => String(r.content).includes('"locked"'))).toBe(false);
+    expect(canonRows.some((r) => String(r.content).includes('keep = 1'))).toBe(true);
+
+    // 5. Constructor must not eagerly create default outputDir, and 0-row export must not truncate existing file
+    const lazyDir = path.join(tmpRoot, 'never-created-dir');
+    const lazyExporter = new TrainingExporter(lazyDir);
+    expect(fs.existsSync(lazyDir)).toBe(false);
+    const emptyDir = path.join(tmpRoot, 'empty-dir');
+    fs.mkdirSync(emptyDir, { recursive: true });
+    const existingTarget = path.join(outDir, 'keep-me.jsonl');
+    fs.writeFileSync(existingTarget, '{"existing":true}\n', 'utf8');
+    const emptyRes = await lazyExporter.exportDirectoryCorpus([emptyDir], existingTarget);
+    expect(emptyRes.success).toBe(false);
+    expect(fs.readFileSync(existingTarget, 'utf8')).toBe('{"existing":true}\n');
+
+    // 6. Pinned context block enforces 12 KiB strictly in UTF-8 bytes (multi-byte chars)
+    const mbDir = path.join(tmpRoot, 'multibyte-pin');
+    fs.mkdirSync(mbDir, { recursive: true });
+    fs.writeFileSync(path.join(mbDir, 'README.md'), '🚀'.repeat(4000), 'utf8');
+    const mbBlock = buildPinnedContextBlock([mbDir]);
+    if (mbBlock) {
+      expect(Buffer.byteLength(mbBlock, 'utf8')).toBeLessThanOrEqual(12_000);
+    }
   });
 });
