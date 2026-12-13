@@ -8,9 +8,12 @@
  * Format: One TrainingPair JSON object per line.
  */
 
-import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, readFileSync, lstatSync, realpathSync, writeFileSync } from 'fs';
+import { join, relative, extname, resolve } from 'path';
 import log from 'electron-log';
+import { redactSecrets } from './secret-redactor';
+import { validatePinnedContextDir } from './pinned-context';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -27,6 +30,34 @@ export interface TrainingPair {
     success: boolean;
   };
 }
+
+export interface CorpusDocumentRow {
+  kind: 'corpus_document';
+  source_dir: string;
+  relative_path: string;
+  language: string;
+  bytes: number;
+  sha256: string;
+  content: string;
+  exported_at: string;
+}
+
+const CORPUS_SKIP_DIRS = new Set([
+  'node_modules', '.git', 'dist', 'build', 'target', '.venv', '__pycache__',
+  '.next', 'coverage', '.cache', 'release', 'out',
+]);
+const CORPUS_SKIP_FILES = new Set([
+  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.lock', 'poetry.lock',
+]);
+const CORPUS_EXT_LANG: Record<string, string> = {
+  '.ts': 'typescript', '.tsx': 'typescript', '.js': 'javascript', '.jsx': 'javascript',
+  '.mjs': 'javascript', '.cjs': 'javascript', '.py': 'python', '.rs': 'rust',
+  '.go': 'go', '.c': 'c', '.h': 'c', '.cpp': 'cpp', '.hpp': 'cpp', '.java': 'java',
+  '.md': 'markdown', '.txt': 'text', '.json': 'json', '.yaml': 'yaml', '.yml': 'yaml',
+  '.toml': 'toml', '.sh': 'bash', '.sql': 'sql', '.html': 'html', '.css': 'css',
+};
+const MAX_CORPUS_FILE_BYTES = 256 * 1024;
+const MAX_CORPUS_FILES = 500;
 
 interface SessionMessage {
   role: string;
@@ -123,9 +154,9 @@ export class TrainingExporter {
         }
 
         pairs.push({
-          instruction: userMessage.content,
-          input: toolContext.join('\n'),
-          output: assistantMessage.content,
+          instruction: redactSecrets(userMessage.content ?? '', { force: true }),
+          input: redactSecrets(toolContext.join('\n'), { force: true }),
+          output: redactSecrets(assistantMessage.content ?? '', { force: true }),
           metadata: {
             sessionId,
             agentId,
@@ -155,16 +186,23 @@ export class TrainingExporter {
   async appendToFile(
     pairs: TrainingPair[],
     filename?: string,
+    explicitOutputPath?: string,
   ): Promise<{ path: string; rowCount: number }> {
-    this.ensureDirectory();
-
-    const effectiveFilename =
-      filename ?? `training-${this.formatDate(new Date())}.jsonl`;
-    const filePath = join(this.outputDir, effectiveFilename);
+    let filePath: string;
+    if (explicitOutputPath) {
+      filePath = resolve(explicitOutputPath);
+      this.assertSafeWriteTarget(filePath);
+    } else {
+      this.ensureDirectory();
+      const effectiveFilename =
+        filename ?? `training-${this.formatDate(new Date())}.jsonl`;
+      filePath = join(this.outputDir, effectiveFilename);
+      this.assertSafeWriteTarget(filePath);
+    }
 
     if (pairs.length > 0) {
       const lines = pairs.map((pair) => JSON.stringify(pair)).join('\n');
-      appendFileSync(filePath, lines + '\n', 'utf-8');
+      appendFileSync(filePath, lines + '\n', { encoding: 'utf-8', mode: 0o600 });
     }
 
     log.info(
@@ -182,9 +220,166 @@ export class TrainingExporter {
     sessionId: string,
     agentId: string,
     model: string,
+    explicitOutputPath?: string,
   ): Promise<{ path: string; rowCount: number }> {
     const pairs = this.extractPairs(messages, sessionId, agentId, model);
-    return this.appendToFile(pairs);
+    return this.appendToFile(pairs, undefined, explicitOutputPath);
+  }
+
+  /**
+   * Export one or more validated local directories into a clean, secret-redacted
+   * JSONL corpus file ready for external dataset synthesis / fine-tuning pipelines.
+   *
+   * Enforces sensitive-directory blocking, symlink-escape containment, binary/size
+   * filtering, and forced secret redaction on every emitted document row.
+   */
+  async exportDirectoryCorpus(
+    directories: string[],
+    explicitOutputPath?: string,
+  ): Promise<{
+    success: boolean;
+    path?: string;
+    rowCount: number;
+    skippedCount: number;
+    error?: string;
+  }> {
+    if (!Array.isArray(directories) || directories.length === 0) {
+      return { success: false, rowCount: 0, skippedCount: 0, error: 'At least one directory is required' };
+    }
+
+    const validatedRoots: string[] = [];
+    for (const rawDir of directories) {
+      const check = validatePinnedContextDir(rawDir);
+      if (!check.valid) {
+        return { success: false, rowCount: 0, skippedCount: 0, error: check.error };
+      }
+      if (!validatedRoots.includes(check.canonicalPath)) {
+        validatedRoots.push(check.canonicalPath);
+      }
+    }
+
+    const filePath = explicitOutputPath
+      ? resolve(explicitOutputPath)
+      : join(this.outputDir, `corpus-${this.formatDate(new Date())}.jsonl`);
+    try {
+      if (!explicitOutputPath) this.ensureDirectory();
+      this.assertSafeWriteTarget(filePath);
+    } catch (err: unknown) {
+      return {
+        success: false,
+        rowCount: 0,
+        skippedCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const rows: CorpusDocumentRow[] = [];
+    let skippedCount = 0;
+    const exportedAt = new Date().toISOString();
+
+    const walk = (rootDir: string, currentDir: string): void => {
+      if (rows.length >= MAX_CORPUS_FILES) return;
+      let dirents;
+      try {
+        dirents = readdirSync(currentDir, { withFileTypes: true });
+      } catch {
+        skippedCount++;
+        return;
+      }
+
+      for (const entry of dirents) {
+        if (rows.length >= MAX_CORPUS_FILES) return;
+        if (entry.name.startsWith('.')) {
+          skippedCount++;
+          continue;
+        }
+        const fullPath = join(currentDir, entry.name);
+        let realFull: string;
+        try {
+          realFull = realpathSync(fullPath);
+        } catch {
+          skippedCount++;
+          continue;
+        }
+
+        // Reject symlink escapes pointing outside the validated root directory
+        const rel = relative(rootDir, realFull);
+        if (rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) {
+          skippedCount++;
+          continue;
+        }
+
+        if (entry.isDirectory()) {
+          if (CORPUS_SKIP_DIRS.has(entry.name)) {
+            skippedCount++;
+            continue;
+          }
+          walk(rootDir, realFull);
+          continue;
+        }
+
+        if (CORPUS_SKIP_FILES.has(entry.name)) {
+          skippedCount++;
+          continue;
+        }
+
+        let st;
+        try {
+          st = statSync(realFull);
+        } catch {
+          skippedCount++;
+          continue;
+        }
+        if (!st.isFile() || st.size === 0 || st.size > MAX_CORPUS_FILE_BYTES) {
+          skippedCount++;
+          continue;
+        }
+
+        const ext = extname(entry.name).toLowerCase();
+        const language = CORPUS_EXT_LANG[ext];
+        if (!language) {
+          skippedCount++;
+          continue;
+        }
+
+        let buf: Buffer;
+        try {
+          buf = readFileSync(realFull);
+        } catch {
+          skippedCount++;
+          continue;
+        }
+        // Skip binary files containing NUL bytes
+        if (buf.includes(0)) {
+          skippedCount++;
+          continue;
+        }
+
+        const redactedContent = redactSecrets(buf.toString('utf-8'), { force: true });
+        rows.push({
+          kind: 'corpus_document',
+          source_dir: rootDir,
+          relative_path: rel.replace(/\\/g, '/'),
+          language,
+          bytes: Buffer.byteLength(redactedContent, 'utf-8'),
+          sha256: createHash('sha256').update(redactedContent).digest('hex'),
+          content: redactedContent,
+          exported_at: exportedAt,
+        });
+      }
+    };
+
+    for (const rootDir of validatedRoots) {
+      walk(rootDir, rootDir);
+    }
+
+    const payload = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length > 0 ? '\n' : '');
+    writeFileSync(filePath, payload, { encoding: 'utf-8', mode: 0o600 });
+
+    log.info(
+      `[TrainingExporter] Exported ${rows.length} corpus documents (${skippedCount} skipped) to ${filePath}`,
+    );
+    return { success: true, path: filePath, rowCount: rows.length, skippedCount };
   }
 
   /**
@@ -227,9 +422,22 @@ export class TrainingExporter {
   // Private Helpers
   // ═══════════════════════════════════════════════════════════════════════════
 
+  private assertSafeWriteTarget(filePath: string): void {
+    try {
+      const lst = lstatSync(filePath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw new Error(`Refused to write JSONL export to symlink or non-regular file: ${filePath}`);
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+
   private ensureDirectory(): void {
     if (!existsSync(this.outputDir)) {
-      mkdirSync(this.outputDir, { recursive: true });
+      mkdirSync(this.outputDir, { recursive: true, mode: 0o700 });
     }
   }
 

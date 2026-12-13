@@ -19,6 +19,7 @@ import type {
 } from './auditor-types';
 import { hooksEngine, type HookDecision } from './hooks-engine';
 import { loadProjectRules } from './project-rules';
+import { buildPinnedContextBlock, getPinnedContextFolders } from './pinned-context';
 import {
   buildDeferredToolCatalog,
   partitionToolsForSession,
@@ -287,6 +288,11 @@ export function buildHarnessPromptContext<
   const workspaceBlock = buildWorkspaceContextBlock(params.cwd);
   if (workspaceBlock) {
     supplementaryBlocks.push(workspaceBlock);
+  }
+
+  const pinnedBlock = buildPinnedContextBlock(getPinnedContextFolders(params.cwd));
+  if (pinnedBlock) {
+    supplementaryBlocks.push(pinnedBlock);
   }
 
   const projectRules = loadProjectRules(params.cwd);

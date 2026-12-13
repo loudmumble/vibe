@@ -4,6 +4,7 @@ import log from 'electron-log';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
   ToolContext,
   ToolParameter,
@@ -363,6 +364,9 @@ export class McpClientManager {
   private auditLog: McpAuditEntry[] = [];
   private reconnectStates = new Map<string, ReconnectState>();
   private elicitationBroadcaster: ((req: McpElicitationRequest) => void) | null = null;
+  private statusBroadcaster: ((statuses: McpServerStatus[]) => void) | null = null;
+  private toolRefreshInFlight = new Map<string, Promise<McpServerStatus | null>>();
+  private toolRefreshPending = new Set<string>();
   private pendingElicitations = new Map<
     string,
     {
@@ -379,6 +383,10 @@ export class McpClientManager {
 
   setElicitationBroadcaster(fn: ((req: McpElicitationRequest) => void) | null): void {
     this.elicitationBroadcaster = fn;
+  }
+
+  setStatusBroadcaster(fn: ((statuses: McpServerStatus[]) => void) | null): void {
+    this.statusBroadcaster = fn;
   }
 
   resetAuthHalt(serverId: string): void {
@@ -599,6 +607,25 @@ export class McpClientManager {
         }
       }
 
+      // Register MCP notifications/tools/list_changed handler (required by googlecolab/colab-mcp
+      // and other dynamic MCP servers that add/remove tools after initial connect).
+      const clientNotifAny = client as unknown as {
+        setNotificationHandler?: (
+          schema: typeof ToolListChangedNotificationSchema,
+          handler: () => Promise<void> | void,
+        ) => void;
+      };
+      if (typeof clientNotifAny.setNotificationHandler === 'function') {
+        try {
+          clientNotifAny.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+            log.info(`[McpClientManager] Received notifications/tools/list_changed from "${id}" — refreshing tools`);
+            void this.refreshServerTools(id);
+          });
+        } catch {
+          // Mocked or older SDK client without setNotificationHandler — ignore cleanly.
+        }
+      }
+
       // Wire transport close handler for automatic background healing
       const transportAny = transport as unknown as { onclose?: () => void };
       if (transportAny && typeof transportAny === 'object') {
@@ -613,72 +640,26 @@ export class McpClientManager {
       }
 
       await client.connect(transport);
-      const listRes = await client.listTools();
-      const rawToolList: RawMcpTool[] = Array.isArray(listRes?.tools) ? listRes.tools : [];
-      const disabledSet = new Set<string>(cfg.disabledTools ?? []);
-
-      const tools: McpToolInfo[] = [];
-      const rawTools = new Map<string, RawMcpTool>();
-      const registeredIds = new Set<string>();
-
-      for (const tool of rawToolList) {
-        const schemaHash = computeToolSchemaHash(tool);
-        const registeredId = `mcp__${id}__${tool.name}`;
-        const pinnedHash = cfg.pinnedToolHashes?.[tool.name];
-        const isDisabled = disabledSet.has(tool.name);
-        rawTools.set(tool.name, tool);
-
-        if (pinnedHash && pinnedHash !== schemaHash) {
-          log.warn(
-            `[McpClientManager] Quarantining mutated MCP tool "${registeredId}" (expected ${pinnedHash}, got ${schemaHash})`,
-          );
-          tools.push({
-            name: tool.name,
-            registeredId,
-            description: tool.description ?? '',
-            schemaHash,
-            quarantined: true,
-            disabled: isDisabled,
-            previousHash: pinnedHash,
-          });
-          continue;
-        }
-
-        if (!pinnedHash) {
-          setMcpToolPin(id, tool.name, schemaHash);
-        }
-
-        tools.push({
-          name: tool.name,
-          registeredId,
-          description: tool.description ?? '',
-          schemaHash,
-          quarantined: false,
-          disabled: isDisabled,
-        });
-
-        if (!isDisabled) {
-          this.registerTool(id, client, tool, registeredId, registeredIds);
-        }
-      }
-
       const conn: ActiveConnection = {
         client,
         transport,
-        tools,
-        rawTools,
-        registeredIds,
+        tools: [],
+        rawTools: new Map<string, RawMcpTool>(),
+        registeredIds: new Set<string>(),
       };
+      await this.syncConnectionTools(id, cfg, client, conn);
+
       this.connections.set(id, conn);
       rs.attempts = 0;
       rs.authHalted = false;
       rs.nextRetryAt = undefined;
 
       const updatedCfg = getMcpServer(id) ?? cfg;
+      this.statusBroadcaster?.(this.listStatuses());
       return {
         config: updatedCfg,
         connected: true,
-        tools: [...tools],
+        tools: [...conn.tools],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -702,6 +683,117 @@ export class McpClientManager {
         tools: [],
       };
     }
+  }
+
+  /**
+   * Synchronize a connected MCP server's live tools against ToolRegistry, enforcing
+   * SHA-256 schema pinning, rug-pull quarantine, and disabled-tool filters.
+   */
+  private async syncConnectionTools(
+    id: string,
+    cfg: McpServerConfig,
+    client: Client,
+    conn: ActiveConnection,
+  ): Promise<void> {
+    const listRes = await client.listTools();
+    const rawToolList: RawMcpTool[] = Array.isArray(listRes?.tools) ? listRes.tools : [];
+    const disabledSet = new Set<string>(cfg.disabledTools ?? []);
+
+    const nextTools: McpToolInfo[] = [];
+    const nextRawTools = new Map<string, RawMcpTool>();
+    const nextRegisteredIds = new Set<string>();
+
+    for (const tool of rawToolList) {
+      const schemaHash = computeToolSchemaHash(tool);
+      const registeredId = `mcp__${id}__${tool.name}`;
+      const pinnedHash = cfg.pinnedToolHashes?.[tool.name];
+      const isDisabled = disabledSet.has(tool.name);
+      nextRawTools.set(tool.name, tool);
+
+      if (pinnedHash && pinnedHash !== schemaHash) {
+        log.warn(
+          `[McpClientManager] Quarantining mutated MCP tool "${registeredId}" (expected ${pinnedHash}, got ${schemaHash})`,
+        );
+        nextTools.push({
+          name: tool.name,
+          registeredId,
+          description: tool.description ?? '',
+          schemaHash,
+          quarantined: true,
+          disabled: isDisabled,
+          previousHash: pinnedHash,
+        });
+        continue;
+      }
+
+      if (!pinnedHash) {
+        setMcpToolPin(id, tool.name, schemaHash);
+      }
+
+      nextTools.push({
+        name: tool.name,
+        registeredId,
+        description: tool.description ?? '',
+        schemaHash,
+        quarantined: false,
+        disabled: isDisabled,
+      });
+
+      if (!isDisabled) {
+        this.registerTool(id, client, tool, registeredId, nextRegisteredIds);
+      }
+    }
+
+    // Unregister any previously registered tools that were removed, disabled, or quarantined
+    if (this.registry && typeof this.registry.unregister === 'function') {
+      for (const oldId of conn.registeredIds) {
+        if (!nextRegisteredIds.has(oldId)) {
+          this.registry.unregister(oldId);
+        }
+      }
+    }
+
+    conn.tools = nextTools;
+    conn.rawTools = nextRawTools;
+    conn.registeredIds = nextRegisteredIds;
+  }
+
+  /**
+   * Re-query `listTools()` for an already-connected MCP server (triggered by
+   * `notifications/tools/list_changed` or explicit refresh). Coalesces rapid bursts
+   * without dropping trailing updates.
+   */
+  async refreshServerTools(id: string): Promise<McpServerStatus | null> {
+    const existing = this.toolRefreshInFlight.get(id);
+    if (existing) {
+      this.toolRefreshPending.add(id);
+      return existing;
+    }
+
+    const run = (async (): Promise<McpServerStatus | null> => {
+      try {
+        do {
+          this.toolRefreshPending.delete(id);
+          const conn = this.connections.get(id);
+          const cfg = getMcpServer(id);
+          if (!conn || !cfg) return null;
+          await this.syncConnectionTools(id, cfg, conn.client, conn);
+          this.statusBroadcaster?.(this.listStatuses());
+        } while (this.toolRefreshPending.has(id));
+
+        const updated = this.listStatuses().find((s) => s.config.id === id) ?? null;
+        return updated;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn(`[McpClientManager] Dynamic tool refresh failed for "${id}": ${message}`);
+        return null;
+      } finally {
+        this.toolRefreshInFlight.delete(id);
+      }
+    })();
+
+    this.toolRefreshInFlight.set(id, run);
+    return run;
   }
 
   /**

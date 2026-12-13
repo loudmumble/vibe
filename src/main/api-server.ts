@@ -521,6 +521,7 @@ const RPC_FILE_PATH_CHANNELS = new Set([
   'file:exists',
   'agent:read-file',
   'agent:write-file',
+  'orchestrator:pinned-context:add',
 ]);
 
 export function isBlockedRpcChannel(channel: string): boolean {

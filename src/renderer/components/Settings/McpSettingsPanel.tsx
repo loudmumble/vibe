@@ -69,7 +69,26 @@ export const McpSettingsPanel: React.FC = () => {
     }
   }, []);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+    if (typeof window.electronAPI?.onMcpServersUpdated === 'function') {
+      return window.electronAPI.onMcpServersUpdated((next) => {
+        if (Array.isArray(next)) setStatuses(next as McpServerStatusView[]);
+      });
+    }
+    return undefined;
+  }, [refresh]);
+
+  const applyColabPreset = () => {
+    setId('colab-mcp');
+    setName('Google Colab GPU');
+    setTransport('stdio');
+    setCommand('uvx');
+    setArgsText('git+https://github.com/googlecolab/colab-mcp');
+    setUrl('');
+    setTrusted(false);
+    setError(null);
+  };
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -278,7 +297,17 @@ export const McpSettingsPanel: React.FC = () => {
       </div>
 
       <form onSubmit={(e) => void handleAdd(e)} className="panel p-3 space-y-2">
-        <h3 className="text-sm font-semibold text-blue">Add MCP Server</h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-blue">Add MCP Server</h3>
+          <button
+            type="button"
+            onClick={applyColabPreset}
+            className="text-[10px] px-2 py-0.5 rounded bg-yellow/15 border border-yellow/30 text-yellow hover:bg-yellow/25 transition-colors"
+            title="Pre-fill googlecolab/colab-mcp (requires uv/uvx; uses your browser Google login & dynamic notifications/tools/list_changed)"
+          >
+            ⚡ Preset: Google Colab (colab-mcp)
+          </button>
+        </div>
         <div className="grid grid-cols-2 gap-2">
           <input
             type="text"

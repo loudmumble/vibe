@@ -892,8 +892,12 @@ export interface ElectronAPI {
   orchestratorSetGPUPool:         (config: { enabled: boolean; endpoints: Array<{ name: string; url: string; enabled: boolean }> }) => Promise<IpcResult>;
   orchestratorGPUPoolStatus:     ()                                                     => Promise<IpcResult>;
   orchestratorIndexProject:       ()                                                     => Promise<IpcResult>;
-  orchestratorExportTraining:     (sessionId: string)                                    => Promise<IpcResult>;
+  orchestratorExportTraining:     (sessionId: string, outputFilePath?: string)           => Promise<IpcResult & { path?: string; rowCount?: number }>;
+  orchestratorExportDirJsonl:     (opts?: { directories?: string[]; outputPath?: string }) => Promise<{ success: boolean; path?: string; rowCount: number; skippedCount: number; error?: string }>;
   orchestratorTrainingStats:      ()                                                     => Promise<IpcResult>;
+  orchestratorPinnedContextList:  ()                                                     => Promise<{ success: boolean; folders: string[] }>;
+  orchestratorPinnedContextAdd:   (folderPath: string)                                   => Promise<{ success: boolean; folders: string[]; added?: string; error?: string }>;
+  orchestratorPinnedContextRemove: (folderPath: string)                                  => Promise<{ success: boolean; folders: string[] }>;
   orchestratorBenchmarkGenerateSelfplay: (config: { sourceDir?: string; taskCount?: number; categories?: string[] }) => Promise<IpcResult>;
 
   // ─── Orchestrator Custom Personas ────────────────────────────────────────
@@ -1094,6 +1098,7 @@ export interface ElectronAPI {
   mcpSetToolEnabled: (serverId: string, toolName: string, enabled: boolean) => Promise<unknown>;
   mcpElicitationResponse: (requestId: string, response: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }) => Promise<{ success: boolean; error?: string }>;
   onMcpElicitationRequest: (cb: (req: { requestId: string; serverId: string; message: string; requestedSchema?: Record<string, unknown> }) => void) => () => void;
+  onMcpServersUpdated: (cb: (statuses: unknown[]) => void) => () => void;
   mcpAuditLog:       () => Promise<unknown[]>;
 
   // ─── Checkpoints, Arena & Remote SSH Workspaces ────────────────────────────

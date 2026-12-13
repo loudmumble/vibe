@@ -101,6 +101,11 @@ import {
   resolveLlamaCppServer,
 } from './providers/types';
 import { TrainingExporter } from './training-export';
+import {
+  addPinnedContextFolder,
+  getPinnedContextFolders,
+  removePinnedContextFolder,
+} from './pinned-context';
 import { MojoDojoClient } from './mojodojo-client';
 import { MojoDojoBridge } from './mojodojo-bridge';
 import { refreshDiscoveredTools, getDiscoveredTools } from './cli-tool-discovery';
@@ -3834,7 +3839,7 @@ function registerOrchestratorHandlers(): void {
   });
 
   // ── orchestrator:export-training ────────────────────────────────────────
-  ipcMain.handle('orchestrator:export-training', async (_event, sessionId: string) => {
+  ipcMain.handle('orchestrator:export-training', async (_event, sessionId: string, outputFilePath?: string) => {
     try {
       if (!sessionManager) return { success: false, error: 'Not initialized' };
       const exporter = new TrainingExporter(join(orchestratorCwd, '.vibe', 'training'));
@@ -3849,12 +3854,46 @@ function registerOrchestratorHandlers(): void {
         }
       }
       if (messages.length === 0) return { success: false, error: 'No active session' };
-      const result = await exporter.exportSession(messages, sessionId, 'build', 'unknown');
+      const result = await exporter.exportSession(messages, sessionId, 'build', 'unknown', outputFilePath);
       return { success: true, path: result.path, rowCount: result.rowCount };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return { success: false, error: msg };
     }
+  });
+
+  // ── orchestrator:export-dir-jsonl ───────────────────────────────────────
+  ipcMain.handle(
+    'orchestrator:export-dir-jsonl',
+    async (_event, opts?: { directories?: string[]; outputPath?: string }) => {
+      try {
+        const dirs = Array.isArray(opts?.directories) && opts.directories.length > 0
+          ? opts.directories
+          : getPinnedContextFolders(orchestratorCwd);
+        if (dirs.length === 0) {
+          return { success: false, rowCount: 0, skippedCount: 0, error: 'No directories selected or pinned' };
+        }
+        const exporter = new TrainingExporter(join(orchestratorCwd, '.vibe', 'training'));
+        return await exporter.exportDirectoryCorpus(dirs, opts?.outputPath);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { success: false, rowCount: 0, skippedCount: 0, error: msg };
+      }
+    },
+  );
+
+  // ── orchestrator:pinned-context:* ───────────────────────────────────────
+  ipcMain.handle('orchestrator:pinned-context:list', async () => {
+    return { success: true, folders: getPinnedContextFolders(orchestratorCwd) };
+  });
+
+  ipcMain.handle('orchestrator:pinned-context:add', async (_event, folderPath: string) => {
+    return addPinnedContextFolder(orchestratorCwd, folderPath);
+  });
+
+  ipcMain.handle('orchestrator:pinned-context:remove', async (_event, folderPath: string) => {
+    const folders = removePinnedContextFolder(orchestratorCwd, folderPath);
+    return { success: true, folders };
   });
 
   // ── orchestrator:training-stats ─────────────────────────────────────────

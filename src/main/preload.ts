@@ -445,8 +445,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorSetGPUPool:      (config: { enabled: boolean; endpoints: Array<{ name: string; url: string; enabled: boolean }> }) => ipcRenderer.invoke('orchestrator:set-gpu-pool', config),
   orchestratorGPUPoolStatus:   ()                                               => ipcRenderer.invoke('orchestrator:gpu-pool-status'),
   orchestratorIndexProject:              ()                                                                          => ipcRenderer.invoke('orchestrator:index-project'),
-  orchestratorExportTraining:            (sessionId: string)                                                         => ipcRenderer.invoke('orchestrator:export-training', sessionId),
+  orchestratorExportTraining:            (sessionId: string, outputFilePath?: string)                                => ipcRenderer.invoke('orchestrator:export-training', sessionId, outputFilePath),
+  orchestratorExportDirJsonl:            (opts?: { directories?: string[]; outputPath?: string })                    => ipcRenderer.invoke('orchestrator:export-dir-jsonl', opts),
   orchestratorTrainingStats:             ()                                                                          => ipcRenderer.invoke('orchestrator:training-stats'),
+  orchestratorPinnedContextList:         ()                                                                          => ipcRenderer.invoke('orchestrator:pinned-context:list'),
+  orchestratorPinnedContextAdd:          (folderPath: string)                                                        => ipcRenderer.invoke('orchestrator:pinned-context:add', folderPath),
+  orchestratorPinnedContextRemove:       (folderPath: string)                                                        => ipcRenderer.invoke('orchestrator:pinned-context:remove', folderPath),
   orchestratorBenchmarkGenerateSelfplay: (config: { sourceDir?: string; taskCount?: number; categories?: string[] }) => ipcRenderer.invoke('orchestrator:benchmark-generate-selfplay', config),
 
   // ─── Google OAuth ───────────────────────────────────────────────────────
@@ -925,6 +929,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const handler = (_event: Electron.IpcRendererEvent, req: { requestId: string; serverId: string; message: string; requestedSchema?: Record<string, unknown> }) => cb(req);
     ipcRenderer.on('mcp:elicitation-request', handler);
     return () => ipcRenderer.removeListener('mcp:elicitation-request', handler);
+  },
+  onMcpServersUpdated: (cb: (statuses: unknown[]) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, statuses: unknown[]) => cb(statuses);
+    ipcRenderer.on('mcp:servers-updated', handler);
+    return () => ipcRenderer.removeListener('mcp:servers-updated', handler);
   },
   mcpAuditLog:       () => ipcRenderer.invoke('mcp:audit-log'),
 
