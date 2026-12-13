@@ -23,6 +23,11 @@ interface MediaStoreState {
   remixSeed: string;
   remixNonce: number;
 
+  /** Shared ComfyUI visual graph editor state synced between MediaPanel & ComfyUI Graph tab. */
+  visualGraphMode: 'live' | 'canvas';
+  customWorkflowJson: string;
+  customWorkflowOverrides: Record<string, string | number | boolean>;
+
   config: MediaComfyConfig | null;
   colabNotebookUrl: string;
   health: MediaComfyHealth | null;
@@ -41,6 +46,9 @@ interface MediaStoreState {
   setVideoMode: (mode: VideoStudioMode) => void;
   setSelectedSourceImage: (filePath: string) => void;
   setSelectedSourceVideo: (filePath: string) => void;
+  setVisualGraphMode: (mode: 'live' | 'canvas') => void;
+  setCustomWorkflowDraft: (json: string, overrides?: Record<string, string | number | boolean>) => void;
+  setCustomWorkflowOverride: (compoundKey: string, value: string | number | boolean) => void;
   applyRemix: (prompt: string, negativePrompt?: string, seed?: string) => void;
   setActiveJob: (ev: MediaProgressEvent | null) => void;
   sendToImageStudio: (filePath: string, mode: ImageStudioMode) => void;
@@ -68,6 +76,9 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   remixNegativePrompt: '',
   remixSeed: '',
   remixNonce: 0,
+  visualGraphMode: 'live',
+  customWorkflowJson: '',
+  customWorkflowOverrides: {},
 
   config: null,
   colabNotebookUrl: 'https://colab.research.google.com/github/loudmumble/vibe/blob/main/colab/vibe-comfyui-server.ipynb',
@@ -87,6 +98,13 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
   setVideoMode: (videoMode) => set({ videoMode }),
   setSelectedSourceImage: (selectedSourceImage) => set({ selectedSourceImage }),
   setSelectedSourceVideo: (selectedSourceVideo) => set({ selectedSourceVideo }),
+  setVisualGraphMode: (visualGraphMode) => set({ visualGraphMode }),
+  setCustomWorkflowDraft: (customWorkflowJson, customWorkflowOverrides = {}) =>
+    set({ customWorkflowJson, customWorkflowOverrides }),
+  setCustomWorkflowOverride: (compoundKey, value) =>
+    set((s) => ({
+      customWorkflowOverrides: { ...s.customWorkflowOverrides, [compoundKey]: value },
+    })),
   applyRemix: (remixPrompt, remixNegativePrompt = '', remixSeed = '') =>
     set((s) => ({
       activeSubTab: 'image',

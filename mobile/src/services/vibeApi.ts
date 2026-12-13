@@ -15,6 +15,11 @@ const DESKTOP_ONLY_EXACT = new Set([
   'config:import',
   'media:start-local',
   'media:stop-local',
+  'media:embed-show',
+  'media:embed-bounds',
+  'media:embed-hide',
+  'media:embed-reload',
+  'media:embed-status',
 ]);
 
 export function isDesktopOnlyChannel(channel: string): boolean {
@@ -22,6 +27,7 @@ export function isDesktopOnlyChannel(channel: string): boolean {
     channel.startsWith('library:') ||
     channel.startsWith('publish:') ||
     channel.startsWith('git:publish-') ||
+    channel.startsWith('media:embed-') ||
     DESKTOP_ONLY_EXACT.has(channel)
   );
 }
@@ -453,6 +459,22 @@ export const vibeApi = {
       outputs?: Array<{ filePath: string; relativePath: string; filename: string; mediaType: 'image' | 'video' }>;
       error?: string;
     }>('media:run-builtin', [payload]),
+
+  mediaBuildBuiltinGraph: (payload: Record<string, unknown>) =>
+    safeRpc<{
+      success?: boolean;
+      json?: string;
+      nodeCount?: number;
+      error?: string;
+    }>('media:build-builtin-graph', [payload]),
+
+  mediaRunCustomWorkflow: (payload: Record<string, unknown>) =>
+    safeRpc<{
+      success?: boolean;
+      jobId?: string;
+      outputs?: Array<{ filePath: string; relativePath: string; filename: string; mediaType: 'image' | 'video' }>;
+      error?: string;
+    }>('media:run-custom-workflow', [payload]),
 
   mediaListGallery: (workspaceRoot: string, subdir?: string) =>
     safeRpc<{ success?: boolean; items?: RemoteMediaGalleryItem[]; outputDir?: string }>('media:list-gallery', subdir ? [workspaceRoot, subdir] : [workspaceRoot]),

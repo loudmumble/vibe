@@ -1162,7 +1162,13 @@ export interface ElectronAPI {
   mediaStopLocal:         () => Promise<{ success: boolean; status?: MediaLocalProcessStatus; error?: string }>;
   mediaRunBuiltin:        (payload: Record<string, unknown>) => Promise<{ success: boolean; jobId?: string; promptId?: string; outputs?: MediaSavedOutput[]; cancelled?: boolean; error?: string }>;
   mediaInspectWorkflow:   (rawJson: string) => Promise<{ success: boolean; nodeCount?: number; params?: MediaWorkflowParam[]; error?: string }>;
+  mediaBuildBuiltinGraph: (payload: Record<string, unknown>) => Promise<{ success: boolean; json?: string; nodeCount?: number; params?: MediaWorkflowParam[]; error?: string }>;
   mediaRunCustomWorkflow: (payload: Record<string, unknown>) => Promise<{ success: boolean; jobId?: string; promptId?: string; outputs?: MediaSavedOutput[]; cancelled?: boolean; error?: string }>;
+  mediaEmbedShow:         (bounds: { x: number; y: number; width: number; height: number }) => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedBounds:       (bounds: { x: number; y: number; width: number; height: number }) => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedHide:         () => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedReload:       () => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
+  mediaEmbedStatus:       () => Promise<{ success: boolean; status?: MediaEmbedStatus; error?: string }>;
   mediaListGallery:       (workspaceRoot: string, subdir?: string) => Promise<{ success: boolean; items?: MediaGalleryItemInfo[]; outputDir?: string; error?: string }>;
   mediaReadAsset:         (filePath: string, workspaceRoot?: string) => Promise<{ success: boolean; filePath?: string; filename?: string; mediaType?: 'image' | 'video'; mimeType?: string; sizeBytes?: number; dataUrl?: string; metadata?: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> }; error?: string }>;
   mediaDeleteAsset:       (filePath: string, workspaceRoot?: string) => Promise<{ success: boolean; error?: string }>;
@@ -2301,6 +2307,14 @@ export interface MediaProgressEvent {
   message?: string;
   outputs?: MediaSavedOutput[];
   error?: string;
+}
+
+export interface MediaEmbedStatus {
+  visible: boolean;
+  loadedUrl: string | null;
+  origin: string | null;
+  loading: boolean;
+  lastError: string | null;
 }
 
 declare global {

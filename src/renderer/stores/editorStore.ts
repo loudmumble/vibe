@@ -38,7 +38,7 @@ export interface UserSnippet {
 }
 
 /** Virtual (non-file) tab type — rendered as a component instead of Monaco */
-export type VirtualTabKind = 'tutor';
+export type VirtualTabKind = 'tutor' | 'comfyui';
 
 export interface VirtualTab {
   id: string;
@@ -444,6 +444,7 @@ export const useEditorStore = create<EditorState>()(
         }
         const VIRTUAL_TAB_META: Record<VirtualTabKind, { name: string; icon: string }> = {
           tutor: { name: 'Tutor', icon: '🎓' },
+          comfyui: { name: 'ComfyUI Graph', icon: '🕸️' },
         };
         const meta = VIRTUAL_TAB_META[kind];
         const vt: VirtualTab = { id: `__virtual_${kind}`, kind, name: meta.name, icon: meta.icon };
