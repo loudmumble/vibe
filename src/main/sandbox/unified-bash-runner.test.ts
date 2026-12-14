@@ -8,6 +8,7 @@ import * as systemdScope from './systemd-scope';
 import { setSecretRedactionEnabled } from '../orchestrator/secret-redactor';
 import {
   buildUnifiedSpawnSpec,
+  canUnifiedRunnerEnforceOffline,
   getRecentUnifiedAuditEntries,
   getUnifiedRunnerStatus,
   runUnifiedBashCommand,
@@ -366,6 +367,7 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
         toolId: 'utf8_chunk_test',
         cwd: tmpDir,
         backend: 'host',
+        allowNetwork: true,
         auditLogPath: auditFile,
       },
     );
@@ -373,18 +375,24 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     expect(utf8Res.stdout).toBe('🚀日本語✓');
     expect(utf8Res.stdout).not.toContain('\uFFFD');
 
-    // 2. Host offline uses unshare --user --net when available and fails closed when unavailable
+    // 2. Host offline uses unshare --user --net when available (Linux) and fails closed when unavailable
     vi.spyOn(systemdScope, 'isSystemdUserScopeAvailable').mockReturnValue(false);
     executionBackend.resetUnshareNetProbeCache(true);
     try {
-      const offlineSpec = buildUnifiedSpawnSpec(['-c', 'true'], {
-        toolId: 'media_ffmpeg',
-        cwd: tmpDir,
-        backend: 'host',
-        allowNetwork: false,
-      });
-      expect(offlineSpec.executable).toBe('unshare');
-      expect(offlineSpec.args.slice(0, 4)).toEqual(['--user', '--net', '--', '/bin/bash']);
+      if (process.platform === 'linux') {
+        const offlineSpec = buildUnifiedSpawnSpec(['-c', 'true'], {
+          toolId: 'media_ffmpeg',
+          cwd: tmpDir,
+          backend: 'host',
+          allowNetwork: false,
+        });
+        expect(offlineSpec.executable).toBe('unshare');
+        expect(offlineSpec.args.slice(0, 4)).toEqual(['--user', '--net', '--', '/bin/bash']);
+      }
+
+      // Strict configured backend mismatch must return false from canUnifiedRunnerEnforceOffline even if unshare is available
+      vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
+      expect(canUnifiedRunnerEnforceOffline({ backend: 'bwrap' })).toBe(false);
 
       executionBackend.resetUnshareNetProbeCache(false);
       expect(() =>
@@ -399,16 +407,40 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
       executionBackend.resetUnshareNetProbeCache(null);
     }
 
-    // 3. Container specs attach a deterministic --name for reliable stop/rm cleanup
+    // 3. Container specs attach a deterministic --name and cleanup env for reliable stop/rm cleanup
     vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('docker');
     const dockerSpec = buildUnifiedSpawnSpec(['-c', 'sleep 60'], {
       toolId: 'process_start',
       cwd: tmpDir,
       backend: 'docker',
+      env: { DOCKER_CONTEXT: 'test-ctx' },
     });
     expect(dockerSpec.containerName).toMatch(/^vibe-exec-process_start-[0-9a-f]{8}$/);
     const nameIdx = dockerSpec.args.indexOf('--name');
     expect(nameIdx).toBeGreaterThan(0);
     expect(dockerSpec.args[nameIdx + 1]).toBe(dockerSpec.containerName);
+    expect(dockerSpec.containerCleanupEnv?.DOCKER_CONTEXT).toBe('test-ctx');
+
+    // 4. Installed-but-broken bwrap in auto mode must fail closed instead of downgrading to unsandboxed host
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
+    vi.spyOn(executionBackend, 'detectSandboxBackends').mockReturnValue({
+      available: ['host'],
+      preferred: 'host',
+      details: {
+        bwrap: { available: false, reason: 'Operation not permitted', installedButBroken: true },
+        'vibe-agent': { available: false },
+        podman: { available: false },
+        docker: { available: false },
+        host: { available: true },
+      },
+    });
+    expect(() =>
+      buildUnifiedSpawnSpec(['-c', 'echo should-not-run'], {
+        toolId: 'bash',
+        cwd: tmpDir,
+        backend: 'auto',
+        allowNetwork: true,
+      }),
+    ).toThrow(/bubblewrap \(bwrap\) is installed but namespace creation failed/i);
   });
 });

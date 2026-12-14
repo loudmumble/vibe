@@ -72,4 +72,17 @@ describe('ProcessRegistry', () => {
     expect(ok.killed).toEqual(['SIGTERM']);
     expect(processRegistry.size).toBe(0);
   });
+
+  it('invokes registered onTeardown hooks on killAll and clears them on unregister', () => {
+    const a = fakeChild(8);
+    const b = fakeChild(9);
+    const calls: string[] = [];
+    processRegistry.register(a, () => calls.push('a'));
+    processRegistry.register(b, () => calls.push('b'));
+    processRegistry.unregister(b);
+    processRegistry.killAll();
+    expect(calls).toEqual(['a']);
+    expect(a.killed).toEqual(['SIGTERM']);
+    expect(b.killed).toHaveLength(0);
+  });
 });

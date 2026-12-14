@@ -19,7 +19,7 @@ export type ResolvedSandboxBackend = Exclude<SandboxBackendKind, 'auto'>;
 export interface SandboxDetectionResult {
   available: ResolvedSandboxBackend[];
   preferred: ResolvedSandboxBackend;
-  details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string }>;
+  details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string; installedButBroken?: boolean }>;
 }
 
 export interface SandboxExecOptions {
@@ -115,7 +115,7 @@ function probeVibeAgentSocket(): { available: boolean; reason?: string } {
   };
 }
 
-function probeBwrap(): { available: boolean; reason?: string } {
+function probeBwrap(): { available: boolean; reason?: string; installedButBroken?: boolean } {
   const versionCheck = probeCliVersion('bwrap');
   if (!versionCheck.available) return versionCheck;
   try {
@@ -157,13 +157,14 @@ function probeBwrap(): { available: boolean; reason?: string } {
       },
     );
     if (res.error) {
-      return { available: false, reason: res.error.message };
+      return { available: false, reason: res.error.message, installedButBroken: true };
     }
     if (res.status !== 0) {
       const detail = (res.stderr || res.stdout || '').trim();
       return {
         available: false,
         reason: detail || `bwrap namespace probe exited with code ${res.status}`,
+        installedButBroken: true,
       };
     }
     return { available: true };
@@ -171,6 +172,7 @@ function probeBwrap(): { available: boolean; reason?: string } {
     return {
       available: false,
       reason: err instanceof Error ? err.message : String(err),
+      installedButBroken: true,
     };
   }
 }
@@ -266,7 +268,7 @@ export function detectSandboxBackends(forceRefresh = false): SandboxDetectionRes
     };
   }
 
-  const details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string }> = {
+  const details: Record<ResolvedSandboxBackend, { available: boolean; reason?: string; installedButBroken?: boolean }> = {
     bwrap: probeBwrap(),
     'vibe-agent': probeVibeAgentSocket(),
     podman: probeContainerRuntime('podman'),

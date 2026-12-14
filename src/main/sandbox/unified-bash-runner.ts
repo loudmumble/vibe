@@ -18,7 +18,7 @@
  *      mode 0o600, auto-rotated at 10 MiB) + in-memory ring buffer for UI inspection.
  */
 
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -198,11 +198,27 @@ export function canUnifiedRunnerEnforceOffline(options?: {
   profile?: SandboxProfile;
   preferHostToolchain?: boolean;
 }): boolean {
-  const { resolvedBackend } = resolveEffectiveUnifiedBackend(options);
+  const { configuredBackend, resolvedBackend } = resolveEffectiveUnifiedBackend(options);
+  if (
+    (configuredBackend === 'bwrap' ||
+      configuredBackend === 'podman' ||
+      configuredBackend === 'docker' ||
+      configuredBackend === 'vibe-agent') &&
+    resolvedBackend !== configuredBackend
+  ) {
+    return false;
+  }
   if (resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker') {
     return true;
   }
   if (resolvedBackend === 'host') {
+    if (
+      configuredBackend === 'auto' &&
+      !options?.preferHostToolchain &&
+      detectSandboxBackends().details.bwrap.installedButBroken
+    ) {
+      return false;
+    }
     return probeUnshareNet().available;
   }
   return false;
@@ -349,6 +365,36 @@ export function recordExternalUnifiedAudit(
 }
 
 /**
+ * Capture the effective container runtime environment at launch time (including
+ * the active Docker CLI context when neither `DOCKER_CONTEXT` nor `DOCKER_HOST`
+ * is explicitly set) so later `stop` / `rm -f` cleanup targets the exact same
+ * daemon/context even if the user switches Docker contexts mid-run.
+ */
+export function resolveContainerCleanupEnv(
+  runtime: 'docker' | 'podman',
+  launchEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...launchEnv };
+  if (runtime === 'docker' && !out.DOCKER_CONTEXT?.trim() && !out.DOCKER_HOST?.trim()) {
+    try {
+      const res = spawnSync('docker', ['context', 'show'], {
+        env: launchEnv,
+        encoding: 'utf8',
+        timeout: 1_500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const ctxName = typeof res.stdout === 'string' ? res.stdout.trim() : '';
+      if (res.status === 0 && ctxName) {
+        out.DOCKER_CONTEXT = ctxName;
+      }
+    } catch {
+      // Best-effort: keep launchEnv unchanged if `docker context show` is unavailable
+    }
+  }
+  return out;
+}
+
+/**
  * Pure helper exported for unit testing: constructs the exact argv for running an
  * arbitrary executable+args through `/bin/bash -c 'exec "$@"' _ ...` inside the
  * configured sandbox (`bwrap`/`podman`/`docker`/`host`) wrapped with `systemd-run --user --scope`.
@@ -365,6 +411,7 @@ export function buildUnifiedSpawnSpec(
   systemdScoped: boolean;
   unitName?: string;
   containerName?: string;
+  containerCleanupEnv?: NodeJS.ProcessEnv;
 } {
   const cfg = getSandboxConfig();
   const profile: SandboxProfile = options.profile ?? 'agent-workspace';
@@ -395,6 +442,24 @@ export function buildUnifiedSpawnSpec(
     );
   }
 
+  // If `bwrap` is installed on the host but namespace creation failed (e.g. AppArmor
+  // restriction or disabled user namespaces), fail closed in `auto` mode for local Bash
+  // rather than silently downgrading to unsandboxed host execution. (Container fallback
+  // in `auto` and explicit `host` configuration still work.)
+  if (
+    configuredBackend === 'auto' &&
+    !options.preferHostToolchain &&
+    resolvedBackend === 'host'
+  ) {
+    const bwrapDetail = detectSandboxBackends().details.bwrap;
+    if (bwrapDetail.installedButBroken) {
+      throw new Error(
+        `Sandbox refused: bubblewrap (bwrap) is installed but namespace creation failed (${bwrapDetail.reason ?? 'unknown error'}). ` +
+          `Refusing to silently fall back to unsandboxed host execution in "auto" mode — fix bwrap/user namespaces or explicitly select "host" in Settings.`,
+      );
+    }
+  }
+
   const useSandbox = resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker';
   const allowNetwork = options.allowNetwork ?? cfg.allowNetworkInAgent;
 
@@ -410,6 +475,7 @@ export function buildUnifiedSpawnSpec(
   let env: NodeJS.ProcessEnv;
   let isolated = false;
   let containerName: string | undefined;
+  let containerCleanupEnv: NodeJS.ProcessEnv | undefined;
 
   const preScrubbedExtraEnv = options.env
     ? (Object.fromEntries(
@@ -435,6 +501,9 @@ export function buildUnifiedSpawnSpec(
     env = scrubUnifiedEnv(built.env);
     isolated = built.isolated;
     containerName = built.containerName;
+    if (containerName && (resolvedBackend === 'docker' || resolvedBackend === 'podman')) {
+      containerCleanupEnv = resolveContainerCleanupEnv(resolvedBackend, env);
+    }
   } else if (!allowNetwork) {
     // Enforce both per-call `allowNetwork: false` and inherited `allowNetworkInAgent: false`
     // on host execution via Linux `unshare --user --net` when available; otherwise fail closed.
@@ -475,6 +544,7 @@ export function buildUnifiedSpawnSpec(
     systemdScoped: scoped.isolatedWithSystemd,
     unitName: scoped.unitName,
     ...(containerName ? { containerName } : {}),
+    ...(containerCleanupEnv ? { containerCleanupEnv } : {}),
   };
 }
 
@@ -692,7 +762,18 @@ async function executeUnifiedBashArgs(
       return;
     }
 
-    processRegistry.register(child);
+    const containerCleanupEnv = spec.containerCleanupEnv ?? spec.env;
+    const teardownContainerSync =
+      spec.containerName && (spec.backend === 'docker' || spec.backend === 'podman')
+        ? () => {
+            spawnSync(spec.backend, ['rm', '-f', spec.containerName!], {
+              env: containerCleanupEnv,
+              timeout: 3_000,
+              stdio: 'ignore',
+            });
+          }
+        : undefined;
+    processRegistry.register(child, teardownContainerSync);
     let childSpawned = typeof child.pid === 'number' && child.pid > 0;
     child.on('spawn', () => {
       childSpawned = true;
@@ -734,7 +815,10 @@ async function executeUnifiedBashArgs(
     const forceRemoveContainer = (): void => {
       if (spec.containerName && (spec.backend === 'docker' || spec.backend === 'podman')) {
         try {
-          spawn(spec.backend, ['rm', '-f', spec.containerName], { stdio: 'ignore' }).on('error', () => {
+          spawn(spec.backend, ['rm', '-f', spec.containerName], {
+            stdio: 'ignore',
+            env: containerCleanupEnv,
+          }).on('error', () => {
             /* best effort */
           });
         } catch {

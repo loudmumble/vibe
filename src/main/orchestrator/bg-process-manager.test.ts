@@ -51,8 +51,12 @@ describe('bg-process-manager & bash resilience', () => {
 
     const stopping = bgProcessManager.stop(proc.id);
     expect(['stopping', 'stopped']).toContain(stopping?.state);
-    await new Promise((r) => setTimeout(r, 200));
-    const afterExit = bgProcessManager.list('sess-bg-1').find((p) => p.id === proc.id);
+    const deadline = Date.now() + 3_000;
+    let afterExit = bgProcessManager.list('sess-bg-1').find((p) => p.id === proc.id);
+    while (afterExit?.state !== 'stopped' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+      afterExit = bgProcessManager.list('sess-bg-1').find((p) => p.id === proc.id);
+    }
     expect(afterExit?.state).toBe('stopped');
   });
 

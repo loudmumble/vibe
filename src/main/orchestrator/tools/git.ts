@@ -4,7 +4,10 @@ import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
 import type { PathAccess } from '../permission-store';
-import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
+import {
+  resolveEffectiveUnifiedBackend,
+  runUnifiedCommand,
+} from '../../sandbox/unified-bash-runner';
 
 /**
  * Helper: resolve and path-jail cwd from args or context.
@@ -47,6 +50,24 @@ function resolveCommitIdentityArgs(cwd: string): string[] {
 }
 
 /**
+ * Check whether host git configuration requires GPG-signed commits (`commit.gpgSign=true`).
+ */
+function isHostCommitGpgSignEnabled(cwd: string): boolean {
+  try {
+    const val = execFileSync('git', ['-C', cwd, 'config', '--type=bool', '--get', 'commit.gpgSign'], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    })
+      .trim()
+      .toLowerCase();
+    return val === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Helper: run a git command asynchronously through the unified sandboxed bash
  * runner (`bwrap` + `systemd-run --user --scope` + audit log), passing all
  * arguments via argv (`exec "$@"`) with zero shell interpolation.
@@ -57,7 +78,7 @@ async function runGit(
   ctx: ToolContext,
   toolId: string,
   extra?: { timeoutMs?: number; includeIdentity?: boolean },
-): Promise<{ success: boolean; output: string; exitCode: number | null; rawStderr: string }> {
+): Promise<{ success: boolean; output: string; rawStdout: string; exitCode: number | null; rawStderr: string }> {
   let safeDir = path.resolve(cwd);
   try {
     safeDir = fs.realpathSync(safeDir);
@@ -65,6 +86,21 @@ async function runGit(
     // Directory may not exist yet; use lexical resolved path
   }
   const identityArgs = extra?.includeIdentity ? resolveCommitIdentityArgs(cwd) : [];
+  if (extra?.includeIdentity && isHostCommitGpgSignEnabled(cwd)) {
+    const { resolvedBackend } = resolveEffectiveUnifiedBackend({ preferHostToolchain: true });
+    if (resolvedBackend !== 'host') {
+      return {
+        success: false,
+        output:
+          `Git commit blocked: host git config has commit.gpgSign=true, which cannot access signing keys inside the "${resolvedBackend}" sandbox. ` +
+          `Run git commit from your terminal or select the "host" backend in Settings to create signed commits.`,
+        rawStdout: '',
+        exitCode: -1,
+        rawStderr: '',
+      };
+    }
+    identityArgs.push('-c', 'commit.gpgSign=true');
+  }
   const res = await runUnifiedCommand(
     'git',
     ['-c', `safe.directory=${safeDir}`, ...identityArgs, ...gitArgs],
@@ -80,14 +116,50 @@ async function runGit(
     },
   );
 
+  if (res.aborted) {
+    return {
+      success: false,
+      output: 'Git command aborted (partial local changes may remain).',
+      rawStdout: res.stdout,
+      exitCode: res.exitCode,
+      rawStderr: res.stderr.trim(),
+    };
+  }
+  if (res.timedOut) {
+    return {
+      success: false,
+      output: 'Git command timed out (partial local changes may remain).',
+      rawStdout: res.stdout,
+      exitCode: res.exitCode,
+      rawStderr: res.stderr.trim(),
+    };
+  }
   if (res.exitCode === 0) {
-    return { success: true, output: res.stdout.trim(), exitCode: 0, rawStderr: res.stderr.trim() };
+    return {
+      success: true,
+      output: res.stdout.trim(),
+      rawStdout: res.stdout,
+      exitCode: 0,
+      rawStderr: res.stderr.trim(),
+    };
   }
   const combined = (res.stderr || res.stdout || res.error?.message || `exit code ${res.exitCode ?? 1}`).trim();
   if (combined.includes('not a git repository')) {
-    return { success: false, output: `Not a git repository: ${cwd}`, exitCode: res.exitCode, rawStderr: res.stderr.trim() };
+    return {
+      success: false,
+      output: `Not a git repository: ${cwd}`,
+      rawStdout: res.stdout,
+      exitCode: res.exitCode,
+      rawStderr: res.stderr.trim(),
+    };
   }
-  return { success: false, output: `Git command failed: ${combined.slice(0, 500)}`, exitCode: res.exitCode, rawStderr: res.stderr.trim() };
+  return {
+    success: false,
+    output: `Git command failed: ${combined.slice(0, 500)}`,
+    rawStdout: res.stdout,
+    exitCode: res.exitCode,
+    rawStderr: res.stderr.trim(),
+  };
 }
 
 /**
@@ -394,16 +466,86 @@ async function resolveEffectivePushRemote(
   return { ok: true, remote: upstreamRemote };
 }
 
-function isGitPushUrlSpec(target: string): boolean {
+export function isGitPushUrlSpec(target: string): boolean {
   const trimmed = target.trim();
   if (!trimmed) return false;
   // Scheme URLs (https://, ssh://, git://, file://, etc.)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return true;
-  // SCP-like SSH syntax (e.g. git@github.com:owner/repo.git)
-  if (/^[^/\s]+@[^/\s]+:/.test(trimmed)) return true;
   // Local repository paths (/, ./, ../, ~/)
   if (/^(?:\/|\.\.?\/|~\/)/.test(trimmed)) return true;
+  // Exclude single-letter Windows drive paths (e.g. C:\repo or C:/repo)
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) return false;
+  // SCP-like SSH syntax: both `host:path` and `user@host:path` (including IPv6 `[host]:path`)
+  if (/^(?:[^/:\s]+@)?(?:\[[^\]\s]+\]|[^/:\s]+):[^\s]+$/.test(trimmed)) return true;
   return false;
+}
+
+/**
+ * Resolve Git's effective push URL for a direct URL-valued push override by
+ * applying `url.<base>.pushInsteadOf` (highest precedence, longest prefix) and
+ * `url.<base>.insteadOf` (fallback, longest prefix) from the same Git config
+ * environment that `git push` executes under. Fails closed on config lookup errors.
+ */
+async function resolveEffectiveDirectPushUrl(
+  rawUrl: string,
+  cwd: string,
+  ctx: ToolContext,
+): Promise<{ ok: true; effectiveUrl: string } | { ok: false; error: string }> {
+  const res = await runGit(
+    ['config', '--null', '--get-regexp', '^url\\..*\\.(pushInsteadOf|insteadOf)$'],
+    cwd,
+    ctx,
+    'git_push',
+  );
+  if (!res.success) {
+    // Exit code 1 with empty stderr means no `url.*.insteadOf` / `pushInsteadOf` rules exist.
+    if (res.exitCode === 1 && !res.rawStderr) {
+      return { ok: true, effectiveUrl: rawUrl };
+    }
+    return {
+      ok: false,
+      error: res.output || 'Failed to inspect Git URL rewrite rules (url.*.insteadOf / pushInsteadOf).',
+    };
+  }
+
+  let bestPushPrefix = '';
+  let bestPushBase = '';
+  let bestInsteadPrefix = '';
+  let bestInsteadBase = '';
+
+  const entries = res.rawStdout.split('\0').filter((entry) => entry.length > 0);
+  for (const entry of entries) {
+    const nl = entry.indexOf('\n');
+    if (nl <= 0) continue;
+    const key = entry.slice(0, nl);
+    const prefix = entry.slice(nl + 1);
+    if (!prefix) continue;
+    const match = /^url\.(.+)\.(pushinsteadof|insteadof)$/i.exec(key);
+    if (!match) continue;
+    const base = match[1];
+    const kind = match[2].toLowerCase();
+    if (!rawUrl.startsWith(prefix)) continue;
+
+    if (kind === 'pushinsteadof') {
+      if (prefix.length > bestPushPrefix.length) {
+        bestPushPrefix = prefix;
+        bestPushBase = base;
+      }
+    } else if (kind === 'insteadof') {
+      if (prefix.length > bestInsteadPrefix.length) {
+        bestInsteadPrefix = prefix;
+        bestInsteadBase = base;
+      }
+    }
+  }
+
+  if (bestPushPrefix) {
+    return { ok: true, effectiveUrl: bestPushBase + rawUrl.slice(bestPushPrefix.length) };
+  }
+  if (bestInsteadPrefix) {
+    return { ok: true, effectiveUrl: bestInsteadBase + rawUrl.slice(bestInsteadPrefix.length) };
+  }
+  return { ok: true, effectiveUrl: rawUrl };
 }
 
 /** Inspect whether the resolved push destination (remote name OR URL-valued override) targets github.com (fails closed on lookup error). */
@@ -420,8 +562,8 @@ async function checkPushRemote(
 
   // Git allows `branch.<name>.pushRemote` / `remote.pushDefault` to be either a
   // configured remote name OR a direct URL/path override. Check configured remotes
-  // first; if it is not a configured remote name and looks like a URL/path, validate
-  // the URL directly instead of failing `git remote get-url`.
+  // first; if it is not a configured remote name and looks like a URL/path, resolve
+  // its effective push URL using Git's URL rewrite config before validating.
   const url = await runGit(['remote', 'get-url', '--push', '--all', target], cwd, ctx, 'git_push');
   if (url.success && url.output.trim()) {
     const pushUrls = url.output
@@ -444,8 +586,12 @@ async function checkPushRemote(
   // no such remote exists (not an unrelated sandbox/git failure) AND target is a URL/path.
   const isMissingRemote = /no such remote/i.test(url.rawStderr || url.output);
   if (isMissingRemote && isGitPushUrlSpec(target)) {
-    if (/github\.com/i.test(target)) {
-      return { status: 'github', remote: target };
+    const effective = await resolveEffectiveDirectPushUrl(target, cwd, ctx);
+    if (!effective.ok) {
+      return { status: 'error', error: effective.error };
+    }
+    if (/github\.com/i.test(effective.effectiveUrl)) {
+      return { status: 'github', remote: effective.effectiveUrl };
     }
     return { status: 'allowed', remote: target };
   }
