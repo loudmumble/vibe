@@ -394,7 +394,19 @@ async function resolveEffectivePushRemote(
   return { ok: true, remote: upstreamRemote };
 }
 
-/** Inspect whether the resolved push remote resolves to a github.com push URL (fails closed on lookup error). */
+function isGitPushUrlSpec(target: string): boolean {
+  const trimmed = target.trim();
+  if (!trimmed) return false;
+  // Scheme URLs (https://, ssh://, git://, file://, etc.)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return true;
+  // SCP-like SSH syntax (e.g. git@github.com:owner/repo.git)
+  if (/^[^/\s]+@[^/\s]+:/.test(trimmed)) return true;
+  // Local repository paths (/, ./, ../, ~/)
+  if (/^(?:\/|\.\.?\/|~\/)/.test(trimmed)) return true;
+  return false;
+}
+
+/** Inspect whether the resolved push destination (remote name OR URL-valued override) targets github.com (fails closed on lookup error). */
 async function checkPushRemote(
   upstream: string,
   cwd: string,
@@ -404,28 +416,44 @@ async function checkPushRemote(
   if (!resolved.ok) {
     return { status: 'error', error: resolved.error };
   }
-  const remote = resolved.remote;
-  const url = await runGit(['remote', 'get-url', '--push', '--all', remote], cwd, ctx, 'git_push');
-  if (!url.success || !url.output.trim()) {
-    return {
-      status: 'error',
-      error: url.output || `Could not resolve push URL for remote "${remote}".`,
-    };
+  const target = resolved.remote;
+
+  // Git allows `branch.<name>.pushRemote` / `remote.pushDefault` to be either a
+  // configured remote name OR a direct URL/path override. Check configured remotes
+  // first; if it is not a configured remote name and looks like a URL/path, validate
+  // the URL directly instead of failing `git remote get-url`.
+  const url = await runGit(['remote', 'get-url', '--push', '--all', target], cwd, ctx, 'git_push');
+  if (url.success && url.output.trim()) {
+    const pushUrls = url.output
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (pushUrls.length === 0) {
+      return {
+        status: 'error',
+        error: `Could not resolve push URL for remote "${target}".`,
+      };
+    }
+    if (pushUrls.some((u) => /github\.com/i.test(u))) {
+      return { status: 'github', remote: target };
+    }
+    return { status: 'allowed', remote: target };
   }
-  const pushUrls = url.output
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (pushUrls.length === 0) {
-    return {
-      status: 'error',
-      error: `Could not resolve push URL for remote "${remote}".`,
-    };
+
+  // Only treat as a direct URL-valued pushRemote when `git remote get-url` confirmed
+  // no such remote exists (not an unrelated sandbox/git failure) AND target is a URL/path.
+  const isMissingRemote = /no such remote/i.test(url.rawStderr || url.output);
+  if (isMissingRemote && isGitPushUrlSpec(target)) {
+    if (/github\.com/i.test(target)) {
+      return { status: 'github', remote: target };
+    }
+    return { status: 'allowed', remote: target };
   }
-  if (pushUrls.some((u) => /github\.com/i.test(u))) {
-    return { status: 'github', remote };
-  }
-  return { status: 'allowed', remote };
+
+  return {
+    status: 'error',
+    error: url.output || `Could not resolve push URL for remote "${target}".`,
+  };
 }
 
 export const gitPushTool: ToolDefinition = {

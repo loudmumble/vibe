@@ -1029,31 +1029,51 @@ setup_tool_runner() {
         substep "Install 'bubblewrap' for zero-root workspace isolation, or re-run with --service-account"
     fi
 
-    if [[ "${SERVICE_ACCOUNT_WANTED:-false}" != "true" ]]; then
-        if [[ "$MODE" == "interactive" ]] && [[ -z "${SERVICE_ACCOUNT_WANTED:-}" ]]; then
+    local has_local_sandbox="$has_bwrap"
+    local local_sandbox_name=""
+    if [[ "$has_bwrap" == "true" ]]; then
+        local_sandbox_name="bwrap"
+    elif command -v podman &>/dev/null && podman info &>/dev/null; then
+        has_local_sandbox="true"
+        local_sandbox_name="podman"
+    elif command -v docker &>/dev/null && docker info &>/dev/null; then
+        has_local_sandbox="true"
+        local_sandbox_name="docker"
+    fi
+
+    if [[ "${SERVICE_ACCOUNT_WANTED:-}" == "false" ]]; then
+        if [[ "$has_local_sandbox" == "true" ]]; then
+            info "Using local sandbox (${local_sandbox_name}); skipped legacy vibe-agent service account (--no-service-account)"
+        else
+            warn "Skipped vibe-agent service account (--no-service-account) and no local sandbox detected — commands will run unsandboxed as your user"
+        fi
+        return 0
+    fi
+
+    if [[ "${SERVICE_ACCOUNT_WANTED:-}" != "true" ]]; then
+        if [[ "$MODE" == "interactive" ]]; then
             local default_yn="n"
             local prompt_text="Also set up the optional separate 'vibe-agent' system account (requires sudo & vibe-agent-grant ACLs)?"
-            if [[ "$has_bwrap" != "true" ]]; then
+            if [[ "$has_local_sandbox" != "true" ]]; then
                 default_yn="y"
-                prompt_text="Bubblewrap is unavailable. Set up the separate 'vibe-agent' system account for OS isolation (requires sudo)?"
+                prompt_text="No usable local sandbox (bwrap/podman/docker) detected. Set up the separate 'vibe-agent' system account for OS isolation (requires sudo)?"
             fi
             local answer
             answer="$(ask_yn "$prompt_text" "$default_yn")"
             if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
-                if [[ "$has_bwrap" == "true" ]]; then
-                    info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into vibe-agent)"
+                if [[ "$has_local_sandbox" == "true" ]]; then
+                    info "Using local sandbox (${local_sandbox_name}) (pass --service-account to opt into vibe-agent)"
                 else
-                    warn "Proceeding without bwrap or vibe-agent — commands will run under your user UID unless Podman/Docker is configured"
+                    warn "Proceeding without bwrap, container runtime, or vibe-agent — commands will run unsandboxed under your user UID"
                 fi
                 return 0
             fi
         else
-            if [[ "$has_bwrap" == "true" ]]; then
-                info "Using zero-root Bubblewrap + user UID isolation (pass --service-account to opt into the legacy vibe-agent account)"
-            else
-                warn "No bwrap detected and --service-account not requested — commands will fall back to container (if available) or unsandboxed user UID"
+            if [[ "$has_local_sandbox" == "true" ]]; then
+                info "Using local sandbox (${local_sandbox_name}) (pass --service-account to opt into the legacy vibe-agent account)"
+                return 0
             fi
-            return 0
+            warn "No usable local sandbox (bwrap/podman/docker) detected — attempting 'vibe-agent' service account setup to preserve OS isolation (pass --no-service-account to skip)"
         fi
     fi
     if [[ "$(uname -s)" != "Linux" ]] || ! command -v systemctl &>/dev/null; then

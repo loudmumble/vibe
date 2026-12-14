@@ -128,14 +128,19 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     ).toThrow(/vibe-tool-runner/i);
 
     vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
-    expect(() =>
-      buildUnifiedSpawnSpec(['-c', 'curl example.com'], {
-        toolId: 'bash',
-        cwd: tmpDir,
-        backend: 'host',
-        allowNetwork: false,
-      }),
-    ).toThrow(/offline execution/i);
+    executionBackend.resetUnshareNetProbeCache(false);
+    try {
+      expect(() =>
+        buildUnifiedSpawnSpec(['-c', 'curl example.com'], {
+          toolId: 'bash',
+          cwd: tmpDir,
+          backend: 'host',
+          allowNetwork: false,
+        }),
+      ).toThrow(/offline execution/i);
+    } finally {
+      executionBackend.resetUnshareNetProbeCache(null);
+    }
   });
 
   it('POSITIVE: auto mode preserves docker for bash while preferHostToolchain avoids bare docker containers', () => {
@@ -328,7 +333,7 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
       cwd: tmpDir,
       backend: 'bwrap',
       env: {
-        BENIGN_NAME_HOLDING_TOKEN: leakedPat,
+        CUSTOM_VALUE: leakedPat,
         SAFE_FLAG: 'enabled',
       },
     });
@@ -347,5 +352,63 @@ describe('unified-bash-runner (Option B zero-root sandbox + attribution + audit)
     expect(refused.exitCode).toBe(-1);
     expect(refused.error).toBeInstanceOf(Error);
     expect(refused.error?.message).toMatch(/vibe-tool-runner/i);
+  });
+
+  it('POSITIVE & NEGATIVE: preserves split multi-byte UTF-8 across chunks, enforces offline via unshare or fails closed, and names containers', async () => {
+    // 1. Split multi-byte UTF-8 (4-byte emoji + 3-byte CJK) across 1-byte writes
+    const utf8Res = await runUnifiedCommand(
+      process.execPath,
+      [
+        '-e',
+        'const buf = Buffer.from("🚀日本語✓", "utf8"); let i = 0; const tick = () => { if (i >= buf.length) return; process.stdout.write(buf.subarray(i, i + 1)); i++; setTimeout(tick, 5); }; tick();',
+      ],
+      {
+        toolId: 'utf8_chunk_test',
+        cwd: tmpDir,
+        backend: 'host',
+        auditLogPath: auditFile,
+      },
+    );
+    expect(utf8Res.exitCode).toBe(0);
+    expect(utf8Res.stdout).toBe('🚀日本語✓');
+    expect(utf8Res.stdout).not.toContain('\uFFFD');
+
+    // 2. Host offline uses unshare --user --net when available and fails closed when unavailable
+    vi.spyOn(systemdScope, 'isSystemdUserScopeAvailable').mockReturnValue(false);
+    executionBackend.resetUnshareNetProbeCache(true);
+    try {
+      const offlineSpec = buildUnifiedSpawnSpec(['-c', 'true'], {
+        toolId: 'media_ffmpeg',
+        cwd: tmpDir,
+        backend: 'host',
+        allowNetwork: false,
+      });
+      expect(offlineSpec.executable).toBe('unshare');
+      expect(offlineSpec.args.slice(0, 4)).toEqual(['--user', '--net', '--', '/bin/bash']);
+
+      executionBackend.resetUnshareNetProbeCache(false);
+      expect(() =>
+        buildUnifiedSpawnSpec(['-c', 'true'], {
+          toolId: 'media_ffmpeg',
+          cwd: tmpDir,
+          backend: 'host',
+          allowNetwork: false,
+        }),
+      ).toThrow(/offline execution requires/i);
+    } finally {
+      executionBackend.resetUnshareNetProbeCache(null);
+    }
+
+    // 3. Container specs attach a deterministic --name for reliable stop/rm cleanup
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('docker');
+    const dockerSpec = buildUnifiedSpawnSpec(['-c', 'sleep 60'], {
+      toolId: 'process_start',
+      cwd: tmpDir,
+      backend: 'docker',
+    });
+    expect(dockerSpec.containerName).toMatch(/^vibe-exec-process_start-[0-9a-f]{8}$/);
+    const nameIdx = dockerSpec.args.indexOf('--name');
+    expect(nameIdx).toBeGreaterThan(0);
+    expect(dockerSpec.args[nameIdx + 1]).toBe(dockerSpec.containerName);
   });
 });

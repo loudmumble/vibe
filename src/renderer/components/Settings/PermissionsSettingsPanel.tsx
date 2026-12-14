@@ -338,6 +338,15 @@ export const PermissionsSettingsPanel: React.FC = () => {
               Agent shell commands run inside <span className="font-mono text-text">{state.unifiedRunner.resolvedBackend}</span>{' '}
               container isolation (read-only rootfs, dropped capabilities) with force-redacted audit logging to{' '}
               <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
+              {state.unifiedRunner.hostToolchainBackend &&
+                state.unifiedRunner.hostToolchainBackend !== state.unifiedRunner.resolvedBackend && (
+                  <>
+                    {' '}Structured workspace CLIs (Git, Python/ICM, FFmpeg, RE) use{' '}
+                    <span className="font-mono text-yellow">{state.unifiedRunner.hostToolchainBackend}</span>{' '}
+                    in <span className="font-mono">auto</span> mode because host toolchains are absent from bare containers.
+                    Install <span className="font-mono">bubblewrap</span> to isolate both shell and structured tools together.
+                  </>
+                )}
             </p>
           ) : state.unifiedRunner.resolvedBackend === 'vibe-agent' ? (
             <p className="text-[11px] text-subtext0">
@@ -347,8 +356,11 @@ export const PermissionsSettingsPanel: React.FC = () => {
           ) : (
             <p className="text-[11px] text-yellow">
               Unsandboxed host mode active (<span className="font-mono">{state.unifiedRunner.user} / uid={state.unifiedRunner.uid}</span>):
-              no filesystem namespace or container isolation is currently active. Install{' '}
-              <span className="font-mono">bubblewrap</span> or select an isolated backend below. Force-redacted audit log:{' '}
+              no filesystem namespace or container isolation is currently active.
+              {state.unifiedRunner.allowNetworkInAgent === false && (
+                <> Outbound network is disabled — offline execution uses <span className="font-mono">unshare --user --net</span> when available or refuses execution.</>
+              )}{' '}
+              Install <span className="font-mono">bubblewrap</span> or select an isolated backend below. Force-redacted audit log:{' '}
               <span className="font-mono text-text break-all">{state.unifiedRunner.auditLogPath}</span>.
             </p>
           )}

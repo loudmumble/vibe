@@ -175,6 +175,8 @@ export interface UnifiedRunnerStatus {
   slice: string;
   auditLogPath: string;
   recentCount: number;
+  hostToolchainBackend?: string;
+  allowNetworkInAgent?: boolean;
 }
 export interface UnifiedAuditEntryView {
   ts: string;

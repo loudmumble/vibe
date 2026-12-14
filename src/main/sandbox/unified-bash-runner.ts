@@ -23,6 +23,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 import log from 'electron-log';
 import { processRegistry } from '../process-registry';
 import { getSandboxConfig, type SandboxBackendKind } from './sandbox-config';
@@ -30,6 +31,7 @@ import {
   buildSandboxCommand,
   buildScrubbedEnv,
   detectSandboxBackends,
+  probeUnshareNet,
   resolveSandboxBackend,
   type ResolvedSandboxBackend,
   type SandboxProfile,
@@ -197,7 +199,13 @@ export function canUnifiedRunnerEnforceOffline(options?: {
   preferHostToolchain?: boolean;
 }): boolean {
   const { resolvedBackend } = resolveEffectiveUnifiedBackend(options);
-  return resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker';
+  if (resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker') {
+    return true;
+  }
+  if (resolvedBackend === 'host') {
+    return probeUnshareNet().available;
+  }
+  return false;
 }
 
 export function getUnifiedRunnerStatus(): {
@@ -205,6 +213,8 @@ export function getUnifiedRunnerStatus(): {
   user: string;
   configuredBackend: SandboxBackendKind;
   resolvedBackend: ResolvedSandboxBackend;
+  hostToolchainBackend: ResolvedSandboxBackend;
+  allowNetworkInAgent: boolean;
   bwrapAvailable: boolean;
   systemdUserScope: boolean;
   slice: string;
@@ -214,6 +224,10 @@ export function getUnifiedRunnerStatus(): {
   const cfg = getSandboxConfig();
   const det = detectSandboxBackends();
   const { resolvedBackend } = resolveEffectiveUnifiedBackend({ backend: cfg.backend });
+  const { resolvedBackend: hostToolchainBackend } = resolveEffectiveUnifiedBackend({
+    backend: cfg.backend,
+    preferHostToolchain: true,
+  });
   let uid = -1;
   let user = 'unknown';
   try {
@@ -228,6 +242,8 @@ export function getUnifiedRunnerStatus(): {
     user,
     configuredBackend: cfg.backend,
     resolvedBackend,
+    hostToolchainBackend,
+    allowNetworkInAgent: cfg.allowNetworkInAgent,
     bwrapAvailable: det.details.bwrap.available,
     systemdUserScope: isSystemdUserScopeAvailable(),
     slice: SYSTEMD_AGENT_SLICE,
@@ -348,6 +364,7 @@ export function buildUnifiedSpawnSpec(
   isolated: boolean;
   systemdScoped: boolean;
   unitName?: string;
+  containerName?: string;
 } {
   const cfg = getSandboxConfig();
   const profile: SandboxProfile = options.profile ?? 'agent-workspace';
@@ -381,18 +398,18 @@ export function buildUnifiedSpawnSpec(
   const useSandbox = resolvedBackend === 'bwrap' || resolvedBackend === 'podman' || resolvedBackend === 'docker';
   const allowNetwork = options.allowNetwork ?? cfg.allowNetworkInAgent;
 
-  // Fail closed if the caller explicitly requested offline execution (`allowNetwork: false`)
-  // and no namespace/container backend is active to enforce network isolation.
-  if (options.allowNetwork === false && !useSandbox) {
-    throw new Error(
-      `Sandbox refused: offline execution (allowNetwork: false) requires an isolated sandbox backend (bwrap, podman, or docker), but resolved backend is "${resolvedBackend}".`,
-    );
-  }
+  const shortId = crypto.randomBytes(4).toString('hex');
+  const toolSlug = (options.toolId || 'cmd').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 28);
+  const generatedContainerName =
+    resolvedBackend === 'podman' || resolvedBackend === 'docker'
+      ? `vibe-exec-${toolSlug}-${shortId}`
+      : undefined;
 
   let innerExecutable: string;
   let innerArgs: string[];
   let env: NodeJS.ProcessEnv;
   let isolated = false;
+  let containerName: string | undefined;
 
   const preScrubbedExtraEnv = options.env
     ? (Object.fromEntries(
@@ -410,22 +427,35 @@ export function buildUnifiedSpawnSpec(
       readOnlyGrantedPaths: options.readOnlyGrantedPaths,
       interactiveStdin: Boolean(options.interactiveStdin || options.input !== undefined),
       containerImage: cfg.containerImage,
+      containerName: generatedContainerName,
       env: preScrubbedExtraEnv,
     });
     innerExecutable = built.executable;
     innerArgs = built.args;
     env = scrubUnifiedEnv(built.env);
     isolated = built.isolated;
+    containerName = built.containerName;
+  } else if (!allowNetwork) {
+    // Enforce both per-call `allowNetwork: false` and inherited `allowNetworkInAgent: false`
+    // on host execution via Linux `unshare --user --net` when available; otherwise fail closed.
+    const unshareProbe = probeUnshareNet();
+    if (!unshareProbe.available) {
+      throw new Error(
+        `Sandbox refused: offline execution requires bwrap, podman/docker, or unshare --user --net (${unshareProbe.reason ?? 'unavailable'}). Install bubblewrap or enable a container backend.`,
+      );
+    }
+    innerExecutable = 'unshare';
+    innerArgs = ['--user', '--net', '--', '/bin/bash', ...bashArgs];
+    env = scrubUnifiedEnv(buildScrubbedEnv(preScrubbedExtraEnv));
+    isolated = false;
   } else {
-    // Only explicit/fallback `host` reaches direct local execution.
+    // Only explicit/fallback `host` with network permitted reaches direct local execution.
     innerExecutable = '/bin/bash';
     innerArgs = [...bashArgs];
     env = scrubUnifiedEnv(buildScrubbedEnv(preScrubbedExtraEnv));
     isolated = false;
   }
 
-  const shortId = crypto.randomBytes(4).toString('hex');
-  const toolSlug = (options.toolId || 'cmd').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 28);
   const unitCandidate = `vibe-exec-${toolSlug}-${shortId}.scope`;
   const descSession = options.sessionId ? ` session=${options.sessionId.slice(0, 12)}` : '';
 
@@ -444,6 +474,7 @@ export function buildUnifiedSpawnSpec(
     isolated,
     systemdScoped: scoped.isolatedWithSystemd,
     unitName: scoped.unitName,
+    ...(containerName ? { containerName } : {}),
   };
 }
 
@@ -676,6 +707,8 @@ async function executeUnifiedBashArgs(
     let stderr = '';
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let truncated = false;
     let timedOut = false;
     let aborted = false;
@@ -698,6 +731,18 @@ async function executeUnifiedBashArgs(
       }
     };
 
+    const forceRemoveContainer = (): void => {
+      if (spec.containerName && (spec.backend === 'docker' || spec.backend === 'podman')) {
+        try {
+          spawn(spec.backend, ['rm', '-f', spec.containerName], { stdio: 'ignore' }).on('error', () => {
+            /* best effort */
+          });
+        } catch {
+          /* best effort */
+        }
+      }
+    };
+
     const terminate = (): void => {
       killGroup('SIGTERM');
       if (!killEscalationTimer) {
@@ -707,6 +752,7 @@ async function executeUnifiedBashArgs(
         // `close`, destroy the pipes and settle cleanly via idempotent `finish`.
         killEscalationTimer = setTimeout(() => {
           killGroup('SIGKILL');
+          forceRemoveContainer();
           child.stdout?.destroy();
           child.stderr?.destroy();
           processRegistry.unregister(child);
@@ -724,11 +770,11 @@ async function executeUnifiedBashArgs(
         }
         const rem = maxBuffer - stdoutBytes;
         if (buf.length > rem) {
-          stdout += buf.toString('utf-8', 0, rem);
+          stdout += stdoutDecoder.write(buf.subarray(0, rem));
           stdoutBytes = maxBuffer;
           truncated = true;
         } else {
-          stdout += buf.toString('utf-8');
+          stdout += stdoutDecoder.write(buf);
           stdoutBytes += buf.length;
         }
       } else {
@@ -738,11 +784,11 @@ async function executeUnifiedBashArgs(
         }
         const rem = maxBuffer - stderrBytes;
         if (buf.length > rem) {
-          stderr += buf.toString('utf-8', 0, rem);
+          stderr += stderrDecoder.write(buf.subarray(0, rem));
           stderrBytes = maxBuffer;
           truncated = true;
         } else {
-          stderr += buf.toString('utf-8');
+          stderr += stderrDecoder.write(buf);
           stderrBytes += buf.length;
         }
       }
@@ -766,6 +812,10 @@ async function executeUnifiedBashArgs(
       settled = true;
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', onAbort);
+
+      // Flush any trailing bytes buffered in the UTF-8 stream decoders.
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
 
       // On normal exit (not timed out / aborted), unregister immediately.
       // When timedOut/aborted, keep killEscalationTimer armed so surviving

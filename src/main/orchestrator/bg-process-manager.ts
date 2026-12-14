@@ -35,7 +35,7 @@ export {
 const MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_CONCURRENT_PER_SESSION = 8;
 
-export type ManagedProcessState = 'running' | 'exited' | 'stopped' | 'error';
+export type ManagedProcessState = 'running' | 'stopping' | 'exited' | 'stopped' | 'error';
 
 export interface ManagedProcessSummary {
   id: string;
@@ -52,6 +52,7 @@ export interface ManagedProcessSummary {
   outputBytes: number;
   truncatedBytes: number;
   isolatedWithSystemd: boolean;
+  containerName?: string;
 }
 
 interface ManagedProcessRecord {
@@ -62,6 +63,9 @@ interface ManagedProcessRecord {
   cwd: string;
   child: ChildProcess;
   ownGroup: boolean;
+  backend: string;
+  containerName?: string;
+  stopRequested: boolean;
   state: ManagedProcessState;
   exitCode: number | null;
   signal: string | null;
@@ -107,6 +111,7 @@ class BgProcessManager {
       outputBytes: rec.buffer.length,
       truncatedBytes: rec.truncatedBytes,
       isolatedWithSystemd: rec.isolatedWithSystemd,
+      ...(rec.containerName ? { containerName: rec.containerName } : {}),
     };
   }
 
@@ -123,7 +128,7 @@ class BgProcessManager {
 
   start(options: StartProcessOptions): ManagedProcessSummary {
     const runningInSession = Array.from(this.processes.values()).filter(
-      (p) => p.sessionId === options.sessionId && p.state === 'running',
+      (p) => p.sessionId === options.sessionId && (p.state === 'running' || p.state === 'stopping'),
     ).length;
     if (runningInSession >= MAX_CONCURRENT_PER_SESSION) {
       throw new Error(
@@ -193,6 +198,9 @@ class BgProcessManager {
       cwd: options.cwd,
       child,
       ownGroup,
+      backend: spec.backend,
+      containerName: spec.containerName,
+      stopRequested: false,
       state: 'running',
       exitCode: null,
       signal: null,
@@ -245,7 +253,7 @@ class BgProcessManager {
         exitCode,
         durationMs: Date.now() - startedAt,
         timedOut: false,
-        aborted: rec.state === 'stopped',
+        aborted: rec.stopRequested || rec.state === 'stopped',
         ...(error ? { error } : {}),
       });
     };
@@ -253,16 +261,14 @@ class BgProcessManager {
     child.stdout?.on('data', (chunk: Buffer) => this.appendOutput(rec, chunk));
     child.stderr?.on('data', (chunk: Buffer) => this.appendOutput(rec, chunk));
     child.on('error', (err) => {
-      rec.state = 'error';
+      rec.state = rec.stopRequested ? 'stopped' : 'error';
       rec.endedAt = Date.now();
       this.appendOutput(rec, Buffer.from(`\n[process error: ${err.message}]\n`));
       processRegistry.unregister(child);
       auditOnce(null, err.message);
     });
     child.on('close', (code, sig) => {
-      if (rec.state === 'running') {
-        rec.state = 'exited';
-      }
+      rec.state = rec.stopRequested ? 'stopped' : 'exited';
       rec.exitCode = code;
       rec.signal = sig ? String(sig) : null;
       rec.endedAt = Date.now();
@@ -271,7 +277,7 @@ class BgProcessManager {
     });
 
     log.info(
-      `[BgProcessManager] Started ${id} (pid=${child.pid ?? 'n/a'}, backend=${spec.backend}, isolated=${spec.isolated}, systemd=${spec.systemdScoped})`,
+      `[BgProcessManager] Started ${id} (pid=${child.pid ?? 'n/a'}, backend=${spec.backend}, isolated=${spec.isolated}, systemd=${spec.systemdScoped}${spec.containerName ? `, container=${spec.containerName}` : ''})`,
     );
     return this.toSummary(rec);
   }
@@ -314,23 +320,57 @@ class BgProcessManager {
   stop(id: string): ManagedProcessSummary | null {
     const rec = this.processes.get(id);
     if (!rec) return null;
-    if (rec.state === 'running') {
-      rec.state = 'stopped';
-      rec.endedAt = Date.now();
+    if (rec.state === 'running' || rec.state === 'stopping') {
+      rec.stopRequested = true;
+      rec.state = 'stopping';
       const killGroup = (sig: NodeJS.Signals) => {
         if (rec.ownGroup && rec.child.pid) {
           try { process.kill(-rec.child.pid, sig); return; } catch { /* fallback */ }
         }
         try { rec.child.kill(sig); } catch { /* already gone */ }
       };
+
+      // If backed by a runtime-owned container (docker/podman), target the named
+      // container directly so stopping/killing the local client never orphans a
+      // running container with its workspace mount or network intact.
+      if (rec.containerName && (rec.backend === 'docker' || rec.backend === 'podman')) {
+        const runtime = rec.backend;
+        const cname = rec.containerName;
+        try {
+          const stopProc = spawn(runtime, ['stop', '-t', '2', cname], { stdio: 'ignore' });
+          stopProc.on('error', () => {
+            try {
+              spawn(runtime, ['rm', '-f', cname], { stdio: 'ignore' }).on('error', () => { /* best effort */ });
+            } catch { /* best effort */ }
+          });
+          stopProc.on('close', (code) => {
+            if (code !== 0) {
+              try {
+                spawn(runtime, ['rm', '-f', cname], { stdio: 'ignore' }).on('error', () => { /* best effort */ });
+              } catch { /* best effort */ }
+            }
+          });
+        } catch {
+          // Best-effort fallback to local process-group signals below
+        }
+      }
+
       killGroup('SIGTERM');
       const forceTimer = setTimeout(() => {
-        if (rec.child.exitCode === null && !rec.child.killed) {
-          killGroup('SIGKILL');
+        if (rec.state === 'stopping') {
+          if (rec.containerName && (rec.backend === 'docker' || rec.backend === 'podman')) {
+            try {
+              spawn(rec.backend, ['rm', '-f', rec.containerName], { stdio: 'ignore' }).on('error', () => { /* best effort */ });
+            } catch { /* best effort */ }
+          }
+          if (rec.child.exitCode === null) {
+            killGroup('SIGKILL');
+          }
         }
       }, 2000);
       if (typeof forceTimer.unref === 'function') forceTimer.unref();
-      processRegistry.unregister(rec.child);
+      // Do NOT unregister rec.child or mark terminal 'stopped' until exit/close is confirmed
+      // so repeated stop() calls can retry termination and will-quit cleanup stays armed.
     }
     return this.toSummary(rec);
   }
@@ -344,7 +384,7 @@ class BgProcessManager {
   stopAllForSession(sessionId: string): number {
     let count = 0;
     for (const rec of this.processes.values()) {
-      if (rec.sessionId === sessionId && rec.state === 'running') {
+      if (rec.sessionId === sessionId && (rec.state === 'running' || rec.state === 'stopping')) {
         this.stop(rec.id);
         count++;
       }
@@ -354,7 +394,7 @@ class BgProcessManager {
 
   resetForTests(): void {
     for (const rec of this.processes.values()) {
-      if (rec.state === 'running') this.stop(rec.id);
+      if (rec.state === 'running' || rec.state === 'stopping') this.stop(rec.id);
     }
     this.processes.clear();
   }

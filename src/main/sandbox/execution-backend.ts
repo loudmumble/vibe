@@ -30,6 +30,8 @@ export interface SandboxExecOptions {
   grantedPaths?: string[];
   readOnlyGrantedPaths?: string[];
   containerImage?: string;
+  /** Optional explicit container name for docker/podman runs (enables reliable stop/rm cleanup). */
+  containerName?: string;
   timeoutMs?: number;
   maxBuffer?: number;
   input?: string;
@@ -171,6 +173,61 @@ function probeBwrap(): { available: boolean; reason?: string } {
       reason: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+let cachedUnshareNet: { result: { available: boolean; reason?: string }; expiresAt: number } | null = null;
+
+/** Test helper to override or clear the cached `unshare --user --net` probe. */
+export function resetUnshareNetProbeCache(forceAvailable: boolean | null = null): void {
+  if (forceAvailable === null) {
+    cachedUnshareNet = null;
+  } else {
+    cachedUnshareNet = {
+      result: forceAvailable ? { available: true } : { available: false, reason: 'disabled in test' },
+      expiresAt: Date.now() + 3_600_000,
+    };
+  }
+}
+
+/**
+ * Probe whether Linux `unshare --user --net -- /bin/true` can create an empty
+ * offline network namespace without root privileges. Used as an offline-enforcing
+ * fallback for host-toolchain CLIs (e.g. FFmpeg, Python ICM) when `bwrap` is absent.
+ */
+export function probeUnshareNet(forceRefresh = false): { available: boolean; reason?: string } {
+  if (process.platform !== 'linux') {
+    return { available: false, reason: 'unshare is Linux-only' };
+  }
+  const now = Date.now();
+  if (!forceRefresh && cachedUnshareNet && now < cachedUnshareNet.expiresAt) {
+    return { ...cachedUnshareNet.result };
+  }
+  let result: { available: boolean; reason?: string };
+  try {
+    const res = spawnSync('unshare', ['--user', '--net', '--', '/bin/true'], {
+      timeout: PROBE_TIMEOUT_MS,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf-8',
+    });
+    if (res.error) {
+      result = { available: false, reason: res.error.message };
+    } else if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      result = {
+        available: false,
+        reason: detail || `unshare --user --net exited with code ${res.status}`,
+      };
+    } else {
+      result = { available: true };
+    }
+  } catch (err: unknown) {
+    result = {
+      available: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  cachedUnshareNet = { result, expiresAt: now + DETECTION_CACHE_TTL_MS };
+  return { ...result };
 }
 
 function probeContainerRuntime(cmd: 'docker' | 'podman'): { available: boolean; reason?: string } {
@@ -417,6 +474,7 @@ export function buildSandboxCommand(
   backend: ResolvedSandboxBackend;
   isolated: boolean;
   env: NodeJS.ProcessEnv;
+  containerName?: string;
 } {
   const resolvedCwd = path.resolve(options.cwd);
   const env = buildScrubbedEnv(options.env);
@@ -537,9 +595,15 @@ export function buildSandboxCommand(
       getSandboxConfig().containerImage ||
       'ubuntu:24.04';
 
+    const safeContainerName =
+      options.containerName && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(options.containerName)
+        ? options.containerName
+        : undefined;
+
     const containerArgs: string[] = [
       'run',
       '--rm',
+      ...(safeContainerName ? ['--name', safeContainerName] : []),
       ...(options.interactiveStdin || options.input !== undefined ? ['-i'] : []),
       '--init',
       '--read-only',
@@ -583,6 +647,7 @@ export function buildSandboxCommand(
       backend,
       isolated: true,
       env,
+      ...(safeContainerName ? { containerName: safeContainerName } : {}),
     };
   }
 

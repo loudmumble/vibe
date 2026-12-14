@@ -49,8 +49,11 @@ describe('bg-process-manager & bash resilience', () => {
     expect(out).not.toBeNull();
     expect(out!.output).toContain('ECHO:hello-world');
 
-    const stopped = bgProcessManager.stop(proc.id);
-    expect(stopped?.state).toBe('stopped');
+    const stopping = bgProcessManager.stop(proc.id);
+    expect(['stopping', 'stopped']).toContain(stopping?.state);
+    await new Promise((r) => setTimeout(r, 200));
+    const afterExit = bgProcessManager.list('sess-bg-1').find((p) => p.id === proc.id);
+    expect(afterExit?.state).toBe('stopped');
   });
 
   it('redacts secrets in managed background process output', async () => {
