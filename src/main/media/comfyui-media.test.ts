@@ -6,10 +6,12 @@ import {
   COMFYUI_COLAB_NOTEBOOK_URL,
   DEFAULT_COMFYUI_CONFIG,
   buildComfyAuthHeaders,
+  detectLocalComfyInstall,
   parseComfyColabConnectString,
   sanitizeRelativeOutputDir,
   validateComfyEndpointUrl,
 } from './comfyui-config';
+import { localComfyProcess } from './local-comfy-process';
 import {
   applyCustomWorkflowParams,
   buildImg2ImgWorkflow,
@@ -728,6 +730,48 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       expect(snapshot.outputs?.[0].relativePath).toBe('.vibe/media/recovered_00001.png');
     } finally {
       vi.unstubAllGlobals();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POSITIVE & NEGATIVE: auto-detects local ComfyUI install and handles on-demand ensureReady cleanly', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-detect-'));
+    try {
+      const emptyDir = path.join(tmpDir, 'empty');
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      const venvBinDir = path.join(comfyDir, 'venv', 'bin');
+      fs.mkdirSync(emptyDir, { recursive: true });
+      fs.mkdirSync(venvBinDir, { recursive: true });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock comfy\n', 'utf8');
+      fs.writeFileSync(path.join(venvBinDir, 'python'), '#!/bin/sh\n', { mode: 0o755 });
+
+      const detected = detectLocalComfyInstall([emptyDir, comfyDir]);
+      expect(detected).toEqual({
+        localComfyDir: comfyDir,
+        localPythonPath: path.join(venvBinDir, 'python'),
+      });
+
+      // Already online: ensureReady returns startedNow: false without spawning anything
+      const startSpy = vi.spyOn(localComfyProcess, 'start');
+      const alreadyOnline = await localComfyProcess.ensureReady(async () => true);
+      expect(alreadyOnline).toEqual({ ok: true, startedNow: false });
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // Aborted before start: fails closed without spawning
+      const ac = new AbortController();
+      ac.abort();
+      const abortedRes = await localComfyProcess.ensureReady(async () => false, { signal: ac.signal });
+      expect(abortedRes.ok).toBe(false);
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // Invalid directory (missing main.py): fails cleanly with actionable error
+      startSpy.mockRestore();
+      const missingRes = await localComfyProcess.ensureReady(async () => false, { customDir: emptyDir });
+      expect(missingRes.ok).toBe(false);
+      if (!missingRes.ok) {
+        expect(missingRes.error).toMatch(/main\.py not found/i);
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

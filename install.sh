@@ -10,6 +10,7 @@
 #   ./install.sh --interactive Wizard with prompts
 #   ./install.sh --minimal     Core dependencies only
 #   ./install.sh --with-ollama Also install/configure Ollama
+#   ./install.sh --no-comfyui  Skip local ComfyUI Media Studio setup
 #   ./install.sh --help        Show usage
 # ============================================================================
 
@@ -36,7 +37,7 @@ OLLAMA_MODELS_OPTIONAL=(
     "llama-scout"
 )
 LOG_FILE="${SCRIPT_DIR}/.install.log"
-TOTAL_PHASES=13
+TOTAL_PHASES=14
 CURRENT_PHASE=0
 
 # ─── Colors & Output ────────────────────────────────────────────────────────
@@ -450,7 +451,7 @@ install_system_deps() {
         warn "Package list update had warnings (continuing)"
     fi
 
-    info "Installing C/C++ toolchain, Python 3, and build tools..."
+    info "Installing C/C++ toolchain, Python 3, FFmpeg, and build tools..."
     case "$DISTRO_FAMILY" in
         arch)
             local fuse_pkg="fuse3"
@@ -460,8 +461,8 @@ install_system_deps() {
                 fuse_pkg="fuse2"
             fi
 
-            if run_with_spinner "Installing base-devel, python, curl, git, bubblewrap, ${fuse_pkg}" \
-                pkg_install base-devel python python-pip openssl curl git bubblewrap "${fuse_pkg}"; then
+            if run_with_spinner "Installing base-devel, python, curl, git, bubblewrap, ffmpeg, ${fuse_pkg}" \
+                pkg_install base-devel python python-pip openssl curl git bubblewrap ffmpeg "${fuse_pkg}"; then
                 success "Arch packages installed"
             else
                 warn "Some packages may have failed — checking..."
@@ -476,19 +477,26 @@ install_system_deps() {
                 fi
             done
 
-            if run_with_spinner "Installing build-essential, python3, curl, git, bubblewrap, dev libs, deb tools" \
+            if run_with_spinner "Installing build-essential, python3, curl, git, bubblewrap, ffmpeg, dev libs, deb tools" \
                 pkg_install build-essential python3 python3-pip python3-venv \
                             libssl-dev libffi-dev python3-dev make g++ libc6-dev \
-                            curl git bubblewrap${fuse_pkg:+ }${fuse_pkg} fakeroot dpkg-dev; then
+                            curl git bubblewrap ffmpeg${fuse_pkg:+ }${fuse_pkg} fakeroot dpkg-dev; then
                 success "Debian/Ubuntu packages installed"
             else
                 warn "Some packages may have failed — checking..."
             fi
             ;;
         fedora)
-            if run_with_spinner "Installing gcc, python3, curl, git, bubblewrap, dev libs" \
+            local ffmpeg_pkg=""
+            if dnf info ffmpeg &>/dev/null 2>&1; then
+                ffmpeg_pkg="ffmpeg"
+            elif dnf info ffmpeg-free &>/dev/null 2>&1; then
+                ffmpeg_pkg="ffmpeg-free"
+            fi
+
+            if run_with_spinner "Installing gcc, python3, curl, git, bubblewrap, ${ffmpeg_pkg:-ffmpeg}, dev libs" \
                 pkg_install gcc gcc-c++ make python3 python3-pip python3-devel \
-                            openssl-devel libffi-devel curl git bubblewrap fuse-libs; then
+                            openssl-devel libffi-devel curl git bubblewrap${ffmpeg_pkg:+ }${ffmpeg_pkg} fuse-libs; then
                 success "Fedora packages installed"
             else
                 warn "Some packages may have failed — checking..."
@@ -508,6 +516,12 @@ install_system_deps() {
         error "Missing required commands after install: ${missing[*]}"
         error "Please install them manually and re-run setup"
         exit 1
+    fi
+
+    if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+        success "FFmpeg verified ($(ffmpeg -version 2>/dev/null | head -1))"
+    else
+        warn "FFmpeg/ffprobe not found on PATH — Media Studio video/image editing will be unavailable until ffmpeg is installed"
     fi
 
     success "System build dependencies verified"
@@ -1585,7 +1599,321 @@ configure_ollama_performance() {
     done
 }
 
-# ─── Phase 8: Optional Security Tools ───────────────────────────────────────
+# ─── Phase 12: Media Studio (ComfyUI + FFmpeg) ──────────────────────────────
+
+COMFYUI_WANTED=""
+COMFYUI_DEFAULT_DIR="${HOME}/.local/share/vibe/ComfyUI"
+COMFYUI_INSTALL_DIR=""
+COMFYUI_PYTHON_BIN=""
+COMFYUI_STATUS="skipped"
+
+detect_existing_comfyui_dir() {
+    local media_cfg="$HOME/.vibe/media-config.json"
+    if [[ -f "$media_cfg" ]]; then
+        local configured_dir=""
+        configured_dir="$(VIBE_MEDIA_CFG="$media_cfg" python3 -c '
+import json, os
+try:
+    with open(os.environ["VIBE_MEDIA_CFG"], "r", encoding="utf-8") as f:
+        d = (json.load(f).get("localComfyDir") or "").strip()
+    if d and os.path.isfile(os.path.join(os.path.expanduser(d), "main.py")):
+        print(os.path.expanduser(d))
+except Exception:
+    pass
+' 2>/dev/null || true)"
+        if [[ -n "$configured_dir" ]]; then
+            echo "$configured_dir"
+            return 0
+        fi
+    fi
+
+    local candidate
+    for candidate in "$COMFYUI_DEFAULT_DIR" "$HOME/ComfyUI" "/opt/ComfyUI"; do
+        if [[ -f "${candidate}/main.py" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_media_studio_config() {
+    local comfy_dir="$1"
+    local python_bin="$2"
+    local media_cfg="$HOME/.vibe/media-config.json"
+
+    (
+        umask 077
+        mkdir -p "$(dirname "$media_cfg")"
+        chmod 700 "$(dirname "$media_cfg")" 2>/dev/null || true
+        VIBE_MEDIA_CFG="$media_cfg" \
+        VIBE_COMFY_DIR="$comfy_dir" \
+        VIBE_COMFY_PY="$python_bin" \
+        python3 -c '
+import json, os, sys
+cfg_path = os.path.expanduser(os.environ["VIBE_MEDIA_CFG"])
+comfy_dir = os.environ["VIBE_COMFY_DIR"]
+comfy_py = os.environ["VIBE_COMFY_PY"]
+try:
+    cfg = {}
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg = loaded
+    cfg.setdefault("baseUrl", "http://127.0.0.1:8188")
+    cfg.setdefault("authScheme", "none")
+    cfg.setdefault("outputDir", ".vibe/media")
+    cfg.setdefault("autoFreeVram", True)
+    cfg.setdefault("allowLanHttp", False)
+    cfg.setdefault("autoStartLocal", True)
+    existing_dir = (cfg.get("localComfyDir") or "").strip()
+    if not existing_dir or not os.path.isfile(os.path.join(existing_dir, "main.py")):
+        cfg["localComfyDir"] = comfy_dir
+    existing_py = (cfg.get("localPythonPath") or "").strip()
+    if comfy_py and (not existing_py or not os.path.isfile(existing_py)):
+        cfg["localPythonPath"] = comfy_py
+    tmp = f"{cfg_path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cfg_path)
+except Exception as e:
+    print(f"media-config write failed: {e}", file=sys.stderr)
+    sys.exit(1)
+'
+    ) 2>/dev/null
+}
+
+install_comfyui_user_service() {
+    local comfy_dir="$1"
+    local python_bin="$2"
+
+    if ! command -v systemctl &>/dev/null; then
+        return 0
+    fi
+
+    local service_dir="$HOME/.config/systemd/user"
+    local service_file="${service_dir}/vibe-comfyui.service"
+    mkdir -p "$service_dir"
+
+    local extra_args=""
+    if ! "$python_bin" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" &>/dev/null 2>&1; then
+        extra_args=" --cpu"
+    fi
+
+    VIBE_SVC_FILE="$service_file" \
+    VIBE_COMFY_DIR="$comfy_dir" \
+    VIBE_COMFY_PY="$python_bin" \
+    VIBE_COMFY_EXTRA="$extra_args" \
+    python3 -c '
+import os
+svc_file = os.environ["VIBE_SVC_FILE"]
+comfy_dir = os.environ["VIBE_COMFY_DIR"]
+py_bin = os.environ["VIBE_COMFY_PY"]
+extra = os.environ.get("VIBE_COMFY_EXTRA", "")
+def q(val: str) -> str:
+    return "\"" + val.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+content = f"""[Unit]
+Description=Vibe Local ComfyUI Media Studio Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory={comfy_dir}
+ExecStart={q(py_bin)} {q(os.path.join(comfy_dir, "main.py"))} --listen 127.0.0.1 --port 8188{extra}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+with open(svc_file, "w", encoding="utf-8") as f:
+    f.write(content)
+' >> "$LOG_FILE" 2>&1 || return 0
+
+    systemctl --user daemon-reload >> "$LOG_FILE" 2>&1 || true
+    info "Installed optional systemd user unit: ~/.config/systemd/user/vibe-comfyui.service (disabled by default so VRAM stays free when idle)"
+
+    if [[ "$MODE" == "interactive" ]]; then
+        local enable_svc
+        enable_svc="$(ask_yn "Enable vibe-comfyui.service to keep ComfyUI always running at login? (Default: No — Vibe auto-starts on demand)" "n")"
+        if [[ "$enable_svc" == "y" ]]; then
+            if systemctl --user enable --now vibe-comfyui.service >> "$LOG_FILE" 2>&1; then
+                success "Enabled and started vibe-comfyui.service on http://127.0.0.1:8188"
+            else
+                warn "Could not start vibe-comfyui.service — Vibe will still auto-start ComfyUI on demand"
+            fi
+        fi
+    fi
+}
+
+setup_media_studio() {
+    step "Media Studio (ComfyUI & FFmpeg)"
+
+    if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+        success "FFmpeg ready ($(ffmpeg -version 2>/dev/null | head -1))"
+    else
+        warn "FFmpeg not found — install ffmpeg with your system package manager for Media Studio video/image editing"
+    fi
+
+    # Detect existing ComfyUI installation first (never clobber user installs)
+    local existing_dir=""
+    existing_dir="$(detect_existing_comfyui_dir || true)"
+
+    if [[ "$COMFYUI_WANTED" == "false" ]]; then
+        info "Skipping ComfyUI setup (--no-comfyui)"
+        if [[ -n "$existing_dir" ]]; then
+            COMFYUI_INSTALL_DIR="$existing_dir"
+            COMFYUI_STATUS="detected"
+        fi
+        return 0
+    fi
+
+    if [[ "$MODE" == "minimal" && "$COMFYUI_WANTED" != "true" ]]; then
+        if [[ -n "$existing_dir" ]]; then
+            COMFYUI_INSTALL_DIR="$existing_dir"
+            local py_existing=""
+            for cand in "${existing_dir}/venv/bin/python" "${existing_dir}/.venv/bin/python"; do
+                if [[ -x "$cand" ]]; then py_existing="$cand"; break; fi
+            done
+            COMFYUI_PYTHON_BIN="${py_existing:-python3}"
+            write_media_studio_config "$COMFYUI_INSTALL_DIR" "$COMFYUI_PYTHON_BIN" && \
+                success "Detected existing ComfyUI at ${COMFYUI_INSTALL_DIR} → saved to ~/.vibe/media-config.json"
+            COMFYUI_STATUS="detected"
+        else
+            info "Minimal mode — skipping ComfyUI installation (re-run with --with-comfyui to install)"
+        fi
+        return 0
+    fi
+
+    if [[ "$MODE" == "interactive" && "$COMFYUI_WANTED" != "true" && -z "$existing_dir" ]]; then
+        local answer
+        answer="$(ask_yn "Install local ComfyUI for Media Studio? (GPU-detected PyTorch venv; ~2.5-4 GB CUDA/ROCm or ~300 MB CPU)" "y")"
+        if [[ "$answer" != "y" ]]; then
+            info "Skipping local ComfyUI install (you can connect a remote server or Google Colab in Media Studio)"
+            return 0
+        fi
+    fi
+
+    local target_dir="${existing_dir:-$COMFYUI_DEFAULT_DIR}"
+    local is_external_existing=false
+    if [[ -n "$existing_dir" && "$existing_dir" != "$COMFYUI_DEFAULT_DIR" ]]; then
+        is_external_existing=true
+        success "Found existing ComfyUI installation at ${existing_dir}"
+    fi
+
+    # 1. Clone ComfyUI if not already present
+    if [[ ! -f "${target_dir}/main.py" ]]; then
+        mkdir -p "$(dirname "$target_dir")"
+        info "Cloning ComfyUI to ${target_dir}..."
+        if run_with_spinner "Cloning ComfyUI (shallow)" \
+            git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$target_dir"; then
+            success "ComfyUI cloned to ${target_dir}"
+        else
+            warn "ComfyUI clone failed — check ${LOG_FILE}. Media Studio can still use remote/Colab ComfyUI."
+            COMFYUI_STATUS="failed"
+            return 0
+        fi
+    fi
+
+    # 2. Resolve or create Python venv
+    local py_bin=""
+    for cand in "${target_dir}/venv/bin/python" "${target_dir}/.venv/bin/python"; do
+        if [[ -x "$cand" ]]; then
+            py_bin="$cand"
+            break
+        fi
+    done
+
+    if [[ "$is_external_existing" == true && -n "$py_bin" ]] && "$py_bin" -c "import torch" &>/dev/null 2>&1; then
+        success "Reusing existing ComfyUI Python environment (${py_bin})"
+    else
+        if [[ -z "$py_bin" ]]; then
+            info "Creating isolated Python virtual environment for ComfyUI..."
+            if run_with_spinner "Creating ComfyUI venv" python3 -m venv "${target_dir}/venv"; then
+                py_bin="${target_dir}/venv/bin/python"
+                success "Created ComfyUI venv at ${target_dir}/venv"
+            else
+                warn "Failed to create ComfyUI Python venv (ensure python3-venv is installed)"
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+        fi
+
+        # 3. Install GPU-matched PyTorch if not already present in the venv
+        if "$py_bin" -c "import torch" &>/dev/null 2>&1; then
+            local torch_v
+            torch_v="$("$py_bin" -c "import torch; print(torch.__version__)" 2>/dev/null || echo "installed")"
+            success "PyTorch already installed in ComfyUI venv (${torch_v})"
+        else
+            local torch_index="https://download.pytorch.org/whl/cpu"
+            local gpu_label="CPU fallback (no local NVIDIA/AMD GPU detected)"
+            if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null 2>&1; then
+                torch_index="https://download.pytorch.org/whl/cu124"
+                gpu_label="NVIDIA CUDA (cu124)"
+            elif [[ -e /dev/kfd ]] || command -v rocminfo &>/dev/null; then
+                torch_index="https://download.pytorch.org/whl/rocm6.2"
+                gpu_label="AMD ROCm (rocm6.2)"
+            fi
+
+            info "Detected Media Studio compute target: ${gpu_label}"
+            run_with_spinner "Upgrading pip in ComfyUI venv" \
+                "$py_bin" -m pip install --upgrade pip || true
+
+            info "Installing PyTorch (${gpu_label}) into ComfyUI venv (this may take a few minutes)..."
+            if run_with_output "pip install torch (${gpu_label})" \
+                "$py_bin" -m pip install torch torchvision torchaudio --index-url "$torch_index"; then
+                success "PyTorch installed (${gpu_label})"
+            else
+                warn "PyTorch installation failed — check ${LOG_FILE}. You can retry later or use Colab ComfyUI."
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+        fi
+
+        # 4. Install ComfyUI requirements.txt (idempotent via sha256 stamp)
+        if [[ -f "${target_dir}/requirements.txt" ]]; then
+            local req_hash=""
+            local stamp_file="${target_dir}/.vibe-requirements.sha256"
+            req_hash="$(sha256sum "${target_dir}/requirements.txt" 2>/dev/null | awk '{print $1}' || true)"
+            local prev_hash=""
+            [[ -f "$stamp_file" ]] && prev_hash="$(cat "$stamp_file" 2>/dev/null || true)"
+
+            if [[ -n "$req_hash" && "$req_hash" == "$prev_hash" ]] && \
+               "$py_bin" -c "import aiohttp, safetensors, PIL" &>/dev/null 2>&1; then
+                success "ComfyUI Python dependencies already up to date"
+            else
+                info "Installing ComfyUI requirements..."
+                if run_with_spinner "Installing ComfyUI requirements.txt" \
+                    "$py_bin" -m pip install -r "${target_dir}/requirements.txt"; then
+                    [[ -n "$req_hash" ]] && printf "%s\n" "$req_hash" > "$stamp_file"
+                    success "ComfyUI requirements installed"
+                else
+                    warn "Some ComfyUI requirements failed — check ${LOG_FILE}"
+                fi
+            fi
+        fi
+    fi
+
+    COMFYUI_INSTALL_DIR="$target_dir"
+    COMFYUI_PYTHON_BIN="$py_bin"
+
+    # 5. Wire ~/.vibe/media-config.json with autoStartLocal enabled
+    if write_media_studio_config "$COMFYUI_INSTALL_DIR" "$COMFYUI_PYTHON_BIN"; then
+        success "Configured ~/.vibe/media-config.json (localComfyDir=${COMFYUI_INSTALL_DIR}, autoStartLocal=true)"
+    else
+        warn "Could not write ~/.vibe/media-config.json — set Local ComfyUI Directory in Media Studio Setup"
+    fi
+
+    # 6. Install optional systemd --user service (disabled by default to keep VRAM free when idle)
+    install_comfyui_user_service "$COMFYUI_INSTALL_DIR" "$COMFYUI_PYTHON_BIN"
+
+    COMFYUI_STATUS="installed"
+    success "Media Studio ComfyUI ready (auto-starts on demand when generating)"
+}
+
+# ─── Phase 13: Optional Security Tools ──────────────────────────────────────
 
 install_optional_tools() {
     step "Optional Security Tools"
@@ -1717,7 +2045,7 @@ install_ghidra_prompt() {
     fi
 }
 
-# ─── Phase 10: Final Verification ───────────────────────────────────────────
+# ─── Phase 14: Final Verification ───────────────────────────────────────────
 
 final_verification() {
     step "Verification"
@@ -1790,6 +2118,24 @@ final_verification() {
     fi
 
     ((checks_total++))
+    if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+        success "FFmpeg & ffprobe (Media Studio)"
+        ((checks_passed++))
+    else
+        warn "FFmpeg/ffprobe missing — install ffmpeg for Media Studio video/image editing"
+        ((checks_passed++))  # non-blocking
+    fi
+
+    ((checks_total++))
+    if [[ -n "$COMFYUI_INSTALL_DIR" && -f "${COMFYUI_INSTALL_DIR}/main.py" ]]; then
+        success "ComfyUI local (${COMFYUI_INSTALL_DIR}, auto-start on demand)"
+        ((checks_passed++))
+    else
+        warn "ComfyUI not installed locally (use --with-comfyui or connect Google Colab in Media Studio)"
+        ((checks_passed++))  # non-blocking
+    fi
+
+    ((checks_total++))
     case "${OLLAMA_MODE:-}" in
         local)
             if curl -sf http://localhost:11434/api/tags &>/dev/null; then
@@ -1843,6 +2189,14 @@ print_summary() {
     substep "${BOLD}Re-package:${NC}    npm run package"
     printf "\n"
 
+    if [[ -n "$COMFYUI_INSTALL_DIR" && -f "${COMFYUI_INSTALL_DIR}/main.py" ]]; then
+        info "Media Studio (ComfyUI + FFmpeg):"
+        substep "ComfyUI dir:   ${COMFYUI_INSTALL_DIR} (auto-starts on demand to keep VRAM free)"
+        substep "Add models:    ${COMFYUI_INSTALL_DIR}/models/checkpoints/"
+        substep "Always-on svc: systemctl --user enable --now vibe-comfyui.service"
+        printf "\n"
+    fi
+
     case "${OLLAMA_MODE:-}" in
         local)
             info "Ollama (local):"
@@ -1875,8 +2229,10 @@ usage() {
     printf "${BOLD}Options:${NC}\n"
     printf "  (no flags)     Full install (default; non-interactive)\n"
     printf "  --interactive  Run the wizard with prompts (-i)\n"
-    printf "  --minimal      Core dependencies only\n"
+    printf "  --minimal      Core dependencies only (skips ComfyUI)\n"
     printf "  --with-ollama         Also install/configure Ollama\n"
+    printf "  --with-comfyui        Install/configure local ComfyUI even in --minimal mode\n"
+    printf "  --no-comfyui          Skip local ComfyUI Media Studio installation\n"
     printf "  --service-account     Opt in to legacy separate 'vibe-agent' system account (default: zero-root bwrap)\n"
     printf "  --no-service-account  Explicitly skip the legacy 'vibe-agent' service account (default)\n"
     printf "  --help                Show this help (-h)\n\n"
@@ -1894,6 +2250,8 @@ main() {
             --minimal) MODE="minimal"; shift ;;
             --auto)    shift ;;  # back-compat no-op: full install is the default
             --with-ollama) OLLAMA_WANTED="true"; shift ;;
+            --with-comfyui) COMFYUI_WANTED="true"; shift ;;
+            --no-comfyui) COMFYUI_WANTED="false"; shift ;;
             --service-account) SERVICE_ACCOUNT_WANTED="true"; shift ;;
             --no-service-account) SERVICE_ACCOUNT_WANTED="false"; shift ;;
             --help|-h) usage; exit 0 ;;
@@ -1930,8 +2288,9 @@ main() {
     setup_ollama                # Phase 10
     configure_ollama_performance # Phase 11
     write_baseline_config        # Write ~/.vibe_config.json with defaults
-    install_optional_tools      # Phase 12
-    final_verification          # Phase 13
+    setup_media_studio          # Phase 12: ComfyUI + FFmpeg Media Studio
+    install_optional_tools      # Phase 13
+    final_verification          # Phase 14
     print_summary
 }
 

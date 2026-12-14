@@ -24,6 +24,7 @@ import {
   validateComfyEndpointUrl,
   type ComfyUIConfig,
 } from './comfyui-config';
+import { localComfyProcess } from './local-comfy-process';
 import type { ComfyPromptGraph } from './workflow-registry';
 import { backgroundActivityRegistry } from '../orchestrator/background-activity';
 import { localInferenceScheduler } from '../orchestrator/local-inference-scheduler';
@@ -413,6 +414,31 @@ export class ComfyUIClient {
     };
   }
 
+  private async ensureLocalComfyReadyIfNeeded(
+    cfg: ComfyUIConfig,
+    opts: { signal?: AbortSignal; onStatus?: (message: string) => void } = {},
+  ): Promise<void> {
+    if (!isLoopbackComfyUrl(cfg.baseUrl)) return;
+    if (cfg.autoStartLocal === false) return;
+    const localDir = cfg.localComfyDir?.trim();
+    if (!localDir) return;
+    const mainPy = path.join(path.resolve(localDir), 'main.py');
+    if (!fs.existsSync(mainPy)) return;
+
+    const ready = await localComfyProcess.ensureReady(
+      async () => (await this.health(cfg)).online,
+      {
+        signal: opts.signal,
+        onStatus: opts.onStatus,
+        customDir: localDir,
+        customPython: cfg.localPythonPath,
+      },
+    );
+    if (!ready.ok) {
+      throw new Error(ready.error);
+    }
+  }
+
   public async uploadImageBuffer(
     buffer: Buffer,
     filename: string,
@@ -422,6 +448,7 @@ export class ComfyUIClient {
       throw new Error(`Uploaded image must be between 1 byte and ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB`);
     }
     const cfg = this.resolveConfig(configOverride);
+    await this.ensureLocalComfyReadyIfNeeded(cfg);
     const cleaned = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'vibe_upload.png';
     const ext = path.extname(cleaned) || '.png';
     const stem = path.basename(cleaned, ext).slice(0, 64) || 'vibe_upload';
@@ -623,6 +650,16 @@ export class ComfyUIClient {
         emit({ status: 'cancelled', message: 'Cancelled before queueing' });
         this.setJobStatus({ jobId, status: 'cancelled', error: 'Cancelled', updatedAt: Date.now() });
         return { ok: false, jobId, error: 'Cancelled', cancelled: true };
+      }
+
+      if (isLocal) {
+        await this.ensureLocalComfyReadyIfNeeded(cfg, {
+          signal: abortCtrl.signal,
+          onStatus: (message) => {
+            emit({ status: 'queued', message });
+            backgroundActivityRegistry.update(jobId, { detail: message });
+          },
+        });
       }
 
       const clientId = crypto.randomUUID();

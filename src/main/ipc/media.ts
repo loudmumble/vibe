@@ -159,7 +159,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     async (event, patch: Partial<ComfyUIConfig> & { clearApiKey?: boolean }) => {
       const safePatch = patch ?? {};
       const fromRpc = isRpcInvokeEvent(event);
-      if (fromRpc && ('localComfyDir' in safePatch || 'localPythonPath' in safePatch)) {
+      if (fromRpc && ('localComfyDir' in safePatch || 'localPythonPath' in safePatch || 'autoStartLocal' in safePatch)) {
         return {
           success: false,
           error: 'Local ComfyUI launch configuration can only be modified from the desktop app',

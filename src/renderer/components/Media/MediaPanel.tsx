@@ -76,6 +76,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [cfgOutputDir, setCfgOutputDir] = useState('.vibe/media');
   const [cfgLocalDir, setCfgLocalDir] = useState('');
   const [cfgAutoFreeVram, setCfgAutoFreeVram] = useState(true);
+  const [cfgAutoStartLocal, setCfgAutoStartLocal] = useState(true);
   const [colabInput, setColabInput] = useState('');
   const [setupMsg, setSetupMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -278,6 +279,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     setCfgOutputDir(config.outputDir);
     setCfgLocalDir(config.localComfyDir || '');
     setCfgAutoFreeVram(config.autoFreeVram);
+    setCfgAutoStartLocal(config.autoStartLocal !== false);
   }, [config]);
 
   // Reconcile model & video-engine selections against the active ComfyUI inventory
@@ -579,6 +581,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       outputDir: cfgOutputDir.trim() || '.vibe/media',
       localComfyDir: cfgLocalDir.trim(),
       autoFreeVram: cfgAutoFreeVram,
+      autoStartLocal: cfgAutoStartLocal,
     });
     if (!res.success) {
       setSetupMsg({ ok: false, text: res.error || 'Failed to save ComfyUI settings' });
@@ -982,6 +985,9 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       ? `${((health.vramFreeBytes ?? 0) / 1024 ** 3).toFixed(1)}/${(health.vramTotalBytes / 1024 ** 3).toFixed(1)} GB VRAM`
       : null;
 
+  const hasLocalComfy = Boolean(config?.localComfyDir?.trim()) && (health?.isLocal ?? true);
+  const isStandby = !health?.online && !localProcess?.running && hasLocalComfy && config?.autoStartLocal !== false;
+
   return (
     <div className="flex flex-col h-full bg-base text-text text-xs overflow-hidden">
       {/* Header */}
@@ -990,17 +996,57 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
           <span className="font-semibold text-sm text-mauve">🎬 Media Studio</span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-              health?.online ? 'bg-green/20 text-green' : 'bg-red/20 text-red'
+              health?.online
+                ? 'bg-green/20 text-green'
+                : localProcess?.running
+                  ? 'bg-blue/20 text-blue'
+                  : isStandby
+                    ? 'bg-teal/20 text-teal'
+                    : 'bg-red/20 text-red'
             }`}
-            title={health?.error || health?.baseUrl || 'ComfyUI status'}
+            title={
+              health?.online
+                ? health.baseUrl
+                : localProcess?.running
+                  ? 'Local ComfyUI process is starting…'
+                  : isStandby
+                    ? `Local ComfyUI ready at ${config?.localComfyDir} — starts automatically when generating (keeps VRAM free when idle)`
+                    : (health?.error || health?.baseUrl || 'ComfyUI status')
+            }
           >
-            {health?.online ? `● ComfyUI${health.gpuName ? ` · ${health.gpuName.slice(0, 18)}` : ''}` : '○ ComfyUI Offline'}
+            {health?.online
+              ? `● ComfyUI${health.gpuName ? ` · ${health.gpuName.slice(0, 18)}` : ''}`
+              : localProcess?.running
+                ? '◌ ComfyUI Starting…'
+                : isStandby
+                  ? '○ ComfyUI Standby'
+                  : '○ ComfyUI Offline'}
           </span>
+          {!health?.online && !localProcess?.running && hasLocalComfy && (
+            <button
+              type="button"
+              onClick={async () => {
+                const r = await window.electronAPI.mediaStartLocal();
+                setBanner({
+                  ok: r.success,
+                  text: r.success ? 'Starting local ComfyUI…' : (r.error || 'Failed to start local ComfyUI'),
+                });
+                if (r.success) {
+                  setTimeout(() => void refreshAll(workspaceRoot), 3000);
+                }
+              }}
+              className="px-1.5 py-0.5 rounded bg-green/20 hover:bg-green/30 text-[10px] text-green font-medium"
+              title="Launch local ComfyUI now to browse checkpoints or open the Live Graph"
+            >
+              ▶ Start
+            </button>
+          )}
           {vramLabel && <span className="text-[10px] text-subtext0">{vramLabel}</span>}
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] ${
               ffmpeg?.ffmpeg ? 'bg-blue/15 text-blue' : 'bg-yellow/15 text-yellow'
             }`}
+            title={ffmpeg?.ffmpegVersion || 'Install ffmpeg via ./install.sh or your system package manager'}
           >
             {ffmpeg?.ffmpeg ? 'FFmpeg ✓' : 'FFmpeg missing'}
           </span>
@@ -1086,7 +1132,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                 <input
                   value={cfgLocalDir}
                   onChange={(e) => setCfgLocalDir(e.target.value)}
-                  placeholder="/home/user/ComfyUI"
+                  placeholder="~/.local/share/vibe/ComfyUI"
                   className="input text-xs flex-1"
                 />
                 {localProcess?.running ? (
@@ -1117,20 +1163,31 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
             </label>
           </div>
 
-          <div className="flex items-center justify-between">
-            <label className="flex items-center gap-1.5 text-subtext1">
-              <input
-                type="checkbox"
-                checked={cfgAutoFreeVram}
-                onChange={(e) => setCfgAutoFreeVram(e.target.checked)}
-                className="accent-mauve"
-              />
-              Auto-free ComfyUI VRAM after local renders (shares GPU cleanly with Ollama / llama.cpp)
-            </label>
+          <div className="flex items-end justify-between gap-2">
+            <div className="space-y-1">
+              <label className="flex items-center gap-1.5 text-subtext1">
+                <input
+                  type="checkbox"
+                  checked={cfgAutoStartLocal}
+                  onChange={(e) => setCfgAutoStartLocal(e.target.checked)}
+                  className="accent-mauve"
+                />
+                Auto-start local ComfyUI on demand (keeps VRAM free when idle)
+              </label>
+              <label className="flex items-center gap-1.5 text-subtext1">
+                <input
+                  type="checkbox"
+                  checked={cfgAutoFreeVram}
+                  onChange={(e) => setCfgAutoFreeVram(e.target.checked)}
+                  className="accent-mauve"
+                />
+                Auto-free ComfyUI VRAM after local renders (shares GPU cleanly with Ollama / llama.cpp)
+              </label>
+            </div>
             <button
               type="button"
               onClick={() => void handleSaveSetup()}
-              className="px-3 py-1 rounded bg-mauve/25 text-mauve hover:bg-mauve/35 font-medium"
+              className="px-3 py-1 rounded bg-mauve/25 text-mauve hover:bg-mauve/35 font-medium shrink-0"
             >
               Save
             </button>

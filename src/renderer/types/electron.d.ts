@@ -2270,6 +2270,7 @@ export interface MediaComfyConfig {
   localComfyDir?: string;
   localPythonPath?: string;
   autoFreeVram: boolean;
+  autoStartLocal: boolean;
   allowLanHttp: boolean;
   hasApiKey: boolean;
 }

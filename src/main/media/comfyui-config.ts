@@ -34,6 +34,8 @@ export interface ComfyUIConfig {
   localPythonPath?: string;
   /** Free ComfyUI VRAM after local generation jobs finish so local LLM inference reclaims GPU memory. */
   autoFreeVram: boolean;
+  /** Automatically launch local ComfyUI on demand when generating (keeps VRAM free while idle). */
+  autoStartLocal?: boolean;
   /** Allow plaintext http:// on RFC1918 LAN hosts (10.x, 172.16-31.x, 192.168.x). */
   allowLanHttp: boolean;
 }
@@ -47,6 +49,7 @@ export const DEFAULT_COMFYUI_CONFIG: ComfyUIConfig = {
   authScheme: 'none',
   outputDir: '.vibe/media',
   autoFreeVram: true,
+  autoStartLocal: true,
   allowLanHttp: false,
 };
 
@@ -260,6 +263,45 @@ function getConfigPath(): string {
   return path.join(os.homedir(), '.vibe', 'media-config.json');
 }
 
+/**
+ * Probe standard local installation paths (`~/.local/share/vibe/ComfyUI`,
+ * `~/ComfyUI`, `/opt/ComfyUI`) for an existing ComfyUI installation (`main.py`).
+ */
+export function detectLocalComfyInstall(
+  extraCandidates: string[] = [],
+): { localComfyDir: string; localPythonPath?: string } | null {
+  const home = os.homedir();
+  const candidates = [
+    ...extraCandidates,
+    path.join(home, '.local', 'share', 'vibe', 'ComfyUI'),
+    path.join(home, 'ComfyUI'),
+    '/opt/ComfyUI',
+  ];
+  for (const dir of candidates) {
+    try {
+      const mainPy = path.join(dir, 'main.py');
+      if (fs.existsSync(mainPy) && fs.statSync(mainPy).isFile()) {
+        const pyCandidates = [
+          path.join(dir, 'venv', 'bin', 'python'),
+          path.join(dir, '.venv', 'bin', 'python'),
+          path.join(dir, 'venv', 'Scripts', 'python.exe'),
+        ];
+        const pyBin = pyCandidates.find((c) => {
+          try {
+            return fs.existsSync(c) && fs.statSync(c).isFile();
+          } catch {
+            return false;
+          }
+        });
+        return { localComfyDir: dir, ...(pyBin ? { localPythonPath: pyBin } : {}) };
+      }
+    } catch {
+      // ignore stat errors
+    }
+  }
+  return null;
+}
+
 let cachedConfig: ComfyUIConfig | null = null;
 
 export function loadComfyUIConfig(): ComfyUIConfig {
@@ -270,14 +312,27 @@ export function loadComfyUIConfig(): ComfyUIConfig {
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<ComfyUIConfig>;
       const allowLanHttp = typeof raw.allowLanHttp === 'boolean' ? raw.allowLanHttp : DEFAULT_COMFYUI_CONFIG.allowLanHttp;
       const urlCheck = validateComfyEndpointUrl(raw.baseUrl ?? DEFAULT_COMFYUI_CONFIG.baseUrl, { allowLanHttp });
+      const explicitlyClearedDir = typeof raw.localComfyDir === 'string' && raw.localComfyDir.trim() === '';
+      let localComfyDir = typeof raw.localComfyDir === 'string' && raw.localComfyDir.trim() ? raw.localComfyDir.trim() : undefined;
+      let localPythonPath = typeof raw.localPythonPath === 'string' && raw.localPythonPath.trim() ? raw.localPythonPath.trim() : undefined;
+      if (!localComfyDir && !explicitlyClearedDir) {
+        const detected = detectLocalComfyInstall();
+        if (detected) {
+          localComfyDir = detected.localComfyDir;
+          if (!localPythonPath && detected.localPythonPath) {
+            localPythonPath = detected.localPythonPath;
+          }
+        }
+      }
       const loaded: ComfyUIConfig = {
         baseUrl: urlCheck.ok ? urlCheck.url : DEFAULT_COMFYUI_CONFIG.baseUrl,
         apiKey: typeof raw.apiKey === 'string' && raw.apiKey.trim() ? raw.apiKey.trim() : undefined,
         authScheme: raw.authScheme === 'bearer' || raw.authScheme === 'basic' ? raw.authScheme : (raw.apiKey ? 'bearer' : 'none'),
         outputDir: sanitizeRelativeOutputDir(raw.outputDir),
-        localComfyDir: typeof raw.localComfyDir === 'string' && raw.localComfyDir.trim() ? raw.localComfyDir.trim() : undefined,
-        localPythonPath: typeof raw.localPythonPath === 'string' && raw.localPythonPath.trim() ? raw.localPythonPath.trim() : undefined,
+        ...(localComfyDir ? { localComfyDir } : {}),
+        ...(localPythonPath ? { localPythonPath } : {}),
         autoFreeVram: typeof raw.autoFreeVram === 'boolean' ? raw.autoFreeVram : DEFAULT_COMFYUI_CONFIG.autoFreeVram,
+        autoStartLocal: typeof raw.autoStartLocal === 'boolean' ? raw.autoStartLocal : DEFAULT_COMFYUI_CONFIG.autoStartLocal,
         allowLanHttp,
       };
       if (loaded.apiKey) {
@@ -289,7 +344,12 @@ export function loadComfyUIConfig(): ComfyUIConfig {
   } catch {
     // Fall back to defaults on corrupt config file
   }
-  cachedConfig = { ...DEFAULT_COMFYUI_CONFIG };
+  const detected = detectLocalComfyInstall();
+  cachedConfig = {
+    ...DEFAULT_COMFYUI_CONFIG,
+    ...(detected?.localComfyDir ? { localComfyDir: detected.localComfyDir } : {}),
+    ...(detected?.localPythonPath ? { localPythonPath: detected.localPythonPath } : {}),
+  };
   return { ...cachedConfig };
 }
 
@@ -343,26 +403,39 @@ export function saveComfyUIConfig(
     nextScheme = 'bearer';
   }
 
+  const nextLocalDir =
+    patch.localComfyDir !== undefined
+      ? patch.localComfyDir.trim()
+      : (current.localComfyDir ?? '');
+  const nextPythonPath =
+    patch.localPythonPath !== undefined
+      ? patch.localPythonPath.trim()
+      : (current.localPythonPath ?? '');
+
   const next: ComfyUIConfig = {
     baseUrl: urlCheck.url,
     ...(nextApiKey ? { apiKey: nextApiKey } : {}),
     authScheme: nextScheme,
     outputDir: patch.outputDir !== undefined ? sanitizeRelativeOutputDir(patch.outputDir) : current.outputDir,
-    ...(patch.localComfyDir !== undefined
-      ? (patch.localComfyDir.trim() ? { localComfyDir: patch.localComfyDir.trim() } : {})
-      : (current.localComfyDir ? { localComfyDir: current.localComfyDir } : {})),
-    ...(patch.localPythonPath !== undefined
-      ? (patch.localPythonPath.trim() ? { localPythonPath: patch.localPythonPath.trim() } : {})
-      : (current.localPythonPath ? { localPythonPath: current.localPythonPath } : {})),
+    ...(nextLocalDir ? { localComfyDir: nextLocalDir } : {}),
+    ...(nextPythonPath ? { localPythonPath: nextPythonPath } : {}),
     autoFreeVram: typeof patch.autoFreeVram === 'boolean' ? patch.autoFreeVram : current.autoFreeVram,
+    autoStartLocal: typeof patch.autoStartLocal === 'boolean' ? patch.autoStartLocal : current.autoStartLocal,
     allowLanHttp,
+  };
+
+  // Persist explicit empty string when user intentionally cleared localComfyDir
+  // so subsequent loads don't resurrect an auto-detected directory.
+  const diskRecord: Record<string, unknown> = {
+    ...next,
+    ...(patch.localComfyDir !== undefined && !nextLocalDir ? { localComfyDir: '' } : {}),
   };
 
   const filePath = getConfigPath();
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     const tmpPath = `${filePath}.tmp.${process.pid}`;
-    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(tmpPath, JSON.stringify(diskRecord, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     return { ok: false, error: `Failed to save media config: ${err instanceof Error ? err.message : String(err)}` };
