@@ -13,6 +13,7 @@ import {
 } from './icm-tools';
 import { permissionStore } from '../permission-store';
 import { toolRunnerClient } from '../tool-runner-client';
+import * as unifiedRunner from '../../sandbox/unified-bash-runner';
 
 describe('ICM Architect tools', () => {
   let tmpDir: string;
@@ -78,6 +79,51 @@ describe('ICM Architect tools', () => {
     expect(status.hasAgentsMd).toBe(true);
     expect(status.hasContextMd).toBe(true);
     expect(status.stageContextFiles).toEqual(['01_intake/CONTEXT.md']);
+
+    // When this CI host lacks bwrap, verify icm_validate fails closed on allowNetwork:false first,
+    // then stub runUnifiedCommand (asserting allowNetwork:false) to validate the Python scripts.
+    if (!unifiedRunner.canUnifiedRunnerEnforceOffline({ preferHostToolchain: true })) {
+      const refused = await icmValidateTool.execute({ mode: 'links' }, makeCtx());
+      expect(refused.success).toBe(false);
+      expect(refused.output).toMatch(/offline execution|sandbox refused/i);
+
+      vi.spyOn(unifiedRunner, 'runUnifiedCommand').mockImplementation(async (bin, args, opts) => {
+        expect(opts.allowNetwork).toBe(false);
+        try {
+          const out = execFileSync(bin, args, {
+            cwd: opts.cwd,
+            encoding: 'utf-8',
+            env: { ...process.env, ...(opts.env ?? {}) },
+          });
+          return {
+            stdout: out,
+            stderr: '',
+            exitCode: 0,
+            timedOut: false,
+            aborted: false,
+            truncated: false,
+            durationMs: 1,
+            backend: 'bwrap',
+            isolated: true,
+            systemdScoped: false,
+          };
+        } catch (err: unknown) {
+          const e = err as { stdout?: string; stderr?: string; status?: number };
+          return {
+            stdout: String(e.stdout ?? ''),
+            stderr: String(e.stderr ?? ''),
+            exitCode: typeof e.status === 'number' ? e.status : 1,
+            timedOut: false,
+            aborted: false,
+            truncated: false,
+            durationMs: 1,
+            backend: 'bwrap',
+            isolated: true,
+            systemdScoped: false,
+          };
+        }
+      });
+    }
 
     const checkOk = await icmValidateTool.execute({ mode: 'links' }, makeCtx());
     expect(checkOk.success).toBe(true);

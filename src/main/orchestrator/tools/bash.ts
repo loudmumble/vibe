@@ -1,15 +1,14 @@
 import log from 'electron-log';
-import { spawn, execFileSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { processRegistry } from '../../process-registry';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { getTMuxManager } from '../../tmux-manager';
 import { getSandboxConfig } from '../../sandbox/sandbox-config';
-import { buildSandboxCommand, resolveSandboxBackend } from '../../sandbox/execution-backend';
+import { resolveSandboxBackend } from '../../sandbox/execution-backend';
+import { runUnifiedBashCommand } from '../../sandbox/unified-bash-runner';
 import { checkHardenedShellFloor, checkUnattendedShippingGuard } from '../unattended-guard';
-import { wrapWithSystemdOomScope } from '../bg-process-manager';
 
 /**
  * Recover gracefully when the requested `cwd` was deleted (e.g. a cleaned-up
@@ -256,140 +255,70 @@ export const bashTool: ToolDefinition = {
       log.debug(`[BashTool] Ignoring isolated=true TMUX path while ephemeral sandbox (${backend}) is active; running inside sandbox`);
     }
 
-    // Non-blocking async execution: spawn the command so the Electron main
-    // process is never blocked, and so the command can be killed on timeout OR
-    // when the user aborts the run (ctx.abort). execSync (the previous impl)
-    // blocked the main thread and ignored the abort signal — leaving orphaned
-    // work running after Stop.
+    // Delegate to the single unified bash runner (bwrap + systemd-run --user --scope
+    // in vibe-agent.slice + credential scrubbing + process-group kill + audit log).
     const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*[mGKHFJABCDST]/g, '');
-
-    // Scrub GitHub credentials and VIBE_SUDO_PASSWORD from the child env — never
-    // expose raw sudo passwords or child-readable askpass scripts to arbitrary shell children.
-    const safeEnv: NodeJS.ProcessEnv = { ...process.env, ...(ctx?.env ?? {}) };
-    for (const k of githubCredVarNames(safeEnv)) delete safeEnv[k];
-    delete safeEnv.VIBE_SUDO_PASSWORD;
-
-    const built = useSandbox
-      ? buildSandboxCommand('/bin/bash', ['-c', command], {
-          profile: 'agent-workspace',
-          cwd,
-          backend,
-          allowNetwork: cfg.allowNetworkInAgent,
-          containerImage: cfg.containerImage,
-          ...(ctx?.env ? { env: ctx.env } : {}),
-        })
-      : null;
-
-    // On Linux host runs (without bwrap/podman/docker), wrap in a transient user
-    // systemd scope with OOMPolicy=kill when available so runaway allocations
-    // cannot bring down the desktop/Electron session.
-    const hostCmd = built ? null : wrapWithSystemdOomScope('/bin/bash', ['-c', command]);
-    const spawnBin = built ? built.executable : hostCmd!.executable;
-    const spawnArgs = built ? built.args : hostCmd!.args;
-    const spawnEnv: NodeJS.ProcessEnv = built ? { ...built.env } : safeEnv;
-    for (const k of githubCredVarNames(spawnEnv)) delete spawnEnv[k];
-    delete spawnEnv.VIBE_SUDO_PASSWORD;
-
-    return await new Promise<ToolResult>((resolve) => {
-      // Own process group (Unix): Stop and timeouts must end everything the
-      // command started — killing only bash left e.g. `sleep 20` or a dev server running.
-      const ownGroup = process.platform !== 'win32';
-      const child = spawn(spawnBin, spawnArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: spawnEnv, detached: ownGroup });
-      processRegistry.register(child);
-
-      let stdout = '';
-      let stderr = '';
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-      let truncated = false;
-      let timedOut = false;
-      let aborted = false;
-      let settled = false;
-
-      // Cap captured output at MAX_OUTPUT_BYTES (preserves execSync's maxBuffer behavior).
-      const appendCapped = (buf: Buffer, which: 'out' | 'err'): void => {
-        if (which === 'out') {
-          if (stdoutBytes >= MAX_OUTPUT_BYTES) { truncated = true; return; }
-          const remaining = MAX_OUTPUT_BYTES - stdoutBytes;
-          if (buf.length > remaining) { stdout += buf.toString('utf-8', 0, remaining); stdoutBytes = MAX_OUTPUT_BYTES; truncated = true; }
-          else { stdout += buf.toString('utf-8'); stdoutBytes += buf.length; }
-        } else {
-          if (stderrBytes >= MAX_OUTPUT_BYTES) { truncated = true; return; }
-          const remaining = MAX_OUTPUT_BYTES - stderrBytes;
-          if (buf.length > remaining) { stderr += buf.toString('utf-8', 0, remaining); stderrBytes = MAX_OUTPUT_BYTES; truncated = true; }
-          else { stderr += buf.toString('utf-8'); stderrBytes += buf.length; }
-        }
-      };
-
-      const killChild = (signal: NodeJS.Signals): void => {
-        if (ownGroup && child.pid) {
-          try { process.kill(-child.pid, signal); return; } catch (_e: unknown) { /* group already gone — fall back to the child */ }
-        }
-        try { child.kill(signal); } catch (_e: unknown) { /* already exited */ }
-      };
-
-      const finish = (result: ToolResult): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        processRegistry.unregister(child);
-        ctx.abort?.removeEventListener('abort', onAbort);
-        if (recoveredNotice && result.output && !result.output.startsWith(recoveredNotice)) {
-          resolve({ ...result, output: `${recoveredNotice}${result.output}` });
-          return;
-        }
-        resolve(result);
-      };
-
-      // Timeout: SIGTERM, then SIGKILL after a 2s grace window.
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killChild('SIGTERM');
-        setTimeout(() => killChild('SIGKILL'), 2000);
-      }, timeout);
-
-      // Abort: kill the child when the user stops the run.
-      const onAbort = (): void => {
-        aborted = true;
-        killChild('SIGTERM');
-        setTimeout(() => killChild('SIGKILL'), 2000);
-      };
-      if (ctx.abort) {
-        if (ctx.abort.aborted) onAbort();
-        else ctx.abort.addEventListener('abort', onAbort, { once: true });
-      }
-
-      child.stdout?.on('data', (d: Buffer) => appendCapped(d, 'out'));
-      child.stderr?.on('data', (d: Buffer) => appendCapped(d, 'err'));
-
-      child.on('error', (err) => {
-        finish({ success: false, output: `Command failed: ${err.message}`, metadata: { cwd } });
-      });
-
-      child.on('close', (code) => {
-        const out = stripAnsi(stdout).trim();
-        const errOut = stripAnsi(stderr).trim();
-        const truncNote = truncated ? `\n\n[output truncated at ${MAX_OUTPUT_BYTES} bytes]` : '';
-
-        if (aborted) {
-          finish({ success: false, output: `Command aborted.\n\nPartial stdout:\n${out}\n\nPartial stderr:\n${errOut}`, metadata: { exitCode: -1, aborted: true, cwd } });
-          return;
-        }
-        if (timedOut) {
-          finish({ success: false, output: `Command timed out after ${timeout}ms.\n\nPartial stdout:\n${out}\n\nPartial stderr:\n${errOut}`, metadata: { exitCode: -1, timedOut: true, cwd } });
-          return;
-        }
-        if (code === 0) {
-          finish({ success: true, output: (out || '(no output)') + truncNote, metadata: { exitCode: 0, cwd } });
-          return;
-        }
-        // Non-zero exit
-        let output = '';
-        if (out) output += `STDOUT:\n${out}\n`;
-        if (errOut) output += `STDERR:\n${errOut}\n`;
-        if (!out && !errOut) output = `Command failed with exit code ${code ?? 1}`;
-        finish({ success: false, output: output.trim() + truncNote, metadata: { exitCode: code ?? 1, cwd } });
-      });
+    const res = await runUnifiedBashCommand(command, {
+      toolId: 'bash',
+      cwd,
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
+      timeoutMs: timeout,
+      maxBuffer: MAX_OUTPUT_BYTES,
+      signal: ctx.abort,
+      env: ctx.env,
     });
+
+    const prefix = recoveredNotice ?? '';
+    const baseMeta = {
+      cwd,
+      backend: res.backend,
+      isolated: res.isolated,
+      systemdScoped: res.systemdScoped,
+      ...(res.auditUnit ? { auditUnit: res.auditUnit } : {}),
+    };
+
+    if (res.error) {
+      return {
+        success: false,
+        output: `${prefix}Command failed: ${res.error.message}`,
+        metadata: baseMeta,
+      };
+    }
+
+    const out = stripAnsi(res.stdout).trim();
+    const errOut = stripAnsi(res.stderr).trim();
+    const truncNote = res.truncated ? `\n\n[output truncated at ${MAX_OUTPUT_BYTES} bytes]` : '';
+
+    if (res.aborted) {
+      return {
+        success: false,
+        output: `${prefix}Command aborted.\n\nPartial stdout:\n${out}\n\nPartial stderr:\n${errOut}`,
+        metadata: { ...baseMeta, exitCode: -1, aborted: true },
+      };
+    }
+    if (res.timedOut) {
+      return {
+        success: false,
+        output: `${prefix}Command timed out after ${timeout}ms.\n\nPartial stdout:\n${out}\n\nPartial stderr:\n${errOut}`,
+        metadata: { ...baseMeta, exitCode: -1, timedOut: true },
+      };
+    }
+    if (res.exitCode === 0) {
+      return {
+        success: true,
+        output: `${prefix}${out || '(no output)'}${truncNote}`,
+        metadata: { ...baseMeta, exitCode: 0 },
+      };
+    }
+    let output = '';
+    if (out) output += `STDOUT:\n${out}\n`;
+    if (errOut) output += `STDERR:\n${errOut}\n`;
+    if (!out && !errOut) output = `Command failed with exit code ${res.exitCode ?? 1}`;
+    return {
+      success: false,
+      output: `${prefix}${output.trim()}${truncNote}`,
+      metadata: { ...baseMeta, exitCode: res.exitCode ?? 1 },
+    };
   },
 };

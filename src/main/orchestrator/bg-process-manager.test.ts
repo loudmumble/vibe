@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,6 +8,8 @@ import {
   wrapWithSystemdOomScope,
 } from './bg-process-manager';
 import { resolveRecoverableCwd } from './tools/bash';
+import * as sandboxConfig from '../sandbox/sandbox-config';
+import * as executionBackend from '../sandbox/execution-backend';
 
 describe('bg-process-manager & bash resilience', () => {
   let tmpDir: string;
@@ -15,11 +17,17 @@ describe('bg-process-manager & bash resilience', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-bgproc-'));
     resetSystemdScopeProbeCache(false);
+    vi.spyOn(sandboxConfig, 'getSandboxConfig').mockReturnValue({
+      backend: 'host',
+      containerImage: 'ubuntu:24.04',
+      allowNetworkInAgent: true,
+    });
   });
 
   afterEach(() => {
     bgProcessManager.resetForTests();
     resetSystemdScopeProbeCache(null);
+    vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -41,8 +49,15 @@ describe('bg-process-manager & bash resilience', () => {
     expect(out).not.toBeNull();
     expect(out!.output).toContain('ECHO:hello-world');
 
-    const stopped = bgProcessManager.stop(proc.id);
-    expect(stopped?.state).toBe('stopped');
+    const stopping = bgProcessManager.stop(proc.id);
+    expect(['stopping', 'stopped']).toContain(stopping?.state);
+    const deadline = Date.now() + 3_000;
+    let afterExit = bgProcessManager.list('sess-bg-1').find((p) => p.id === proc.id);
+    while (afterExit?.state !== 'stopped' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+      afterExit = bgProcessManager.list('sess-bg-1').find((p) => p.id === proc.id);
+    }
+    expect(afterExit?.state).toBe('stopped');
   });
 
   it('redacts secrets in managed background process output', async () => {
@@ -56,6 +71,23 @@ describe('bg-process-manager & bash resilience', () => {
     const out = bgProcessManager.getOutput(proc.id);
     expect(out?.output).not.toContain(secret);
     expect(out?.output).toContain('[REDACTED]');
+  });
+
+  it('fails closed when configured isolation backend is unavailable instead of falling back to host', () => {
+    vi.spyOn(sandboxConfig, 'getSandboxConfig').mockReturnValue({
+      backend: 'bwrap',
+      containerImage: 'ubuntu:24.04',
+      allowNetworkInAgent: true,
+    });
+    vi.spyOn(executionBackend, 'resolveSandboxBackend').mockReturnValue('host');
+
+    expect(() =>
+      bgProcessManager.start({
+        sessionId: 'sess-bg-failclosed',
+        command: 'echo should-not-run',
+        cwd: tmpDir,
+      }),
+    ).toThrow(/configured backend "bwrap" is unavailable/i);
   });
 
   it('wraps Linux host commands with systemd-run OOMPolicy=kill when probe succeeds', () => {

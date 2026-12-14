@@ -383,6 +383,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   permissionsClearRules:     ()                          => ipcRenderer.invoke('permissions:clear-rules'),
   permissionsSetRunnerMode:  (mode: 'auto' | 'required' | 'off') => ipcRenderer.invoke('permissions:set-runner-mode', mode),
   permissionsSetComputerUse: (enabled: boolean) => ipcRenderer.invoke('permissions:set-computer-use', enabled),
+  permissionsRunnerAudit:    (limit?: number)   => ipcRenderer.invoke('permissions:runner-audit', limit),
   hooksList:                 (cwd?: string) => ipcRenderer.invoke('hooks:list', cwd),
   hooksApproveWorkspace:     (cwd?: string) => ipcRenderer.invoke('hooks:approve-workspace', cwd),
   hooksRevokeWorkspace:      (cwd?: string) => ipcRenderer.invoke('hooks:revoke-workspace', cwd),

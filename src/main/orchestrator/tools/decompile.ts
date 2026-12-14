@@ -1,27 +1,40 @@
-import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 /**
- * Safely execute a command using execFileSync (no shell interpolation).
+ * Execute an external decompilation/disassembly command through the unified
+ * sandboxed bash runner (argv-safe, bwrap-isolated, systemd-attributed, audited).
  */
-function safeExecFile(command: string, args: string[], options?: { maxBuffer?: number; timeout?: number }): string {
-  try {
-    return execFileSync(command, args, {
-      encoding: 'utf-8',
-      maxBuffer: options?.maxBuffer ?? 5 * 1024 * 1024,
-      timeout: options?.timeout ?? 15000,
-    }).trim();
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('ENOENT') || msg.includes('not found')) {
+async function safeExecFile(
+  command: string,
+  args: string[],
+  ctx: ToolContext,
+  options?: { maxBuffer?: number; timeout?: number; readOnlyGrantedPaths?: string[] },
+): Promise<string> {
+  const res = await runUnifiedCommand(command, args, {
+    toolId: 'decompile',
+    cwd: ctx.cwd,
+    sessionId: ctx.sessionId,
+    agentId: ctx.agentId,
+    readOnlyGrantedPaths: options?.readOnlyGrantedPaths,
+    timeoutMs: options?.timeout ?? 15000,
+    maxBuffer: options?.maxBuffer ?? 5 * 1024 * 1024,
+    signal: ctx.abort,
+  });
+  if (res.aborted) return '';
+  if (res.timedOut) return '(error: timed out)';
+  if (res.error || res.exitCode !== 0) {
+    const msg = res.error?.message || res.stderr.trim() || `exit code ${String(res.exitCode)}`;
+    if (res.exitCode === 127 || msg.includes('ENOENT') || msg.includes('not found')) {
       return '';
     }
     return `(error: ${msg.slice(0, 200)})`;
   }
+  return res.stdout.trim();
 }
 
 /**
@@ -54,11 +67,20 @@ function findGhidraHeadless(ghidraHome?: string): string | null {
 /**
  * objdump + readelf fallback analysis (no shell interpolation).
  */
-function fallbackAnalysis(binaryPath: string): { output: string; method: string } {
+async function fallbackAnalysis(
+  binaryPath: string,
+  ctx: ToolContext,
+  readOnlyGrantedPaths?: string[],
+): Promise<{ output: string; method: string }> {
   const sections: string[] = [];
 
   // Disassembly (limited to first 5000 lines)
-  const disasm = safeExecFile('objdump', ['-d', binaryPath], { maxBuffer: 20 * 1024 * 1024, timeout: 30000 });
+  const disasm = await safeExecFile('objdump', ['-d', binaryPath], ctx, {
+    maxBuffer: 20 * 1024 * 1024,
+    timeout: 30000,
+    readOnlyGrantedPaths,
+  });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (disasm && !disasm.startsWith('(error')) {
     sections.push(`=== DISASSEMBLY (objdump -d) ===\n${headLines(disasm, 5000)}`);
   } else if (disasm.startsWith('(error')) {
@@ -66,19 +88,22 @@ function fallbackAnalysis(binaryPath: string): { output: string; method: string 
   }
 
   // ELF headers
-  const headers = safeExecFile('readelf', ['-h', binaryPath]);
+  const headers = await safeExecFile('readelf', ['-h', binaryPath], ctx, { readOnlyGrantedPaths });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (headers && !headers.startsWith('(error')) {
     sections.push(`=== ELF HEADER ===\n${headers}`);
   }
 
   // Section headers
-  const sectionHeaders = safeExecFile('readelf', ['-S', binaryPath]);
+  const sectionHeaders = await safeExecFile('readelf', ['-S', binaryPath], ctx, { readOnlyGrantedPaths });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (sectionHeaders && !sectionHeaders.startsWith('(error')) {
     sections.push(`=== SECTIONS ===\n${sectionHeaders}`);
   }
 
   // Strings (first 100 lines)
-  const strings = safeExecFile('strings', [binaryPath]);
+  const strings = await safeExecFile('strings', [binaryPath], ctx, { readOnlyGrantedPaths });
+  if (ctx.abort?.aborted) return { output: '', method: 'objdump/readelf' };
   if (strings && !strings.startsWith('(error')) {
     sections.push(`=== STRINGS ===\n${headLines(strings, 100)}`);
   }
@@ -113,11 +138,24 @@ export const decompileTool: ToolDefinition = {
       return { success: false, output: `File not found: ${binaryPath}` };
     }
 
+    const abortedResult = (): ToolResult => ({
+      success: false,
+      output: 'decompile aborted.',
+      metadata: { aborted: true, path: binaryPath },
+    });
+
+    if (ctx.abort?.aborted) return abortedResult();
+
+    const rel = path.relative(ctx.cwd, binaryPath);
+    const baseRoGranted = rel.startsWith('..') || path.isAbsolute(rel) ? [binaryPath] : [];
+    const roGrantedOpt = baseRoGranted.length > 0 ? baseRoGranted : undefined;
+
     const ghidraHeadless = findGhidraHeadless(ctx?.env?.GHIDRA_HOME);
 
     // If Ghidra is not available, use fallback immediately
     if (!ghidraHeadless) {
-      const fb = fallbackAnalysis(binaryPath);
+      const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+      if (ctx.abort?.aborted) return abortedResult();
       return {
         success: true,
         output: `[Method: ${fb.method} — Install Ghidra for full decompilation]\n\n${fb.output}`,
@@ -174,97 +212,114 @@ print("Decompilation complete: " + str(count) + " functions written to " + outpu
     const scriptPath = path.join(projectDir, 'vibe_decompile.py');
     fs.writeFileSync(scriptPath, ghidraScript, 'utf-8');
 
-    // Run Ghidra headless (spawn uses argv directly, no shell)
-    return new Promise<ToolResult>((resolve) => {
-      const proc = spawn(
-        ghidraHeadless,
-        [
-          projectDir, 'vibe_project',
-          '-import', binaryPath,
-          '-overwrite',
-          '-postScript', scriptPath,
-          '-silent',
-          '-log', path.join(projectDir, 'ghidra.log'),
-        ],
-        ctx?.env ? { env: { ...process.env, ...ctx.env } } : undefined,
-      );
+    const ghidraRoot = path.dirname(path.dirname(ghidraHeadless));
+    const ghidraRoGranted = [...baseRoGranted, ghidraRoot];
 
-      const timeout = setTimeout(() => {
-        proc.kill('SIGTERM');
-        const fb = fallbackAnalysis(binaryPath);
-        resolve({
+    // Run Ghidra headless through the unified sandboxed bash runner (argv-safe)
+    const res = await runUnifiedCommand(
+      ghidraHeadless,
+      [
+        projectDir, 'vibe_project',
+        '-import', binaryPath,
+        '-overwrite',
+        '-postScript', scriptPath,
+        '-silent',
+        '-log', path.join(projectDir, 'ghidra.log'),
+      ],
+      {
+        toolId: 'decompile',
+        cwd: ctx.cwd,
+        sessionId: ctx.sessionId,
+        agentId: ctx.agentId,
+        grantedPaths: [projectDir],
+        readOnlyGrantedPaths: ghidraRoGranted,
+        env: ctx?.env,
+        timeoutMs: 300000,
+        maxBuffer: 2 * 1024 * 1024,
+        signal: ctx.abort,
+      },
+    );
+
+    if (res.aborted || ctx.abort?.aborted) {
+      return abortedResult();
+    }
+
+    if (res.timedOut) {
+      const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+      if (ctx.abort?.aborted) return abortedResult();
+      return {
+        success: true,
+        output: `[Method: ${fb.method} — Ghidra timed out after 300s]\n\n${fb.output}`,
+        metadata: { method: 'fallback-timeout', path: binaryPath },
+      };
+    }
+
+    if (res.error) {
+      const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+      if (ctx.abort?.aborted) return abortedResult();
+      return {
+        success: true,
+        output: `[Method: ${fb.method} — Ghidra spawn error: ${res.error.message}]\n\n${fb.output}`,
+        metadata: { method: 'fallback-spawn-error', path: binaryPath },
+      };
+    }
+
+    if (res.exitCode === 0 && fs.existsSync(outputFile)) {
+      let pseudocode: string;
+      try {
+        pseudocode = fs.readFileSync(outputFile, 'utf-8');
+      } catch (readErr: unknown) {
+        const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+        if (ctx.abort?.aborted) return abortedResult();
+        const msg = readErr instanceof Error ? readErr.message : String(readErr);
+        return {
           success: true,
-          output: `[Method: ${fb.method} — Ghidra timed out after 300s]\n\n${fb.output}`,
-          metadata: { method: 'fallback-timeout', path: binaryPath },
-        });
-      }, 300000);
+          output: `[Method: ${fb.method} — Ghidra output unreadable: ${msg}]\n\n${fb.output}`,
+          metadata: { method: 'fallback-read-error', path: binaryPath },
+        };
+      }
 
-      proc.stderr?.on('data', () => { /* drain stderr */ });
+      const funcCount = (pseudocode.match(/\/\/ Function:/g) || []).length;
 
-      proc.on('close', (code: number | null) => {
-        clearTimeout(timeout);
-
-        if (code === 0 && fs.existsSync(outputFile)) {
-          let pseudocode: string;
-          try {
-            pseudocode = fs.readFileSync(outputFile, 'utf-8');
-          } catch (readErr: unknown) {
-            const fb = fallbackAnalysis(binaryPath);
-            const msg = readErr instanceof Error ? readErr.message : String(readErr);
-            resolve({
-              success: true,
-              output: `[Method: ${fb.method} — Ghidra output unreadable: ${msg}]\n\n${fb.output}`,
-              metadata: { method: 'fallback-read-error', path: binaryPath },
-            });
-            return;
-          }
-
-          const funcCount = (pseudocode.match(/\/\/ Function:/g) || []).length;
-
-          // Also grab headers and strings for context (no shell interpolation)
-          const headers = safeExecFile('readelf', ['-h', binaryPath]);
-          const stringsRaw = safeExecFile('strings', [binaryPath]);
-          const strings = stringsRaw ? headLines(stringsRaw, 100) : '';
-
-          let output = `[Method: Ghidra — ${funcCount} functions decompiled]\n\n`;
-          output += `=== PSEUDOCODE ===\n${pseudocode}\n\n`;
-          if (headers && !headers.startsWith('(error')) output += `=== ELF HEADER ===\n${headers}\n\n`;
-          if (strings) output += `=== STRINGS ===\n${strings}`;
-
-          resolve({
-            success: true,
-            output,
-            metadata: { method: 'ghidra', funcCount, path: binaryPath },
-          });
-        } else {
-          // Ghidra failed — read log tail for diagnostics, then fall back
-          let logTail = '';
-          try {
-            const logPath = path.join(projectDir, 'ghidra.log');
-            if (fs.existsSync(logPath)) {
-              const logContent = fs.readFileSync(logPath, 'utf-8');
-              const logLines = logContent.split('\n');
-              logTail = '\n\n=== GHIDRA LOG (last 30 lines) ===\n' + logLines.slice(-30).join('\n');
-            }
-          } catch (_logErr: unknown) { void _logErr; }
-          const fb = fallbackAnalysis(binaryPath);
-          resolve({
-            success: true,
-            output: `[Method: ${fb.method} — Ghidra exited with code ${code}]${logTail}\n\n${fb.output}`,
-            metadata: { method: 'fallback-ghidra-error', ghidraExitCode: code ?? -1, path: binaryPath },
-          });
-        }
+      // Also grab headers and strings for context (no shell interpolation)
+      const headers = await safeExecFile('readelf', ['-h', binaryPath], ctx, {
+        readOnlyGrantedPaths: roGrantedOpt,
       });
-
-      proc.on('error', (procErr: Error) => {
-        clearTimeout(timeout);
-        const fb = fallbackAnalysis(binaryPath);
-        resolve({
-          success: true,
-          output: `[Method: ${fb.method} — Ghidra spawn error: ${procErr.message}]\n\n${fb.output}`,
-          metadata: { method: 'fallback-spawn-error', path: binaryPath },
-        });
+      if (ctx.abort?.aborted) return abortedResult();
+      const stringsRaw = await safeExecFile('strings', [binaryPath], ctx, {
+        readOnlyGrantedPaths: roGrantedOpt,
       });
-    });
+      if (ctx.abort?.aborted) return abortedResult();
+      const strings = stringsRaw ? headLines(stringsRaw, 100) : '';
+
+      let output = `[Method: Ghidra — ${funcCount} functions decompiled]\n\n`;
+      output += `=== PSEUDOCODE ===\n${pseudocode}\n\n`;
+      if (headers && !headers.startsWith('(error')) output += `=== ELF HEADER ===\n${headers}\n\n`;
+      if (strings) output += `=== STRINGS ===\n${strings}`;
+
+      return {
+        success: true,
+        output,
+        metadata: { method: 'ghidra', funcCount, path: binaryPath },
+      };
+    }
+
+    // Ghidra failed — read log tail for diagnostics, then fall back
+    let logTail = '';
+    try {
+      const logPath = path.join(projectDir, 'ghidra.log');
+      if (fs.existsSync(logPath)) {
+        const logContent = fs.readFileSync(logPath, 'utf-8');
+        const logLines = logContent.split('\n');
+        logTail = '\n\n=== GHIDRA LOG (last 30 lines) ===\n' + logLines.slice(-30).join('\n');
+      }
+    } catch (_logErr: unknown) { void _logErr; }
+    const fb = await fallbackAnalysis(binaryPath, ctx, roGrantedOpt);
+    if (ctx.abort?.aborted) return abortedResult();
+    return {
+      success: true,
+      output: `[Method: ${fb.method} — Ghidra exited with code ${res.exitCode}]${logTail}\n\n${fb.output}`,
+      metadata: { method: 'fallback-ghidra-error', ghidraExitCode: res.exitCode ?? -1, path: binaryPath },
+    };
   },
 };

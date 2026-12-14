@@ -25,22 +25,38 @@ export interface ManagedChild {
 
 class ProcessRegistry {
   private readonly children = new Set<ManagedChild>();
+  private readonly teardowns = new Map<ManagedChild, () => void>();
 
-  /** Track a child process. Returns the same child for convenient chaining. */
-  register<T extends ManagedChild>(child: T): T {
+  /**
+   * Track a child process with an optional teardown hook (e.g. removing a
+   * runtime-owned docker/podman container on app shutdown). Returns the child.
+   */
+  register<T extends ManagedChild>(child: T, onTeardown?: () => void): T {
     this.children.add(child);
+    if (onTeardown) {
+      this.teardowns.set(child, onTeardown);
+    }
     return child;
   }
 
-  /** Stop tracking a child — call from its `exit`/`onExit` handler. */
+  /** Stop tracking a child — call from its `exit`/`close` handler. */
   unregister(child: ManagedChild): void {
     this.children.delete(child);
+    this.teardowns.delete(child);
   }
 
-  /** Kill every tracked child. Called once on app teardown. Returns the count killed. */
+  /** Kill every tracked child and run registered teardown hooks on app shutdown. */
   killAll(signal: NodeJS.Signals = 'SIGTERM'): number {
     let killed = 0;
     for (const child of this.children) {
+      const teardown = this.teardowns.get(child);
+      if (teardown) {
+        try {
+          teardown();
+        } catch {
+          /* best-effort container/runtime teardown */
+        }
+      }
       try {
         child.kill(signal);
         killed++;
@@ -49,6 +65,7 @@ class ProcessRegistry {
       }
     }
     this.children.clear();
+    this.teardowns.clear();
     if (killed > 0) {
       log.info(`[ProcessRegistry] Terminated ${killed} child process(es) on teardown.`);
     }

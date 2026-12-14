@@ -165,8 +165,43 @@ export interface ToolRunnerState {
   version?: string;
   error?: string;
 }
+export interface UnifiedRunnerStatus {
+  uid: number;
+  user: string;
+  configuredBackend: string;
+  resolvedBackend: string;
+  bwrapAvailable: boolean;
+  systemdUserScope: boolean;
+  slice: string;
+  auditLogPath: string;
+  recentCount: number;
+  hostToolchainBackend?: string;
+  allowNetworkInAgent?: boolean;
+}
+export interface UnifiedAuditEntryView {
+  ts: string;
+  uid: number;
+  user: string;
+  sessionId?: string;
+  agentId?: string;
+  toolId: string;
+  started?: boolean;
+  unit?: string;
+  slice?: string;
+  backend: string;
+  isolated: boolean;
+  systemdScoped: boolean;
+  cwd: string;
+  command: string;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  aborted: boolean;
+  error?: string;
+}
 export interface PermissionsState {
   toolRunner: ToolRunnerState;
+  unifiedRunner?: UnifiedRunnerStatus;
   mode: PermissionsMode;
   askMode: 'risky' | 'all';
   autoApprove: boolean;
@@ -875,6 +910,7 @@ export interface ElectronAPI {
   permissionsClearRules:           () => Promise<PermissionsState & { success: boolean; error?: string }>;
   permissionsSetRunnerMode:        (mode: ToolRunnerMode) => Promise<PermissionsState & { success: boolean; error?: string }>;
   permissionsSetComputerUse:       (enabled: boolean) => Promise<PermissionsState & { success: boolean; error?: string }>;
+  permissionsRunnerAudit:          (limit?: number) => Promise<{ entries: UnifiedAuditEntryView[]; auditLogPath: string; status: UnifiedRunnerStatus }>;
   hooksList:                       (cwd?: string) => Promise<{ success: boolean; userHooksPath: string; userHooksTrusted: boolean; userHooksReason?: string; userHooksCount: number; workspaceHooksPath: string; workspaceHooksPresent: boolean; workspaceHooksSha256?: string; workspaceHooksApproved: boolean; workspaceHooksCount: number; error?: string }>;
   hooksApproveWorkspace:           (cwd?: string) => Promise<{ success: boolean; userHooksPath: string; userHooksTrusted: boolean; userHooksReason?: string; userHooksCount: number; workspaceHooksPath: string; workspaceHooksPresent: boolean; workspaceHooksSha256?: string; workspaceHooksApproved: boolean; workspaceHooksCount: number; error?: string }>;
   hooksRevokeWorkspace:            (cwd?: string) => Promise<{ success: boolean; userHooksPath: string; userHooksTrusted: boolean; userHooksReason?: string; userHooksCount: number; workspaceHooksPath: string; workspaceHooksPresent: boolean; workspaceHooksSha256?: string; workspaceHooksApproved: boolean; workspaceHooksCount: number; error?: string }>;

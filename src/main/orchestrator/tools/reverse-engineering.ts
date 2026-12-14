@@ -1,17 +1,11 @@
-import { spawn } from 'child_process';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
-import { processRegistry } from '../../process-registry';
 import { permissionStore } from '../permission-store';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
-import {
-  buildSandboxCommand,
-  buildScrubbedEnv,
-  resolveSandboxBackend,
-} from '../../sandbox/execution-backend';
-import { getSandboxConfig } from '../../sandbox/sandbox-config';
+import { resolveSandboxBackend, type SandboxProfile } from '../../sandbox/execution-backend';
+import { getSandboxConfig, type SandboxBackendKind } from '../../sandbox/sandbox-config';
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 const MAX_HEX_BYTES = 4096;
 const DEFAULT_HEX_BYTES = 256;
@@ -34,11 +28,11 @@ interface SubprocessResult {
 }
 
 /**
- * Execute a subprocess asynchronously without blocking the event loop, with
- * `processRegistry` tracking, output capping, and process-group SIGTERM/SIGKILL
- * cleanup on both `signal` abort and `timeoutMs`.
+ * Execute a subprocess asynchronously through the unified sandboxed bash runner
+ * (argv-safe `/bin/bash -c 'exec "$@"'`, bwrap workspace isolation, systemd
+ * `vibe-agent.slice` scope, env scrubbing, output capping, and audit logging).
  */
-export function runSubprocessAsync(
+export async function runSubprocessAsync(
   executable: string,
   args: string[],
   options: {
@@ -47,128 +41,50 @@ export function runSubprocessAsync(
     timeoutMs: number;
     maxBuffer: number;
     signal?: AbortSignal;
+    toolId?: string;
+    sessionId?: string;
+    agentId?: string;
+    profile?: SandboxProfile;
+    backend?: SandboxBackendKind;
+    allowNetwork?: boolean;
+    grantedPaths?: string[];
   },
 ): Promise<SubprocessResult> {
   if (options.signal?.aborted) {
-    return Promise.resolve({ stdout: '', stderr: '', exitCode: null, timedOut: false, aborted: true });
+    return { stdout: '', stderr: '', exitCode: null, timedOut: false, aborted: true };
   }
 
-  return new Promise((resolve) => {
-    const ownGroup = process.platform !== 'win32';
-    let child;
-    try {
-      child = spawn(executable, args, {
-        cwd: options.cwd,
-        env: options.env ?? buildScrubbedEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: ownGroup,
-      });
-    } catch (err: unknown) {
-      resolve({
-        stdout: '',
-        stderr: '',
-        exitCode: null,
-        timedOut: false,
-        aborted: false,
-        error: err as NodeJS.ErrnoException,
-      });
-      return;
+  let extraEnv: Record<string, string> | undefined;
+  if (options.env) {
+    extraEnv = {};
+    for (const [k, v] of Object.entries(options.env)) {
+      if (typeof v === 'string') extraEnv[k] = v;
     }
+  }
 
-    processRegistry.register(child);
-
-    let stdout = '';
-    let stderr = '';
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let timedOut = false;
-    let aborted = false;
-    let settled = false;
-    let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const killGroup = (sig: NodeJS.Signals): void => {
-      if (ownGroup && child.pid) {
-        try {
-          process.kill(-child.pid, sig);
-          return;
-        } catch {
-          // Process group already gone — fall through to child.kill
-        }
-      }
-      try {
-        child.kill(sig);
-      } catch {
-        // Already exited
-      }
-    };
-
-    const terminateChild = (): void => {
-      killGroup('SIGTERM');
-      killEscalationTimer = setTimeout(() => {
-        killGroup('SIGKILL');
-      }, 300);
-      if (typeof killEscalationTimer.unref === 'function') {
-        killEscalationTimer.unref();
-      }
-    };
-
-    const appendCapped = (buf: Buffer, target: 'out' | 'err'): void => {
-      if (target === 'out') {
-        if (stdoutBytes >= options.maxBuffer) return;
-        const remaining = options.maxBuffer - stdoutBytes;
-        if (buf.length > remaining) {
-          stdout += buf.toString('utf-8', 0, remaining);
-          stdoutBytes = options.maxBuffer;
-        } else {
-          stdout += buf.toString('utf-8');
-          stdoutBytes += buf.length;
-        }
-      } else {
-        if (stderrBytes >= options.maxBuffer) return;
-        const remaining = options.maxBuffer - stderrBytes;
-        if (buf.length > remaining) {
-          stderr += buf.toString('utf-8', 0, remaining);
-          stderrBytes = options.maxBuffer;
-        } else {
-          stderr += buf.toString('utf-8');
-          stderrBytes += buf.length;
-        }
-      }
-    };
-
-    child.stdout?.on('data', (chunk: Buffer) => appendCapped(chunk, 'out'));
-    child.stderr?.on('data', (chunk: Buffer) => appendCapped(chunk, 'err'));
-
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      if (killEscalationTimer) clearTimeout(killEscalationTimer);
-      options.signal?.removeEventListener('abort', onAbort);
-      processRegistry.unregister(child);
-    };
-
-    const finish = (exitCode: number | null, error?: NodeJS.ErrnoException): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ stdout, stderr, exitCode, timedOut, aborted, error });
-    };
-
-    const onAbort = (): void => {
-      aborted = true;
-      terminateChild();
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateChild();
-    }, options.timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
-
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-
-    child.on('error', (err: NodeJS.ErrnoException) => finish(null, err));
-    child.on('close', (code: number | null) => finish(code));
+  const res = await runUnifiedCommand(executable, args, {
+    toolId: options.toolId ?? 'reverse_engineering',
+    cwd: options.cwd,
+    sessionId: options.sessionId,
+    agentId: options.agentId,
+    profile: options.profile,
+    backend: options.backend,
+    allowNetwork: options.allowNetwork,
+    grantedPaths: options.grantedPaths,
+    env: extraEnv,
+    timeoutMs: options.timeoutMs,
+    maxBuffer: options.maxBuffer,
+    signal: options.signal,
   });
+
+  return {
+    stdout: res.stdout,
+    stderr: res.stderr,
+    exitCode: res.exitCode,
+    timedOut: res.timedOut,
+    aborted: res.aborted,
+    error: res.error,
+  };
 }
 
 /** Format raw bytes into a canonical `00000000: 7f45 4c46 ... |.ELF...|` hex + ASCII dump. */
@@ -456,6 +372,9 @@ export const callgraphAnalyzeTool: ToolDefinition = {
       timeoutMs: 30000,
       maxBuffer: 20 * 1024 * 1024,
       signal: ctx.abort,
+      toolId: 'callgraph_analyze',
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
     });
     if (res.aborted) return { success: false, output: 'callgraph_analyze aborted.' };
     if (res.timedOut) return { success: false, output: 'callgraph_analyze timed out after 30000ms.' };
@@ -627,6 +546,9 @@ export const ropGadgetsTool: ToolDefinition = {
       timeoutMs: 30000,
       maxBuffer: 20 * 1024 * 1024,
       signal: ctx.abort,
+      toolId: 'rop_gadgets',
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
     });
     if (rg.aborted) return { success: false, output: 'rop_gadgets aborted.' };
     if (!rg.error && !rg.timedOut && rg.exitCode === 0 && rg.stdout) {
@@ -647,6 +569,9 @@ export const ropGadgetsTool: ToolDefinition = {
       timeoutMs: 30000,
       maxBuffer: 20 * 1024 * 1024,
       signal: ctx.abort,
+      toolId: 'rop_gadgets',
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
     });
     if (rp.aborted) return { success: false, output: 'rop_gadgets aborted.' };
     if (!rp.error && !rp.timedOut && rp.exitCode === 0 && rp.stdout) {
@@ -667,6 +592,9 @@ export const ropGadgetsTool: ToolDefinition = {
       timeoutMs: 30000,
       maxBuffer: 20 * 1024 * 1024,
       signal: ctx.abort,
+      toolId: 'rop_gadgets',
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
     });
     if (od.aborted) return { success: false, output: 'rop_gadgets aborted.' };
     if (od.timedOut) return { success: false, output: 'rop_gadgets timed out after 30000ms.' };
@@ -853,27 +781,16 @@ export const gdbRunTool: ToolDefinition = {
       gdbArgs.push(resolved.realPath);
     }
 
-    let built;
-    try {
-      // Mount ONLY the canonicalized binary read-only (single-file bind in exploit-lab)
-      // so GDB cannot read unrelated workspace files or protected host paths.
-      built = buildSandboxCommand('gdb', gdbArgs, {
-        profile: 'exploit-lab',
-        cwd: resolved.realPath,
-        backend: resolvedBackend,
-        allowNetwork: false,
-        containerImage: cfg.containerImage,
-      });
-    } catch (err: unknown) {
-      return {
-        success: false,
-        output: `gdb_run refused by sandbox: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-
-    const res = await runSubprocessAsync(built.executable, built.args, {
-      cwd: os.tmpdir(),
-      env: built.env,
+    // Mount ONLY the canonicalized binary read-only (single-file bind in exploit-lab)
+    // and route through the unified sandboxed bash runner (systemd-scoped & audited).
+    const res = await runUnifiedCommand('gdb', gdbArgs, {
+      toolId: 'gdb_run',
+      cwd: resolved.realPath,
+      sessionId: ctx.sessionId,
+      agentId: ctx.agentId,
+      profile: 'exploit-lab',
+      backend: resolvedBackend,
+      allowNetwork: false,
       timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       signal: ctx.abort,
@@ -887,7 +804,7 @@ export const gdbRunTool: ToolDefinition = {
       return {
         success: false,
         output: `gdb_run timed out after ${timeoutMs}ms.${partial ? `\n\nPartial output:\n${partial}` : ''}`,
-        metadata: { timedOut: true, sandboxBackend: resolvedBackend },
+        metadata: { timedOut: true, sandboxBackend: resolvedBackend, auditUnit: res.auditUnit },
       };
     }
     if (res.error) {
@@ -895,10 +812,16 @@ export const gdbRunTool: ToolDefinition = {
       if (msg.includes('ENOENT')) {
         return {
           success: false,
-          output: `gdb_run failed: "${built.executable}" not found in PATH.`,
+          output: `gdb_run failed: "${resolvedBackend}" or gdb not found in PATH.`,
         };
       }
       return { success: false, output: `gdb_run failed: ${msg}` };
+    }
+    if (res.exitCode === -1 && res.stderr.trim()) {
+      return {
+        success: false,
+        output: `gdb_run refused by sandbox: ${res.stderr.trim()}`,
+      };
     }
 
     const combined = [res.stdout.trim(), res.stderr.trim() ? `STDERR:\n${res.stderr.trim()}` : '']
@@ -908,7 +831,13 @@ export const gdbRunTool: ToolDefinition = {
     return {
       success: res.exitCode === 0,
       output: combined || '(no output)',
-      metadata: { exitCode: res.exitCode, sandboxed: true, sandboxBackend: resolvedBackend },
+      metadata: {
+        exitCode: res.exitCode,
+        sandboxed: res.isolated,
+        sandboxBackend: res.backend,
+        systemdScoped: res.systemdScoped,
+        auditUnit: res.auditUnit,
+      },
     };
   },
 };

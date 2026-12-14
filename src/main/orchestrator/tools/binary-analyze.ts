@@ -1,28 +1,39 @@
-import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
+import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
 
 /**
- * Safely execute a command using execFileSync (no shell interpolation).
- * Returns stdout or a descriptive error/fallback string.
+ * Execute an external binary-analysis command through the unified sandboxed
+ * bash runner (argv-safe, bwrap-isolated, systemd-attributed, audited).
  */
-function safeExecFile(command: string, args: string[], cwd?: string): string {
-  try {
-    return execFileSync(command, args, {
-      encoding: 'utf-8',
-      maxBuffer: 5 * 1024 * 1024,
-      timeout: 15000,
-      cwd,
-    }).trim();
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('ENOENT') || msg.includes('not found')) {
+async function safeExecFile(
+  command: string,
+  args: string[],
+  ctx: ToolContext,
+  readOnlyGrantedPaths?: string[],
+): Promise<string> {
+  const res = await runUnifiedCommand(command, args, {
+    toolId: 'binary_analyze',
+    cwd: ctx.cwd,
+    sessionId: ctx.sessionId,
+    agentId: ctx.agentId,
+    readOnlyGrantedPaths,
+    timeoutMs: 15000,
+    maxBuffer: 5 * 1024 * 1024,
+    signal: ctx.abort,
+  });
+  if (res.aborted) return '(aborted)';
+  if (res.timedOut) return '(error: timed out)';
+  if (res.error || res.exitCode !== 0) {
+    const msg = res.error?.message || res.stderr.trim() || `exit code ${String(res.exitCode)}`;
+    if (res.exitCode === 127 || msg.includes('ENOENT') || msg.includes('not found')) {
       return '(tool not installed)';
     }
     return `(error: ${msg.slice(0, 200)})`;
   }
+  return res.stdout.trim();
 }
 
 /**
@@ -49,13 +60,19 @@ function grepLines(text: string, pattern: RegExp, limit: number): string {
 /**
  * Parse readelf output for security flags (RELRO, NX/Stack, PIE, Canary).
  */
-function parseSecurityFlags(binaryPath: string): string {
+async function parseSecurityFlags(
+  binaryPath: string,
+  ctx: ToolContext,
+  readOnlyGrantedPaths?: string[],
+): Promise<string> {
   const lines: string[] = [];
 
   // RELRO check
-  const programHeaders = safeExecFile('readelf', ['-l', binaryPath]);
+  const programHeaders = await safeExecFile('readelf', ['-l', binaryPath], ctx, readOnlyGrantedPaths);
+  if (ctx.abort?.aborted) return '';
   if (programHeaders.includes('GNU_RELRO')) {
-    const dynamicSection = safeExecFile('readelf', ['-d', binaryPath]);
+    const dynamicSection = await safeExecFile('readelf', ['-d', binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return '';
     if (dynamicSection.includes('BIND_NOW')) {
       lines.push('RELRO:    Full RELRO');
     } else {
@@ -67,7 +84,7 @@ function parseSecurityFlags(binaryPath: string): string {
 
   // NX (No-Execute / Stack protection)
   if (programHeaders.includes('GNU_STACK')) {
-    const stackLine = programHeaders.split('\n').find(l => l.includes('GNU_STACK'));
+    const stackLine = programHeaders.split('\n').find((l) => l.includes('GNU_STACK'));
     if (stackLine && !stackLine.includes('RWE')) {
       lines.push('NX:       Enabled');
     } else {
@@ -78,7 +95,8 @@ function parseSecurityFlags(binaryPath: string): string {
   }
 
   // PIE check
-  const elfHeader = safeExecFile('readelf', ['-h', binaryPath]);
+  const elfHeader = await safeExecFile('readelf', ['-h', binaryPath], ctx, readOnlyGrantedPaths);
+  if (ctx.abort?.aborted) return '';
   if (elfHeader.includes('DYN (Shared object file)') || elfHeader.includes('DYN (Position-Independent Executable)')) {
     lines.push('PIE:      Enabled');
   } else {
@@ -86,7 +104,8 @@ function parseSecurityFlags(binaryPath: string): string {
   }
 
   // Stack canary check
-  const symbols = safeExecFile('nm', ['-D', binaryPath]);
+  const symbols = await safeExecFile('nm', ['-D', binaryPath], ctx, readOnlyGrantedPaths);
+  if (ctx.abort?.aborted) return '';
   if (symbols.includes('__stack_chk_fail')) {
     lines.push('CANARY:   Enabled');
   } else {
@@ -128,24 +147,40 @@ export const binaryAnalyzeTool: ToolDefinition = {
       return { success: false, output: `File not found: ${binaryPath}` };
     }
 
+    const binaryDir = path.dirname(binaryPath);
+    const rel = path.relative(ctx.cwd, binaryDir);
+    const readOnlyGrantedPaths = rel.startsWith('..') || path.isAbsolute(rel) ? [binaryDir] : undefined;
+
+    const abortedResult = (): ToolResult => ({
+      success: false,
+      output: 'binary_analyze aborted.',
+      metadata: { aborted: true, path: binaryPath },
+    });
+
+    if (ctx.abort?.aborted) return abortedResult();
+
     const sections: string[] = [];
 
     // 1. File type
-    const fileType = safeExecFile('file', [binaryPath]);
+    const fileType = await safeExecFile('file', [binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     sections.push(`=== FILE TYPE ===\n${fileType}`);
 
     // 2. Security flags
-    const secFlags = parseSecurityFlags(binaryPath);
+    const secFlags = await parseSecurityFlags(binaryPath, ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     sections.push(`=== SECURITY FLAGS ===\n${secFlags}`);
 
     // 3. ELF header summary
-    const elfHeader = safeExecFile('readelf', ['-h', binaryPath]);
+    const elfHeader = await safeExecFile('readelf', ['-h', binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     if (!elfHeader.startsWith('(')) {
       sections.push(`=== ELF HEADER ===\n${elfHeader}`);
     }
 
     // 4. PLT imports — run objdump and filter in JS (no shell pipe)
-    const objdumpRaw = safeExecFile('objdump', ['-d', binaryPath]);
+    const objdumpRaw = await safeExecFile('objdump', ['-d', binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     if (objdumpRaw && !objdumpRaw.startsWith('(')) {
       const pltImports = grepLines(objdumpRaw, /@plt>:/, 40);
       if (pltImports) {
@@ -154,13 +189,15 @@ export const binaryAnalyzeTool: ToolDefinition = {
     }
 
     // 5. Dynamic symbols — run nm and limit in JS
-    const dynSymbolsRaw = safeExecFile('nm', ['-D', binaryPath]);
+    const dynSymbolsRaw = await safeExecFile('nm', ['-D', binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     if (dynSymbolsRaw && !dynSymbolsRaw.startsWith('(')) {
       sections.push(`=== DYNAMIC SYMBOLS ===\n${headLines(dynSymbolsRaw, 50)}`);
     }
 
     // 6. Interesting strings — run strings and filter in JS
-    const stringsRaw = safeExecFile('strings', [binaryPath]);
+    const stringsRaw = await safeExecFile('strings', [binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     if (stringsRaw && !stringsRaw.startsWith('(')) {
       const interestingPattern = /flag|win|sh|\/bin|cat|system|execve|printf|scanf|gets|strcpy|strcat|sprintf|%s|%p|%x|%n|password|secret|key|admin|root|shell|vulnerable|overflow|buffer/i;
       const interestingStrings = grepLines(stringsRaw, interestingPattern, 40);
@@ -170,7 +207,8 @@ export const binaryAnalyzeTool: ToolDefinition = {
     }
 
     // 7. Sections overview
-    const sectionHeaders = safeExecFile('readelf', ['-S', binaryPath]);
+    const sectionHeaders = await safeExecFile('readelf', ['-S', binaryPath], ctx, readOnlyGrantedPaths);
+    if (ctx.abort?.aborted) return abortedResult();
     if (sectionHeaders && !sectionHeaders.startsWith('(')) {
       sections.push(`=== SECTIONS ===\n${headLines(sectionHeaders, 40)}`);
     }
