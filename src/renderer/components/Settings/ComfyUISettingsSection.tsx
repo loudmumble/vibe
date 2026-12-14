@@ -225,7 +225,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
             <input
               value={localComfyDir}
               onChange={(e) => setLocalComfyDir(e.target.value)}
-              placeholder="~/.local/share/vibe/ComfyUI (contains main.py)"
+              placeholder="/home/user/.local/share/vibe/ComfyUI (contains main.py)"
               className="input text-xs flex-1"
             />
             {localProc?.running ? (

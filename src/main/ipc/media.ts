@@ -262,6 +262,8 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       },
     ) => {
       try {
+        const fromRpc = isRpcInvokeEvent(event);
+        const allowAutoStart = !fromRpc;
         const workspaceRoot = resolveWorkspaceRoot(event, payload.workspaceRoot);
         let graph;
         let label = 'ComfyUI Generation';
@@ -269,17 +271,32 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
         if (payload.kind.startsWith('image-')) {
           const p = { ...(payload.imageParams ?? ({} as ImageGenerationParams)) };
           if (payload.imageParams?.sourceImagePath) {
-            const uploaded = await comfyUIClient.uploadWorkspaceImage(payload.imageParams.sourceImagePath, workspaceRoot);
+            const uploaded = await comfyUIClient.uploadWorkspaceImage(
+              payload.imageParams.sourceImagePath,
+              workspaceRoot,
+              undefined,
+              { allowAutoStart },
+            );
             p.inputImageName = uploaded.name;
           }
           if (payload.imageParams?.maskPngBase64) {
             const cleanB64 = payload.imageParams.maskPngBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
             const buf = Buffer.from(cleanB64, 'base64');
-            const uploadedMask = await comfyUIClient.uploadImageBuffer(buf, `vibe_mask_${Date.now()}.png`);
+            const uploadedMask = await comfyUIClient.uploadImageBuffer(
+              buf,
+              `vibe_mask_${Date.now()}.png`,
+              undefined,
+              { allowAutoStart },
+            );
             p.maskImageName = uploadedMask.name;
           }
           if (payload.imageParams?.controlNetImagePath) {
-            const uploadedCn = await comfyUIClient.uploadWorkspaceImage(payload.imageParams.controlNetImagePath, workspaceRoot);
+            const uploadedCn = await comfyUIClient.uploadWorkspaceImage(
+              payload.imageParams.controlNetImagePath,
+              workspaceRoot,
+              undefined,
+              { allowAutoStart },
+            );
             p.controlNetImageName = uploadedCn.name;
           }
 
@@ -310,7 +327,12 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
         } else {
           const vp = { ...(payload.videoParams ?? ({} as VideoGenerationParams)) };
           if (payload.videoParams?.sourceImagePath) {
-            const uploaded = await comfyUIClient.uploadWorkspaceImage(payload.videoParams.sourceImagePath, workspaceRoot);
+            const uploaded = await comfyUIClient.uploadWorkspaceImage(
+              payload.videoParams.sourceImagePath,
+              workspaceRoot,
+              undefined,
+              { allowAutoStart },
+            );
             vp.inputImageName = uploaded.name;
           }
           label = payload.kind === 'video-img2vid' ? 'ComfyUI Image-to-Video' : 'ComfyUI Text-to-Video';
@@ -321,6 +343,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
           workspaceRoot,
           outputSubdir: payload.outputSubdir,
           label,
+          allowAutoStart,
           onProgress: emitProgress,
         });
         if (!result.ok) {
@@ -362,6 +385,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       },
     ) => {
       try {
+        const allowAutoStart = !isRpcInvokeEvent(event);
         const parsed = JSON.parse(payload.rawJson) as unknown;
         const valid = validateCustomWorkflowJson(parsed);
         if (!valid.ok) return { success: false, error: valid.error };
@@ -375,6 +399,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
           workspaceRoot: resolveWorkspaceRoot(event, payload.workspaceRoot),
           outputSubdir: payload.outputSubdir,
           label: payload.label || 'ComfyUI Custom Workflow',
+          allowAutoStart,
           onProgress: emitProgress,
         });
         if (!res.ok) return { success: false, jobId: res.jobId, error: res.error, cancelled: res.cancelled };

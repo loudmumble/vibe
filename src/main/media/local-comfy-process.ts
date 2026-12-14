@@ -3,7 +3,7 @@
  * local ComfyUI directory (`main.py`). Never auto-downloads PyTorch or models.
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { processRegistry } from '../process-registry';
@@ -12,15 +12,51 @@ import { loadComfyUIConfig } from './comfyui-config';
 const MAX_LOG_LINES = 200;
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 const READY_POLL_INTERVAL_MS = 500;
+const CPU_PROBE_TIMEOUT_MS = 5_000;
 
 export interface LocalComfyProcessStatus {
   running: boolean;
   stopping?: boolean;
   pid?: number;
   dir?: string;
+  port?: string;
   startedAt?: number;
   lastExitCode?: number | null;
   logs: string[];
+}
+
+function parsePortFromUrl(rawUrl?: string): string {
+  if (!rawUrl) return '8188';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port) return parsed.port;
+    return parsed.protocol === 'https:' ? '443' : '80';
+  } catch {
+    return '8188';
+  }
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbortValue: () => T,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(onAbortValue());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => resolve(onAbortValue());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 class LocalComfyProcessManager {
@@ -29,9 +65,17 @@ class LocalComfyProcessManager {
   private killTimer: NodeJS.Timeout | null = null;
   private startedAt: number | undefined;
   private dir: string | undefined;
+  private port: string | undefined;
   private lastExitCode: number | null | undefined;
   private readonly logRing: string[] = [];
-  private readyInFlight: Promise<{ ok: true; startedNow: boolean } | { ok: false; error: string }> | null = null;
+  private startInFlight: {
+    key: string;
+    promise: Promise<{ ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }>;
+  } | null = null;
+  private readyInFlight = new Map<
+    string,
+    Promise<{ ok: true; startedNow: boolean } | { ok: false; error: string }>
+  >();
 
   private pushLog(line: string): void {
     const clean = line.replace(/\r/g, '').trimEnd();
@@ -50,24 +94,48 @@ class LocalComfyProcessManager {
   }
 
   /**
-   * Detect whether the ComfyUI Python environment has PyTorch compiled/available
-   * without CUDA/ROCm/MPS GPU support so we automatically pass `--cpu` instead
-   * of letting ComfyUI crash with `Torch not compiled with CUDA enabled`.
+   * Asynchronously detect whether the ComfyUI Python environment has PyTorch
+   * without CUDA/ROCm/MPS GPU support (status 2) so we automatically pass `--cpu`
+   * without blocking Electron's main-process event loop.
    */
-  private needsCpuFlag(pythonBin: string): boolean {
-    try {
-      const res = spawnSync(
-        pythonBin,
-        [
-          '-c',
-          'import torch; has_gpu = bool(torch.cuda.is_available() or (getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available())); raise SystemExit(0 if has_gpu else 2)',
-        ],
-        { timeout: 5_000, stdio: 'ignore' },
-      );
-      return res.status === 2;
-    } catch {
-      return false;
-    }
+  private needsCpuFlagAsync(pythonBin: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+
+      let probe: ChildProcess;
+      try {
+        probe = spawn(
+          pythonBin,
+          [
+            '-c',
+            'import torch; has_gpu = bool(torch.cuda.is_available() or (getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available())); raise SystemExit(0 if has_gpu else 2)',
+          ],
+          { stdio: 'ignore', shell: false },
+        );
+      } catch {
+        resolve(false);
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        try {
+          probe.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        done(false);
+      }, CPU_PROBE_TIMEOUT_MS);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      probe.on('error', () => done(false));
+      probe.on('exit', (code) => done(code === 2));
+    });
   }
 
   public getStatus(): LocalComfyProcessStatus {
@@ -77,6 +145,7 @@ class LocalComfyProcessManager {
       stopping: alive && this.stopping,
       pid: this.child?.pid,
       dir: this.dir,
+      port: this.port,
       startedAt: this.startedAt,
       lastExitCode: this.lastExitCode,
       logs: [...this.logRing],
@@ -86,14 +155,8 @@ class LocalComfyProcessManager {
   public async start(
     customDir?: string,
     customPython?: string,
+    baseUrlOverride?: string,
   ): Promise<{ ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }> {
-    if (this.stopping && this.child && this.child.exitCode === null) {
-      return { ok: false, error: 'Local ComfyUI is currently stopping; wait for it to exit before restarting' };
-    }
-    if (this.child && this.child.exitCode === null) {
-      return { ok: true, status: this.getStatus() };
-    }
-
     const cfg = loadComfyUIConfig();
     const targetDir = (customDir ?? cfg.localComfyDir ?? '').trim();
     if (!targetDir) {
@@ -115,86 +178,135 @@ class LocalComfyProcessManager {
     ].filter(Boolean);
 
     const pythonBin = pythonCandidates.find((c) => c === 'python3' || fs.existsSync(c)) || 'python3';
+    const listenPort = parsePortFromUrl(baseUrlOverride ?? cfg.baseUrl);
+    const targetKey = `${resolvedDir}\0${pythonBin}\0${listenPort}`;
 
-    let listenPort = '8188';
-    try {
-      const parsed = new URL(cfg.baseUrl);
-      if (parsed.port) listenPort = parsed.port;
-    } catch {
-      // default 8188
+    if (this.stopping && this.child && this.child.exitCode === null) {
+      return { ok: false, error: 'Local ComfyUI is currently stopping; wait for it to exit before restarting' };
     }
 
-    const args = ['main.py', '--listen', '127.0.0.1', '--port', listenPort];
-    if (this.needsCpuFlag(pythonBin)) {
-      args.push('--cpu');
+    if (this.child && this.child.exitCode === null) {
+      if (this.dir === resolvedDir && this.port === listenPort) {
+        return { ok: true, status: this.getStatus() };
+      }
+      return {
+        ok: false,
+        error: `Local ComfyUI is already running for ${this.dir ?? 'another directory'} on port ${this.port ?? 'unknown'}; stop it first before launching ${resolvedDir} on port ${listenPort}`,
+      };
     }
 
-    this.clearKillTimer();
-    this.stopping = false;
-    this.logRing.length = 0;
-    this.lastExitCode = undefined;
-    this.dir = resolvedDir;
-    this.startedAt = Date.now();
-    this.pushLog(`[vibe] Starting local ComfyUI: ${pythonBin} ${args.join(' ')}`);
+    // Deduplicate concurrent start() calls while the async PyTorch probe / spawn is in flight.
+    if (this.startInFlight) {
+      if (this.startInFlight.key === targetKey) {
+        return this.startInFlight.promise;
+      }
+      return {
+        ok: false,
+        error: 'Local ComfyUI is already starting for a different directory or port; wait for startup to complete or stop it first',
+      };
+    }
 
-    const proc = spawn(pythonBin, args, {
-      cwd: resolvedDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      shell: false,
-    });
-    this.child = proc;
-    processRegistry.register(proc);
+    const runStart = (async (): Promise<
+      { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }
+    > => {
+      const args = ['main.py', '--listen', '127.0.0.1', '--port', listenPort];
+      if (await this.needsCpuFlagAsync(pythonBin)) {
+        args.push('--cpu');
+      }
 
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      if (this.child !== proc) return;
-      for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
-    });
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      if (this.child !== proc) return;
-      for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
-    });
-    proc.on('exit', (code) => {
-      processRegistry.unregister(proc);
-      if (this.child !== proc) return;
+      if (this.stopping && this.child && this.child.exitCode === null) {
+        return { ok: false, error: 'Local ComfyUI is currently stopping; wait for it to exit before restarting' };
+      }
+      if (this.child && this.child.exitCode === null) {
+        if (this.dir === resolvedDir && this.port === listenPort) {
+          return { ok: true, status: this.getStatus() };
+        }
+        return {
+          ok: false,
+          error: `Local ComfyUI is already running for ${this.dir ?? 'another directory'} on port ${this.port ?? 'unknown'}`,
+        };
+      }
+
       this.clearKillTimer();
       this.stopping = false;
-      this.lastExitCode = code;
-      this.pushLog(`[vibe] ComfyUI exited with code ${String(code)}`);
-      this.child = null;
-    });
+      this.logRing.length = 0;
+      this.lastExitCode = undefined;
+      this.dir = resolvedDir;
+      this.port = listenPort;
+      this.startedAt = Date.now();
+      this.pushLog(`[vibe] Starting local ComfyUI: ${pythonBin} ${args.join(' ')}`);
 
-    return await new Promise((resolve) => {
-      let settled = false;
-      const finish = (res: { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }) => {
-        if (settled) return;
-        settled = true;
-        resolve(res);
-      };
-
-      proc.once('spawn', () => {
-        finish({ ok: true, status: this.getStatus() });
+      const proc = spawn(pythonBin, args, {
+        cwd: resolvedDir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
       });
+      this.child = proc;
+      processRegistry.register(proc);
 
-      proc.on('error', (err: NodeJS.ErrnoException) => {
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (this.child !== proc) return;
+        for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
+      });
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        if (this.child !== proc) return;
+        for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
+      });
+      proc.on('exit', (code) => {
         processRegistry.unregister(proc);
-        if (this.child === proc) {
-          this.clearKillTimer();
-          this.stopping = false;
-          this.child = null;
-        }
-        const detail = err.code === 'ENOENT'
-          ? `Python executable not found: ${pythonBin}`
-          : `Failed to start local ComfyUI: ${err.message}`;
-        this.pushLog(`[vibe] ${detail}`);
-        finish({ ok: false, error: detail });
+        if (this.child !== proc) return;
+        this.clearKillTimer();
+        this.stopping = false;
+        this.lastExitCode = code;
+        this.pushLog(`[vibe] ComfyUI exited with code ${String(code)}`);
+        this.child = null;
       });
-    });
+
+      return await new Promise((resolve) => {
+        let settled = false;
+        const finish = (res: { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
+        };
+
+        proc.once('spawn', () => {
+          finish({ ok: true, status: this.getStatus() });
+        });
+
+        proc.on('error', (err: NodeJS.ErrnoException) => {
+          processRegistry.unregister(proc);
+          if (this.child === proc) {
+            this.clearKillTimer();
+            this.stopping = false;
+            this.child = null;
+          }
+          const detail = err.code === 'ENOENT'
+            ? `Python executable not found: ${pythonBin}`
+            : `Failed to start local ComfyUI: ${err.message}`;
+          this.pushLog(`[vibe] ${detail}`);
+          finish({ ok: false, error: detail });
+        });
+      });
+    })();
+
+    this.startInFlight = { key: targetKey, promise: runStart };
+    try {
+      return await runStart;
+    } finally {
+      if (this.startInFlight?.promise === runStart) {
+        this.startInFlight = null;
+      }
+    }
   }
 
   /**
-   * Ensure local ComfyUI is online, launching it on demand if configured and
-   * waiting until `checkOnline()` returns true. Deduplicates concurrent callers
-   * so multiple uploads/requests never race to spawn duplicate instances.
+   * Ensure local ComfyUI is online for the caller's exact endpoint & launch target,
+   * launching it on demand if offline and waiting until `checkOnline()` returns true.
+   *
+   * Keyed by `(baseUrl, dir, python)` so callers targeting different endpoints never
+   * inherit another target's readiness. Each caller's `AbortSignal` cancels only that
+   * caller's wait without aborting the shared launch/polling loop for other callers.
    */
   public async ensureReady(
     checkOnline: () => Promise<boolean>,
@@ -204,6 +316,7 @@ class LocalComfyProcessManager {
       onStatus?: (message: string) => void;
       customDir?: string;
       customPython?: string;
+      baseUrl?: string;
     } = {},
   ): Promise<{ ok: true; startedNow: boolean } | { ok: false; error: string }> {
     if (opts.signal?.aborted) {
@@ -216,59 +329,69 @@ class LocalComfyProcessManager {
     } catch {
       // Offline — proceed to on-demand launch
     }
+    if (opts.signal?.aborted) {
+      return { ok: false, error: 'Cancelled while starting local ComfyUI' };
+    }
 
-    if (this.readyInFlight) {
+    const cfg = loadComfyUIConfig();
+    const resolvedBaseUrl = (opts.baseUrl ?? cfg.baseUrl).trim().replace(/\/+$/, '');
+    const resolvedDir = path.resolve((opts.customDir ?? cfg.localComfyDir ?? '').trim() || '.');
+    const resolvedPy = (opts.customPython ?? cfg.localPythonPath ?? '').trim();
+    const readyKey = `${resolvedBaseUrl}\0${resolvedDir}\0${resolvedPy}`;
+
+    let shared = this.readyInFlight.get(readyKey);
+    if (shared) {
       opts.onStatus?.('Waiting for local ComfyUI to finish starting…');
-      return this.readyInFlight;
-    }
-
-    const run = (async (): Promise<{ ok: true; startedNow: boolean } | { ok: false; error: string }> => {
+    } else {
       opts.onStatus?.('Starting local ComfyUI on demand…');
-      const startRes = await this.start(opts.customDir, opts.customPython);
-      if (!startRes.ok) {
-        return { ok: false, error: startRes.error };
-      }
-
       const timeoutMs = Math.max(2_000, opts.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
-      const deadline = Date.now() + timeoutMs;
 
-      while (Date.now() < deadline) {
-        if (opts.signal?.aborted) {
-          return { ok: false, error: 'Cancelled while waiting for local ComfyUI to start' };
+      const run = (async (): Promise<{ ok: true; startedNow: boolean } | { ok: false; error: string }> => {
+        const startRes = await this.start(opts.customDir, opts.customPython, resolvedBaseUrl);
+        if (!startRes.ok) {
+          return { ok: false, error: startRes.error };
         }
-        try {
-          if (await checkOnline()) {
-            return { ok: true, startedNow: true };
+
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          try {
+            if (await checkOnline()) {
+              return { ok: true, startedNow: true };
+            }
+          } catch {
+            // keep polling
           }
-        } catch {
-          // keep polling
+          // If our managed child already exited before coming online, fail fast with recent logs.
+          if (!this.child || this.child.exitCode !== null) {
+            const tail = this.logRing.slice(-6).join(' | ');
+            return {
+              ok: false,
+              error: `Local ComfyUI exited during startup (code ${String(this.lastExitCode ?? 'unknown')})${tail ? `: ${tail}` : ''}`,
+            };
+          }
+          await new Promise((r) => setTimeout(r, READY_POLL_INTERVAL_MS));
         }
-        // If our managed child already exited before coming online, fail fast with recent logs.
-        if (!this.child || this.child.exitCode !== null) {
-          const tail = this.logRing.slice(-6).join(' | ');
-          return {
-            ok: false,
-            error: `Local ComfyUI exited during startup (code ${String(this.lastExitCode ?? 'unknown')})${tail ? `: ${tail}` : ''}`,
-          };
+
+        const tail = this.logRing.slice(-4).join(' | ');
+        return {
+          ok: false,
+          error: `Timed out waiting ${Math.round(timeoutMs / 1000)}s for local ComfyUI to respond${tail ? ` (${tail})` : ''}`,
+        };
+      })();
+
+      shared = run;
+      this.readyInFlight.set(readyKey, shared);
+      void shared.finally(() => {
+        if (this.readyInFlight.get(readyKey) === shared) {
+          this.readyInFlight.delete(readyKey);
         }
-        await new Promise((r) => setTimeout(r, READY_POLL_INTERVAL_MS));
-      }
-
-      const tail = this.logRing.slice(-4).join(' | ');
-      return {
-        ok: false,
-        error: `Timed out waiting ${Math.round(timeoutMs / 1000)}s for local ComfyUI to respond${tail ? ` (${tail})` : ''}`,
-      };
-    })();
-
-    this.readyInFlight = run;
-    try {
-      return await run;
-    } finally {
-      if (this.readyInFlight === run) {
-        this.readyInFlight = null;
-      }
+      });
     }
+
+    return raceWithAbort(shared, opts.signal, () => ({
+      ok: false as const,
+      error: 'Cancelled while waiting for local ComfyUI to start',
+    }));
   }
 
   public stop(): LocalComfyProcessStatus {

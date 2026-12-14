@@ -120,6 +120,7 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
       return { success: false, output: pathDeniedMessage(outputDir, { cwd: ctx.cwd }, 'directory') };
     }
 
+    await comfyUIClient.ensureLocalComfyReady({ signal: ctx.abort });
     const inv = await comfyUIClient.getInventory();
     const checkpoint =
       (typeof args.checkpoint === 'string' && args.checkpoint.trim()) || inv.checkpoints[0] || '';
@@ -226,6 +227,7 @@ export const comfyuiGenerateVideoTool: ToolDefinition = {
       return { success: false, output: pathDeniedMessage(outputDir, { cwd: ctx.cwd }, 'directory') };
     }
 
+    await comfyUIClient.ensureLocalComfyReady({ signal: ctx.abort });
     const inv = await comfyUIClient.getInventory();
     const checkpoint =
       (typeof args.checkpoint === 'string' && args.checkpoint.trim()) || inv.checkpoints[0] || '';

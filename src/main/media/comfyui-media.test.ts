@@ -771,8 +771,104 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       if (!missingRes.ok) {
         expect(missingRes.error).toMatch(/main\.py not found/i);
       }
+
+      // Per-caller abort isolation: cancelling caller 1 must NOT abort caller 2 waiting on the same shared startup
+      let resolveProbe = false;
+      const startMock = vi.spyOn(localComfyProcess, 'start').mockImplementation(async () => {
+        // Simulate a slow spawn/startup where server becomes online shortly after caller 1 aborts
+        setTimeout(() => {
+          resolveProbe = true;
+        }, 120);
+        return {
+          ok: true,
+          status: { running: true, pid: process.pid, dir: comfyDir, port: '8188', logs: [] },
+        };
+      });
+      // Prevent premature-exit short-circuit when start() is mocked (no real child spawned)
+      (localComfyProcess as unknown as { child: { exitCode: number | null } | null }).child = { exitCode: null };
+      try {
+        const ac1 = new AbortController();
+        const ac2 = new AbortController();
+        const p1 = localComfyProcess.ensureReady(async () => resolveProbe, {
+          customDir: comfyDir,
+          baseUrl: 'http://127.0.0.1:8188',
+          signal: ac1.signal,
+          timeoutMs: 3_000,
+        });
+        const p2 = localComfyProcess.ensureReady(async () => resolveProbe, {
+          customDir: comfyDir,
+          baseUrl: 'http://127.0.0.1:8188',
+          signal: ac2.signal,
+          timeoutMs: 3_000,
+        });
+        ac1.abort();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(r1.ok).toBe(false);
+        expect(r2).toEqual({ ok: true, startedNow: true });
+        expect(startMock).toHaveBeenCalledTimes(1);
+      } finally {
+        (localComfyProcess as unknown as { child: null }).child = null;
+        startMock.mockRestore();
+      }
+
+      // allowAutoStart: false (remote RPC path) must never invoke localComfyProcess.ensureReady
+      const ensureSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+      const client = new ComfyUIClient();
+      await client.ensureLocalComfyReady({
+        allowAutoStart: false,
+        configOverride: {
+          baseUrl: 'http://127.0.0.1:8188',
+          authScheme: 'none',
+          outputDir: '.vibe/media',
+          localComfyDir: comfyDir,
+          autoFreeVram: true,
+          autoStartLocal: true,
+          allowLanHttp: false,
+        },
+      });
+      expect(ensureSpy).not.toHaveBeenCalled();
+      ensureSpy.mockRestore();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POSITIVE & NEGATIVE: preserves explicit localComfyDir clear marker across subsequent partial saves', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-cfg-'));
+    const homeSpy = vi.spyOn(os, 'homedir').mockReturnValue(tmpHome);
+    const cfgMod = await import('./comfyui-config');
+    try {
+      // Create a discoverable ComfyUI directory inside mocked HOME
+      const comfyDir = path.join(tmpHome, 'ComfyUI');
+      fs.mkdirSync(comfyDir, { recursive: true });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock\n', 'utf8');
+
+      cfgMod.resetComfyUIConfigCacheForTests();
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBe(comfyDir);
+
+      // Explicitly clear localComfyDir
+      const cleared = cfgMod.saveComfyUIConfig({ localComfyDir: '' });
+      expect(cleared.ok).toBe(true);
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBeUndefined();
+
+      // Subsequent partial save omitting localComfyDir must preserve the clear marker on disk
+      const partial = cfgMod.saveComfyUIConfig({ autoFreeVram: false });
+      expect(partial.ok).toBe(true);
+
+      // Reload from disk with empty cache — must NOT resurrect auto-detected comfyDir
+      cfgMod.resetComfyUIConfigCacheForTests();
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBeUndefined();
+      expect(cfgMod.loadComfyUIConfig().autoFreeVram).toBe(false);
+
+      // Supplying a nonblank directory clears the cleared marker
+      const restored = cfgMod.saveComfyUIConfig({ localComfyDir: comfyDir });
+      expect(restored.ok).toBe(true);
+      cfgMod.resetComfyUIConfigCacheForTests();
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBe(comfyDir);
+    } finally {
+      cfgMod.resetComfyUIConfigCacheForTests();
+      homeSpy.mockRestore();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });

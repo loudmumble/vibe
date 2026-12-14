@@ -607,6 +607,12 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     await refreshAll(workspaceRoot);
   };
 
+  const isLocalComfyEndpoint = health
+    ? health.isLocal
+    : /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test((config?.baseUrl || '').trim());
+  const hasLocalComfy = Boolean(config?.localComfyDir?.trim()) && isLocalComfyEndpoint;
+  const canAutoStartLocal = !health?.online && hasLocalComfy && config?.autoStartLocal !== false;
+
   const handleRunImage = async () => {
     if (!workspaceRoot) {
       setBanner({ ok: false, text: 'Open a workspace folder first so outputs can be saved safely.' });
@@ -643,7 +649,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       return;
     }
 
-    if (!health?.online) {
+    if (!health?.online && !canAutoStartLocal) {
       setBanner({ ok: false, text: 'ComfyUI is offline. Start local ComfyUI or connect a Colab/remote server in Setup.' });
       setSetupOpen(true);
       return;
@@ -791,7 +797,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       return;
     }
 
-    if (!health?.online) {
+    if (!health?.online && !canAutoStartLocal) {
       setBanner({ ok: false, text: 'ComfyUI is offline. Start local ComfyUI or connect a Colab GPU server.' });
       setSetupOpen(true);
       return;
@@ -985,8 +991,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       ? `${((health.vramFreeBytes ?? 0) / 1024 ** 3).toFixed(1)}/${(health.vramTotalBytes / 1024 ** 3).toFixed(1)} GB VRAM`
       : null;
 
-  const hasLocalComfy = Boolean(config?.localComfyDir?.trim()) && (health?.isLocal ?? true);
-  const isStandby = !health?.online && !localProcess?.running && hasLocalComfy && config?.autoStartLocal !== false;
+  const isStandby = canAutoStartLocal && !localProcess?.running;
 
   return (
     <div className="flex flex-col h-full bg-base text-text text-xs overflow-hidden">
@@ -1132,7 +1137,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                 <input
                   value={cfgLocalDir}
                   onChange={(e) => setCfgLocalDir(e.target.value)}
-                  placeholder="~/.local/share/vibe/ComfyUI"
+                  placeholder="/home/user/.local/share/vibe/ComfyUI"
                   className="input text-xs flex-1"
                 />
                 {localProcess?.running ? (

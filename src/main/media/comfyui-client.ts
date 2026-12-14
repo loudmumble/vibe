@@ -95,6 +95,8 @@ export interface RunComfyWorkflowOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   configOverride?: ComfyUIConfig;
+  /** Allow auto-starting a configured local ComfyUI process when offline (default true; set false for remote RPC callers). */
+  allowAutoStart?: boolean;
   onProgress?: (event: ComfyJobProgressEvent) => void;
 }
 
@@ -416,8 +418,9 @@ export class ComfyUIClient {
 
   private async ensureLocalComfyReadyIfNeeded(
     cfg: ComfyUIConfig,
-    opts: { signal?: AbortSignal; onStatus?: (message: string) => void } = {},
+    opts: { signal?: AbortSignal; onStatus?: (message: string) => void; allowAutoStart?: boolean } = {},
   ): Promise<void> {
+    if (opts.allowAutoStart === false) return;
     if (!isLoopbackComfyUrl(cfg.baseUrl)) return;
     if (cfg.autoStartLocal === false) return;
     const localDir = cfg.localComfyDir?.trim();
@@ -432,6 +435,7 @@ export class ComfyUIClient {
         onStatus: opts.onStatus,
         customDir: localDir,
         customPython: cfg.localPythonPath,
+        baseUrl: cfg.baseUrl,
       },
     );
     if (!ready.ok) {
@@ -439,16 +443,42 @@ export class ComfyUIClient {
     }
   }
 
+  /**
+   * Ensure a configured local loopback ComfyUI instance is started and healthy
+   * before workflows that inspect inventory (`comfyui_generate_image` /
+   * `comfyui_generate_video`) run. Does nothing for remote servers or when
+   * `autoStartLocal` / `allowAutoStart` is disabled.
+   */
+  public async ensureLocalComfyReady(
+    opts: {
+      configOverride?: ComfyUIConfig;
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+      allowAutoStart?: boolean;
+    } = {},
+  ): Promise<void> {
+    const cfg = this.resolveConfig(opts.configOverride);
+    await this.ensureLocalComfyReadyIfNeeded(cfg, {
+      signal: opts.signal,
+      onStatus: opts.onStatus,
+      allowAutoStart: opts.allowAutoStart,
+    });
+  }
+
   public async uploadImageBuffer(
     buffer: Buffer,
     filename: string,
     configOverride?: ComfyUIConfig,
+    opts: { allowAutoStart?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ name: string; subfolder: string; type: string }> {
     if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
       throw new Error(`Uploaded image must be between 1 byte and ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB`);
     }
     const cfg = this.resolveConfig(configOverride);
-    await this.ensureLocalComfyReadyIfNeeded(cfg);
+    await this.ensureLocalComfyReadyIfNeeded(cfg, {
+      allowAutoStart: opts.allowAutoStart,
+      signal: opts.signal,
+    });
     const cleaned = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'vibe_upload.png';
     const ext = path.extname(cleaned) || '.png';
     const stem = path.basename(cleaned, ext).slice(0, 64) || 'vibe_upload';
@@ -472,6 +502,7 @@ export class ComfyUIClient {
     filePath: string,
     workspaceRoot: string,
     configOverride?: ComfyUIConfig,
+    opts: { allowAutoStart?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ name: string; subfolder: string; type: string }> {
     const resolved = path.resolve(workspaceRoot, filePath);
     const realRoot = realpathOfTarget(path.resolve(workspaceRoot));
@@ -487,7 +518,7 @@ export class ComfyUIClient {
       throw new Error(`Image exceeds maximum upload size (${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB)`);
     }
     const buf = fs.readFileSync(realTarget);
-    return this.uploadImageBuffer(buf, path.basename(realTarget), configOverride);
+    return this.uploadImageBuffer(buf, path.basename(realTarget), configOverride, opts);
   }
 
   public async interrupt(configOverride?: ComfyUIConfig, promptId?: string): Promise<boolean> {
@@ -655,6 +686,7 @@ export class ComfyUIClient {
       if (isLocal) {
         await this.ensureLocalComfyReadyIfNeeded(cfg, {
           signal: abortCtrl.signal,
+          allowAutoStart: options.allowAutoStart,
           onStatus: (message) => {
             emit({ status: 'queued', message });
             backgroundActivityRegistry.update(jobId, { detail: message });

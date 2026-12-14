@@ -303,6 +303,7 @@ export function detectLocalComfyInstall(
 }
 
 let cachedConfig: ComfyUIConfig | null = null;
+let localComfyDirExplicitlyCleared = false;
 
 export function loadComfyUIConfig(): ComfyUIConfig {
   if (cachedConfig) return { ...cachedConfig };
@@ -338,6 +339,7 @@ export function loadComfyUIConfig(): ComfyUIConfig {
       if (loaded.apiKey) {
         addRuntimeSecretValues([loaded.apiKey]);
       }
+      localComfyDirExplicitlyCleared = explicitlyClearedDir && !localComfyDir;
       cachedConfig = loaded;
       return { ...loaded };
     }
@@ -345,6 +347,7 @@ export function loadComfyUIConfig(): ComfyUIConfig {
     // Fall back to defaults on corrupt config file
   }
   const detected = detectLocalComfyInstall();
+  localComfyDirExplicitlyCleared = false;
   cachedConfig = {
     ...DEFAULT_COMFYUI_CONFIG,
     ...(detected?.localComfyDir ? { localComfyDir: detected.localComfyDir } : {}),
@@ -407,6 +410,10 @@ export function saveComfyUIConfig(
     patch.localComfyDir !== undefined
       ? patch.localComfyDir.trim()
       : (current.localComfyDir ?? '');
+  const nextExplicitlyCleared =
+    patch.localComfyDir !== undefined
+      ? nextLocalDir === ''
+      : (localComfyDirExplicitlyCleared && !nextLocalDir);
   const nextPythonPath =
     patch.localPythonPath !== undefined
       ? patch.localPythonPath.trim()
@@ -424,11 +431,12 @@ export function saveComfyUIConfig(
     allowLanHttp,
   };
 
-  // Persist explicit empty string when user intentionally cleared localComfyDir
-  // so subsequent loads don't resurrect an auto-detected directory.
+  // Persist explicit empty string whenever localComfyDir has been deliberately cleared,
+  // including across subsequent partial patches that omit `localComfyDir`, until a
+  // nonblank directory is explicitly supplied.
   const diskRecord: Record<string, unknown> = {
     ...next,
-    ...(patch.localComfyDir !== undefined && !nextLocalDir ? { localComfyDir: '' } : {}),
+    ...(nextExplicitlyCleared ? { localComfyDir: '' } : {}),
   };
 
   const filePath = getConfigPath();
@@ -444,12 +452,14 @@ export function saveComfyUIConfig(
   if (next.apiKey) {
     addRuntimeSecretValues([next.apiKey]);
   }
+  localComfyDirExplicitlyCleared = nextExplicitlyCleared;
   cachedConfig = next;
   return { ok: true, config: getPublicComfyUIConfig() };
 }
 
 export function resetComfyUIConfigCacheForTests(): void {
   cachedConfig = null;
+  localComfyDirExplicitlyCleared = false;
 }
 
 export function buildComfyAuthHeaders(cfg: ComfyUIConfig): Record<string, string> {
