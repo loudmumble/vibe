@@ -871,4 +871,75 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('POSITIVE & NEGATIVE: cancels in-flight start on stop(), respects loopback proxies returning 403 on /system_stats, and enforces desktop-only auto-start grant', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-gen-'));
+    const mediaTools = await import('../orchestrator/tools/media-tools');
+    try {
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      fs.mkdirSync(comfyDir, { recursive: true });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock\n', 'utf8');
+
+      // 1. stop() during pending async CPU probe cancels startup cleanly without spawning
+      let finishProbe!: (v: boolean) => void;
+      const probeSpy = vi
+        .spyOn(localComfyProcess as unknown as { needsCpuFlagAsync: (p: string) => Promise<boolean> }, 'needsCpuFlagAsync')
+        .mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              finishProbe = resolve;
+            }),
+        );
+      try {
+        const pendingStart = localComfyProcess.start(comfyDir, '/nonexistent-python-cancelled', 'http://127.0.0.1:8188');
+        await new Promise((r) => setTimeout(r, 10));
+        localComfyProcess.stop();
+        finishProbe(true);
+        const startRes = await pendingStart;
+        expect(startRes.ok).toBe(false);
+        if (!startRes.ok) {
+          expect(startRes.error).toMatch(/cancelled/i);
+        }
+      } finally {
+        probeSpy.mockRestore();
+      }
+
+      // 2. Loopback proxy returning HTTP 403 on /system_stats is treated as already listening (never invokes ensureReady)
+      const ensureSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('Forbidden', { status: 403 })),
+      );
+      try {
+        const client = new ComfyUIClient();
+        await client.ensureLocalComfyReady({
+          allowAutoStart: true,
+          configOverride: {
+            baseUrl: 'http://127.0.0.1:8188',
+            authScheme: 'none',
+            outputDir: '.vibe/media',
+            localComfyDir: comfyDir,
+            autoFreeVram: true,
+            autoStartLocal: true,
+            allowLanHttp: false,
+          },
+        });
+        expect(ensureSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+        ensureSpy.mockRestore();
+      }
+
+      // 3. Desktop-origin auto-start grant fails closed by default and revokes cleanly
+      const ac = new AbortController();
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(ac.signal, 'req-1')).toBe(false);
+      mediaTools.beginDesktopMediaAutoStart(ac.signal, 'req-1');
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(ac.signal, 'req-1')).toBe(true);
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(undefined, 'req-1')).toBe(true);
+      mediaTools.endDesktopMediaAutoStart(ac.signal, 'req-1');
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(ac.signal, 'req-1')).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

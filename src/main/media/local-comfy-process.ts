@@ -67,9 +67,11 @@ class LocalComfyProcessManager {
   private dir: string | undefined;
   private port: string | undefined;
   private lastExitCode: number | null | undefined;
+  private startGeneration = 0;
   private readonly logRing: string[] = [];
   private startInFlight: {
     key: string;
+    generation: number;
     promise: Promise<{ ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }>;
   } | null = null;
   private readyInFlight = new Map<
@@ -195,8 +197,8 @@ class LocalComfyProcessManager {
       };
     }
 
-    // Deduplicate concurrent start() calls while the async PyTorch probe / spawn is in flight.
-    if (this.startInFlight) {
+    // Deduplicate concurrent start() calls for the current generation while the async probe/spawn is in flight.
+    if (this.startInFlight && this.startInFlight.generation === this.startGeneration) {
       if (this.startInFlight.key === targetKey) {
         return this.startInFlight.promise;
       }
@@ -206,12 +208,19 @@ class LocalComfyProcessManager {
       };
     }
 
+    const myGeneration = this.startGeneration;
     const runStart = (async (): Promise<
       { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }
     > => {
       const args = ['main.py', '--listen', '127.0.0.1', '--port', listenPort];
       if (await this.needsCpuFlagAsync(pythonBin)) {
         args.push('--cpu');
+      }
+
+      // If stop() was called while the async CPU probe was running, cancel startup cleanly
+      // without spawning a child; new starts initiated after stop() have a newer generation.
+      if (this.startGeneration !== myGeneration) {
+        return { ok: false, error: 'Local ComfyUI startup was cancelled' };
       }
 
       if (this.stopping && this.child && this.child.exitCode === null) {
@@ -290,7 +299,7 @@ class LocalComfyProcessManager {
       });
     })();
 
-    this.startInFlight = { key: targetKey, promise: runStart };
+    this.startInFlight = { key: targetKey, generation: myGeneration, promise: runStart };
     try {
       return await runStart;
     } finally {
@@ -306,7 +315,9 @@ class LocalComfyProcessManager {
    *
    * Keyed by `(baseUrl, dir, python)` so callers targeting different endpoints never
    * inherit another target's readiness. Each caller's `AbortSignal` cancels only that
-   * caller's wait without aborting the shared launch/polling loop for other callers.
+   * caller's wait without aborting the shared launch/polling loop for other callers,
+   * and `stop()` invalidates the active generation so pre-stop waits never accept a
+   * replacement process.
    */
   public async ensureReady(
     checkOnline: () => Promise<boolean>,
@@ -345,29 +356,41 @@ class LocalComfyProcessManager {
     } else {
       opts.onStatus?.('Starting local ComfyUI on demand…');
       const timeoutMs = Math.max(2_000, opts.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
+      const myGeneration = this.startGeneration;
 
       const run = (async (): Promise<{ ok: true; startedNow: boolean } | { ok: false; error: string }> => {
         const startRes = await this.start(opts.customDir, opts.customPython, resolvedBaseUrl);
         if (!startRes.ok) {
           return { ok: false, error: startRes.error };
         }
+        if (this.startGeneration !== myGeneration) {
+          return { ok: false, error: 'Local ComfyUI startup was cancelled' };
+        }
+        const launchedChild = this.child;
 
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
-          try {
-            if (await checkOnline()) {
-              return { ok: true, startedNow: true };
-            }
-          } catch {
-            // keep polling
+          if (this.startGeneration !== myGeneration) {
+            return { ok: false, error: 'Local ComfyUI startup was cancelled' };
           }
-          // If our managed child already exited before coming online, fail fast with recent logs.
-          if (!this.child || this.child.exitCode !== null) {
+          // Scope readiness strictly to the child started for this generation so a
+          // pre-stop wait never accepts a replacement process started later.
+          if (!launchedChild || this.child !== launchedChild || launchedChild.exitCode !== null) {
             const tail = this.logRing.slice(-6).join(' | ');
             return {
               ok: false,
               error: `Local ComfyUI exited during startup (code ${String(this.lastExitCode ?? 'unknown')})${tail ? `: ${tail}` : ''}`,
             };
+          }
+          try {
+            if (await checkOnline()) {
+              if (this.startGeneration !== myGeneration || this.child !== launchedChild) {
+                return { ok: false, error: 'Local ComfyUI startup was cancelled' };
+              }
+              return { ok: true, startedNow: true };
+            }
+          } catch {
+            // keep polling
           }
           await new Promise((r) => setTimeout(r, READY_POLL_INTERVAL_MS));
         }
@@ -381,11 +404,12 @@ class LocalComfyProcessManager {
 
       shared = run;
       this.readyInFlight.set(readyKey, shared);
-      void shared.finally(() => {
+      const cleanup = () => {
         if (this.readyInFlight.get(readyKey) === shared) {
           this.readyInFlight.delete(readyKey);
         }
-      });
+      };
+      shared.then(cleanup, cleanup);
     }
 
     return raceWithAbort(shared, opts.signal, () => ({
@@ -395,6 +419,13 @@ class LocalComfyProcessManager {
   }
 
   public stop(): LocalComfyProcessStatus {
+    // Advance generation and detach any in-flight start/readiness waits so an
+    // ongoing async CPU probe or pre-stop readiness poll cannot spawn or settle
+    // after stop(), while subsequent start() calls proceed cleanly.
+    this.startGeneration += 1;
+    this.startInFlight = null;
+    this.readyInFlight.clear();
+
     const proc = this.child;
     if (proc && proc.exitCode === null) {
       this.stopping = true;

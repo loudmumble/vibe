@@ -68,6 +68,7 @@ import {
   endLandAuthorization,
 } from './tools';
 import { inspectIcmWorkspace, buildAndLoadIcmGraph, readIcmGraphFile } from './tools/icm-tools';
+import { beginDesktopMediaAutoStart, endDesktopMediaAutoStart } from './tools/media-tools';
 import { createCompactContextTool } from './tools/compact-context';
 import {
   createAutoResearchTools,
@@ -1090,7 +1091,7 @@ function registerOrchestratorHandlers(): void {
   ipcMain.handle(
     'orchestrator:prompt',
     async (
-      _event,
+      event,
       message: string,
       agentId?: string,
       timeoutMs?: number,
@@ -1126,6 +1127,8 @@ function registerOrchestratorHandlers(): void {
       let mainRunAgent: AgentId = activeAgent;
       let runCountedForPermissions = false;
       let landAuthorizedSignal: AbortSignal | null = null;
+      let desktopMediaAutoStartSignal: AbortSignal | null = null;
+      const fromRpc = isRpcInvokeEvent(event);
 
       try {
         isRunning = true;
@@ -1152,6 +1155,10 @@ function registerOrchestratorHandlers(): void {
 
         requestId = randomUUID();
         activeEngine = engine;
+        if (!fromRpc) {
+          beginDesktopMediaAutoStart(activeRequestAbort.signal, requestId);
+          desktopMediaAutoStartSignal = activeRequestAbort.signal;
+        }
 
         // Emit run_start BEFORE the loop starts so the renderer can sync
         // its currentRequestId. Without this, the renderer's placeholder ID
@@ -1320,6 +1327,10 @@ function registerOrchestratorHandlers(): void {
           endLandAuthorization(landAuthorizedSignal, requestId);
           landAuthorizedSignal = null;
         }
+        if (desktopMediaAutoStartSignal) {
+          endDesktopMediaAutoStart(desktopMediaAutoStartSignal, requestId);
+          desktopMediaAutoStartSignal = null;
+        }
         if (requestId) {
           unbindSkillRegistryForRun(requestId);
         }
@@ -1365,7 +1376,7 @@ function registerOrchestratorHandlers(): void {
   const chatOnceAborts = new Map<string, AbortController>();
   ipcMain.handle(
     'orchestrator:chat-once',
-    async (_event, chatId: string, message: string, agentId: string, options?: { maxIterations?: number; systemPromptOverride?: string }) => {
+    async (event, chatId: string, message: string, agentId: string, options?: { maxIterations?: number; systemPromptOverride?: string }) => {
       if (!orchestratorWindow || !toolRegistry || !sessionManager || !modelManager || !skillRegistry || !templateRegistry || !providerRegistry) {
         return { success: false, error: 'Orchestrator not initialized' };
       }
@@ -1399,8 +1410,12 @@ function registerOrchestratorHandlers(): void {
 
       const abort = new AbortController();
       const chatRequestId = randomUUID();
+      const chatFromRpc = isRpcInvokeEvent(event);
       chatOnceAborts.set(chatId, abort);
       bindSkillRegistryForRun(chatRequestId, chatSkillRegistry, chatCwd);
+      if (!chatFromRpc) {
+        beginDesktopMediaAutoStart(abort.signal, chatRequestId);
+      }
       try {
         await loop.run({
           requestId: chatRequestId,
@@ -1419,6 +1434,9 @@ function registerOrchestratorHandlers(): void {
       } catch (err: unknown) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
       } finally {
+        if (!chatFromRpc) {
+          endDesktopMediaAutoStart(abort.signal, chatRequestId);
+        }
         unbindSkillRegistryForRun(chatRequestId);
         chatOnceAborts.delete(chatId);
       }

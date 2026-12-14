@@ -416,6 +416,20 @@ export class ComfyUIClient {
     };
   }
 
+  /**
+   * Check whether ANY HTTP server/proxy is already listening on a loopback ComfyUI
+   * endpoint (even if that proxy restricts the diagnostic `/system_stats` route with
+   * 401/403/404/405). Returns false only when the connection fails (e.g. ECONNREFUSED).
+   */
+  private async isLoopbackEndpointListening(cfg: ComfyUIConfig): Promise<boolean> {
+    try {
+      const res = await this.safeFetch(cfg, '/system_stats', {}, 3_000);
+      return res.status > 0;
+    } catch {
+      return false;
+    }
+  }
+
   private async ensureLocalComfyReadyIfNeeded(
     cfg: ComfyUIConfig,
     opts: { signal?: AbortSignal; onStatus?: (message: string) => void; allowAutoStart?: boolean } = {},
@@ -427,6 +441,13 @@ export class ComfyUIClient {
     if (!localDir) return;
     const mainPy = path.join(path.resolve(localDir), 'main.py');
     if (!fs.existsSync(mainPy)) return;
+
+    // If a server or loopback proxy is already listening on this endpoint (even one
+    // restricting `/system_stats`), use it directly instead of trying to spawn a
+    // conflicting local ComfyUI process on the same port.
+    if (await this.isLoopbackEndpointListening(cfg)) {
+      return;
+    }
 
     const ready = await localComfyProcess.ensureReady(
       async () => (await this.health(cfg)).online,
