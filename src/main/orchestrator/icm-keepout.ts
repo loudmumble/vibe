@@ -3,16 +3,17 @@
  * RinDig/icm-architect's `_tools/quotes.py` whole-word semantics.
  *
  * Pure Node.js (zero Electron imports) so write_file, edit_file, stage checks,
- * `/land` pre-push verification, and tests all share one authoritative guard.
+ * template instantiation, `/land` pre-push verification, and tests all share
+ * one authoritative fail-closed guard.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { isPathWithinRoot } from './bundled-skills-loader';
 
-const MAX_KEEPOUT_FILE_BYTES = 256 * 1024;
-const MAX_KEEPOUT_TERMS = 1_000;
-const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_KEEPOUT_FILE_BYTES = 256 * 1024;
+export const MAX_KEEPOUT_TERMS = 1_000;
+export const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 
 /** Directories exempt from keep-out checks, matching `_tools/quotes.py`. */
 const KEEP_OUT_EXEMPT_DIRS = new Set([
@@ -64,6 +65,8 @@ function normalizePosixRel(relPath: string): string {
  * Compile raw `_meta/keep-out.txt` content into whole-word Unicode-aware patterns.
  * Mirrors `_tools/quotes.py`: strips UTF-8 BOM, skips blanks and `#` comments,
  * matches `(?<!\w)term(?!\w)` case-insensitively with Unicode word boundaries.
+ * Throws if rule count exceeds `MAX_KEEPOUT_TERMS` so callers fail closed rather
+ * than silently enforcing only a prefix of the keep-out list.
  */
 export function parseKeepOutContent(raw: string): KeepOutTerm[] {
   const cleaned = raw.replace(/^\uFEFF/, '');
@@ -74,7 +77,11 @@ export function parseKeepOutContent(raw: string): KeepOutTerm[] {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     ruleIndex += 1;
-    if (terms.length >= MAX_KEEPOUT_TERMS) break;
+    if (ruleIndex > MAX_KEEPOUT_TERMS) {
+      throw new Error(
+        `_meta/keep-out.txt exceeds maximum supported rule count (${MAX_KEEPOUT_TERMS}); refusing incomplete policy evaluation`,
+      );
+    }
     const escaped = escapeRegExp(line);
     // Unicode word boundary equivalent to Python's `(?<!\w)...(?!\w)` with `re.I`
     const regex = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu');
@@ -86,7 +93,8 @@ export function parseKeepOutContent(raw: string): KeepOutTerm[] {
 
 /**
  * Safely load `_meta/keep-out.txt` from a workspace root.
- * Enforces canonical containment inside `realCwd` and refuses symlink escapes.
+ * Enforces canonical containment inside `realCwd`, refuses symlink escapes,
+ * and fails closed when file size or rule count exceeds safety caps.
  */
 export function loadKeepOutTerms(cwd: string): KeepOutLoadResult {
   if (!cwd) return { exists: false, terms: [] };
@@ -187,7 +195,7 @@ export function scanTextForKeepOut(
 }
 
 /**
- * Write-time keep-out guard for `write_file` and `edit_file`.
+ * Write-time keep-out guard for `write_file`, `edit_file`, and template instantiation.
  *
  * Returns `{ allowed: true }` when:
  * - No `_meta/keep-out.txt` exists in `cwd`, OR
@@ -269,8 +277,10 @@ export function checkWriteAgainstKeepOut(
 }
 
 /**
- * Scan specific relative paths (or all publishable `.md`/`.txt` files under a directory)
- * against `_meta/keep-out.txt`.
+ * Scan specific relative paths against `_meta/keep-out.txt`.
+ * Fails closed (`ok: false`) if any non-exempt publishable file escapes workspace,
+ * cannot be read, or exceeds `MAX_SCAN_FILE_BYTES`, so incomplete policy evaluation
+ * can never authorize a passing check.
  */
 export function scanFilesForKeepOut(
   cwd: string,
@@ -293,19 +303,38 @@ export function scanFilesForKeepOut(
     const rel = normalizePosixRel(rawRel);
     if (isKeepOutExemptRelPath(rel) || !isPublishableKeepOutFile(rel)) continue;
     const candidate = path.resolve(realCwd, rel);
+    if (!fs.existsSync(candidate)) continue;
     try {
-      if (!fs.existsSync(candidate)) continue;
       const realFile = fs.realpathSync(candidate);
-      if (!isPathWithinRoot(realFile, realCwd)) continue;
+      if (!isPathWithinRoot(realFile, realCwd)) {
+        return {
+          ok: false,
+          error: `Keep-out scan refused "${rel}": path escapes workspace root`,
+        };
+      }
       const stat = fs.statSync(realFile);
-      if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) continue;
+      if (!stat.isFile()) {
+        return {
+          ok: false,
+          error: `Keep-out scan refused "${rel}": expected regular file`,
+        };
+      }
+      if (stat.size > MAX_SCAN_FILE_BYTES) {
+        return {
+          ok: false,
+          error: `Keep-out scan refused "${rel}": file size (${stat.size} bytes) exceeds ${MAX_SCAN_FILE_BYTES}-byte scan limit`,
+        };
+      }
       const content = fs.readFileSync(realFile, 'utf-8');
       const hits = scanTextForKeepOut(content, loaded.terms);
       if (hits.length > 0) {
         violations.push({ relPath: rel, hits });
       }
-    } catch {
-      // Skip unreadable entries
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: `Keep-out scan failed to read "${rel}": ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 

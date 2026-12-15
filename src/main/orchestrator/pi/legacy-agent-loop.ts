@@ -45,6 +45,7 @@ import { executeToolCallBatch } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
+  buildStageAllowedToolSet,
   runLifecycleHook,
   runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
@@ -191,6 +192,7 @@ export class LegacyAgentLoop {
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
     this.currentUnattended = options.unattended ?? false;
+    this.currentIcmStageContext = options.icmStageContext ?? null;
 
     // Resolve maxIterations — options override wins over agent definition (0 = unlimited)
     const agent = getAgent(agentId);
@@ -1129,7 +1131,11 @@ export class LegacyAgentLoop {
     }
 
     if (toolCalls.length === 0 && responseText.length > 0) {
-      const extracted = AgentLoop.extractToolCallsFromText(responseText, this.toolRegistry.listIds());
+      const stageAllow = buildStageAllowedToolSet(this.currentIcmStageContext?.allowedTools);
+      const validToolNames = stageAllow
+        ? this.toolRegistry.listIds().filter((id) => stageAllow.has(id))
+        : this.toolRegistry.listIds();
+      const extracted = AgentLoop.extractToolCallsFromText(responseText, validToolNames);
       if (extracted.length > 0) {
         log.info(`[Pi] Extracted ${extracted.length} tool call(s) from text`);
         toolCalls = extracted;
@@ -1171,12 +1177,14 @@ export class LegacyAgentLoop {
       planMode,
     });
 
+    const stageAllowedTools = buildStageAllowedToolSet(this.currentIcmStageContext?.allowedTools);
     const outcomes = await executeToolCallBatch({
       toolCalls,
       buildOptions: (tc) => ({
         toolRegistry: this.toolRegistry,
         toolCtx: { ...toolCtx, agentId: agentId as AgentId },
         requestId,
+        stageAllowedTools,
         window: this.window,
         agent,
         cwd: this.cwd,
@@ -1289,6 +1297,7 @@ export class LegacyAgentLoop {
   private currentRunFollowsToggle = false;
   /** Whether the run in progress is unattended (blocks shipping actions). */
   private currentUnattended = false;
+  private currentIcmStageContext: import('../icm-types').IcmStageRunContext | null = null;
 
   // ─── Task persistence ────────────────────────────────────────────────────────
 

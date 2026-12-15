@@ -23,7 +23,12 @@ import type {
 } from './icm-types';
 import { isPathWithinRoot } from './bundled-skills-loader';
 import { UNTRUSTED_WORKSPACE_RULES_BANNER } from './project-rules';
-import { loadKeepOutTerms, scanFilesForKeepOut } from './icm-keepout';
+import {
+  MAX_SCAN_FILE_BYTES,
+  checkWriteAgainstKeepOut,
+  loadKeepOutTerms,
+  scanFilesForKeepOut,
+} from './icm-keepout';
 import { redactSecrets } from './secret-redactor';
 import { unifiedDiff } from './tools/diff-utils';
 import { runUnifiedCommand } from '../sandbox/unified-bash-runner';
@@ -570,26 +575,90 @@ export interface StageCheckReadResult {
 }
 
 /**
+ * Compute a deterministic SHA-256 fingerprint over a stage's `CONTEXT.md` contract
+ * and all of its current on-disk outputs so a `pass` decision in `check.md` is
+ * cryptographically bound to the exact contract and outputs it approved.
+ * Fails closed if any output escapes the workspace, is unreadable, or exceeds `MAX_SCAN_FILE_BYTES`.
+ */
+export function computeStageFingerprint(
+  cwd: string,
+  contract: ParsedIcmStageContract,
+  existingOutputs?: readonly string[],
+): { ok: true; fingerprint: string; outputs: string[] } | { ok: false; error: string } {
+  let realCwd: string;
+  try {
+    realCwd = fs.realpathSync(path.resolve(cwd));
+  } catch {
+    return { ok: false, error: `Workspace root does not exist: ${cwd}` };
+  }
+
+  const outputs = existingOutputs
+    ? [...existingOutputs].sort()
+    : evaluateStageBudget(realCwd, contract).existingOutputs;
+
+  const hasher = crypto.createHash('sha256');
+  hasher.update('icm-stage-v1\0');
+  hasher.update(contract.contextFile);
+  hasher.update('\0');
+  hasher.update(contract.rawContent);
+
+  for (const rel of outputs) {
+    const candidate = path.resolve(realCwd, rel);
+    try {
+      const realFile = fs.realpathSync(candidate);
+      if (!isPathWithinRoot(realFile, realCwd)) {
+        return { ok: false, error: `Stage output "${rel}" escapes workspace root` };
+      }
+      const stat = fs.statSync(realFile);
+      if (!stat.isFile()) {
+        return { ok: false, error: `Stage output "${rel}" is not a regular file` };
+      }
+      if (stat.size > MAX_SCAN_FILE_BYTES) {
+        return {
+          ok: false,
+          error: `Stage output "${rel}" (${stat.size} bytes) exceeds ${MAX_SCAN_FILE_BYTES}-byte verification limit`,
+        };
+      }
+      const buf = fs.readFileSync(realFile);
+      hasher.update('\0file:');
+      hasher.update(rel);
+      hasher.update('\0');
+      hasher.update(crypto.createHash('sha256').update(buf).digest('hex'));
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: `Cannot hash stage output "${rel}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  return { ok: true, fingerprint: hasher.digest('hex'), outputs };
+}
+
+/**
  * Parse a `check.md` file strictly per ICM spec:
  * first non-empty line must be `pass` or `fail: <why>`.
+ * Also extracts optional `fingerprint: <sha256>` binding metadata when present.
  */
-export function parseCheckMdContent(raw: string): { status: IcmCheckStatus; reason: string | null } {
-  const firstLine = raw
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => Boolean(l));
+export function parseCheckMdContent(
+  raw: string,
+): { status: IcmCheckStatus; reason: string | null; fingerprint: string | null } {
+  const cleaned = raw.replace(/^\uFEFF/, '');
+  const lines = cleaned.split(/\r?\n/).map((l) => l.trim());
+  const firstLine = lines.find((l) => Boolean(l));
+  const fpLine = lines.find((l) => /^fingerprint:\s*[0-9a-f]{32,128}$/i.test(l));
+  const fingerprint = fpLine ? fpLine.split(':')[1].trim().toLowerCase() : null;
 
-  if (!firstLine) return { status: 'unknown', reason: null };
+  if (!firstLine) return { status: 'unknown', reason: null, fingerprint };
   if (/^pass(?:\b|:|\s|$)/i.test(firstLine)) {
     const note = firstLine.replace(/^pass\s*:?\s*/i, '').trim();
-    return { status: 'pass', reason: note || null };
+    return { status: 'pass', reason: note || null, fingerprint };
   }
   if (/^fail(?:\b|:|\s|$)/i.test(firstLine)) {
     const why = firstLine.replace(/^fail\s*:?\s*/i, '').trim();
-    return { status: 'fail', reason: why || 'Stage check failed' };
+    return { status: 'fail', reason: why || 'Stage check failed', fingerprint };
   }
-  return { status: 'unknown', reason: firstLine.slice(0, 160) };
+  return { status: 'unknown', reason: firstLine.slice(0, 160), fingerprint };
 }
 
 export function resolveStageCheckFilePath(realCwd: string, stageDirRel: string): string {
@@ -608,7 +677,11 @@ export function resolveStageCheckFilePath(realCwd: string, stageDirRel: string):
   return path.join(stageAbs, 'check.md');
 }
 
-export function readStageCheckStatus(cwd: string, stageDirRel: string): StageCheckReadResult {
+export function readStageCheckStatus(
+  cwd: string,
+  stageDirRel: string,
+  expectedFingerprint?: string | null,
+): StageCheckReadResult {
   let realCwd: string;
   try {
     realCwd = fs.realpathSync(path.resolve(cwd));
@@ -625,6 +698,18 @@ export function readStageCheckStatus(cwd: string, stageDirRel: string): StageChe
     const text = readContainedText(realCwd, rel, 16_384);
     if (text !== null) {
       const parsed = parseCheckMdContent(text);
+      if (
+        parsed.status === 'pass' &&
+        expectedFingerprint &&
+        parsed.fingerprint &&
+        parsed.fingerprint !== expectedFingerprint
+      ) {
+        return {
+          status: 'pending',
+          reason: 'Stage contract or outputs changed since check.md passed (re-check required)',
+          checkFile: rel,
+        };
+      }
       return {
         status: parsed.status,
         reason: parsed.reason,
@@ -642,6 +727,7 @@ export function writeStageCheckResult(
   outcome: 'pass' | 'fail',
   reason?: string,
   details?: string,
+  fingerprint?: string | null,
 ): { ok: true; checkFile: string } | { ok: false; error: string } {
   let realCwd: string;
   try {
@@ -667,20 +753,98 @@ export function writeStageCheckResult(
     '',
     `checked_at: ${new Date().toISOString()}`,
   ];
+  if (fingerprint) {
+    bodyLines.push(`fingerprint: ${fingerprint}`);
+  }
   if (details && details.trim()) {
     bodyLines.push('', '```', redactSecrets(details.trim().slice(0, 8_000), { force: true }), '```');
   }
   bodyLines.push('');
 
+  const tmpPath = path.join(
+    path.dirname(safe.canonicalPath),
+    `.check.${crypto.randomUUID()}.tmp`,
+  );
   try {
-    fs.writeFileSync(safe.canonicalPath, bodyLines.join('\n'), 'utf-8');
+    fs.writeFileSync(tmpPath, bodyLines.join('\n'), { encoding: 'utf-8', flag: 'wx' });
+    // Re-check destination is not a symlink immediately before atomic replace
+    try {
+      if (fs.lstatSync(safe.canonicalPath).isSymbolicLink()) {
+        fs.unlinkSync(tmpPath);
+        return { ok: false, error: `Refusing to overwrite symlink: ${safe.canonicalPath}` };
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        return { ok: false, error: `Cannot inspect destination path: ${safe.canonicalPath}` };
+      }
+    }
+    fs.renameSync(tmpPath, safe.canonicalPath);
     return { ok: true, checkFile: toPosix(path.relative(realCwd, safe.canonicalPath)) };
   } catch (err: unknown) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
     return {
       ok: false,
       error: `Failed to write check.md: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+/**
+ * Collect sibling stage contracts in the same parent directory as `targetContextFile`
+ * merged with any already-discovered stages so `/icm.run` ALWAYS enforces prior-stage
+ * Stop-and-Check gating even when a deep or >60th stage wasn't in the shallow scan.
+ */
+export function collectStageSummariesForGate(
+  cwd: string,
+  discoveredStages: readonly IcmStageSummary[],
+  targetContextFile: string,
+): IcmStageSummary[] {
+  const normTarget = toPosix(targetContextFile).replace(/^\/+/, '');
+  const stageDir = toPosix(path.posix.dirname(normTarget));
+  const parentRel = toPosix(path.posix.dirname(stageDir));
+
+  let realCwd: string;
+  try {
+    realCwd = fs.realpathSync(path.resolve(cwd));
+  } catch {
+    return discoveredStages.filter((s) => toPosix(path.posix.dirname(s.stageDir)) === parentRel);
+  }
+
+  const contextFiles = new Set<string>(
+    discoveredStages
+      .filter((s) => toPosix(path.posix.dirname(s.stageDir)) === parentRel)
+      .map((s) => s.contextFile),
+  );
+  contextFiles.add(normTarget);
+
+  const parentAbs = parentRel === '.' ? realCwd : path.resolve(realCwd, parentRel);
+  try {
+    const realParent = fs.realpathSync(parentAbs);
+    if (isPathWithinRoot(realParent, realCwd) && fs.statSync(realParent).isDirectory()) {
+      for (const entry of fs.readdirSync(realParent, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
+        const childAbs = path.join(realParent, entry.name);
+        try {
+          const realChild = fs.realpathSync(childAbs);
+          if (!isPathWithinRoot(realChild, realCwd) || !fs.statSync(realChild).isDirectory()) continue;
+          const ctxAbs = path.join(realChild, 'CONTEXT.md');
+          if (fs.existsSync(ctxAbs) && fs.statSync(ctxAbs).isFile()) {
+            const realCtx = fs.realpathSync(ctxAbs);
+            if (isPathWithinRoot(realCtx, realCwd)) {
+              contextFiles.add(toPosix(path.relative(realCwd, realCtx)));
+            }
+          }
+        } catch {
+          // ignore unreadable sibling
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable parent
+  }
+
+  return buildIcmStageSummaries(realCwd, Array.from(contextFiles));
 }
 
 /**
@@ -691,7 +855,8 @@ export function checkPriorStagesGate(
   stages: readonly IcmStageSummary[],
   targetContextFile: string,
 ): { allowed: true } | { allowed: false; blockedBy: IcmStageSummary; reason: string } {
-  const idx = stages.findIndex((s) => s.contextFile === targetContextFile);
+  const normTarget = toPosix(targetContextFile).replace(/^\/+/, '');
+  const idx = stages.findIndex((s) => s.contextFile === normTarget);
   if (idx <= 0) return { allowed: true };
 
   for (let i = 0; i < idx; i++) {
@@ -930,14 +1095,36 @@ export interface RunStageCheckResult {
   error?: string;
 }
 
+// Per-stage serialization & generation tracking so an older check attempt can
+// never race with or supersede a newer decision for the same stage.
+const stageCheckGeneration = new Map<string, number>();
+const stageCheckQueues = new Map<string, Promise<unknown>>();
+
+function runSerializedStageCheck<T>(key: string, fn: (gen: number) => Promise<T>): Promise<T> {
+  const nextGen = (stageCheckGeneration.get(key) ?? 0) + 1;
+  stageCheckGeneration.set(key, nextGen);
+
+  const prev = stageCheckQueues.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(() => fn(nextGen));
+  stageCheckQueues.set(key, run);
+  run.finally(() => {
+    if (stageCheckQueues.get(key) === run) {
+      stageCheckQueues.delete(key);
+    }
+  });
+  return run;
+}
+
 /**
  * Execute a stage's Stop-and-Check gate:
- * 1. Scans stage outputs against `_meta/keep-out.txt` (automatic Phase 3 gate).
- * 2. If `mode === 'pass'` or `mode === 'fail'`, records the human decision to `check.md`
- *    (blocking `'pass'` if keep-out violations exist!).
- * 3. If `mode === 'auto'` and the stage defines a script command, executes it offline
- *    through Vibe's sandboxed runner (`runUnifiedCommand` / Tool Runner) and writes
- *    `pass` or `fail: <why>` to `check.md`.
+ * 1. Serializes per `(realCwd, stageDir)` so older attempts never supersede newer decisions.
+ * 2. Scans stage outputs against `_meta/keep-out.txt` (fail-closed).
+ * 3. For `mode === 'pass' | 'fail'`, binds `pass` to the exact contract + outputs SHA-256
+ *    fingerprint and writes `check.md` atomically.
+ * 4. For `mode === 'auto'` on a `script` stage, invalidates any prior `pass` before
+ *    execution, persists `fail:` on runner refusal, executes offline via the sandboxed
+ *    runner, then re-scans post-script outputs and verifies output stability before
+ *    writing the fingerprint-bound `pass`.
  */
 export async function runIcmStageCheck(params: RunStageCheckParams): Promise<RunStageCheckResult> {
   const { cwd, contextRelPath, mode = 'auto', reason, signal } = params;
@@ -955,8 +1142,8 @@ export async function runIcmStageCheck(params: RunStageCheckParams): Promise<Run
     };
   }
 
-  const contract = parseIcmStageContract(realCwd, contextRelPath);
-  if (!contract) {
+  const initialContract = parseIcmStageContract(realCwd, contextRelPath);
+  if (!initialContract) {
     return {
       success: false,
       status: 'fail',
@@ -966,146 +1153,267 @@ export async function runIcmStageCheck(params: RunStageCheckParams): Promise<Run
     };
   }
 
-  const evalRes = evaluateStageBudget(realCwd, contract);
+  const stageKey = `${realCwd}::${initialContract.stageDir}`;
+  return runSerializedStageCheck(stageKey, async (myGen): Promise<RunStageCheckResult> => {
+    const isSuperseded = () => (stageCheckGeneration.get(stageKey) ?? 0) !== myGen;
 
-  // Automatic Phase 3 keep-out guard on stage outputs (fail-closed!)
-  const keepOutScan = scanFilesForKeepOut(realCwd, evalRes.existingOutputs);
-  if (!keepOutScan.ok) {
-    const failMsg = `keep-out guard error: ${keepOutScan.error}`;
-    const written = writeStageCheckResult(realCwd, contract.stageDir, 'fail', failMsg);
-    return {
-      success: false,
-      status: 'fail',
-      reason: failMsg,
-      checkFile: written.ok ? written.checkFile : undefined,
-      output: failMsg,
-      error: failMsg,
-    };
-  }
+    const contract = parseIcmStageContract(realCwd, contextRelPath);
+    if (!contract) {
+      return {
+        success: false,
+        status: 'fail',
+        reason: `Stage contract not found: ${contextRelPath}`,
+        output: '',
+        error: 'Stage contract not found',
+      };
+    }
 
-  if (keepOutScan.violations.length > 0 && mode !== 'fail') {
-    const violationSummaries = keepOutScan.violations.map(
-      (v) => `${v.relPath} (lines ${v.hits.map((h) => h.lineNumber).slice(0, 5).join(', ')})`,
+    const evalRes = evaluateStageBudget(realCwd, contract);
+
+    // Automatic Phase 3 keep-out guard on stage outputs (fail-closed!)
+    const keepOutScan = scanFilesForKeepOut(realCwd, evalRes.existingOutputs);
+    if (!keepOutScan.ok) {
+      const failMsg = `keep-out guard error: ${keepOutScan.error}`;
+      const written = isSuperseded()
+        ? { ok: false as const, error: 'Superseded by newer stage check' }
+        : writeStageCheckResult(realCwd, contract.stageDir, 'fail', failMsg);
+      return {
+        success: false,
+        status: 'fail',
+        reason: failMsg,
+        checkFile: written.ok ? written.checkFile : undefined,
+        output: failMsg,
+        error: failMsg,
+      };
+    }
+
+    if (keepOutScan.violations.length > 0 && mode !== 'fail') {
+      const violationSummaries = keepOutScan.violations.map(
+        (v) => `${v.relPath} (lines ${v.hits.map((h) => h.lineNumber).slice(0, 5).join(', ')})`,
+      );
+      const failMsg = `_meta/keep-out.txt violation in stage output: ${violationSummaries.join('; ')}`;
+      const written = isSuperseded()
+        ? { ok: false as const, error: 'Superseded by newer stage check' }
+        : writeStageCheckResult(realCwd, contract.stageDir, 'fail', failMsg);
+      return {
+        success: false,
+        status: 'fail',
+        reason: failMsg,
+        checkFile: written.ok ? written.checkFile : undefined,
+        output: failMsg,
+        keepOutViolations: violationSummaries,
+        error: 'Keep-out violation',
+      };
+    }
+
+    // Compute pre-decision fingerprint so pass is bound to exact scanned outputs & contract
+    const preFp = computeStageFingerprint(realCwd, contract, evalRes.existingOutputs);
+    if (!preFp.ok && mode !== 'fail') {
+      const failMsg = `Stage verification error: ${preFp.error}`;
+      const written = isSuperseded()
+        ? { ok: false as const, error: 'Superseded by newer stage check' }
+        : writeStageCheckResult(realCwd, contract.stageDir, 'fail', failMsg);
+      return {
+        success: false,
+        status: 'fail',
+        reason: failMsg,
+        checkFile: written.ok ? written.checkFile : undefined,
+        output: failMsg,
+        error: failMsg,
+      };
+    }
+
+    // Explicit pass / fail decision
+    if (mode === 'pass' || mode === 'fail') {
+      if (isSuperseded()) {
+        return {
+          success: false,
+          status: 'fail',
+          reason: 'Stage check superseded by a newer check request.',
+          output: 'Stage check superseded by a newer check request.',
+          error: 'Superseded',
+        };
+      }
+      const finalReason =
+        mode === 'pass'
+          ? (reason?.trim() || 'Human check passed')
+          : (reason?.trim() || 'Human check rejected');
+      const written = writeStageCheckResult(
+        realCwd,
+        contract.stageDir,
+        mode,
+        finalReason,
+        undefined,
+        mode === 'pass' && preFp.ok ? preFp.fingerprint : null,
+      );
+      if (!written.ok) {
+        return {
+          success: false,
+          status: 'fail',
+          reason: written.error,
+          output: written.error,
+          error: written.error,
+        };
+      }
+      return {
+        success: mode === 'pass',
+        status: mode,
+        reason: finalReason,
+        checkFile: written.checkFile,
+        output: `Recorded "${mode}" in ${written.checkFile}${finalReason ? `: ${finalReason}` : ''}.`,
+      };
+    }
+
+    // Automatic mode: run declared script check if present, otherwise report human checkpoint needed
+    if (contract.checkKind !== 'script' || !contract.checkCommand) {
+      return {
+        success: true,
+        status: 'pending',
+        reason: `Stage "${contract.stageDir}" uses a ${contract.checkKind} check (${contract.checkSummary}). Inspect outputs and record pass or fail.`,
+        output: `Awaiting ${contract.checkKind} check for ${contract.stageDir}: ${contract.checkSummary}`,
+      };
+    }
+
+    // Invalidate any prior pass immediately before routing/executing the script check
+    // so an older pass is never visible during execution or after a runner refusal.
+    if (!isSuperseded()) {
+      writeStageCheckResult(
+        realCwd,
+        contract.stageDir,
+        'fail',
+        `Script check in progress (${contract.checkCommand})`,
+      );
+    }
+
+    // Execute script check offline through Vibe's sandboxed runner / Tool Runner
+    const runnerMode = permissionStore.getRunnerMode();
+    const route = await toolRunnerClient.route('bash', runnerMode);
+    if (typeof route === 'string') {
+      const errMsg = `Tool runner (${runnerMode}) refused stage check command: ${route}`;
+      const written = isSuperseded()
+        ? { ok: false as const, error: 'Superseded' }
+        : writeStageCheckResult(realCwd, contract.stageDir, 'fail', errMsg);
+      return {
+        success: false,
+        status: 'fail',
+        reason: errMsg,
+        checkFile: written.ok ? written.checkFile : undefined,
+        output: errMsg,
+        error: errMsg,
+      };
+    }
+
+    let exitCode = 1;
+    let combinedOutput = '';
+
+    if (route === true) {
+      const res = await toolRunnerClient.execute(
+        bashTool,
+        { command: contract.checkCommand },
+        {
+          cwd: realCwd,
+          agentId: 'build',
+          sessionId: 'icm-stage-check',
+          messageId: `icm-stage-check-${Date.now()}`,
+          abort: signal ?? new AbortController().signal,
+        },
+      );
+      exitCode = res.success ? 0 : 1;
+      combinedOutput = res.output || res.error || '';
+    } else {
+      const res = await runUnifiedCommand('/bin/bash', ['-lc', contract.checkCommand], {
+        toolId: 'icm_stage_check',
+        cwd: realCwd,
+        allowNetwork: false,
+        timeoutMs: 60_000,
+        maxBuffer: 256 * 1024,
+        signal,
+      });
+      exitCode = res.aborted || res.timedOut || res.error ? 1 : (res.exitCode ?? 1);
+      combinedOutput = [res.stdout.trim(), res.stderr.trim(), res.error?.message ?? '']
+        .filter(Boolean)
+        .join('\n');
+    }
+
+    if (isSuperseded()) {
+      return {
+        success: false,
+        status: 'fail',
+        reason: 'Stage check superseded by a newer check request; result not recorded.',
+        output: combinedOutput,
+        error: 'Superseded',
+      };
+    }
+
+    // Re-verify outputs & contract AFTER script execution before recording pass!
+    let outcome: 'pass' | 'fail' = exitCode === 0 ? 'pass' : 'fail';
+    let summaryReason =
+      outcome === 'pass'
+        ? `Script check passed (${contract.checkCommand})`
+        : `Script check exited with code ${exitCode} (${contract.checkCommand})`;
+    let passFingerprint: string | null = null;
+    let keepOutViolations: string[] | undefined;
+
+    if (outcome === 'pass') {
+      const postContract = parseIcmStageContract(realCwd, contextRelPath);
+      if (!postContract || postContract.rawContent !== contract.rawContent) {
+        outcome = 'fail';
+        summaryReason = 'Stage CONTEXT.md changed during script check execution; re-run check.';
+      } else {
+        const postEval = evaluateStageBudget(realCwd, postContract);
+        const postFp = computeStageFingerprint(realCwd, postContract, postEval.existingOutputs);
+        if (!postFp.ok) {
+          outcome = 'fail';
+          summaryReason = `Post-check verification error: ${postFp.error}`;
+        } else if (preFp.ok && postFp.fingerprint !== preFp.fingerprint) {
+          outcome = 'fail';
+          summaryReason = 'Stage outputs changed during script check execution; re-run check to verify final outputs.';
+        } else {
+          const postKeepOut = scanFilesForKeepOut(realCwd, postEval.existingOutputs);
+          if (!postKeepOut.ok) {
+            outcome = 'fail';
+            summaryReason = `keep-out guard error: ${postKeepOut.error}`;
+          } else if (postKeepOut.violations.length > 0) {
+            keepOutViolations = postKeepOut.violations.map(
+              (v) => `${v.relPath} (lines ${v.hits.map((h) => h.lineNumber).slice(0, 5).join(', ')})`,
+            );
+            outcome = 'fail';
+            summaryReason = `_meta/keep-out.txt violation in stage output: ${keepOutViolations.join('; ')}`;
+          } else {
+            passFingerprint = postFp.fingerprint;
+          }
+        }
+      }
+    }
+
+    const written = writeStageCheckResult(
+      realCwd,
+      contract.stageDir,
+      outcome,
+      summaryReason,
+      combinedOutput,
+      outcome === 'pass' ? passFingerprint : null,
     );
-    const failMsg = `_meta/keep-out.txt violation in stage output: ${violationSummaries.join('; ')}`;
-    const written = writeStageCheckResult(realCwd, contract.stageDir, 'fail', failMsg);
-    return {
-      success: false,
-      status: 'fail',
-      reason: failMsg,
-      checkFile: written.ok ? written.checkFile : undefined,
-      output: failMsg,
-      keepOutViolations: violationSummaries,
-      error: 'Keep-out violation',
-    };
-  }
-
-  // Explicit human pass / fail decision
-  if (mode === 'pass' || mode === 'fail') {
-    const finalReason =
-      mode === 'pass'
-        ? (reason?.trim() || 'Human check passed')
-        : (reason?.trim() || 'Human check rejected');
-    const written = writeStageCheckResult(realCwd, contract.stageDir, mode, finalReason);
     if (!written.ok) {
       return {
         success: false,
         status: 'fail',
         reason: written.error,
-        output: written.error,
+        output: combinedOutput || written.error,
         error: written.error,
       };
     }
+
     return {
-      success: mode === 'pass',
-      status: mode,
-      reason: finalReason,
+      success: outcome === 'pass',
+      status: outcome,
+      reason: summaryReason,
       checkFile: written.checkFile,
-      output: `Recorded "${mode}" in ${written.checkFile}${finalReason ? `: ${finalReason}` : ''}.`,
+      output: combinedOutput || summaryReason,
+      keepOutViolations,
+      error: outcome === 'fail' ? summaryReason : undefined,
     };
-  }
-
-  // Automatic mode: run declared script check if present, otherwise report human checkpoint needed
-  if (contract.checkKind !== 'script' || !contract.checkCommand) {
-    return {
-      success: true,
-      status: 'pending',
-      reason: `Stage "${contract.stageDir}" uses a ${contract.checkKind} check (${contract.checkSummary}). Inspect outputs and record pass or fail.`,
-      output: `Awaiting ${contract.checkKind} check for ${contract.stageDir}: ${contract.checkSummary}`,
-    };
-  }
-
-  // Execute script check offline through Vibe's sandboxed runner / Tool Runner
-  const runnerMode = permissionStore.getRunnerMode();
-  const route = await toolRunnerClient.route('bash', runnerMode);
-  if (typeof route === 'string') {
-    const errMsg = `Tool runner (${runnerMode}) refused stage check command: ${route}`;
-    return {
-      success: false,
-      status: 'fail',
-      reason: errMsg,
-      output: errMsg,
-      error: errMsg,
-    };
-  }
-
-  let exitCode = 1;
-  let combinedOutput = '';
-
-  if (route === true) {
-    const res = await toolRunnerClient.execute(
-      bashTool,
-      { command: contract.checkCommand },
-      {
-        cwd: realCwd,
-        agentId: 'build',
-        sessionId: 'icm-stage-check',
-        messageId: `icm-stage-check-${Date.now()}`,
-        abort: signal ?? new AbortController().signal,
-      },
-    );
-    exitCode = res.success ? 0 : 1;
-    combinedOutput = res.output || res.error || '';
-  } else {
-    const res = await runUnifiedCommand('/bin/bash', ['-lc', contract.checkCommand], {
-      toolId: 'icm_stage_check',
-      cwd: realCwd,
-      allowNetwork: false,
-      timeoutMs: 60_000,
-      maxBuffer: 256 * 1024,
-      signal,
-    });
-    exitCode = res.aborted || res.timedOut || res.error ? 1 : (res.exitCode ?? 1);
-    combinedOutput = [res.stdout.trim(), res.stderr.trim(), res.error?.message ?? '']
-      .filter(Boolean)
-      .join('\n');
-  }
-
-  const outcome: 'pass' | 'fail' = exitCode === 0 ? 'pass' : 'fail';
-  const summaryReason =
-    outcome === 'pass'
-      ? `Script check passed (${contract.checkCommand})`
-      : `Script check exited with code ${exitCode} (${contract.checkCommand})`;
-
-  const written = writeStageCheckResult(realCwd, contract.stageDir, outcome, summaryReason, combinedOutput);
-  if (!written.ok) {
-    return {
-      success: false,
-      status: 'fail',
-      reason: written.error,
-      output: combinedOutput || written.error,
-      error: written.error,
-    };
-  }
-
-  return {
-    success: outcome === 'pass',
-    status: outcome,
-    reason: summaryReason,
-    checkFile: written.checkFile,
-    output: combinedOutput || summaryReason,
-    error: outcome === 'fail' ? summaryReason : undefined,
-  };
+  });
 }
 
 // ─── Phase 4: Catalog-Drift Lint & `_templates/` Discovery / Instantiation ───
@@ -1272,11 +1580,30 @@ export function instantiateIcmTemplate(
     return { ok: false, error: `Template path escapes _templates/: ${templateName}` };
   }
 
+  // Reject any symlink along intermediate components of `cleanTemplate` as well as the leaf
+  let srcCursor = realTemplatesRoot;
+  for (const seg of cleanTemplate.split('/').filter(Boolean)) {
+    srcCursor = path.join(srcCursor, seg);
+    try {
+      const segStat = fs.lstatSync(srcCursor);
+      if (segStat.isSymbolicLink()) {
+        return { ok: false, error: `Refusing symlink component in template path: ${cleanTemplate}` };
+      }
+    } catch {
+      return { ok: false, error: `Template not found: _templates/${cleanTemplate}` };
+    }
+  }
+
+  let realSrcAbs: string;
   let srcLstat: fs.Stats;
   try {
     srcLstat = fs.lstatSync(srcAbs);
     if (srcLstat.isSymbolicLink()) {
       return { ok: false, error: `Refusing symlink template: ${cleanTemplate}` };
+    }
+    realSrcAbs = fs.realpathSync(srcAbs);
+    if (!isPathWithinRoot(realSrcAbs, realTemplatesRoot) || realSrcAbs === realTemplatesRoot) {
+      return { ok: false, error: `Canonical template path escapes _templates/: ${cleanTemplate}` };
     }
   } catch {
     return { ok: false, error: `Template not found: _templates/${cleanTemplate}` };
@@ -1306,83 +1633,136 @@ export function instantiateIcmTemplate(
     }
   }
 
+  // Validate destination parent components BEFORE creating any directories or files
+  const preParentCheck = ensureSafeContainedWriteTarget(realCwd, destAbs, false);
+  if (!preParentCheck.ok) {
+    // Allow ENOENT parent dirs (they will be created safely), but fail on symlink/escape errors
+    if (!preParentCheck.error.startsWith('Failed to resolve parent directory:')) {
+      return preParentCheck;
+    }
+  }
+
   const today = new Date().toISOString().slice(0, 10);
   const safeName = (instanceName?.trim() || path.basename(cleanDest, path.extname(cleanDest)));
 
-  const substituteIfText = (filePath: string, rawBuf: Buffer): Buffer => {
+  const substituteIfText = (filePath: string, rawBuf: Buffer): { buf: Buffer; textForKeepOut: string | null } => {
     const ext = path.extname(filePath).toLowerCase();
-    if (!SUBSTITUTABLE_TEMPLATE_EXTS.has(ext)) return rawBuf;
+    if (!SUBSTITUTABLE_TEMPLATE_EXTS.has(ext)) {
+      return { buf: rawBuf, textForKeepOut: null };
+    }
     const text = rawBuf
       .toString('utf-8')
       .replace(/\{\{\s*name\s*\}\}/gi, safeName)
       .replace(/\{\{\s*date\s*\}\}/gi, today);
-    return Buffer.from(text, 'utf-8');
+    return { buf: Buffer.from(text, 'utf-8'), textForKeepOut: text };
   };
 
-  const createdPaths: string[] = [];
+  // Phase A: Pre-build and validate the ENTIRE write plan in memory (size caps, file caps,
+  // symlink rejection, and `_meta/keep-out.txt` write-time guard) BEFORE modifying disk!
+  interface PlannedFile {
+    destFileAbs: string;
+    buf: Buffer;
+  }
+  const plannedDirs: string[] = [];
+  const plannedFiles: PlannedFile[] = [];
   let totalBytes = 0;
 
   if (srcLstat.isFile()) {
-    const safe = ensureSafeContainedWriteTarget(realCwd, destAbs, true);
-    if (!safe.ok) return safe;
-    const buf = fs.readFileSync(srcAbs);
+    const buf = fs.readFileSync(realSrcAbs);
     if (buf.length > MAX_TEMPLATE_TOTAL_BYTES) {
       return { ok: false, error: 'Template file exceeds 5 MiB safety cap.' };
     }
-    const outBuf = substituteIfText(safe.canonicalPath, buf);
-    fs.writeFileSync(safe.canonicalPath, outBuf);
-    const rel = toPosix(path.relative(realCwd, safe.canonicalPath));
-    createdPaths.push(rel);
-    return { ok: true, createdPaths, primaryFile: rel };
-  }
+    const { buf: outBuf, textForKeepOut } = substituteIfText(destAbs, buf);
+    if (textForKeepOut !== null) {
+      const keepOutCheck = checkWriteAgainstKeepOut(realCwd, destAbs, textForKeepOut);
+      if (!keepOutCheck.allowed) {
+        return { ok: false, error: keepOutCheck.reason };
+      }
+    }
+    plannedFiles.push({ destFileAbs: destAbs, buf: outBuf });
+  } else if (srcLstat.isDirectory()) {
+    plannedDirs.push(destAbs);
 
-  if (srcLstat.isDirectory()) {
-    // Verify destination parent path components before creating directory tree
-    const parentSafe = ensureSafeContainedWriteTarget(realCwd, destAbs, true);
-    if (!parentSafe.ok) return parentSafe;
-    fs.mkdirSync(destAbs, { recursive: true });
-
-    const copyTree = (srcDir: string, dstDir: string): string | null => {
+    const planTree = (srcDir: string, dstDir: string): string | null => {
       const entries = fs.readdirSync(srcDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (createdPaths.length >= MAX_TEMPLATE_FILES) {
+        if (plannedFiles.length >= MAX_TEMPLATE_FILES) {
           return `Template exceeds maximum ${MAX_TEMPLATE_FILES} files.`;
         }
         const s = path.join(srcDir, entry.name);
         const d = path.join(dstDir, entry.name);
         const st = fs.lstatSync(s);
         if (st.isSymbolicLink()) continue; // never copy symlinks out of templates
+        const realS = fs.realpathSync(s);
+        if (!isPathWithinRoot(realS, realTemplatesRoot)) {
+          return `Template entry escapes _templates/: ${entry.name}`;
+        }
         if (st.isDirectory()) {
-          const dirSafe = ensureSafeContainedWriteTarget(realCwd, d, true);
-          if (!dirSafe.ok) return dirSafe.error;
-          fs.mkdirSync(d, { recursive: true });
-          const err = copyTree(s, d);
+          plannedDirs.push(d);
+          const err = planTree(realS, d);
           if (err) return err;
         } else if (st.isFile()) {
-          const fileSafe = ensureSafeContainedWriteTarget(realCwd, d, true);
-          if (!fileSafe.ok) return fileSafe.error;
-          const buf = fs.readFileSync(s);
+          const buf = fs.readFileSync(realS);
           totalBytes += buf.length;
           if (totalBytes > MAX_TEMPLATE_TOTAL_BYTES) {
             return 'Template directory exceeds 5 MiB total size cap.';
           }
-          fs.writeFileSync(fileSafe.canonicalPath, substituteIfText(fileSafe.canonicalPath, buf));
-          createdPaths.push(toPosix(path.relative(realCwd, fileSafe.canonicalPath)));
+          const { buf: outBuf, textForKeepOut } = substituteIfText(d, buf);
+          if (textForKeepOut !== null) {
+            const keepOutCheck = checkWriteAgainstKeepOut(realCwd, d, textForKeepOut);
+            if (!keepOutCheck.allowed) {
+              return keepOutCheck.reason;
+            }
+          }
+          plannedFiles.push({ destFileAbs: d, buf: outBuf });
         }
       }
       return null;
     };
 
-    const err = copyTree(srcAbs, destAbs);
-    if (err) return { ok: false, error: err };
-    const primaryFile =
-      createdPaths.find((p) => p.endsWith('/CONTEXT.md') || p === 'CONTEXT.md') ??
-      createdPaths[0] ??
-      cleanDest;
-    return { ok: true, createdPaths, primaryFile };
+    const planErr = planTree(realSrcAbs, destAbs);
+    if (planErr) return { ok: false, error: planErr };
+  } else {
+    return { ok: false, error: `Unsupported template entry type: ${cleanTemplate}` };
   }
 
-  return { ok: false, error: `Unsupported template entry type: ${cleanTemplate}` };
+  // Phase B: Commit planned directories & files with rollback on unexpected I/O error so
+  // failed instantiation never leaves a partial tree behind.
+  const createdPaths: string[] = [];
+  let createdDestRoot = false;
+  try {
+    for (const dirPath of plannedDirs) {
+      const dirSafe = ensureSafeContainedWriteTarget(realCwd, dirPath, true);
+      if (!dirSafe.ok) throw new Error(dirSafe.error);
+      fs.mkdirSync(dirPath, { recursive: true });
+      if (dirPath === destAbs) createdDestRoot = true;
+    }
+    for (const item of plannedFiles) {
+      const fileSafe = ensureSafeContainedWriteTarget(realCwd, item.destFileAbs, true);
+      if (!fileSafe.ok) throw new Error(fileSafe.error);
+      fs.writeFileSync(fileSafe.canonicalPath, item.buf, { flag: 'wx' });
+      if (item.destFileAbs === destAbs) createdDestRoot = true;
+      createdPaths.push(toPosix(path.relative(realCwd, fileSafe.canonicalPath)));
+    }
+  } catch (err: unknown) {
+    if (createdDestRoot) {
+      try {
+        fs.rmSync(destAbs, { recursive: true, force: true });
+      } catch {
+        // best-effort rollback
+      }
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const primaryFile =
+    createdPaths.find((p) => p.endsWith('/CONTEXT.md') || p === 'CONTEXT.md') ??
+    createdPaths[0] ??
+    cleanDest;
+  return { ok: true, createdPaths, primaryFile };
 }
 
 // ─── Phase 5: Human-Checkpoint Snapshot & "Debug the Context" Diff Helper ────
@@ -1579,7 +1959,14 @@ export function buildIcmStageSummaries(
     const contract = parseIcmStageContract(cwd, ctxRel);
     if (!contract) continue;
     const evalRes = evaluateStageBudget(cwd, contract);
-    const check = readStageCheckStatus(cwd, contract.stageDir);
+    const fp = computeStageFingerprint(cwd, contract, evalRes.existingOutputs);
+    const check = fp.ok
+      ? readStageCheckStatus(cwd, contract.stageDir, fp.fingerprint)
+      : {
+          status: 'fail' as const,
+          reason: `Stage verification error: ${fp.error}`,
+          checkFile: null,
+        };
 
     summaries.push({
       id: contract.id,

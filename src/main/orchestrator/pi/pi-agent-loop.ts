@@ -96,6 +96,7 @@ import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool, parseT
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
+  buildStageAllowedToolSet,
   runLifecycleHook,
   runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
@@ -277,6 +278,7 @@ export class PiAgentLoop {
     this.currentApprovalMode = approvalMode;
     this.currentRunFollowsToggle = options.approvalFollowsToggle ?? false;
     this.currentUnattended = options.unattended ?? false;
+    this.currentIcmStageContext = options.icmStageContext ?? null;
 
     const agent = getAgent(agentId);
     const iterLimit = resolveIterationLimit(options.maxIterOverride, agent.maxIterations);
@@ -573,7 +575,9 @@ export class PiAgentLoop {
       const effectiveThinkingBudget = thinkingOverride ?? 0;
       const systemPrompt = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], iterModelName, undefined, forceFullPrompt, effectiveThinkingBudget, contextLimit) +
         (offersTaskListTool(agent.id) && (agent.tools?.length ?? 0) > 0 ? '\n\n' + TASK_LIST_TOOL_PROMPT : '');
-      const memoryBlock = this.memoryStore?.buildContextBlock({ recordReference: iteration === 1 });
+      const memoryBlock = options.icmStageContext
+        ? undefined
+        : this.memoryStore?.buildContextBlock({ recordReference: iteration === 1 });
 
       setToolSearchCatalogProvider(() => this.toolRegistry.list());
       const compactionMode = iterSettings.compactionMode ?? 'hybrid';
@@ -597,9 +601,8 @@ export class PiAgentLoop {
         contextUsagePct,
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
-        goalEnrichmentBlock: iteration === 0 ? options.goalEnrichmentBlock : null,
-        icmStageContext: options.icmStageContext ?? null,
         goalEnrichmentBlock: iteration === 1 ? options.goalEnrichmentBlock : null,
+        icmStageContext: options.icmStageContext ?? null,
       });
       const { activeTools } = harnessPrompt;
 
@@ -710,6 +713,7 @@ export class PiAgentLoop {
               signal,
               undoManager: this.undoManager,
               compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+              stageAllowedTools: buildStageAllowedToolSet(this.currentIcmStageContext?.allowedTools),
               ...harnessCallbacks,
               logPrefix: '[PiAgent]',
               onBeforeExecute: (normalizedId, parsedArgs) => {
@@ -1347,6 +1351,7 @@ export class PiAgentLoop {
             enableWebSearch,
             forceFullPrompt,
             traceToolCalls,
+            icmStageContext: options.icmStageContext ?? null,
             signal,
           });
           return res.text;
@@ -1370,6 +1375,7 @@ export class PiAgentLoop {
         enableWebSearch,
         forceFullPrompt,
         traceToolCalls,
+        icmStageContext: options.icmStageContext ?? null,
         signal,
       });
     }
@@ -1389,6 +1395,7 @@ export class PiAgentLoop {
       contextLimit,
     });
     } finally {
+      this.currentIcmStageContext = null;
       if (muxPaneId) {
         muxManager.socketClient.request('pane.report_agent', {
           pane_id: muxPaneId,
@@ -1876,7 +1883,11 @@ export class PiAgentLoop {
     }
 
     if (toolCalls.length === 0 && responseText.length > 0) {
-      const extracted = AgentLoop.extractToolCallsFromText(responseText, this.toolRegistry.listIds());
+      const stageAllow = buildStageAllowedToolSet(this.currentIcmStageContext?.allowedTools);
+      const validToolNames = stageAllow
+        ? this.toolRegistry.listIds().filter((id) => stageAllow.has(id))
+        : this.toolRegistry.listIds();
+      const extracted = AgentLoop.extractToolCallsFromText(responseText, validToolNames);
       if (extracted.length > 0) {
         log.info(`[PiAgent] Extracted ${extracted.length} tool call(s) from text`);
         toolCalls.push(...extracted);
@@ -1924,6 +1935,7 @@ export class PiAgentLoop {
       planMode,
     });
 
+    const stageAllowedTools = buildStageAllowedToolSet(this.currentIcmStageContext?.allowedTools);
     const outcomes = streamingExecutor
       ? await streamingExecutor.finish()
       : await executeToolCallBatch({
@@ -1940,6 +1952,7 @@ export class PiAgentLoop {
             signal,
             undoManager: this.undoManager,
             compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+            stageAllowedTools,
             ...harnessCallbacks,
             logPrefix: '[PiAgent]',
             onBeforeExecute: (normalizedId, parsedArgs) => {
@@ -2021,6 +2034,7 @@ export class PiAgentLoop {
   /** The run's mode came from the chat toggle, so the toggle is re-read live. */
   private currentRunFollowsToggle = false;
   private currentUnattended = false;
+  private currentIcmStageContext: import('../icm-types').IcmStageRunContext | null = null;
 
   private async runPostTurnAutoAudit(params: {
     requestId: string;
@@ -2035,6 +2049,7 @@ export class PiAgentLoop {
     enableWebSearch: boolean;
     forceFullPrompt: boolean;
     traceToolCalls: PassiveToolCall[];
+    icmStageContext?: import('../icm-types').IcmStageRunContext | null;
     signal?: AbortSignal;
   }): Promise<void> {
     const {
@@ -2050,6 +2065,7 @@ export class PiAgentLoop {
       enableWebSearch,
       forceFullPrompt,
       traceToolCalls,
+      icmStageContext,
       signal,
     } = params;
 
@@ -2075,6 +2091,7 @@ export class PiAgentLoop {
           enableWebSearch,
           forceFullPrompt,
           traceToolCalls,
+          icmStageContext,
           signal,
         });
         return res.text;
@@ -2096,6 +2113,7 @@ export class PiAgentLoop {
     enableWebSearch: boolean;
     forceFullPrompt: boolean;
     traceToolCalls: PassiveToolCall[];
+    icmStageContext?: import('../icm-types').IcmStageRunContext | null;
     signal?: AbortSignal;
   }): Promise<{ text: string }> {
     const {
@@ -2110,6 +2128,7 @@ export class PiAgentLoop {
       enableWebSearch,
       forceFullPrompt,
       traceToolCalls,
+      icmStageContext,
       signal,
     } = params;
 
@@ -2144,13 +2163,16 @@ export class PiAgentLoop {
         effectiveThinkingBudget,
         contextLimit,
       );
-      const memoryBlock = this.memoryStore?.buildContextBlock();
+      const effectiveStageContext = icmStageContext ?? this.currentIcmStageContext;
+      const memoryBlock = effectiveStageContext ? undefined : this.memoryStore?.buildContextBlock();
       const allAgentTools = this.resolveAgentTools(agent);
       const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
         allTools: allAgentTools,
+        agent,
         planMode: false,
+        icmStageContext: effectiveStageContext,
       });
 
       const finalSystemPrompt = [

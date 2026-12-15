@@ -72,6 +72,7 @@ import {
   buildIcmStageContextBundle,
   captureStageOutputSnapshot,
   checkPriorStagesGate,
+  collectStageSummariesForGate,
   computeStageHumanEditDiff,
   instantiateIcmTemplate,
   runIcmStageCheck,
@@ -1325,8 +1326,19 @@ function registerOrchestratorHandlers(): void {
 
           const targetContextFile = matchedStage?.contextFile ?? (normArg.endsWith('CONTEXT.md') ? normArg : `${normArg}/CONTEXT.md`);
 
-          if (matchedStage && !forceFlag) {
-            const gate = checkPriorStagesGate(stages, matchedStage.contextFile);
+          const bundle = buildIcmStageContextBundle(orchestratorCwd, targetContextFile);
+          if (!bundle.ok) {
+            emitIcmQuickReply(`**ICM Stage Error**: ${bundle.error}`);
+            return { success: true, requestId };
+          }
+
+          if (!forceFlag) {
+            const gateStages = collectStageSummariesForGate(
+              bundle.context.cwd,
+              stages,
+              bundle.context.contextFile,
+            );
+            const gate = checkPriorStagesGate(gateStages, bundle.context.contextFile);
             if (!gate.allowed) {
               emitIcmQuickReply(
                 `**ICM Stop-and-Check Gate Blocked Execution**\n\n${gate.reason}\n\nOpen **Workflows → ICM Architect** to review \`${gate.blockedBy.stageDir}\` or re-run with \`--force\` to override.`,
@@ -1335,11 +1347,6 @@ function registerOrchestratorHandlers(): void {
             }
           }
 
-          const bundle = buildIcmStageContextBundle(orchestratorCwd, targetContextFile);
-          if (!bundle.ok) {
-            emitIcmQuickReply(`**ICM Stage Error**: ${bundle.error}`);
-            return { success: true, requestId };
-          }
           icmStageContext = bundle.context;
           log.info(
             `[orchestrator:prompt] ICM stage-scoped run: ${icmStageContext.contextFile} (~${icmStageContext.budget.estimatedTokens}/${icmStageContext.budget.budgetTokens} tok, tools=${icmStageContext.allowedTools ? icmStageContext.allowedTools.join(',') : 'agent-default'})`,
@@ -1384,9 +1391,10 @@ function registerOrchestratorHandlers(): void {
 
         await selectedLoop.run(runOptions);
 
-        // Phase 5: Automatically capture pre-human-edit snapshot of stage outputs after a stage run finishes
-        if (icmStageContext && orchestratorCwd && !activeRequestAbort?.signal.aborted) {
-          const snap = captureStageOutputSnapshot(orchestratorCwd, icmStageContext.contextFile);
+        // Phase 5: Automatically capture pre-human-edit snapshot of stage outputs anchored to
+        // the originating canonical workspace (icmStageContext.cwd), never the mutable global cwd.
+        if (icmStageContext && !activeRequestAbort?.signal.aborted) {
+          const snap = captureStageOutputSnapshot(icmStageContext.cwd, icmStageContext.contextFile);
           if (!snap.ok) {
             log.warn(`[orchestrator:prompt] Failed to capture ICM stage snapshot: ${snap.error}`);
           }
@@ -3176,17 +3184,45 @@ function registerOrchestratorHandlers(): void {
     return readIcmGraphFile(realGraphCwd, relPath);
   });
 
+  const resolveExpectedIcmWorkspace = (
+    expectedCwd?: unknown,
+  ): { ok: true; cwd: string } | { ok: false; error: string } => {
+    const activeCwd = orchestratorCwd || workspaceManager.getCwd();
+    if (!activeCwd) return { ok: false, error: 'No active workspace directory.' };
+    let realActive: string;
+    try {
+      realActive = fs.realpathSync(resolve(activeCwd));
+    } catch {
+      return { ok: false, error: 'Active workspace directory does not exist.' };
+    }
+    if (typeof expectedCwd === 'string' && expectedCwd.trim()) {
+      let realExpected: string;
+      try {
+        realExpected = fs.realpathSync(resolve(expectedCwd.trim()));
+      } catch {
+        return { ok: false, error: 'Selected ICM workspace no longer exists; refresh Workflows panel.' };
+      }
+      if (realExpected !== realActive) {
+        return {
+          ok: false,
+          error: 'Workspace changed since this ICM view was loaded; refresh Workflows panel and retry.',
+        };
+      }
+    }
+    return { ok: true, cwd: realActive };
+  };
+
   ipcMain.handle(
     'orchestrator:icm-check-stage',
-    async (_event, contextFile: string, mode?: 'auto' | 'pass' | 'fail', reason?: string) => {
+    async (_event, contextFile: string, mode?: 'auto' | 'pass' | 'fail', reason?: string, expectedCwd?: string) => {
       if (typeof contextFile !== 'string' || !contextFile.trim()) {
         return { success: false, error: 'Missing stage contextFile.' };
       }
       const safeMode = mode === 'pass' || mode === 'fail' ? mode : 'auto';
-      const cwd = orchestratorCwd || workspaceManager.getCwd();
-      if (!cwd) return { success: false, error: 'No active workspace directory.' };
+      const ws = resolveExpectedIcmWorkspace(expectedCwd);
+      if (!ws.ok) return { success: false, error: ws.error };
       const res = await runIcmStageCheck({
-        cwd,
+        cwd: ws.cwd,
         contextRelPath: contextFile.trim(),
         mode: safeMode,
         reason: typeof reason === 'string' ? reason : undefined,
@@ -3205,14 +3241,14 @@ function registerOrchestratorHandlers(): void {
 
   ipcMain.handle(
     'orchestrator:icm-instantiate-template',
-    async (_event, templateName: string, destinationRelPath: string, instanceName?: string) => {
+    async (_event, templateName: string, destinationRelPath: string, instanceName?: string, expectedCwd?: string) => {
       if (typeof templateName !== 'string' || typeof destinationRelPath !== 'string') {
         return { success: false, error: 'Invalid arguments for template instantiation.' };
       }
-      const cwd = orchestratorCwd || workspaceManager.getCwd();
-      if (!cwd) return { success: false, error: 'No active workspace directory.' };
+      const ws = resolveExpectedIcmWorkspace(expectedCwd);
+      if (!ws.ok) return { success: false, error: ws.error };
       const res = instantiateIcmTemplate({
-        cwd,
+        cwd: ws.cwd,
         templateName: templateName.trim(),
         destinationRelPath: destinationRelPath.trim(),
         instanceName: typeof instanceName === 'string' ? instanceName.trim() : undefined,
@@ -3228,24 +3264,24 @@ function registerOrchestratorHandlers(): void {
     },
   );
 
-  ipcMain.handle('orchestrator:icm-snapshot-stage', async (_event, contextFile: string) => {
+  ipcMain.handle('orchestrator:icm-snapshot-stage', async (_event, contextFile: string, expectedCwd?: string) => {
     if (typeof contextFile !== 'string' || !contextFile.trim()) {
       return { success: false, error: 'Missing stage contextFile.' };
     }
-    const cwd = orchestratorCwd || workspaceManager.getCwd();
-    if (!cwd) return { success: false, error: 'No active workspace directory.' };
-    const res = captureStageOutputSnapshot(cwd, contextFile.trim());
+    const ws = resolveExpectedIcmWorkspace(expectedCwd);
+    if (!ws.ok) return { success: false, error: ws.error };
+    const res = captureStageOutputSnapshot(ws.cwd, contextFile.trim());
     if (!res.ok) return { success: false, error: res.error };
     return { success: true, fileCount: res.fileCount };
   });
 
-  ipcMain.handle('orchestrator:icm-stage-diff', async (_event, contextFile: string) => {
+  ipcMain.handle('orchestrator:icm-stage-diff', async (_event, contextFile: string, expectedCwd?: string) => {
     if (typeof contextFile !== 'string' || !contextFile.trim()) {
       return { success: false, error: 'Missing stage contextFile.' };
     }
-    const cwd = orchestratorCwd || workspaceManager.getCwd();
-    if (!cwd) return { success: false, error: 'No active workspace directory.' };
-    const res = computeStageHumanEditDiff(cwd, contextFile.trim());
+    const ws = resolveExpectedIcmWorkspace(expectedCwd);
+    if (!ws.ok) return { success: false, error: ws.error };
+    const res = computeStageHumanEditDiff(ws.cwd, contextFile.trim());
     if (!res.ok) return { success: false, error: res.error };
     return {
       success: true,
