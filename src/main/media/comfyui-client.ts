@@ -154,8 +154,63 @@ function extractComboList(objectInfo: Record<string, unknown>, nodeName: string,
   return [];
 }
 
+const MAX_PNG_TEXT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_PNG_CHUNKS = 2048;
+
+function parsePngTextChunkPayload(
+  chunkBuf: Buffer,
+  result: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> },
+): void {
+  const nul = chunkBuf.indexOf(0);
+  if (nul <= 0 || nul >= chunkBuf.length) return;
+  const key = chunkBuf.subarray(0, nul).toString('latin1');
+  if (key !== 'prompt' && key !== 'workflow') return;
+  const text = chunkBuf.subarray(nul + 1).toString('utf8');
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (key === 'prompt') result.prompt = parsed;
+    else result.workflow = parsed;
+  } catch {
+    // Ignore non-JSON chunk
+  }
+}
+
+/**
+ * Parse ComfyUI embedded `prompt` / `workflow` PNG `tEXt` chunks from an
+ * already-loaded Buffer (avoids a redundant second file read in preview routes).
+ */
+export function extractPngMetadataFromBuffer(
+  buf: Buffer,
+): { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> } {
+  if (buf.length < 8) return {};
+  if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+    return {};
+  }
+  let offset = 8;
+  let chunks = 0;
+  const result: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> } = {};
+  while (offset + 12 <= buf.length && chunks < MAX_PNG_CHUNKS) {
+    chunks++;
+    const len = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd > buf.length || len > 0x7fffffff) break;
+    if (type === 'tEXt' && len <= MAX_PNG_TEXT_CHUNK_BYTES) {
+      parsePngTextChunkPayload(buf.subarray(dataStart, dataEnd), result);
+      if (result.prompt && result.workflow) break;
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4; // skip CRC32
+  }
+  return result;
+}
+
 /**
  * Pure-Node PNG `tEXt` chunk reader for ComfyUI embedded metadata (`prompt`, `workflow`).
+ * Steps 8-byte PNG chunk headers and skips pixel payloads (`IDAT`) so large PNGs
+ * require only a few hundred bytes of I/O instead of loading megabytes into RAM.
  */
 export function extractPngMetadata(filePath: string): { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> } {
   try {
@@ -174,34 +229,25 @@ export function extractPngMetadata(filePath: string): { prompt?: Record<string, 
       }
 
       const stat = fs.fstatSync(fd);
-      const maxRead = Math.min(stat.size, 8 * 1024 * 1024);
-      const buf = Buffer.alloc(maxRead);
-      fs.readSync(fd, buf, 0, maxRead, 0);
-
       let offset = 8;
+      let chunks = 0;
+      const chunkHdr = Buffer.alloc(8);
       const result: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> } = {};
-      while (offset + 12 <= buf.length) {
-        const len = buf.readUInt32BE(offset);
-        const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+      while (offset + 12 <= stat.size && chunks < MAX_PNG_CHUNKS) {
+        chunks++;
+        if (fs.readSync(fd, chunkHdr, 0, 8, offset) < 8) break;
+        const len = chunkHdr.readUInt32BE(0);
+        const type = chunkHdr.subarray(4, 8).toString('ascii');
         const dataStart = offset + 8;
         const dataEnd = dataStart + len;
-        if (dataEnd > buf.length) break;
+        if (dataEnd > stat.size || len > 0x7fffffff) break;
 
-        if (type === 'tEXt') {
-          const nul = buf.indexOf(0, dataStart);
-          if (nul > dataStart && nul < dataEnd) {
-            const key = buf.subarray(dataStart, nul).toString('latin1');
-            if (key === 'prompt' || key === 'workflow') {
-              const text = buf.subarray(nul + 1, dataEnd).toString('utf8');
-              try {
-                const parsed = JSON.parse(text) as Record<string, unknown>;
-                if (key === 'prompt') result.prompt = parsed;
-                else result.workflow = parsed;
-              } catch {
-                // Ignore non-JSON chunk
-              }
-            }
+        if (type === 'tEXt' && len > 0 && len <= MAX_PNG_TEXT_CHUNK_BYTES) {
+          const payload = Buffer.alloc(len);
+          if (fs.readSync(fd, payload, 0, len, dataStart) === len) {
+            parsePngTextChunkPayload(payload, result);
           }
+          if (result.prompt && result.workflow) break;
         } else if (type === 'IEND') {
           break;
         }
@@ -830,8 +876,15 @@ export class ComfyUIClient {
         close,
       };
 
-      ws.once('open', () => resolve(handle));
-      setTimeout(() => resolve(handle), 1_500);
+      const openTimer = setTimeout(() => resolve(handle), 1_500);
+      ws.once('open', () => {
+        clearTimeout(openTimer);
+        resolve(handle);
+      });
+      ws.once('error', () => {
+        clearTimeout(openTimer);
+        resolve(handle);
+      });
     });
   }
 
@@ -844,17 +897,43 @@ export class ComfyUIClient {
   ): Promise<void> {
     const wsHandle = await wsPromise;
     const deadline = Date.now() + timeoutMs;
+    const doneCtrl = new AbortController();
+    const raceSignal = AbortSignal.any([signal, doneCtrl.signal]);
+
+    const abortableSleep = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        if (raceSignal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          raceSignal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        raceSignal.addEventListener('abort', onAbort, { once: true });
+      });
 
     const pollUntilHistoryReady = async (): Promise<void> => {
       while (Date.now() < deadline) {
-        if (signal.aborted) throw new Error('Cancelled');
+        if (raceSignal.aborted) {
+          if (signal.aborted) throw new Error('Cancelled');
+          return;
+        }
         const history = await this.fetchJson<Record<string, { status?: { status_str?: string; completed?: boolean }; outputs?: Record<string, unknown> }>>(
           cfg,
           `/history/${encodeURIComponent(promptId)}`,
-          { signal },
+          { signal: raceSignal },
           10_000,
         ).catch(() => ({} as Record<string, { status?: { status_str?: string; completed?: boolean }; outputs?: Record<string, unknown> }>));
 
+        if (raceSignal.aborted) {
+          if (signal.aborted) throw new Error('Cancelled');
+          return;
+        }
         const entry = history[promptId];
         if (entry) {
           if (entry.status?.status_str === 'error') {
@@ -867,8 +946,9 @@ export class ComfyUIClient {
             return;
           }
         }
-        await new Promise((r) => setTimeout(r, 1_000));
+        await abortableSleep(1_000);
       }
+      if (raceSignal.aborted && !signal.aborted) return;
       throw new Error(`ComfyUI job timed out after ${Math.round(timeoutMs / 1000)}s`);
     };
 
@@ -878,6 +958,7 @@ export class ComfyUIClient {
         pollUntilHistoryReady(),
       ]);
     } finally {
+      doneCtrl.abort();
       wsHandle.close();
     }
   }
@@ -1003,7 +1084,11 @@ export class ComfyUIClient {
         }
 
         // Stream chunks directly to temp file while enforcing the 250 MB cap incrementally
-        const fd = fs.openSync(tmpDest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+        const fh = await fs.promises.open(
+          tmpDest,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+          0o600,
+        );
         try {
           if (res.body && typeof res.body.getReader === 'function') {
             const reader = res.body.getReader();
@@ -1017,7 +1102,7 @@ export class ComfyUIClient {
                     await reader.cancel().catch(() => {});
                     throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
                   }
-                  fs.writeSync(fd, value);
+                  await fh.write(value);
                 }
               }
             } finally {
@@ -1029,14 +1114,14 @@ export class ComfyUIClient {
             if (totalBytes > MAX_DOWNLOAD_BYTES) {
               throw new Error(`ComfyUI artifact ${art.filename} exceeds maximum allowed 250 MB size`);
             }
-            fs.writeSync(fd, Buffer.from(arrayBuf));
+            await fh.write(Buffer.from(arrayBuf));
           }
         } finally {
-          fs.closeSync(fd);
+          await fh.close();
         }
 
         // Publish atomically only after bounded download succeeds
-        fs.renameSync(tmpDest, destPath);
+        await fs.promises.rename(tmpDest, destPath);
       } catch (err) {
         try {
           if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest);

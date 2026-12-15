@@ -6,7 +6,7 @@ import log from 'electron-log';
 import { setupIPCHandlers, teardownIPCHandlers } from './ipc';
 import { setActiveWindow } from './ipc/shared';
 import { lspManager } from './lsp-manager';
-import { initializeOrchestrator } from './orchestrator/ipc';
+import { initializeOrchestrator, setOrchestratorWindow } from './orchestrator/ipc';
 import { setupClaudeCodeIPC, teardownClaudeCodeIPC, setClaudeCodeWindow } from './claudecode-ipc';
 import { setupQwenCodeIPC, teardownQwenCodeIPC, setQwenCodeWindow } from './qwencode-ipc';
 import { setupHermesAgentIPC, teardownHermesAgentIPC, setHermesAgentWindow } from './hermesagent-ipc';
@@ -171,6 +171,7 @@ function sendToMainWindow(channel: string, ...args: unknown[]): void {
 function rebindWindowReferences(win: BrowserWindow): void {
   installEmitTap(win);
   setActiveWindow(win);
+  setOrchestratorWindow(win);
   lspManager.setWindow(win);
   setClaudeCodeWindow(win);
   setQwenCodeWindow(win);

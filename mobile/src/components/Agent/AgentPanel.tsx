@@ -59,6 +59,7 @@ const QUICK_SLASH_COMMANDS = [
 export interface OrchestratorStreamEvent {
   type?: string;
   accumulated?: string;
+  delta?: string;
   text?: string;
   content?: string;
   error?: string;
@@ -67,6 +68,7 @@ export interface OrchestratorStreamEvent {
   toolName?: string;
   toolCall?: { id?: string; toolId?: string; input?: unknown };
   result?: { success?: boolean; output?: string; error?: string };
+  data?: Record<string, unknown>;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
@@ -87,7 +89,7 @@ export interface OrchestratorStreamEvent {
 // ─── Component ─────────────────────────────────────────────────────
 
 export function AgentPanel() {
-  const { host, apiPort } = useConnectionStore((s) => s.connection);
+  const { host, apiPort, useSSL, token } = useConnectionStore((s) => s.connection);
   const [agents, setAgents] = useState<AgentDef[]>(AGENTS);
   const [selectedAgent, setSelectedAgent] = useState<string>('sisyphus');
   const [messages, setMessages] = useState<AgentMessage[]>([]);
@@ -207,10 +209,25 @@ export function AgentPanel() {
 
   useEffect(() => {
     void hydrateDesktopState();
-  }, [hydrateDesktopState, host, apiPort]);
+  }, [hydrateDesktopState, host, apiPort, useSSL, token]);
 
   // Subscribe to ALL relevant desktop push events via /api/events SSE
   useEffect(() => {
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleStreamFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        setStreamingText(streamingTextRef.current);
+      }, 60);
+    };
+    const clearStreamFlush = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    };
+
     const off = subscribeEvents((e) => {
       if (e.channel === 'orchestrator:background-activities') {
         const list = e.args[0];
@@ -259,7 +276,35 @@ export function AgentPanel() {
         else if (typeof ev.metrics.tokensPerSec === 'number') setWriteTps(ev.metrics.tokensPerSec);
       }
 
+      // Desktop approval-gate emits approvals as custom stream events
+      if (ev.type === 'custom' && ev.data) {
+        const subType = ev.data.subType;
+        if (subType === 'approval_request' && typeof ev.data.approvalId === 'string') {
+          const req: RemoteApprovalRequest = {
+            approvalId: ev.data.approvalId,
+            toolId: typeof ev.data.toolId === 'string' ? ev.data.toolId : (typeof ev.data.toolName === 'string' ? ev.data.toolName : 'tool'),
+            toolName: typeof ev.data.toolName === 'string' ? ev.data.toolName : undefined,
+            description: typeof ev.data.description === 'string' ? ev.data.description : undefined,
+            args: (ev.data.args && typeof ev.data.args === 'object') ? (ev.data.args as Record<string, unknown>) : undefined,
+            reason: typeof ev.data.reason === 'string' ? ev.data.reason : undefined,
+            kind: typeof ev.data.kind === 'string' ? (ev.data.kind as RemoteApprovalRequest['kind']) : undefined,
+            targetPath: typeof ev.data.targetPath === 'string' ? ev.data.targetPath : undefined,
+            options: Array.isArray(ev.data.options) ? (ev.data.options as RemoteApprovalRequest['options']) : undefined,
+          };
+          setPendingApprovals((prev) =>
+            prev.some((p) => p.approvalId === req.approvalId) ? prev : [...prev, req],
+          );
+          return;
+        }
+        if (subType === 'approval_cancelled' && typeof ev.data.approvalId === 'string') {
+          const cancelledId = ev.data.approvalId;
+          setPendingApprovals((prev) => prev.filter((p) => p.approvalId !== cancelledId));
+          return;
+        }
+      }
+
       if (ev.type === 'done') {
+        clearStreamFlush();
         if (ev.sessionId) setSessionId(ev.sessionId);
         const finalContent = streamingTextRef.current.trim();
         if (finalContent) {
@@ -272,6 +317,7 @@ export function AgentPanel() {
       }
 
       if (ev.type === 'error') {
+        clearStreamFlush();
         const errText = ev.error || ev.message || 'Orchestrator error';
         setError(errText);
         addMessage({ role: 'system', content: `Error: ${errText}` });
@@ -288,7 +334,7 @@ export function AgentPanel() {
         return;
       }
 
-      if (ev.type === 'tool_call_result' || ev.type === 'tool_result') {
+      if (ev.type === 'tool_call_end' || ev.type === 'tool_call_result' || ev.type === 'tool_result') {
         const toolName = ev.toolCall?.toolId || ev.toolName || 'tool';
         const out = ev.result?.output ?? ev.result?.error ?? ev.content ?? '';
         addMessage({
@@ -302,17 +348,20 @@ export function AgentPanel() {
 
       if (typeof ev.accumulated === 'string') {
         streamingTextRef.current = ev.accumulated;
-        setStreamingText(ev.accumulated);
+        scheduleStreamFlush();
       } else if (ev.type === 'text') {
-        const delta = ev.text ?? ev.content ?? '';
+        const delta = ev.delta ?? ev.text ?? ev.content ?? '';
         if (delta) {
           streamingTextRef.current += delta;
-          setStreamingText(streamingTextRef.current);
+          scheduleStreamFlush();
         }
       }
     });
-    return off;
-  }, [addMessage]);
+    return () => {
+      clearStreamFlush();
+      off();
+    };
+  }, [addMessage, host, apiPort, useSSL, token]);
 
   const sendPrompt = useCallback(async () => {
     const text = input.trim();
@@ -428,17 +477,24 @@ export function AgentPanel() {
       addMessage({ role: 'system', content: 'No turns available to rewind.' });
       return;
     }
-    const last = turns[turns.length - 1];
-    const res = await vibeApi.undoTurn(last.id, 'conversation');
+    // Desktop undoManager.getUndoableTurns() returns most-recent turn first with `turnEntryId`
+    const latest = turns[0];
+    const turnId = latest?.turnEntryId ?? latest?.id;
+    if (!turnId) {
+      addMessage({ role: 'system', content: 'Rewind failed: missing turn identifier.' });
+      return;
+    }
+    const res = await vibeApi.undoTurn(turnId, 'conversation');
     addMessage({
       role: 'system',
-      content: res.success && res.result?.success ? `Rewound turn ${last.id.slice(0, 8)}.` : `Rewind failed: ${res.error || res.result?.error || 'unknown'}`,
+      content: res.success && res.result?.success ? `Rewound turn ${turnId.slice(0, 8)}.` : `Rewind failed: ${res.error || res.result?.error || 'unknown'}`,
     });
   }, [addMessage]);
 
   useEffect(() => {
     if (messages.length > 0) {
-      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
+      const timer = setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
+      return () => clearTimeout(timer);
     }
   }, [messages.length, streamingText]);
 

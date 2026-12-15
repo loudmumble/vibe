@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import log from 'electron-log';
@@ -26,6 +26,18 @@ export interface McpServerConfig {
 const ENC_PREFIX = 'enc:';
 const MACHINE_ID_FALLBACK = 'vibe-mcp-servers-fallback';
 const SENSITIVE_HEADER_TOKENS = ['authorization', 'x-api-key', 'api-key', 'api_key', 'token', 'secret', 'password', 'passwd', 'credential', 'key'];
+
+interface RawMetaCache {
+  configPath: string;
+  mtimeMs: number;
+  size: number;
+  disabledByServer: Map<string, Set<string>>;
+}
+let rawMetaCache: RawMetaCache | null = null;
+
+function invalidateRawMetaCache(): void {
+  rawMetaCache = null;
+}
 
 function getConfigPath(): string {
   return join(homedir(), '.vibe', 'mcp-servers.json');
@@ -111,6 +123,47 @@ function writeRawServers(servers: McpServerConfig[]): void {
     env: encryptSecretRecord(srv.env),
   }));
   writeUserConfigAtomic(configPath, JSON.stringify({ servers: serialized }, null, 2) + '\n');
+  invalidateRawMetaCache();
+}
+
+function writePreEncryptedServers(servers: McpServerConfig[]): void {
+  const configPath = getConfigPath();
+  writeUserConfigAtomic(configPath, JSON.stringify({ servers }, null, 2) + '\n');
+  invalidateRawMetaCache();
+}
+
+/**
+ * Fast, decryption-free check for whether a configured server exists and the
+ * given tool is enabled. Uses an mtime+size cache over the raw config file so
+ * hot-path MCP tool invocations avoid decrypting every server's secrets.
+ */
+export function isMcpToolEnabledInConfig(serverId: string, toolName: string): boolean {
+  const configPath = getConfigPath();
+  try {
+    if (!existsSync(configPath)) {
+      rawMetaCache = null;
+      return false;
+    }
+    const st = statSync(configPath);
+    if (
+      !rawMetaCache ||
+      rawMetaCache.configPath !== configPath ||
+      rawMetaCache.mtimeMs !== st.mtimeMs ||
+      rawMetaCache.size !== st.size
+    ) {
+      const rawServers = readRawServers();
+      const map = new Map<string, Set<string>>();
+      for (const srv of rawServers) {
+        map.set(srv.id, new Set(srv.disabledTools ?? []));
+      }
+      rawMetaCache = { configPath, mtimeMs: st.mtimeMs, size: st.size, disabledByServer: map };
+    }
+    const disabled = rawMetaCache.disabledByServer.get(serverId);
+    if (!disabled) return false;
+    return !disabled.has(toolName);
+  } catch {
+    return false;
+  }
 }
 
 export function listMcpServers(): McpServerConfig[] {
@@ -157,19 +210,32 @@ export function removeMcpServer(id: string): boolean {
   return true;
 }
 
-export function setMcpToolPin(serverId: string, toolName: string, hash: string): void {
-  const servers = listMcpServers();
+/**
+ * Batch-pin multiple MCP tool schema hashes for a server in a single atomic
+ * config write without decrypting or re-encrypting unchanged secret fields.
+ */
+export function setMcpToolPins(serverId: string, pins: Record<string, string>): void {
+  const entries = Object.entries(pins);
+  if (entries.length === 0) return;
+  const servers = readRawServers();
   const idx = servers.findIndex((srv) => srv.id === serverId);
   if (idx < 0) return;
   const current = servers[idx];
-  servers[idx] = {
-    ...current,
-    pinnedToolHashes: {
-      ...(current.pinnedToolHashes ?? {}),
-      [toolName]: hash,
-    },
-  };
-  writeRawServers(servers);
+  const nextPins = { ...(current.pinnedToolHashes ?? {}) };
+  let changed = false;
+  for (const [toolName, hash] of entries) {
+    if (nextPins[toolName] !== hash) {
+      nextPins[toolName] = hash;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  servers[idx] = { ...current, pinnedToolHashes: nextPins };
+  writePreEncryptedServers(servers);
+}
+
+export function setMcpToolPin(serverId: string, toolName: string, hash: string): void {
+  setMcpToolPins(serverId, { [toolName]: hash });
 }
 
 export function setMcpToolDisabled(serverId: string, toolName: string, disabled: boolean): McpServerConfig | null {

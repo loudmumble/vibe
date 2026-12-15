@@ -57,13 +57,14 @@ import { checkpointManager } from '../checkpoint-manager';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { redactStreamEvent } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
-import { bumpContextGeneration, recordCacheEvent } from '../prompt-cache-clock';
+import { bumpContextGeneration, clearCacheClock, recordCacheEvent } from '../prompt-cache-clock';
 import { subagentStore } from '../subagent-store';
 import { resolveEffectiveContextLimit } from '../context-limit';
 import { toolParameterSchema } from '../providers/types';
 import { offersTaskListTool, TASK_LIST_TOOL_PROMPT, taskListTextFromToolCalls, UPDATE_TASK_LIST_TOOL_ID } from '../tools/task-list';
 import { ToolRegistry, isToolAllowedForAgent } from '../tool-registry';
 import { registerCompactionSession, unregisterCompactionSession } from '../tools/compact-context';
+import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from '../tools/ide-engines';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
@@ -331,20 +332,6 @@ export class LegacyAgentLoop {
       const queueScope = this.parallelSlotId ?? 'main';
       for (const queued of userMessageQueue.drain(queueScope)) {
         log.info('[Legacy] Injecting queued user message mid-run');
-        this.sessionManager.appendMessage({
-          id: this.genId(),
-          role: 'user',
-          content: `[User follow-up — received mid-run]\n${queued}\n\n(Incorporate this into your current work. Only modify your task list if this changes the requirements; otherwise continue the current task list and address it at the appropriate point.)`,
-          agentId,
-          timestamp: Date.now(),
-        });
-        this.emit({ type: 'custom', requestId, data: { subType: 'queued_message_injected', message: queued } });
-      }
-
-      // Pre-compaction queue drain: ensures any message that arrived after the
-      // iteration-start drain is included in the compaction summary.
-      for (const queued of userMessageQueue.drain(queueScope)) {
-        log.info('[Legacy] Injecting queued user message before compaction');
         this.sessionManager.appendMessage({
           id: this.genId(),
           role: 'user',
@@ -1327,7 +1314,9 @@ export class LegacyAgentLoop {
       subSession.appendMessage({ id: this.genId(), role: 'system', content: '<parent_context>\n' + contextBlock + '\n</parent_context>', agentId: subAgentId, timestamp: Date.now() });
     }
     const subSessionId = subSession.getSessionId();
+    const parentNested = isNestedEngineSession(parentSessionId);
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
+    if (parentNested) enterNestedEngineSession(subSessionId);
     let runErr: unknown = null;
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
@@ -1345,7 +1334,9 @@ export class LegacyAgentLoop {
     } catch (err: unknown) {
       runErr = err;
     } finally {
+      if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
+      clearCacheClock(subSessionId);
     }
     const subCtx = subSession.buildSessionContext();
     const persistedMsgs = subCtx.messages.map((m) => ({
@@ -1375,7 +1366,9 @@ export class LegacyAgentLoop {
     const resumePrompt = followUp || 'Continue from where you left off and complete the remaining work for the original task.';
     subagentStore.updateMessages(record.id, record.messages, { status: 'running', error: undefined });
     const subSessionId = subSession.getSessionId();
+    const parentNested = isNestedEngineSession(this.sessionManager.getSessionId());
     registerCompactionSession(subSessionId, subSession, (ev) => this.emit(ev));
+    if (parentNested) enterNestedEngineSession(subSessionId);
     let runErr: unknown = null;
     try {
       const subLoop = new AgentLoop({ window: this.window, toolRegistry: this.toolRegistry, sessionManager: subSession, modelManager: this.modelManager, providerRegistry: this.providerRegistry, skillRegistry: this.skillRegistry, templateRegistry: this.templateRegistry, cwd: record.cwd || this.cwd, memoryStore: this.memoryStore ?? undefined, parallelSlotId: this.parallelSlotId, onEvent: this.onEvent });
@@ -1393,7 +1386,9 @@ export class LegacyAgentLoop {
     } catch (err: unknown) {
       runErr = err;
     } finally {
+      if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
+      clearCacheClock(subSessionId);
     }
     const subCtx = subSession.buildSessionContext();
     const persistedMsgs = subCtx.messages.map((m) => ({

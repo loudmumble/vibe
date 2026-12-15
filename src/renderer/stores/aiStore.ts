@@ -1,5 +1,8 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { createDebouncedLocalStorage } from './debouncedStorage';
+
+const { storage: aiPersistStorage } = createDebouncedLocalStorage(400);
 
 export type AIProvider = 'anthropic' | 'openai' | 'ollama' | 'openrouter' | 'llamacpp' | 'google';
 export type AIMessageRole = 'user' | 'assistant' | 'system';
@@ -449,6 +452,7 @@ export const useAIStore = create<AIState>()(
     }),
     {
       name: 'vibe-ai',
+      storage: aiPersistStorage,
       partialize: (state) => ({
         sessions: state.sessions,
         activeSessionId: state.activeSessionId,

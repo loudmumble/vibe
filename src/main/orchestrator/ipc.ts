@@ -12,7 +12,7 @@ import { ipcMain, BrowserWindow, shell, app } from 'electron';
 import { randomUUID } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import * as fs from 'fs';
-import { execFileSync, spawn } from 'child_process';
+import { execFile, execFileSync, spawn } from 'child_process';
 import { join, dirname, resolve } from 'path';
 import { homedir } from 'os';
 import log from 'electron-log';
@@ -77,7 +77,7 @@ import {
 } from './tools/ide-engines';
 import { getAutoResearchEngine } from './autoresearch-engine';
 import { providerFailover } from './provider-failover';
-import { getCacheWindow } from './prompt-cache-clock';
+import { clearCacheClock, getCacheWindow } from './prompt-cache-clock';
 import { subagentStore } from './subagent-store';
 import { getLibraryInstance } from '../library-ipc';
 import {
@@ -215,6 +215,58 @@ let ollamaReprober: OllamaAutoReprober | null = null;
 let sessionDb: SessionDB | null = null;
 
 let orchestratorWindow: BrowserWindow | null = null;
+const BLOCKED_SUBAGENT_TYPES: ReadonlySet<string> = new Set(['run_start', 'done', 'iteration', 'agent_change']);
+const wrappedOrchestratorWebContents = new WeakSet<Electron.WebContents>();
+let activeStreamEventHandler: ((evt: OrchestratorStreamEvent) => void) | null = null;
+
+function attachOrchestratorWindow(window: BrowserWindow): void {
+  orchestratorWindow = window;
+  if (!window || window.isDestroyed() || !window.webContents || wrappedOrchestratorWebContents.has(window.webContents)) {
+    return;
+  }
+  wrappedOrchestratorWebContents.add(window.webContents);
+
+  // On page reload/navigation, start a fresh session so old compacted context
+  // doesn't pollute new conversations. Users can resume old sessions from the
+  // session browser.
+  window.webContents.on('did-navigate', () => {
+    if (activeRequestAbort) {
+      activeRequestAbort.abort();
+      activeRequestAbort = null;
+    }
+    isRunning = false;
+    runLock = null;
+    currentIteration = 0;
+    if (sessionManager) {
+      sessionManager.newSession();
+      log.info('[orchestrator] Fresh session created on page navigation');
+    }
+  });
+  const originalSend = window.webContents.send.bind(window.webContents);
+  window.webContents.send = (channel: string, ...args: unknown[]) => {
+    if (channel === 'orchestrator:stream' && args[0]) {
+      const evt = args[0] as OrchestratorStreamEvent;
+      if (activeStreamEventHandler) {
+        activeStreamEventHandler(evt);
+      }
+
+      const evtRequestId = (evt as { requestId?: string }).requestId;
+      const isSubAgent = !!(evtRequestId && parentRequestId && evtRequestId !== parentRequestId);
+      if (isSubAgent && BLOCKED_SUBAGENT_TYPES.has(evt.type)) {
+        broadcastStreamEvent(evt);
+        return;
+      }
+
+      broadcastStreamEvent(evt);
+    }
+    return originalSend(channel, ...args);
+  };
+}
+
+/** Rebind orchestrator stream/window reference when macOS recreates mainWindow on app activate. */
+export function setOrchestratorWindow(window: BrowserWindow): void {
+  attachOrchestratorWindow(window);
+}
 let orchestratorCwd: string = '';
 let activeAgent: AgentId = 'sisyphus';
 /** Parent run's requestId — set on run_start, cleared on done. Used to filter
@@ -790,56 +842,8 @@ export async function initializeOrchestrator(
   });
 
   // 9b. Listen for stream events to track local state
-  // On page reload/navigation, start a fresh session so old compacted context
-  // doesn't pollute new conversations. Users can resume old sessions from the
-  // session browser.
-  window.webContents.on('did-navigate', () => {
-    // If an agent run is in progress, abort it so the finally block can clean up,
-    // but also force-clear the lock in case the loop never unwinds.
-    if (activeRequestAbort) {
-      activeRequestAbort.abort();
-      activeRequestAbort = null;
-    }
-    isRunning = false;
-    runLock = null;
-    currentIteration = 0;
-    if (sessionManager) {
-      sessionManager.newSession();
-      log.info('[orchestrator] Fresh session created on page navigation');
-    }
-  });
-  const originalSend = window.webContents.send.bind(window.webContents);
-  window.webContents.send = (channel: string, ...args: unknown[]) => {
-    if (channel === 'orchestrator:stream' && args[0]) {
-      const evt = args[0] as OrchestratorStreamEvent;
-      handleStreamEvent(evt);
-
-      // Sub-agent bleed-over guard: after handleStreamEvent has processed the
-      // event (capturing parentRequestId on the first run_start), block state-
-      // corrupting events from sub-agents from reaching the renderer.
-      // The renderer's store uses currentRequestId to gate iteration/done/compaction
-      // state — if a sub-agent's run_start/done/iteration/agent_change events reach
-      // the renderer, they clobber the parent's UI state (iteration counter, stop
-      // button visibility, task list, active agent display).
-      // Sub-agent chat output travels via 'orchestrator:chat-once:event' (separate
-      // channel) and is NOT affected by this filter.
-      const evtRequestId = (evt as { requestId?: string }).requestId;
-      const isSubAgent = !!(evtRequestId && parentRequestId && evtRequestId !== parentRequestId);
-      const blockedTypes = ['run_start', 'done', 'iteration', 'agent_change'] as const;
-      type BlockedEventType = (typeof blockedTypes)[number];
-
-      if (isSubAgent && blockedTypes.includes(evt.type as BlockedEventType)) {
-        // Block from renderer — don't call originalSend for this event
-        // Still forward to mobile SSE clients (they handle sub-agent events correctly)
-        broadcastStreamEvent(evt);
-        return;
-      }
-
-      // Forward to mobile SSE clients
-      broadcastStreamEvent(evt);
-    }
-    return originalSend(channel, ...args);
-  };
+  activeStreamEventHandler = handleStreamEvent;
+  attachOrchestratorWindow(window);
 
   // 9c. MojoDojo client, bridge and judge engine. MojoDojo is optional: nothing here waits
   // for it, and Vibe works the same without it (saved calibrations are read from disk).
@@ -2442,6 +2446,7 @@ function registerOrchestratorHandlers(): void {
         clearPostEditDiagnosticCache(outgoingSessionId);
         fileStateTracker.clearSession(outgoingSessionId);
         clearHydratedToolsForSession(outgoingSessionId);
+        clearCacheClock(outgoingSessionId);
       }
       resetComputerUseLoopState();
     } catch (cleanErr: unknown) {
@@ -4811,33 +4816,45 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: 'Can only restart local Ollama instances' };
       }
 
-      // Stop Ollama (fixed args — no shell injection risk)
-      try {
-        execFileSync('pkill', ['-f', 'ollama serve'], { timeout: 5000 });
-      } catch (_killErr: unknown) { /* may not be running — continue */ }
+      // Stop Ollama (fixed args — no shell injection risk, non-blocking)
+      await new Promise<void>((resolve) => {
+        execFile('pkill', ['-f', 'ollama serve'], { timeout: 5000 }, () => resolve());
+      });
 
       // Wait for process to die
       await new Promise<void>(r => setTimeout(r, 1000));
 
       // Start Ollama with new env vars (spawn with arg array — no shell)
+      // Attach 'error' handler BEFORE unref() so ENOENT (ollama not on PATH)
+      // returns a structured error instead of crashing Electron via uncaughtException.
+      let spawnErr: Error | null = null;
       const child = spawn('ollama', ['serve'], {
         detached: true,
         stdio: 'ignore',
         env: { ...process.env, ...env },
+      });
+      child.on('error', (err) => {
+        spawnErr = err;
       });
       child.unref();
 
       // Wait up to 30 seconds for Ollama to be ready
       for (let i = 0; i < 30; i++) {
         await new Promise<void>(r => setTimeout(r, 1000));
+        if (spawnErr) {
+          return { success: false, error: `Failed to start Ollama: ${(spawnErr as Error).message}` };
+        }
         try {
-          const res = await fetch(baseUrl + '/api/version');
+          const res = await fetch(baseUrl + '/api/version', { signal: AbortSignal.timeout(2_000) });
           if (res.ok) {
             return { success: true, envApplied: env };
           }
         } catch (_fetchErr: unknown) { /* not ready yet */ }
       }
 
+      if (spawnErr) {
+        return { success: false, error: `Failed to start Ollama: ${(spawnErr as Error).message}` };
+      }
       return { success: false, error: 'Ollama did not respond after restart (30s timeout)' };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

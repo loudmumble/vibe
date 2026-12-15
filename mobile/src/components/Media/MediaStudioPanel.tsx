@@ -312,7 +312,7 @@ export function MediaStudioPanel() {
     await load();
   };
 
-  const parsedGraph = parseMobileWorkflowGraph(graphJson);
+  const parsedGraph = React.useMemo(() => parseMobileWorkflowGraph(graphJson), [graphJson]);
 
   return (
     <View style={styles.container}>

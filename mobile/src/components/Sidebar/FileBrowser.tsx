@@ -56,8 +56,8 @@ export function FileBrowser({ onFileOpened }: FileBrowserProps = {}) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const isAtRoot = currentUri === Paths.document.uri;
-  const { addFile } = useEditorStore();
-  const { setActivePanel } = useLayoutStore();
+  const addFile = useEditorStore((s) => s.addFile);
+  const setActivePanel = useLayoutStore((s) => s.setActivePanel);
 
   // Remote (desktop host) browse — over the bridge via rpc('file:list-dir' | 'file:read').
   const [source, setSource] = useState<FileSource>('phone');

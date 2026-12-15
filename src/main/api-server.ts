@@ -54,6 +54,7 @@ const sseClients = new Set<http.ServerResponse>();
 /** Generic event subscribers (all push channels) for the /api/events SSE stream. */
 const eventClients = new Set<http.ServerResponse>();
 let eventBusWired = false;
+let eventBusUnsubscribe: (() => void) | null = null;
 
 /** Reference to the orchestrator IPC module's run function, set via wireOrchestrator() */
 let orchestratorRunFn: ((agentId: string, prompt: string, sessionId?: string) => Promise<{ sessionId?: string; error?: string }>) | null = null;
@@ -226,14 +227,6 @@ export function tokenlessRejection(headers: http.IncomingHttpHeaders): string | 
   if (hostHeader && originUrl.host.toLowerCase() === hostHeader.toLowerCase()) return null;
   return 'Origin "' + origin + '" is not allowed';
 }
-
-function isLoopbackAddress(address: string | undefined): boolean {
-  if (!address) return false;
-  const bare = address.startsWith('::ffff:') ? address.slice(7) : address;
-  return bare === '::1' || /^127\./.test(bare);
-}
-
-const TOKENLESS_HINT = ' — set a token in Settings → Mobile and send it with the request';
 
 function safeTokenCompare(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -423,8 +416,13 @@ async function handleProcesses(action: string, req: http.IncomingMessage, res: h
     }
     // Safety: verify the process belongs to the current user before killing
     try {
-      const { execFileSync } = await import('child_process');
-      const psOut = execFileSync('ps', ['-o', 'user=', '-p', String(pid)], { timeout: 3000 }).toString().trim();
+      const { execFile } = await import('child_process');
+      const psOut = await new Promise<string>((resolve, reject) => {
+        execFile('ps', ['-o', 'user=', '-p', String(pid)], { timeout: 3000 }, (err, stdout) => {
+          if (err) reject(err);
+          else resolve(String(stdout ?? '').trim());
+        });
+      });
       if (psOut !== os.userInfo().username) {
         jsonResponse(res, 403, { success: false, error: 'PID does not belong to current user' });
         return;
@@ -884,7 +882,8 @@ function handleEventStream(req: http.IncomingMessage, res: http.ServerResponse):
 function wireEventBus(): void {
   if (eventBusWired) return;
   eventBusWired = true;
-  onClientEmit((channel, args) => {
+  eventBusUnsubscribe = onClientEmit((channel, args) => {
+    if (eventClients.size === 0) return;
     const payload = `data: ${JSON.stringify({ channel, args })}\n\n`;
     for (const client of eventClients) {
       try {
@@ -1217,6 +1216,7 @@ function startWSServer(): void {
  * Called from the orchestrator IPC layer's webContents.send intercept.
  */
 export function broadcastStreamEvent(event: OrchestratorStreamEvent): void {
+  if (sseClients.size === 0) return;
   const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const client of sseClients) {
     try {
@@ -1292,6 +1292,12 @@ export function apiServerStatus(): { running: boolean; host: string; apiPort: nu
  * Gracefully shut down both servers and await socket release.
  */
 export async function stopApiServer(): Promise<void> {
+  if (eventBusUnsubscribe) {
+    try { eventBusUnsubscribe(); } catch { /* ignore */ }
+    eventBusUnsubscribe = null;
+  }
+  eventBusWired = false;
+
   // Close SSE connections
   for (const client of [...sseClients, ...eventClients]) {
     try { client.end(); } catch (err: unknown) {

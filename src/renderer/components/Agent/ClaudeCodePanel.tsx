@@ -400,11 +400,11 @@ const SettingsDrawer: React.FC<{
           <label className="text-subtext0 block mb-2 font-semibold">Permission Mode</label>
           <div className="space-y-1">
             {([
-              { value: 'auto' as const, label: 'Auto', desc: 'LLM classifier predicts approvals — recommended', color: 'green' },
-              { value: 'acceptEdits' as const, label: 'Accept Edits', desc: 'Auto-approves file edits in working directory', color: 'teal' },
-              { value: 'plan' as const, label: 'Plan', desc: 'Read-only — no writes or execution allowed', color: 'blue' },
-              { value: 'default' as const, label: 'Default', desc: 'Asks permission for every action', color: 'subtext0' },
-              { value: 'bypassPermissions' as const, label: 'Bypass All', desc: 'Skip ALL permission checks — dangerous', color: 'red' },
+              { value: 'auto' as const, label: 'Auto', desc: 'LLM classifier predicts approvals — recommended', activeClass: 'border-green bg-surface1 text-green' },
+              { value: 'acceptEdits' as const, label: 'Accept Edits', desc: 'Auto-approves file edits in working directory', activeClass: 'border-teal bg-surface1 text-teal' },
+              { value: 'plan' as const, label: 'Plan', desc: 'Read-only — no writes or execution allowed', activeClass: 'border-blue bg-surface1 text-blue' },
+              { value: 'default' as const, label: 'Default', desc: 'Asks permission for every action', activeClass: 'border-subtext0 bg-surface1 text-subtext0' },
+              { value: 'bypassPermissions' as const, label: 'Bypass All', desc: 'Skip ALL permission checks — dangerous', activeClass: 'border-red bg-surface1 text-red' },
             ]).map(pm => (
               <button
                 key={pm.value}
@@ -415,7 +415,7 @@ const SettingsDrawer: React.FC<{
                 }}
                 className={`w-full text-left px-2 py-1.5 rounded border text-[10px] transition-colors ${
                   optConfig.permissionMode === pm.value
-                    ? `border-${pm.color} bg-surface1 text-${pm.color}`
+                    ? pm.activeClass
                     : 'border-surface1 text-overlay0 bg-surface0 hover:bg-surface1'
                 }`}
               >
@@ -644,19 +644,30 @@ const SuggestionChipsPanel: React.FC<{
   onFire: (tool: string) => void;
 }> = ({ chips, onDismiss, onDismissAll, onFire }) => {
   const [countdowns, setCountdowns] = useState<Record<string, number>>({});
+  const firedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    const hasAutoFire = chips.some((c) => Boolean(c.autoFireAt));
+    if (!hasAutoFire) {
+      setCountdowns((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
     const interval = setInterval(() => {
       const now = Date.now();
       const updated: Record<string, number> = {};
+      const toFire: string[] = [];
       chips.forEach((c: SuggestionChip) => {
         if (c.autoFireAt) {
           const remaining = Math.max(0, c.autoFireAt - now);
           updated[c.id] = remaining;
-          if (remaining === 0) onFire(c.tool);
+          if (remaining === 0 && !firedIdsRef.current.has(c.id)) {
+            firedIdsRef.current.add(c.id);
+            toFire.push(c.tool);
+          }
         }
       });
       setCountdowns(updated);
+      for (const tool of toFire) onFire(tool);
     }, 500);
     return () => clearInterval(interval);
   }, [chips, onFire]);
@@ -910,46 +921,36 @@ export const ClaudeCodePanel: React.FC = () => {
     // Parse and append stream events to display list
     const onEvent = (raw: Record<string, unknown>) => {
       const ev = raw as CCStreamEvent;
-      setEntries(prev => {
-        const next = [...prev];
+      const appended: DisplayEntry[] = [];
 
-        if (ev.type === 'system') {
-          const se = ev as CCSystemEvent;
-          if (se.subtype === 'init') {
-            setSessionId(se.session_id);
-            next.push({ kind: 'session_init', sessionId: se.session_id, id: nextId() });
+      if (ev.type === 'system') {
+        const se = ev as CCSystemEvent;
+        if (se.subtype === 'init') {
+          setSessionId(se.session_id);
+          appended.push({ kind: 'session_init', sessionId: se.session_id, id: nextId() });
+        }
+      } else if (ev.type === 'assistant') {
+        const ae = ev as CCAssistantEvent;
+        for (const block of ae.message.content) {
+          if (block.type === 'text' && block.text.trim()) {
+            appended.push({ kind: 'text', text: block.text, id: nextId() });
+          } else if (block.type === 'tool_use') {
+            appended.push({ kind: 'tool_use', toolId: block.id, name: block.name, input: block.input, id: nextId() });
           }
-          return next;
         }
+      } else if (ev.type === 'tool_result') {
+        const tr = ev as CCToolResultEvent;
+        appended.push({ kind: 'tool_result', toolId: tr.tool_use_id, content: tr.content ?? '', isError: tr.is_error, id: nextId() });
+      } else if (ev.type === 'result') {
+        const re = ev as CCResultEvent;
+        if (re.num_turns) setTurnCount(re.num_turns);
+        if (re.total_cost_usd) setTotalCost(re.total_cost_usd);
+        appended.push({ kind: 'result', text: re.result ?? '', cost: re.total_cost_usd, turns: re.num_turns, isError: re.is_error, id: nextId() });
+      }
 
-        if (ev.type === 'assistant') {
-          const ae = ev as CCAssistantEvent;
-          for (const block of ae.message.content) {
-            if (block.type === 'text' && block.text.trim()) {
-              next.push({ kind: 'text', text: block.text, id: nextId() });
-            } else if (block.type === 'tool_use') {
-              next.push({ kind: 'tool_use', toolId: block.id, name: block.name, input: block.input, id: nextId() });
-            }
-          }
-          return next;
-        }
-
-        if (ev.type === 'tool_result') {
-          const tr = ev as CCToolResultEvent;
-          next.push({ kind: 'tool_result', toolId: tr.tool_use_id, content: tr.content ?? '', isError: tr.is_error, id: nextId() });
-          return next;
-        }
-
-        if (ev.type === 'result') {
-          const re = ev as CCResultEvent;
-          if (re.num_turns) setTurnCount(re.num_turns);
-          if (re.total_cost_usd) setTotalCost(re.total_cost_usd);
-          next.push({ kind: 'result', text: re.result ?? '', cost: re.total_cost_usd, turns: re.num_turns, isError: re.is_error, id: nextId() });
-          return next;
-        }
-
-        return next;
-      });
+      if (appended.length > 0) {
+        setEntries((prev) => [...prev, ...appended]);
+      }
     };
 
     const onStatus = (s: Record<string, unknown>) => {

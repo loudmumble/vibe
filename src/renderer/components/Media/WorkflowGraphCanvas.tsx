@@ -127,31 +127,61 @@ export const WorkflowGraphCanvas: React.FC<WorkflowGraphCanvasProps> = ({
     };
   };
 
-  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragEventRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
+  const flushDragFrame = () => {
+    dragRafRef.current = null;
     const mode = dragModeRef.current;
-    if (!mode) return;
+    const pt = pendingDragEventRef.current;
+    if (!mode || !pt) return;
     if (mode.kind === 'pan') {
       setPan({
-        x: mode.origPanX + (e.clientX - mode.startX),
-        y: mode.origPanY + (e.clientY - mode.startY),
+        x: mode.origPanX + (pt.clientX - mode.startX),
+        y: mode.origPanY + (pt.clientY - mode.startY),
       });
     } else {
-      const dx = mode.origDx + (e.clientX - mode.startX) / zoom;
-      const dy = mode.origDy + (e.clientY - mode.startY) / zoom;
+      const dx = mode.origDx + (pt.clientX - mode.startX) / zoom;
+      const dy = mode.origDy + (pt.clientY - mode.startY) / zoom;
       setNodeOffsets((prev) => ({ ...prev, [mode.nodeId]: { dx, dy } }));
+    }
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragModeRef.current) return;
+    pendingDragEventRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (dragRafRef.current === null) {
+      dragRafRef.current = window.requestAnimationFrame(flushDragFrame);
     }
   };
 
   const handleViewportPointerUp = () => {
     dragModeRef.current = null;
+    pendingDragEventRef.current = null;
+    if (dragRafRef.current !== null) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaY) < 4) return;
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.91;
-    setZoom((z) => Number(Math.max(0.25, Math.min(2.0, z * factor)).toFixed(2)));
-  };
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaY) < 4) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.1 : 0.91;
+      setZoom((z) => Number(Math.max(0.25, Math.min(2.0, z * factor)).toFixed(2)));
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onNativeWheel);
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+    };
+  }, [parsed.ok]);
 
   if (!parsed.ok) {
     return (
@@ -237,7 +267,6 @@ export const WorkflowGraphCanvas: React.FC<WorkflowGraphCanvasProps> = ({
           onPointerMove={handleViewportPointerMove}
           onPointerUp={handleViewportPointerUp}
           onPointerCancel={handleViewportPointerUp}
-          onWheel={handleWheel}
           className={`relative overflow-hidden select-none cursor-grab active:cursor-grabbing ${
             compact ? 'h-64 w-full' : 'flex-1 h-full'
           }`}

@@ -95,12 +95,13 @@ const FILE_PATH_REGEX = /[\w\/.-]+\.\w{1,5}/g;
 
 export class MemoryStore {
   private entries: MemoryEntry[] = [];
-  private dirty: boolean = false;
   private readonly baseDir: string;
   private readonly memoryFilePath: string;
   private readonly dbFilePath: string;
   /** SQLite handle when the native binding loaded; null → JSON fallback. */
   private db: SqliteDb | null = null;
+  /** Last observed SQLite PRAGMA data_version to avoid redundant full table reloads. */
+  private lastSqliteDataVersion: number | null = null;
   /** Last observed mtimeMs for JSON fallback external-write detection. */
   private lastJsonMtimeMs: number = 0;
   /** In-memory cache mapping memory entry ID → unit-normalized Float32Array embedding. */
@@ -512,7 +513,7 @@ export class MemoryStore {
     for (const entry of this.entries) {
       const entryAge = now - new Date(entry.createdAt).getTime();
       if (entryAge > SEVEN_DAYS_MS) {
-        const newScore = Math.max(0.1, entry.relevanceScore - 0.1);
+        const newScore = Math.max(0, entry.relevanceScore - 0.1);
         const rounded = Math.round(newScore * 100) / 100;
         if (rounded !== entry.relevanceScore) {
           entry.relevanceScore = rounded;
@@ -560,9 +561,11 @@ export class MemoryStore {
    * Prioritizes: pinned > instructions > recent > frequently referenced.
    * Respects MAX_CONTEXT_CHARS to avoid bloating the prompt.
    */
-  buildContextBlock(): string {
+  buildContextBlock(options?: { recordReference?: boolean }): string {
     this.refreshFromDisk();
     if (this.entries.length === 0) return '';
+
+    const recordReference = options?.recordReference !== false;
 
     // Score and sort entries for relevance
     const scored = this.entries.map((entry) => ({
@@ -582,17 +585,21 @@ export class MemoryStore {
       lines.push(line);
       totalChars += line.length + 1; // +1 for newline
 
-      // Mark as referenced
-      entry.lastReferencedAt = new Date().toISOString();
-      entry.referenceCount++;
-      entry.updatedAt = Date.now();
-      referenced.push(entry);
+      if (recordReference) {
+        // Mark as referenced
+        entry.lastReferencedAt = new Date().toISOString();
+        entry.referenceCount++;
+        entry.updatedAt = Date.now();
+        referenced.push(entry);
+      }
     }
 
     if (lines.length === 0) return '';
 
     // Save updated reference counts incrementally
-    this.persistUpsert(referenced);
+    if (referenced.length > 0) {
+      this.persistUpsert(referenced);
+    }
 
     return [
       '## User Context (persistent memory)',
@@ -776,13 +783,19 @@ export class MemoryStore {
     }
   }
 
-  private cosineSimilarity(a: Float32Array, b: Float32Array): number {
-    return this.dotProduct(this.normalizeEmbedding(a), this.normalizeEmbedding(b));
-  }
-
   // ═══════════════════════════════════════════════════════════════════════════
   // Persistence
   // ═══════════════════════════════════════════════════════════════════════════
+
+  private readSqliteDataVersion(): number | null {
+    if (!this.db || typeof this.db.pragma !== 'function') return null;
+    try {
+      const v = this.db.pragma('data_version', { simple: true });
+      return typeof v === 'number' ? v : null;
+    } catch {
+      return null;
+    }
+  }
 
   private load(): void {
     if (this.db) {
@@ -796,13 +809,20 @@ export class MemoryStore {
   /**
    * Reload latest rows from the shared store so concurrent processes (e.g. the
    * Electron app and standalone memory-mcp-server) observe each other's writes
-   * without clobbering.
+   * without clobbering. Uses SQLite's O(1) PRAGMA data_version check to skip
+   * full table reloads and embedding re-normalization when no external writes
+   * occurred.
    */
   private refreshFromDisk(): void {
     if (this.db) {
       try {
+        const currentVer = this.readSqliteDataVersion();
+        if (currentVer !== null && currentVer === this.lastSqliteDataVersion) {
+          return;
+        }
         const rows = this.db.prepare('SELECT * FROM thoughts').all() as Record<string, unknown>[];
         this.entries = rows.map((r) => this.rowToEntry(r));
+        this.lastSqliteDataVersion = currentVer;
         this.rebuildEmbeddingCache();
       } catch (err: unknown) {
         log.warn('[MemoryStore] Failed to refresh from SQLite:', err);
@@ -826,7 +846,6 @@ export class MemoryStore {
     if (this.db) {
       this.upsertRowsSqlite(entries);
     } else {
-      this.dirty = true;
       this.saveToJson();
     }
   }
@@ -836,7 +855,6 @@ export class MemoryStore {
     if (this.db) {
       this.deleteRowsSqlite(ids);
     } else {
-      this.dirty = true;
       this.saveToJson();
     }
   }
@@ -847,10 +865,11 @@ export class MemoryStore {
   private rowToEntry(row: Record<string, unknown>): MemoryEntry {
     let embedding: Float32Array | undefined;
     const blob = row.embedding;
-    if (blob && Buffer.isBuffer(blob)) {
-      // Copy out of better-sqlite3's (possibly pooled) buffer before viewing.
-      const copy = Buffer.from(blob);
-      embedding = new Float32Array(copy.buffer, copy.byteOffset, copy.byteLength / 4);
+    if (blob && Buffer.isBuffer(blob) && blob.byteLength >= 4 && blob.byteLength % 4 === 0) {
+      // Allocate a dedicated 4-byte-aligned ArrayBuffer (Buffer.from may slice an unaligned slab).
+      const arr = new Float32Array(blob.byteLength / 4);
+      new Uint8Array(arr.buffer).set(blob);
+      embedding = arr;
     }
     return {
       id: row.id as string,
@@ -876,6 +895,7 @@ export class MemoryStore {
       this.migrateJsonIntoSqlite();
       const rows = this.db.prepare('SELECT * FROM thoughts').all() as Record<string, unknown>[];
       this.entries = rows.map((r) => this.rowToEntry(r));
+      this.lastSqliteDataVersion = this.readSqliteDataVersion();
     } catch (err: unknown) {
       log.warn('[MemoryStore] Failed to load from SQLite, falling back to JSON:', err);
       this.db = null;
@@ -961,7 +981,6 @@ export class MemoryStore {
         for (const e of batch) upsert.run(this.entryToRow(e));
       });
       tx(entries);
-      this.dirty = false;
     } catch (err: unknown) {
       log.error('[MemoryStore] Failed to upsert rows to SQLite:', err);
     }
@@ -976,7 +995,6 @@ export class MemoryStore {
         for (const id of batch) del.run(id);
       });
       tx(ids);
-      this.dirty = false;
     } catch (err: unknown) {
       log.error('[MemoryStore] Failed to delete rows from SQLite:', err);
     }
@@ -1009,7 +1027,6 @@ export class MemoryStore {
       // If we migrated from v1, persist the v2 format
       if (data.version === 1) {
         log.info('[MemoryStore] Migrated v1 memory data to v2');
-        this.dirty = true;
         this.saveToJson();
       }
     } catch (err: unknown) {
@@ -1044,7 +1061,6 @@ export class MemoryStore {
       writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
       renameSync(tmpPath, this.memoryFilePath);
       try { this.lastJsonMtimeMs = statSync(this.memoryFilePath).mtimeMs; } catch { /* ignore */ }
-      this.dirty = false;
     } catch (err: unknown) {
       log.error('[MemoryStore] Failed to save memory file:', err);
     }

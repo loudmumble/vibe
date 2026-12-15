@@ -301,7 +301,17 @@ export const vibeApi = {
     safeRpc<{ success: boolean; sessionId?: string; error?: string }>('orchestrator:fork-session'),
 
   listUndoTurns: () =>
-    safeRpc<{ success?: boolean; turns?: Array<{ id: string; label?: string; timestamp?: number }> }>('orchestrator:undo-turns'),
+    safeRpc<{
+      success?: boolean;
+      turns?: Array<{
+        turnEntryId?: string;
+        id?: string;
+        parentEntryId?: string;
+        fileCount?: number;
+        label?: string;
+        timestamp?: number;
+      }>;
+    }>('orchestrator:undo-turns'),
 
   undoTurn: (turnEntryId: string, mode: 'conversation' | 'full' = 'conversation') =>
     safeRpc<{ success: boolean; error?: string }>('orchestrator:undo', [turnEntryId, mode]),
