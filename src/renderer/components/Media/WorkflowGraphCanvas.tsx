@@ -156,12 +156,15 @@ export const WorkflowGraphCanvas: React.FC<WorkflowGraphCanvasProps> = ({
   };
 
   const handleViewportPointerUp = () => {
-    dragModeRef.current = null;
-    pendingDragEventRef.current = null;
     if (dragRafRef.current !== null) {
       window.cancelAnimationFrame(dragRafRef.current);
       dragRafRef.current = null;
     }
+    if (dragModeRef.current && pendingDragEventRef.current) {
+      flushDragFrame();
+    }
+    dragModeRef.current = null;
+    pendingDragEventRef.current = null;
   };
 
   useEffect(() => {

@@ -151,22 +151,26 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('file:read', async (_e, filePath: string) => {
     try {
+      const PROBE_BYTES = 8192;
       const fh = await fs.promises.open(filePath, 'r');
       let stat: fs.Stats;
       let probeBuf: Buffer;
       let probeRead: number;
       try {
         stat = await fh.stat();
-        const probeSize = Math.min(stat.size, 8192);
-        probeBuf = Buffer.alloc(probeSize);
-        const res = probeSize > 0 ? await fh.read(probeBuf, 0, probeSize, 0) : { bytesRead: 0 };
+        probeBuf = Buffer.alloc(PROBE_BYTES);
+        const res = await fh.read(probeBuf, 0, PROBE_BYTES, 0);
         probeRead = res.bytesRead;
 
-        if (isBinaryBuffer(probeBuf.subarray(0, probeRead))) {
+        if (probeRead > 0 && isBinaryBuffer(probeBuf.subarray(0, probeRead))) {
           // Read at most 1 MB for binary hex dumps instead of loading huge binaries into RAM.
-          const readLen = Math.min(stat.size, MAX_BINARY_HEX_READ_BYTES);
+          const readLen = stat.size > 0
+            ? Math.min(stat.size, MAX_BINARY_HEX_READ_BYTES)
+            : MAX_BINARY_HEX_READ_BYTES;
           let binBuf: Buffer;
-          if (readLen <= probeRead) {
+          if (probeRead < PROBE_BYTES && (stat.size === 0 || stat.size <= probeRead)) {
+            binBuf = probeBuf.subarray(0, probeRead);
+          } else if (readLen <= probeRead) {
             binBuf = probeBuf.subarray(0, readLen);
           } else {
             binBuf = Buffer.alloc(readLen);
@@ -179,23 +183,27 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
             }
             binBuf = binBuf.subarray(0, offset);
           }
-          const hexContent = hexDump(binBuf, MAX_BINARY_HEX_READ_BYTES, stat.size);
+          const reportedSize = stat.size > 0 ? stat.size : binBuf.length;
+          const hexContent = hexDump(binBuf, MAX_BINARY_HEX_READ_BYTES, reportedSize);
           return {
             success: true,
             content: hexContent,
             isBinary: true,
-            fileSize: stat.size,
-            message: `Binary file (${stat.size.toLocaleString()} bytes). Showing hex dump.`,
+            fileSize: reportedSize,
+            message: `Binary file (${reportedSize.toLocaleString()} bytes). Showing hex dump.`,
           };
         }
       } finally {
         await fh.close();
       }
 
-      // For text files, decode as UTF-8
-      const content = stat.size <= probeRead
-        ? probeBuf.subarray(0, probeRead).toString('utf-8')
-        : await fs.promises.readFile(filePath, 'utf-8');
+      // For text files, reuse the probe buffer only when EOF was reached during the probe;
+      // files reporting stat.size === 0 (e.g. procfs/sysfs) that filled the probe buffer
+      // still fall through to full readFile.
+      const content =
+        probeRead < PROBE_BYTES && (stat.size === 0 || stat.size <= probeRead)
+          ? probeBuf.subarray(0, probeRead).toString('utf-8')
+          : await fs.promises.readFile(filePath, 'utf-8');
       return { success: true, content, isBinary: false };
     } catch (err: unknown) {
       log.error('file:read', err);
@@ -474,42 +482,79 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
-  ipcMain.handle('git:stage', async (_e, cwd: string, files: string[]) => {
+  // Per-repository async mutation queue so concurrent stage/unstage/commit/checkout/patch
+  // requests targeting the same repository never race on .git/index.lock, while distinct
+  // repositories remain fully concurrent.
+  const gitMutationQueues = new Map<string, Promise<unknown>>();
+  const resolveGitQueueKey = async (dirPath: string): Promise<string> => {
+    const resolved = path.resolve(dirPath);
     try {
-      await execGitAsync(['add', '--', ...files], cwd, 30_000);
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
+      const top = (await execGitAsync(['-C', resolved, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
+      if (top) return path.resolve(top);
+    } catch {
+      // Fallback to normalized directory path if not yet a valid git repo
     }
+    return resolved;
+  };
+  const enqueueGitMutation = async <T>(dirPath: string, fn: () => Promise<T>): Promise<T> => {
+    const key = await resolveGitQueueKey(dirPath);
+    const prev = gitMutationQueues.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    gitMutationQueues.set(key, tail);
+    tail.finally(() => {
+      if (gitMutationQueues.get(key) === tail) {
+        gitMutationQueues.delete(key);
+      }
+    });
+    return next;
+  };
+
+  ipcMain.handle('git:stage', async (_e, cwd: string, files: string[]) => {
+    return enqueueGitMutation(cwd, async () => {
+      try {
+        await execGitAsync(['add', '--', ...files], cwd, 30_000);
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
+      }
+    });
   });
 
   ipcMain.handle('git:unstage', async (_e, cwd: string, files: string[]) => {
-    try {
-      let hasHead = true;
+    return enqueueGitMutation(cwd, async () => {
       try {
-        await execGitAsync(['rev-parse', '--verify', 'HEAD'], cwd, 10_000);
-      } catch {
-        hasHead = false;
+        let hasHead = true;
+        try {
+          await execGitAsync(['rev-parse', '--verify', 'HEAD'], cwd, 10_000);
+        } catch {
+          hasHead = false;
+        }
+        if (hasHead) {
+          await execGitAsync(['reset', '-q', 'HEAD', '--', ...files], cwd, 30_000);
+        } else {
+          // 0-commit repo: HEAD does not exist yet — remove from index via git rm --cached
+          await execGitAsync(['rm', '--cached', '-q', '-r', '--', ...files], cwd, 30_000);
+        }
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
       }
-      if (hasHead) {
-        await execGitAsync(['reset', '-q', 'HEAD', '--', ...files], cwd, 30_000);
-      } else {
-        // 0-commit repo: HEAD does not exist yet — remove from index via git rm --cached
-        await execGitAsync(['rm', '--cached', '-q', '-r', '--', ...files], cwd, 30_000);
-      }
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
-    }
+    });
   });
 
   ipcMain.handle('git:commit', async (_e, cwd: string, message: string) => {
-    try {
-      const { stdout } = await execGitAsync(['commit', '-m', message], cwd, 60_000);
-      return { success: true, output: stdout };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
-    }
+    return enqueueGitMutation(cwd, async () => {
+      try {
+        const { stdout } = await execGitAsync(['commit', '-m', message], cwd, 60_000);
+        return { success: true, output: stdout };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
+      }
+    });
   });
 
   ipcMain.handle('git:branches', async (_e, cwd: string) => {
@@ -525,15 +570,17 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle('git:checkout', async (_e, cwd: string, branch: string) => {
-    try {
-      if (typeof branch !== 'string' || !branch.trim() || branch.trim().startsWith('-')) {
-        return { success: false, error: `Invalid branch name: ${String(branch)}` };
-      }
-      const { stdout } = await execGitAsync(['checkout', branch.trim()], cwd, 30_000);
-      return { success: true, output: stdout };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
+    if (typeof branch !== 'string' || !branch.trim() || branch.trim().startsWith('-')) {
+      return { success: false, error: `Invalid branch name: ${String(branch)}` };
     }
+    return enqueueGitMutation(cwd, async () => {
+      try {
+        const { stdout } = await execGitAsync(['checkout', branch.trim()], cwd, 30_000);
+        return { success: true, output: stdout };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
+      }
+    });
   });
 
   // Remote operations. git writes progress/errors to stderr, so surface that.
@@ -593,25 +640,27 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   // Apply a (single-hunk) patch to the index (stage) or reverse it on the working tree (revert).
   ipcMain.handle('git:apply-patch', async (_e, absPath: string, patch: string, mode: 'stage' | 'revert' | 'unstage') => {
-    let tmp = '';
-    try {
-      const dir = path.dirname(absPath);
-      const root = (await execGitAsync(['-C', dir, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
-      tmp = path.join(os.tmpdir(), `vibe-hunk-${Date.now()}-${Math.random().toString(36).slice(2)}.patch`);
-      await fs.promises.writeFile(tmp, patch.endsWith('\n') ? patch : patch + '\n');
-      const args = ['-C', root, 'apply'];
-      if (mode === 'stage') args.push('--cached');
-      else if (mode === 'unstage') args.push('--cached', '-R');
-      else if (mode === 'revert') args.push('-R');
-      args.push(tmp);
-      await execGitAsync(args, undefined, 30_000);
-      return { success: true };
-    } catch (err: unknown) {
-      const e = err as { stderr?: Buffer | string; message?: string };
-      return { success: false, error: (e.stderr ?? '').toString().trim() || e.message || String(err) };
-    } finally {
-      if (tmp) { try { await fs.promises.unlink(tmp); } catch { /* ignore */ } }
-    }
+    const dir = path.dirname(absPath);
+    return enqueueGitMutation(dir, async () => {
+      let tmp = '';
+      try {
+        const root = (await execGitAsync(['-C', dir, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
+        tmp = path.join(os.tmpdir(), `vibe-hunk-${Date.now()}-${Math.random().toString(36).slice(2)}.patch`);
+        await fs.promises.writeFile(tmp, patch.endsWith('\n') ? patch : patch + '\n');
+        const args = ['-C', root, 'apply'];
+        if (mode === 'stage') args.push('--cached');
+        else if (mode === 'unstage') args.push('--cached', '-R');
+        else if (mode === 'revert') args.push('-R');
+        args.push(tmp);
+        await execGitAsync(args, undefined, 30_000);
+        return { success: true };
+      } catch (err: unknown) {
+        const e = err as { stderr?: Buffer | string; message?: string };
+        return { success: false, error: (e.stderr ?? '').toString().trim() || e.message || String(err) };
+      } finally {
+        if (tmp) { try { await fs.promises.unlink(tmp); } catch { /* ignore */ } }
+      }
+    });
   });
 
   ipcMain.handle('git:fetch', async (_e, cwd: string) => {

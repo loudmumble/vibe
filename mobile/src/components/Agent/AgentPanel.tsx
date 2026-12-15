@@ -13,6 +13,7 @@ import {
 } from '../../services/vibeApi';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { colors } from '../../theme/colors';
+import { selectLatestRewindTurnId } from './rewindUtils';
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -119,6 +120,8 @@ export function AgentPanel() {
 
   // Live Approvals, Background Activities, and MCP Elicitation
   const [pendingApprovals, setPendingApprovals] = useState<RemoteApprovalRequest[]>([]);
+  const [selectedApprovalOptions, setSelectedApprovalOptions] = useState<Record<string, string>>({});
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bgActivities, setBgActivities] = useState<RemoteBackgroundActivity[]>([]);
   const [passiveOptEnabled, setPassiveOptEnabled] = useState(false);
   const [llmMemoryEnabled, setLlmMemoryEnabled] = useState(false);
@@ -299,6 +302,12 @@ export function AgentPanel() {
         if (subType === 'approval_cancelled' && typeof ev.data.approvalId === 'string') {
           const cancelledId = ev.data.approvalId;
           setPendingApprovals((prev) => prev.filter((p) => p.approvalId !== cancelledId));
+          setSelectedApprovalOptions((prev) => {
+            if (!(cancelledId in prev)) return prev;
+            const next = { ...prev };
+            delete next[cancelledId];
+            return next;
+          });
           return;
         }
       }
@@ -359,6 +368,8 @@ export function AgentPanel() {
     });
     return () => {
       clearStreamFlush();
+      streamingTextRef.current = '';
+      setStreamingText('');
       off();
     };
   }, [addMessage, host, apiPort, useSSL, token]);
@@ -403,10 +414,21 @@ export function AgentPanel() {
   }, [input, isRunning, selectedAgent, maxIterations, autoApprove, engine, planMode, addMessage]);
 
   const handleApprovalDecision = useCallback(
-    async (req: RemoteApprovalRequest, approved: boolean, scope?: 'once' | 'run' | 'always') => {
-      const res = await vibeApi.respondApproval(req.approvalId, approved, scope);
+    async (req: RemoteApprovalRequest, approved: boolean, scope?: 'once' | 'run' | 'always', optionId?: string) => {
+      const isScoped = approved && (scope === 'run' || scope === 'always');
+      if (isScoped && !optionId) {
+        setError('Select a rule option before choosing Run or Always.');
+        return;
+      }
+      const res = await vibeApi.respondApproval(req.approvalId, approved, scope, isScoped ? optionId : undefined);
       if (res.success) {
         setPendingApprovals((prev) => prev.filter((p) => p.approvalId !== req.approvalId));
+        setSelectedApprovalOptions((prev) => {
+          if (!(req.approvalId in prev)) return prev;
+          const next = { ...prev };
+          delete next[req.approvalId];
+          return next;
+        });
         addMessage({
           role: 'system',
           content: `${approved ? 'Approved' : 'Denied'} ${req.toolName || req.toolId}${scope ? ` (${scope})` : ''}`,
@@ -478,8 +500,7 @@ export function AgentPanel() {
       return;
     }
     // Desktop undoManager.getUndoableTurns() returns most-recent turn first with `turnEntryId`
-    const latest = turns[0];
-    const turnId = latest?.turnEntryId ?? latest?.id;
+    const turnId = selectLatestRewindTurnId(turns);
     if (!turnId) {
       addMessage({ role: 'system', content: 'Rewind failed: missing turn identifier.' });
       return;
@@ -491,12 +512,25 @@ export function AgentPanel() {
     });
   }, [addMessage]);
 
+  // Throttle scroll-to-end without resetting an active timer during fast token streaming
   useEffect(() => {
-    if (messages.length > 0) {
-      const timer = setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
-      return () => clearTimeout(timer);
+    if (messages.length > 0 && scrollTimerRef.current === null) {
+      scrollTimerRef.current = setTimeout(() => {
+        scrollTimerRef.current = null;
+        listRef.current?.scrollToEnd({ animated: true });
+      }, 80);
     }
   }, [messages.length, streamingText]);
+
+  // Separate unmount cleanup for the throttled scroll timer
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current !== null) {
+        clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const currentAgent = agents.find((a) => a.id === selectedAgent) ?? AGENTS[0];
   const showSlashChips = input.startsWith('/');
@@ -758,49 +792,86 @@ export function AgentPanel() {
       )}
 
       {/* Live Tool Approval Cards */}
-      {pendingApprovals.map((req) => (
-        <View key={req.approvalId} style={styles.approvalCard}>
-          <View style={styles.approvalHeader}>
-            <Text style={styles.approvalTitle}>
-              🔐 Approval Required: {req.toolName || req.toolId}
-            </Text>
-            {req.kind && <Text style={styles.approvalBadge}>{req.kind.toUpperCase()}</Text>}
+      {pendingApprovals.map((req) => {
+        const offeredOptions = Array.isArray(req.options) ? req.options : [];
+        const selectedOptionId = selectedApprovalOptions[req.approvalId];
+        const canSendScoped = offeredOptions.length > 0 && Boolean(selectedOptionId);
+        return (
+          <View key={req.approvalId} style={styles.approvalCard}>
+            <View style={styles.approvalHeader}>
+              <Text style={styles.approvalTitle}>
+                🔐 Approval Required: {req.toolName || req.toolId}
+              </Text>
+              {req.kind && <Text style={styles.approvalBadge}>{req.kind.toUpperCase()}</Text>}
+            </View>
+            {req.reason && <Text style={styles.approvalReason}>{req.reason}</Text>}
+            {req.targetPath && <Text style={styles.approvalPath}>{req.targetPath}</Text>}
+            {req.args && (
+              <Text style={styles.approvalArgs} numberOfLines={4}>
+                {JSON.stringify(req.args, null, 2)}
+              </Text>
+            )}
+            {offeredOptions.length > 0 && (
+              <View style={styles.approvalOptionsWrap}>
+                <Text style={styles.approvalOptionHint}>Select rule for Run / Always:</Text>
+                <View style={styles.approvalOptionList}>
+                  {offeredOptions.map((opt) => {
+                    const active = selectedOptionId === opt.id;
+                    return (
+                      <TouchableOpacity
+                        key={opt.id}
+                        style={[styles.approvalOptionChip, active && styles.approvalOptionChipActive]}
+                        onPress={() =>
+                          setSelectedApprovalOptions((prev) => ({ ...prev, [req.approvalId]: opt.id }))
+                        }
+                      >
+                        <Text
+                          style={[styles.approvalOptionText, active && styles.approvalOptionTextActive]}
+                          numberOfLines={1}
+                        >
+                          {opt.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+            )}
+            <View style={styles.approvalActions}>
+              <TouchableOpacity
+                style={[styles.approvalBtn, styles.denyBtn]}
+                onPress={() => void handleApprovalDecision(req, false)}
+              >
+                <Text style={styles.denyBtnText}>Deny</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.approvalBtn, styles.allowBtn]}
+                onPress={() => void handleApprovalDecision(req, true, 'once')}
+              >
+                <Text style={styles.allowBtnText}>Once</Text>
+              </TouchableOpacity>
+              {offeredOptions.length > 0 && (
+                <>
+                  <TouchableOpacity
+                    style={[styles.approvalBtn, styles.allowBtn, !canSendScoped && styles.approvalBtnDisabled]}
+                    disabled={!canSendScoped}
+                    onPress={() => void handleApprovalDecision(req, true, 'run', selectedOptionId)}
+                  >
+                    <Text style={styles.allowBtnText}>Run</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.approvalBtn, styles.alwaysBtn, !canSendScoped && styles.approvalBtnDisabled]}
+                    disabled={!canSendScoped}
+                    onPress={() => void handleApprovalDecision(req, true, 'always', selectedOptionId)}
+                  >
+                    <Text style={styles.alwaysBtnText}>Always</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
           </View>
-          {req.reason && <Text style={styles.approvalReason}>{req.reason}</Text>}
-          {req.targetPath && <Text style={styles.approvalPath}>{req.targetPath}</Text>}
-          {req.args && (
-            <Text style={styles.approvalArgs} numberOfLines={4}>
-              {JSON.stringify(req.args, null, 2)}
-            </Text>
-          )}
-          <View style={styles.approvalActions}>
-            <TouchableOpacity
-              style={[styles.approvalBtn, styles.denyBtn]}
-              onPress={() => void handleApprovalDecision(req, false)}
-            >
-              <Text style={styles.denyBtnText}>Deny</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.approvalBtn, styles.allowBtn]}
-              onPress={() => void handleApprovalDecision(req, true, 'once')}
-            >
-              <Text style={styles.allowBtnText}>Once</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.approvalBtn, styles.allowBtn]}
-              onPress={() => void handleApprovalDecision(req, true, 'run')}
-            >
-              <Text style={styles.allowBtnText}>Run</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.approvalBtn, styles.alwaysBtn]}
-              onPress={() => void handleApprovalDecision(req, true, 'always')}
-            >
-              <Text style={styles.alwaysBtnText}>Always</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      ))}
+        );
+      })}
 
       {/* Messages Transcript */}
       <FlatList
@@ -1057,6 +1128,19 @@ const styles = StyleSheet.create({
     color: colors.subtext1, fontSize: 10, backgroundColor: colors.crust,
     padding: 6, borderRadius: 6, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
+  approvalOptionsWrap: { gap: 4, marginTop: 2 },
+  approvalOptionHint: { color: colors.subtext0, fontSize: 10 },
+  approvalOptionList: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  approvalOptionChip: {
+    paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6,
+    backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.surface1,
+  },
+  approvalOptionChipActive: {
+    backgroundColor: 'rgba(137,180,250,0.2)', borderColor: colors.blue,
+  },
+  approvalOptionText: { color: colors.subtext1, fontSize: 10 },
+  approvalOptionTextActive: { color: colors.blue, fontWeight: '700' },
+  approvalBtnDisabled: { opacity: 0.4 },
   approvalActions: { flexDirection: 'row', gap: 6, marginTop: 4 },
   approvalBtn: { flex: 1, paddingVertical: 7, borderRadius: 6, alignItems: 'center', borderWidth: 1 },
   denyBtn: { backgroundColor: 'rgba(243,139,168,0.14)', borderColor: colors.red },

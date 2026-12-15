@@ -1521,6 +1521,10 @@ export class SessionManager {
       manager.appendMessage(orchMsg);
     }
 
+    if (manager.sessionName) {
+      manager.appendCustom('session_name', { name: manager.sessionName });
+    }
+
     // Attach persistence paths and SQLite handle AFTER replay so future appends persist cleanly
     manager.sessionFile = jsonlPath;
     manager.transcriptFile = join(dir, `${sessionId}_full_transcript.md`);

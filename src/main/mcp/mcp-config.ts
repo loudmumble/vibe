@@ -84,7 +84,7 @@ function decryptSecretRecord(record: Record<string, string> | undefined): Record
   return out;
 }
 
-function readRawServers(): McpServerConfig[] {
+function readRawServersChecked(): { ok: true; servers: McpServerConfig[] } | { ok: false } {
   const configPath = getConfigPath();
   const trust = assertUserOwnedConfig(configPath, {
     baseDir: dirname(configPath),
@@ -93,26 +93,31 @@ function readRawServers(): McpServerConfig[] {
   });
   if (!trust.trusted) {
     log.warn(`[McpConfig] Refusing to load untrusted config ${configPath}: ${trust.reason}`);
-    return [];
+    return { ok: false };
   }
-  if (!existsSync(configPath)) return [];
+  if (!existsSync(configPath)) return { ok: true, servers: [] };
   try {
     const raw = readFileSync(configPath, 'utf8');
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed as McpServerConfig[];
+      return { ok: true, servers: parsed as McpServerConfig[] };
     }
     if (parsed && Array.isArray(parsed.servers)) {
-      return parsed.servers as McpServerConfig[];
+      return { ok: true, servers: parsed.servers as McpServerConfig[] };
     }
-    return [];
+    return { ok: true, servers: [] };
   } catch (err: unknown) {
     log.warn(
       `[McpConfig] Failed to read ${configPath}:`,
       err instanceof Error ? err.message : String(err),
     );
-    return [];
+    return { ok: false };
   }
+}
+
+function readRawServers(): McpServerConfig[] {
+  const res = readRawServersChecked();
+  return res.ok ? res.servers : [];
 }
 
 function writeRawServers(servers: McpServerConfig[]): void {
@@ -134,12 +139,24 @@ function writePreEncryptedServers(servers: McpServerConfig[]): void {
 
 /**
  * Fast, decryption-free check for whether a configured server exists and the
- * given tool is enabled. Uses an mtime+size cache over the raw config file so
- * hot-path MCP tool invocations avoid decrypting every server's secrets.
+ * given tool is enabled. Always enforces current file ownership/permission trust
+ * on every invocation (so external permission changes take effect immediately),
+ * caches only valid parsed metadata keyed by mtime+size, and leaves the cache
+ * invalid after any trust or read failure so lookups recover once repaired.
  */
 export function isMcpToolEnabledInConfig(serverId: string, toolName: string): boolean {
   const configPath = getConfigPath();
   try {
+    const trust = assertUserOwnedConfig(configPath, {
+      baseDir: dirname(configPath),
+      allowMissing: true,
+      strictMode: true,
+    });
+    if (!trust.trusted) {
+      rawMetaCache = null;
+      log.warn(`[McpConfig] Refusing to use untrusted config ${configPath}: ${trust.reason}`);
+      return false;
+    }
     if (!existsSync(configPath)) {
       rawMetaCache = null;
       return false;
@@ -151,9 +168,13 @@ export function isMcpToolEnabledInConfig(serverId: string, toolName: string): bo
       rawMetaCache.mtimeMs !== st.mtimeMs ||
       rawMetaCache.size !== st.size
     ) {
-      const rawServers = readRawServers();
+      const checked = readRawServersChecked();
+      if (!checked.ok) {
+        rawMetaCache = null;
+        return false;
+      }
       const map = new Map<string, Set<string>>();
-      for (const srv of rawServers) {
+      for (const srv of checked.servers) {
         map.set(srv.id, new Set(srv.disabledTools ?? []));
       }
       rawMetaCache = { configPath, mtimeMs: st.mtimeMs, size: st.size, disabledByServer: map };
@@ -162,6 +183,7 @@ export function isMcpToolEnabledInConfig(serverId: string, toolName: string): bo
     if (!disabled) return false;
     return !disabled.has(toolName);
   } catch {
+    rawMetaCache = null;
     return false;
   }
 }

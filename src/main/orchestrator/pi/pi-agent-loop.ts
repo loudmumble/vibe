@@ -199,7 +199,11 @@ export function extractMissingPathsFromOutput(output: string, cwd?: string): str
 
 export class PiAgentLoop {
   private readonly spendTracker = new SessionSpendTracker();
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly toolRegistry: ToolRegistry;
   private readonly sessionManager: SessionManager;
   private readonly modelManager: ModelManager;

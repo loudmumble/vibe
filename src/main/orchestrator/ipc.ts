@@ -267,6 +267,10 @@ function attachOrchestratorWindow(window: BrowserWindow): void {
 /** Rebind orchestrator stream/window reference when macOS recreates mainWindow on app activate. */
 export function setOrchestratorWindow(window: BrowserWindow): void {
   attachOrchestratorWindow(window);
+  orchestratorManager?.setWindow(window);
+  modelProbeEngine?.setWindow(window);
+  benchmarkRunner?.setWindow(window);
+  metaHarnessRunner?.setWindow(window);
 }
 let orchestratorCwd: string = '';
 let activeAgent: AgentId = 'sisyphus';

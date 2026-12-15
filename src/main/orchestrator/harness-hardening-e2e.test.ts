@@ -106,6 +106,29 @@ describe('Orchestrator Harness Hardening — Positive & Negative E2E Evals', () 
       // Verify truncated content produces strictly valid JSON without lone surrogates
       const toolContent = msgs[toolIdx].content ?? '';
       expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(toolContent)).toBe(false);
+
+      // Multi-tool active trailing round: budget applies across ALL tool results (not just last message)
+      const multiMsgs: ProviderMessage[] = [
+        { role: 'system', content: 'Sys' },
+        {
+          role: 'assistant',
+          content: 'Running 3 tools',
+          toolCalls: [
+            { id: 't1', name: 'read_file', arguments: { path: 'a.ts' } },
+            { id: 't2', name: 'read_file', arguments: { path: 'b.ts' } },
+            { id: 't3', name: 'read_file', arguments: { path: 'c.ts' } },
+          ],
+        },
+        { role: 'tool', toolCallId: 't1', toolName: 'read_file', content: 'X'.repeat(4000) },
+        { role: 'tool', toolCallId: 't2', toolName: 'read_file', content: 'Y'.repeat(4000) },
+        { role: 'tool', toolCallId: 't3', toolName: 'read_file', content: 'Z'.repeat(4000) },
+      ];
+      clampProviderMessagesToBudget(multiMsgs, 1200, 'hybrid', '[TestMultiTrailing]');
+      const multiTools = multiMsgs.filter((m) => m.role === 'tool');
+      expect(multiTools.map((m) => m.toolCallId)).toEqual(['t1', 't2', 't3']);
+      expect(multiTools[0].content!.length).toBeLessThan(4000);
+      expect(multiTools[1].content!.length).toBeLessThan(4000);
+      expect(multiTools[2].content!.length).toBeLessThan(4000);
     });
   });
 
@@ -346,6 +369,10 @@ describe('Orchestrator Harness Hardening — Positive & Negative E2E Evals', () 
         const ctx = loaded2!.buildSessionContext();
         const tr = ctx.messages.find((m) => m.role === 'tool');
         expect(tr?.toolName).toBe('grep_files');
+
+        // POSITIVE: First JSONL flush included session_name so title survives JSONL fast-path reload
+        const reloadedFromJsonl = SessionManager.loadPersistedSession(db, sid, sessionsDir);
+        expect(reloadedFromJsonl?.getSessionName()).toBe('Test SQLite Session');
       } finally {
         db.close();
       }
@@ -370,7 +397,7 @@ describe('Orchestrator Harness Hardening — Positive & Negative E2E Evals', () 
       expect(blockWithRef).toContain('Use Vitest for all unit tests');
       expect(store.get(m1.id)?.referenceCount).toBe(initialRef + 1);
 
-      // Verify decay expiration: old unpinned entry with low score expires, pinned entry survives
+      // Verify decay expiration: old unpinned entry with low score expires, pinned entry survives with floor >= 0.1
       const oldIso = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
       const unpinnedOld = await store.add({ type: 'project', content: 'Stale ephemeral note', pinned: false });
       const pinnedOld = await store.add({ type: 'instruction', content: 'Permanent rule', pinned: true });
@@ -387,8 +414,11 @@ describe('Orchestrator Harness Hardening — Positive & Negative E2E Evals', () 
 
       // POSITIVE: unpinned stale entry decayed from 0.1 -> 0 and was expired
       expect(store.get(unpinnedOld.id)).toBeUndefined();
-      // NEGATIVE: pinned old entry was NOT expired
+      // NEGATIVE: pinned old entry was NOT expired and retained its 0.1 floor & top priority
       expect(store.get(pinnedOld.id)).toBeDefined();
+      expect(store.get(pinnedOld.id)!.relevanceScore).toBeGreaterThanOrEqual(0.1);
+      const blockAfterDecay = store.buildContextBlock({ recordReference: false });
+      expect(blockAfterDecay.indexOf('Permanent rule')).toBeLessThan(blockAfterDecay.indexOf('Use Vitest'));
 
       // Verify embedding round-trip works across reloads without Float32Array alignment errors
       const emb = new Float32Array([0.25, 0.5, 0.75, 1.0]);

@@ -103,7 +103,11 @@ const MD_CHECKBOX_REGEX = /^[-*]\s+\[[ xX→>✓✔]\]\s+/m;
 // ─── LegacyAgentLoop ───────────────────────────────────────────────────────
 
 export class LegacyAgentLoop {
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly toolRegistry: ToolRegistry;
   private readonly sessionManager: SessionManager;
   private readonly modelManager: ModelManager;

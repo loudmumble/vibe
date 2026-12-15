@@ -757,6 +757,7 @@ export class McpClientManager {
     const nextRawTools = new Map<string, RawMcpTool>();
     const nextRegisteredIds = new Set<string>();
     const newPins: Record<string, string> = {};
+    const toolsToRegister: Array<{ tool: RawMcpTool; registeredId: string }> = [];
 
     for (const tool of rawToolList) {
       const schemaHash = computeToolSchemaHash(tool);
@@ -795,12 +796,18 @@ export class McpClientManager {
       });
 
       if (!isDisabled) {
-        this.registerTool(id, client, conn, tool, registeredId, nextRegisteredIds);
+        toolsToRegister.push({ tool, registeredId });
       }
     }
 
+    // Persist any newly discovered schema pins BEFORE registering tools in the
+    // registry so a failed pin write never leaves unpinned tools executable.
     if (Object.keys(newPins).length > 0) {
       setMcpToolPins(id, newPins);
+    }
+
+    for (const { tool, registeredId } of toolsToRegister) {
+      this.registerTool(id, client, conn, tool, registeredId, nextRegisteredIds);
     }
 
     // Unregister any previously registered tools that were removed, disabled, or quarantined

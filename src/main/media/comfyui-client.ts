@@ -232,9 +232,11 @@ export function extractPngMetadata(filePath: string): { prompt?: Record<string, 
         return {};
       }
 
+      const MAX_PNG_TOTAL_TEXT_READ_BYTES = 8 * 1024 * 1024;
       const stat = fs.fstatSync(fd);
       let offset = 8;
       let chunks = 0;
+      let totalTextBytesRead = 0;
       const chunkHdr = Buffer.alloc(8);
       const result: { prompt?: Record<string, unknown>; workflow?: Record<string, unknown> } = {};
       while (offset + 12 <= stat.size && chunks < MAX_PNG_CHUNKS) {
@@ -247,6 +249,10 @@ export function extractPngMetadata(filePath: string): { prompt?: Record<string, 
         if (dataEnd > stat.size || len > 0x7fffffff) break;
 
         if (type === 'tEXt' && len > 0 && len <= MAX_PNG_TEXT_CHUNK_BYTES) {
+          if (totalTextBytesRead + len > MAX_PNG_TOTAL_TEXT_READ_BYTES) {
+            break;
+          }
+          totalTextBytesRead += len;
           const payload = Buffer.alloc(len);
           if (fs.readSync(fd, payload, 0, len, dataStart) === len) {
             parsePngTextChunkPayload(payload, result);

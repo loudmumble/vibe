@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createDebouncedLocalStorage } from './stores/debouncedStorage';
 import { hasInlineXmlToolCall, formatStructuredToolArgs } from './components/shared/MarkdownMessage';
 
+import { selectLatestRewindTurnId } from '../../mobile/src/components/Agent/rewindUtils';
+
 describe('Renderer & Mobile Hardening — Positive & Negative E2E Evals', () => {
   // ── 1. createDebouncedLocalStorage: coalescing, dedup, flush, quota-error resilience ──
 
@@ -147,25 +149,24 @@ describe('Renderer & Mobile Hardening — Positive & Negative E2E Evals', () => 
   // ── 3. Mobile workflow graph parser & rewind/stream contract checks ──
 
   describe('Mobile AgentPanel & MediaStudioPanel hardening contracts', () => {
-    it('POSITIVE & NEGATIVE: rewind selects latest turnEntryId (turns[0]) and rejects empty/missing turnEntryId cleanly', () => {
-      // Mirrors the exact newest-first API contract returned by /api/rpc orchestrator:list-undo-turns
-      const selectLatestRewindId = (turns: Array<{ turnEntryId?: string }>): string | null => {
-        const latest = turns[0];
-        return latest?.turnEntryId ? latest.turnEntryId : null;
-      };
-
+    it('POSITIVE & NEGATIVE: production selectLatestRewindTurnId picks newest turnEntryId, supports legacy id fallback, and rejects empty/missing ids', () => {
       // POSITIVE: picks newest turn (index 0), NOT oldest (index length-1)
       expect(
-        selectLatestRewindId([
+        selectLatestRewindTurnId([
           { turnEntryId: 'turn-newest-3' },
           { turnEntryId: 'turn-mid-2' },
           { turnEntryId: 'turn-oldest-1' },
         ]),
       ).toBe('turn-newest-3');
 
-      // NEGATIVE: empty list or malformed turn object returns null safely
-      expect(selectLatestRewindId([])).toBeNull();
-      expect(selectLatestRewindId([{}])).toBeNull();
+      // POSITIVE: legacy `id` fallback when `turnEntryId` is absent
+      expect(selectLatestRewindTurnId([{ id: 'legacy-turn-9' }])).toBe('legacy-turn-9');
+
+      // NEGATIVE: empty list, null/undefined, or missing/blank identifiers return null safely
+      expect(selectLatestRewindTurnId([])).toBeNull();
+      expect(selectLatestRewindTurnId(null)).toBeNull();
+      expect(selectLatestRewindTurnId([{}])).toBeNull();
+      expect(selectLatestRewindTurnId([{ turnEntryId: '   ' }])).toBeNull();
     });
   });
 });

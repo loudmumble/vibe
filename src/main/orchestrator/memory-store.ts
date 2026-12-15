@@ -509,11 +509,12 @@ export class MemoryStore {
     const updated: MemoryEntry[] = [];
     const expiredIds: string[] = [];
 
-    // Pass 1: Decay old entries
+    // Pass 1: Decay old entries (preserve a 0.1 floor for pinned memories)
     for (const entry of this.entries) {
       const entryAge = now - new Date(entry.createdAt).getTime();
       if (entryAge > SEVEN_DAYS_MS) {
-        const newScore = Math.max(0, entry.relevanceScore - 0.1);
+        const floor = entry.pinned ? 0.1 : 0;
+        const newScore = Math.max(floor, entry.relevanceScore - 0.1);
         const rounded = Math.round(newScore * 100) / 100;
         if (rounded !== entry.relevanceScore) {
           entry.relevanceScore = rounded;
@@ -567,12 +568,15 @@ export class MemoryStore {
 
     const recordReference = options?.recordReference !== false;
 
-    // Score and sort entries for relevance
+    // Score and sort entries for relevance — pinned memories always rank ahead of ordinary ones
     const scored = this.entries.map((entry) => ({
       entry,
       score: this.scoreEntry(entry),
     }));
-    scored.sort((a, b) => b.score - a.score);
+    scored.sort((a, b) => {
+      if (a.entry.pinned !== b.entry.pinned) return a.entry.pinned ? -1 : 1;
+      return b.score - a.score;
+    });
 
     // Build context, respecting char limit
     const lines: string[] = [];
@@ -893,9 +897,10 @@ export class MemoryStore {
     if (!this.db) return;
     try {
       this.migrateJsonIntoSqlite();
+      const dataVersionBefore = this.readSqliteDataVersion();
       const rows = this.db.prepare('SELECT * FROM thoughts').all() as Record<string, unknown>[];
       this.entries = rows.map((r) => this.rowToEntry(r));
-      this.lastSqliteDataVersion = this.readSqliteDataVersion();
+      this.lastSqliteDataVersion = dataVersionBefore;
     } catch (err: unknown) {
       log.warn('[MemoryStore] Failed to load from SQLite, falling back to JSON:', err);
       this.db = null;
@@ -983,6 +988,8 @@ export class MemoryStore {
       tx(entries);
     } catch (err: unknown) {
       log.error('[MemoryStore] Failed to upsert rows to SQLite:', err);
+      this.lastSqliteDataVersion = null;
+      this.refreshFromDisk();
     }
   }
 
@@ -997,6 +1004,8 @@ export class MemoryStore {
       tx(ids);
     } catch (err: unknown) {
       log.error('[MemoryStore] Failed to delete rows from SQLite:', err);
+      this.lastSqliteDataVersion = null;
+      this.refreshFromDisk();
     }
   }
 

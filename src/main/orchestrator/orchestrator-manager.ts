@@ -77,6 +77,16 @@ export class OrchestratorManager {
     return this.options.providerRegistry;
   }
 
+  /** Rebind window reference across OrchestratorManager and all active engines without disposing them. */
+  public setWindow(window: BrowserWindow): void {
+    this.options.window = window;
+    for (const engine of Object.values(this.engines)) {
+      if (engine && typeof (engine as { setWindow?: (w: BrowserWindow) => void }).setWindow === 'function') {
+        (engine as { setWindow: (w: BrowserWindow) => void }).setWindow(window);
+      }
+    }
+  }
+
   public rebuildAll(): void {
     const oldEngines = this.engines;
 

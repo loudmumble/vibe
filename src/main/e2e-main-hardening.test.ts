@@ -345,6 +345,18 @@ describe('Main Process Hardening — Positive & Negative E2E Evals', () => {
 
   describe('MCP config batched pins and cached disable checks', () => {
     const testServerId = `e2e-hardening-mcp-${Date.now()}`;
+    let tmpHome = '';
+    let origHome: string | undefined;
+    let origUserProfile: string | undefined;
+
+    beforeEach(() => {
+      origHome = process.env.HOME;
+      origUserProfile = process.env.USERPROFILE;
+      tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-mcp-home-'));
+      fs.chmodSync(tmpHome, 0o700);
+      process.env.HOME = tmpHome;
+      process.env.USERPROFILE = tmpHome;
+    });
 
     afterEach(() => {
       try {
@@ -352,9 +364,21 @@ describe('Main Process Hardening — Positive & Negative E2E Evals', () => {
       } catch {
         // ignore
       }
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = origUserProfile;
+      if (tmpHome) {
+        try {
+          fs.rmSync(tmpHome, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+        tmpHome = '';
+      }
     });
 
-    it('POSITIVE & NEGATIVE: batches pinned tool hashes in one write and reflects live disabledTools toggles via cache invalidation', () => {
+    it('POSITIVE & NEGATIVE: batches pinned tool hashes, reflects live disabledTools toggles, and enforces current POSIX trust on cache hits', () => {
       upsertMcpServer({
         id: testServerId,
         name: 'E2E Hardening Test Server',
@@ -386,6 +410,15 @@ describe('Main Process Hardening — Positive & Negative E2E Evals', () => {
       // POSITIVE: Re-enabling restores true
       setMcpToolDisabled(testServerId, 'tool_alpha', false);
       expect(isMcpToolEnabledInConfig(testServerId, 'tool_alpha')).toBe(true);
+
+      // NEGATIVE & POSITIVE: External POSIX permission tampering fails closed even on cache hit, and recovers after repair
+      if (process.platform !== 'win32') {
+        const cfgFile = path.join(tmpHome, '.vibe', 'mcp-servers.json');
+        fs.chmodSync(cfgFile, 0o666);
+        expect(isMcpToolEnabledInConfig(testServerId, 'tool_alpha')).toBe(false);
+        fs.chmodSync(cfgFile, 0o600);
+        expect(isMcpToolEnabledInConfig(testServerId, 'tool_alpha')).toBe(true);
+      }
     });
   });
 
