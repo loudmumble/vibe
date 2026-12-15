@@ -37,16 +37,43 @@ const SERVERS: Record<string, ServerDef> = {
 /** Start-up can be slow (jdtls indexes the workspace on first launch), so `initialize` gets longer than ordinary requests. */
 const INIT_TIMEOUT_MS = 60_000;
 
+const LSP_CACHE_TTL_MS = 60_000;
+const MAX_ROOT_CACHE_ENTRIES = 256;
+const binExistsCache = new Map<string, { value: boolean; expiresAt: number }>();
+const resolveRootCache = new Map<string, { root: string; expiresAt: number }>();
+
+/** Clear cached binary/root lookups (called on LspManager.disposeAll and in tests). */
+export function clearLspCaches(): void {
+  binExistsCache.clear();
+  resolveRootCache.clear();
+}
+
 function binExists(cmd: string): boolean {
-  try { execFileSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }); return true; }
-  catch { return false; }
+  const now = Date.now();
+  const cached = binExistsCache.get(cmd);
+  if (cached && cached.expiresAt > now) return cached.value;
+  let found = false;
+  try { execFileSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }); found = true; }
+  catch { found = false; }
+  binExistsCache.set(cmd, { value: found, expiresAt: now + LSP_CACHE_TTL_MS });
+  return found;
 }
 
 /** Workspace root for a file: its git toplevel, else the containing directory. */
 export function resolveRoot(absPath: string): string {
   const dir = path.dirname(absPath);
-  try { return execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim() || dir; }
-  catch { return dir; }
+  const now = Date.now();
+  const cached = resolveRootCache.get(dir);
+  if (cached && cached.expiresAt > now) return cached.root;
+  let root = dir;
+  try { root = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim() || dir; }
+  catch { root = dir; }
+  if (resolveRootCache.size >= MAX_ROOT_CACHE_ENTRIES) {
+    const oldest = resolveRootCache.keys().next().value;
+    if (oldest !== undefined) resolveRootCache.delete(oldest);
+  }
+  resolveRootCache.set(dir, { root, expiresAt: now + LSP_CACHE_TTL_MS });
+  return root;
 }
 
 export function fileUri(absPath: string): string { return pathToFileURL(absPath).href; }
@@ -485,6 +512,7 @@ export class LspManager {
     for (const s of this.servers.values()) s.dispose();
     this.servers.clear();
     this.starting.clear();
+    clearLspCaches();
   }
 }
 

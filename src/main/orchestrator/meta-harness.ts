@@ -43,7 +43,11 @@ function isSafeMetaId(id: string): boolean {
 }
 
 export class MetaHarnessRunner {
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly toolRegistry: ToolRegistry;
   private readonly modelManager: ModelManager;
   private readonly providerRegistry: ProviderRegistry;

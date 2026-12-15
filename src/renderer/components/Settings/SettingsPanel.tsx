@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { VibeIcon } from '../VibeIcon';
 import { APP_VERSION } from '../../version';
 import type { MobileServerConfig } from '../../../main/mobile-server-config';
@@ -132,21 +133,82 @@ const SettingsPanel: React.FC = () => {
   const [presetPrompt, setPresetPrompt] = useState('');
   const [presetCategories, setPresetCategories] = useState<PromptCategory[]>([]);
 
-  const { stickyScroll, indentGuides, renderWhitespace, autoSaveMode, userSnippets, formatOnSave, lspServersEnabled,
-          setStickyScroll, setIndentGuides, setRenderWhitespace, setAutoSaveMode, setFormatOnSave, setLspServersEnabled,
-          addSnippet, removeSnippet } = useEditorStore();
-  const { fontSize, tabSize, wordWrap, minimap, lineNumbers, autocompleteEnabled,
-          aiActionsEnabled, lspCompletionsEnabled,
-          themeId, accentColor, fontFamily, uiZoom,
-          setFontSize, setTabSize, setWordWrap, setMinimap, setLineNumbers,
-          setAutocompleteEnabled, setAiActionsEnabled, setLspCompletionsEnabled,
-          setThemeId, setAccentColor, setFontFamily, setUiZoom } = useEditorStore();
-  const { setOllamaStatus, setAvailableModels,
-          systemPrompt, setSystemPrompt,
-          systemPromptPresets, activePresetId, categoryPromptMap,
-          addPreset, updatePreset, deletePreset, setActivePreset,
-          setCategoryPrompt } = useAIStore();
-  const { stats } = useGameStore();
+  const {
+    stickyScroll, indentGuides, renderWhitespace, autoSaveMode, userSnippets, formatOnSave, lspServersEnabled,
+    setStickyScroll, setIndentGuides, setRenderWhitespace, setAutoSaveMode, setFormatOnSave, setLspServersEnabled,
+    addSnippet, removeSnippet,
+    fontSize, tabSize, wordWrap, minimap, lineNumbers, autocompleteEnabled,
+    aiActionsEnabled, lspCompletionsEnabled,
+    themeId, accentColor, fontFamily, uiZoom,
+    setFontSize, setTabSize, setWordWrap, setMinimap, setLineNumbers,
+    setAutocompleteEnabled, setAiActionsEnabled, setLspCompletionsEnabled,
+    setThemeId, setAccentColor, setFontFamily, setUiZoom,
+  } = useEditorStore(
+    useShallow((s) => ({
+      stickyScroll: s.stickyScroll,
+      indentGuides: s.indentGuides,
+      renderWhitespace: s.renderWhitespace,
+      autoSaveMode: s.autoSaveMode,
+      userSnippets: s.userSnippets,
+      formatOnSave: s.formatOnSave,
+      lspServersEnabled: s.lspServersEnabled,
+      setStickyScroll: s.setStickyScroll,
+      setIndentGuides: s.setIndentGuides,
+      setRenderWhitespace: s.setRenderWhitespace,
+      setAutoSaveMode: s.setAutoSaveMode,
+      setFormatOnSave: s.setFormatOnSave,
+      setLspServersEnabled: s.setLspServersEnabled,
+      addSnippet: s.addSnippet,
+      removeSnippet: s.removeSnippet,
+      fontSize: s.fontSize,
+      tabSize: s.tabSize,
+      wordWrap: s.wordWrap,
+      minimap: s.minimap,
+      lineNumbers: s.lineNumbers,
+      autocompleteEnabled: s.autocompleteEnabled,
+      aiActionsEnabled: s.aiActionsEnabled,
+      lspCompletionsEnabled: s.lspCompletionsEnabled,
+      themeId: s.themeId,
+      accentColor: s.accentColor,
+      fontFamily: s.fontFamily,
+      uiZoom: s.uiZoom,
+      setFontSize: s.setFontSize,
+      setTabSize: s.setTabSize,
+      setWordWrap: s.setWordWrap,
+      setMinimap: s.setMinimap,
+      setLineNumbers: s.setLineNumbers,
+      setAutocompleteEnabled: s.setAutocompleteEnabled,
+      setAiActionsEnabled: s.setAiActionsEnabled,
+      setLspCompletionsEnabled: s.setLspCompletionsEnabled,
+      setThemeId: s.setThemeId,
+      setAccentColor: s.setAccentColor,
+      setFontFamily: s.setFontFamily,
+      setUiZoom: s.setUiZoom,
+    })),
+  );
+  const {
+    setOllamaStatus, setAvailableModels,
+    systemPrompt, setSystemPrompt,
+    systemPromptPresets, activePresetId, categoryPromptMap,
+    addPreset, updatePreset, deletePreset, setActivePreset,
+    setCategoryPrompt,
+  } = useAIStore(
+    useShallow((s) => ({
+      setOllamaStatus: s.setOllamaStatus,
+      setAvailableModels: s.setAvailableModels,
+      systemPrompt: s.systemPrompt,
+      setSystemPrompt: s.setSystemPrompt,
+      systemPromptPresets: s.systemPromptPresets,
+      activePresetId: s.activePresetId,
+      categoryPromptMap: s.categoryPromptMap,
+      addPreset: s.addPreset,
+      updatePreset: s.updatePreset,
+      deletePreset: s.deletePreset,
+      setActivePreset: s.setActivePreset,
+      setCategoryPrompt: s.setCategoryPrompt,
+    })),
+  );
+  const stats = useGameStore((s) => s.stats);
   const { level, progress } = calculateLevel(stats.xp);
 
   const {
@@ -166,7 +228,26 @@ const SettingsPanel: React.FC = () => {
     ollamaMaxLoadedModels,
     setOllamaMaxLoadedModels,
     detectedGpuCount,
-  } = useOrchestratorStore();
+  } = useOrchestratorStore(
+    useShallow((s) => ({
+      providers: s.providers,
+      googleAccounts: s.googleAccounts,
+      loadProviders: s.loadProviders,
+      loadProviderModels: s.loadProviderModels,
+      refreshModels: s.refreshModels,
+      startGoogleAuth: s.startGoogleAuth,
+      completeGoogleAuth: s.completeGoogleAuth,
+      removeGoogleAccount: s.removeGoogleAccount,
+      loadGoogleAccounts: s.loadGoogleAccounts,
+      ollamaParallelSlots: s.ollamaParallelSlots,
+      setOllamaParallelSlots: s.setOllamaParallelSlots,
+      kvCacheType: s.kvCacheType,
+      setKvCacheType: s.setKvCacheType,
+      ollamaMaxLoadedModels: s.ollamaMaxLoadedModels,
+      setOllamaMaxLoadedModels: s.setOllamaMaxLoadedModels,
+      detectedGpuCount: s.detectedGpuCount,
+    })),
+  );
 
   // Initialize provider state from loaded providers
   useEffect(() => {

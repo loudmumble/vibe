@@ -1107,7 +1107,11 @@ const BENCHMARK_TOOLS: UnifiedToolDef[] = [
 export class BenchmarkRunner {
   private readonly providerRegistry: ProviderRegistry;
   private readonly modelManager: ModelManager;
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly resultsDir: string;
   private activeRun: BenchmarkRun | null = null;
   private abortController: AbortController | null = null;

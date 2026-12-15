@@ -125,12 +125,24 @@ const TOOL_NAMES = [
 ];
 
 const TOOL_NAMES_PAT = TOOL_NAMES.join('|');
+const INLINE_XML_TOOL_RE = new RegExp(`<(${TOOL_NAMES_PAT})([^>]*)>([\\s\\S]*?)<\\/\\1>`, 'g');
+const TOOL_NAME_REGEX_CACHE = new Map<string, RegExp>();
+const ARG_TAG_REGEXES: ReadonlyArray<RegExp> = [
+  'command', 'cmd', 'path', 'task', 'content', 'query', 'pattern', 'input',
+].map((tag) => new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`));
 
 /** True when `content` already contains an inline XML `<toolName>...</toolName>` block that AssistantContent will render. */
 export function hasInlineXmlToolCall(content: string, toolName: string): boolean {
   if (!content || !toolName) return false;
-  const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`, 'i').test(content);
+  let re = TOOL_NAME_REGEX_CACHE.get(toolName);
+  if (!re) {
+    const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`, 'i');
+    if (TOOL_NAME_REGEX_CACHE.size < 256) {
+      TOOL_NAME_REGEX_CACHE.set(toolName, re);
+    }
+  }
+  return re.test(content);
 }
 
 /** Extract a clean human-readable representation of structured tool call arguments. */
@@ -167,15 +179,14 @@ export function formatStructuredToolArgs(args: unknown): string {
 
 // Extract the primary human-readable argument from an XML tool body
 function extractPrimaryArg(body: string): string {
-  const argTags = ['command', 'cmd', 'path', 'task', 'content', 'query', 'pattern', 'input'];
-  for (const tag of argTags) {
-    const m = body.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`));
+  for (let i = 0; i < ARG_TAG_REGEXES.length; i++) {
+    const m = body.match(ARG_TAG_REGEXES[i]);
     if (m) return m[1].trim();
   }
   return body.replace(/<[^>]+>/g, '').trim();
 }
 
-export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknown; body?: string }> = ({
+export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknown; body?: string }> = React.memo(({
   toolName,
   args,
   body,
@@ -216,17 +227,17 @@ export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknow
       )}
     </div>
   );
-};
+});
 
-export const AssistantContent: React.FC<{ content: string }> = ({ content }) => {
+export const AssistantContent: React.FC<{ content: string }> = React.memo(({ content }) => {
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
 
-  // \1 backreference ensures close tag matches open tag
-  const re = new RegExp(`<(${TOOL_NAMES_PAT})([^>]*)>([\\s\\S]*?)<\\/\\1>`, 'g');
+  // \1 backreference ensures close tag matches open tag; reset lastIndex on shared RegExp
+  INLINE_XML_TOOL_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = re.exec(content)) !== null) {
+  while ((match = INLINE_XML_TOOL_RE.exec(content)) !== null) {
     const textBefore = content.slice(lastIndex, match.index).trim();
     if (textBefore) {
       parts.push(<MarkdownMessage key={`txt-${lastIndex}`} content={textBefore} />);
@@ -244,6 +255,6 @@ export const AssistantContent: React.FC<{ content: string }> = ({ content }) => 
 
   if (parts.length === 0) return <MarkdownMessage content={content} />;
   return <>{parts}</>;
-};
+});
 
 export default MarkdownMessage;

@@ -1,19 +1,32 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { OrchestratorPanel } from './OrchestratorPanel';
-import { ClaudeCodePanel } from './ClaudeCodePanel';
-import { QwenCodePanel } from './QwenCodePanel';
-import { HermesAgentPanel } from './HermesAgentPanel';
-import { InsightsPanel } from './InsightsPanel';
-import { HardwareOptimizationPanel } from './HardwareOptimizationPanel';
-import { PromptFeedbackPanel } from './PromptFeedbackPanel';
-import ResourceMonitorPanel from '../Monitor/ResourceMonitorPanel';
-import { TUIOrchestratorLayout } from '../Terminal/TUIOrchestratorLayout';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
+
+const ClaudeCodePanel = lazy(() => import('./ClaudeCodePanel').then((m) => ({ default: m.ClaudeCodePanel })));
+const QwenCodePanel = lazy(() => import('./QwenCodePanel').then((m) => ({ default: m.QwenCodePanel })));
+const HermesAgentPanel = lazy(() => import('./HermesAgentPanel').then((m) => ({ default: m.HermesAgentPanel })));
+const InsightsPanel = lazy(() => import('./InsightsPanel').then((m) => ({ default: m.InsightsPanel })));
+const HardwareOptimizationPanel = lazy(() => import('./HardwareOptimizationPanel').then((m) => ({ default: m.HardwareOptimizationPanel })));
+const PromptFeedbackPanel = lazy(() => import('./PromptFeedbackPanel').then((m) => ({ default: m.PromptFeedbackPanel })));
+const ResourceMonitorPanel = lazy(() => import('../Monitor/ResourceMonitorPanel'));
+const TUIOrchestratorLayout = lazy(() => import('../Terminal/TUIOrchestratorLayout').then((m) => ({ default: m.TUIOrchestratorLayout })));
+
+const ModeFallback = () => (
+  <div className="h-full flex items-center justify-center text-xs text-subtext0">Loading panel...</div>
+);
 
 type AgentMode = 'orchestrator' | 'mythos' | 'legacy' | 'hermesagent' | 'claudecode-local' | 'qwencode-local' | 'claudecode-direct' | 'qwencode-direct' | 'pi' | 'cli' | 'hardware' | 'insights' | 'feedback' | 'resources';
 
 const ModelStatusIndicator: React.FC = () => {
-  const { isRunning, defaultProvider, defaultModel, providers } = useOrchestratorStore();
+  const { isRunning, defaultProvider, defaultModel, providers } = useOrchestratorStore(
+    useShallow((s) => ({
+      isRunning: s.isRunning,
+      defaultProvider: s.defaultProvider,
+      defaultModel: s.defaultModel,
+      providers: s.providers,
+    })),
+  );
   const [models, setModels] = useState<Array<{ name: string; loaded: boolean }>>([]);
   const isLocalProvider = defaultProvider === 'ollama' || defaultProvider === 'llamacpp';
 
@@ -221,33 +234,35 @@ const AgentPanel: React.FC<AgentPanelProps> = ({ onExpand, currentPath }) => {
         {mode === 'orchestrator'      && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
         {mode === 'mythos'            && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="mythos" />}
         {mode === 'legacy'            && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="legacy" />}
-        {visitedPersistent.has('hermesagent') && (
-          <div className="h-full" style={{ display: mode === 'hermesagent' ? 'block' : 'none' }}>
-            <HermesAgentPanel />
-          </div>
-        )}
-        {mode === 'claudecode-local'  && <OrchestratorPanel defaultAgentId="claude-code" defaultEngine="claude_code" />}
-        {mode === 'qwencode-local'    && <OrchestratorPanel defaultAgentId="qwen-code" defaultEngine="qwen_code" />}
-        {mode === 'pi'                && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
-        {visitedPersistent.has('claudecode-direct') && (
-          <div className="h-full" style={{ display: mode === 'claudecode-direct' ? 'block' : 'none' }}>
-            <ClaudeCodePanel />
-          </div>
-        )}
-        {visitedPersistent.has('qwencode-direct') && (
-          <div className="h-full" style={{ display: mode === 'qwencode-direct' ? 'block' : 'none' }}>
-            <QwenCodePanel />
-          </div>
-        )}
-        {visitedPersistent.has('cli') && (
-          <div className="h-full" style={{ display: mode === 'cli' ? 'block' : 'none' }}>
-            <TUIOrchestratorLayout initialCwd={currentPath ?? undefined} />
-          </div>
-        )}
-        {mode === 'hardware'          && <HardwareOptimizationPanel />}
-        {mode === 'resources'         && <ResourceMonitorPanel />}
-        {mode === 'insights'          && <InsightsPanel />}
-        {mode === 'feedback'          && <PromptFeedbackPanel />}
+        <Suspense fallback={<ModeFallback />}>
+          {visitedPersistent.has('hermesagent') && (
+            <div className="h-full" style={{ display: mode === 'hermesagent' ? 'block' : 'none' }}>
+              <HermesAgentPanel />
+            </div>
+          )}
+          {mode === 'claudecode-local'  && <OrchestratorPanel defaultAgentId="claude-code" defaultEngine="claude_code" />}
+          {mode === 'qwencode-local'    && <OrchestratorPanel defaultAgentId="qwen-code" defaultEngine="qwen_code" />}
+          {mode === 'pi'                && <OrchestratorPanel defaultAgentId="sisyphus" defaultEngine="pi" />}
+          {visitedPersistent.has('claudecode-direct') && (
+            <div className="h-full" style={{ display: mode === 'claudecode-direct' ? 'block' : 'none' }}>
+              <ClaudeCodePanel />
+            </div>
+          )}
+          {visitedPersistent.has('qwencode-direct') && (
+            <div className="h-full" style={{ display: mode === 'qwencode-direct' ? 'block' : 'none' }}>
+              <QwenCodePanel />
+            </div>
+          )}
+          {visitedPersistent.has('cli') && (
+            <div className="h-full" style={{ display: mode === 'cli' ? 'block' : 'none' }}>
+              <TUIOrchestratorLayout initialCwd={currentPath ?? undefined} />
+            </div>
+          )}
+          {mode === 'hardware'          && <HardwareOptimizationPanel />}
+          {mode === 'resources'         && <ResourceMonitorPanel />}
+          {mode === 'insights'          && <InsightsPanel />}
+          {mode === 'feedback'          && <PromptFeedbackPanel />}
+        </Suspense>
       </div>
     </div>
   );

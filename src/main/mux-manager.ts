@@ -2,7 +2,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as net from 'net';
 import * as fs from 'fs';
-import * as pty from 'node-pty';
+import type * as pty from 'node-pty';
 import { processRegistry } from './process-registry';
 import log from 'electron-log';
 
@@ -622,7 +622,11 @@ export class MuxManager {
     // Expose the socket path so integrations can connect immediately
     sanitizedEnv.VIBE_MUX_SOCKET_PATH = this.socketClient.getSocketPath();
 
-    this.ptyProcess = pty.spawn(binPath, ['--session', this.sessionName], {
+    // Lazy-load node-pty so standalone CLI/headless consumers that never spawn
+    // a PTY do not crash on startup when pty.node is built for Electron's ABI.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const nodePty = require('node-pty') as typeof import('node-pty');
+    this.ptyProcess = nodePty.spawn(binPath, ['--session', this.sessionName], {
       name: 'xterm-256color',
       cols,
       rows,

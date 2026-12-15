@@ -28,12 +28,10 @@ const filterAndSortEntries = (entries: DirEntry[]): DirEntry[] =>
       return a.name.localeCompare(b.name);
     });
 
-const FileNode: React.FC<FileNodeProps> = ({ entry, depth, selectedPath, onFileSelect, onContextMenu }) => {
+const FileNode: React.FC<FileNodeProps> = React.memo(({ entry, depth, selectedPath, onFileSelect, onContextMenu }) => {
   const [expanded, setExpanded] = useState(false);
   const [children, setChildren] = useState<DirEntry[]>([]);
-  const { files } = useEditorStore();
-
-  const isOpen = files.some(f => f.path === entry.path);
+  const isOpen = useEditorStore((s) => s.files.some((f) => f.path === entry.path));
   const isSelected = selectedPath === entry.path;
 
   const expand = async () => {
@@ -79,7 +77,7 @@ const FileNode: React.FC<FileNodeProps> = ({ entry, depth, selectedPath, onFileS
       ))}
     </div>
   );
-};
+});
 
 interface Props { currentPath: string | null; onFileSelect: (path: string) => void; onOpenFolder?: (path: string) => void }
 

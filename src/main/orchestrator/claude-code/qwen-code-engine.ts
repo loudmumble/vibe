@@ -41,7 +41,11 @@ const QC_READ_ONLY_TOOLS = new Set([
 ]);
 
 export class QwenCodeEngine {
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly cwd: string;
   private readonly sessionManager?: SessionManager;
   private readonly modelManager?: ModelManager;

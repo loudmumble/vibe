@@ -44,7 +44,7 @@ export class SyntheticWiki {
   private pagePath(name: string): string { return join(this.pagesDir, this.slug(name) + '.md'); }
 
   listPages(): string[] {
-    this.ensure();
+    if (!existsSync(this.pagesDir)) return [];
     try {
       return readdirSync(this.pagesDir).filter(f => f.endsWith('.md')).map(f => f.replace(/\.md$/, ''));
     } catch { return []; }
@@ -67,11 +67,11 @@ export class SyntheticWiki {
   }
 
   /** Keyword search across pages (term frequency + slug match). Tool-driven read-back. */
-  search(query: string, limit = 5): WikiSearchHit[] {
+  search(query: string, limit = 5, prelistedPages?: string[]): WikiSearchHit[] {
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return [];
     const hits: WikiSearchHit[] = [];
-    for (const name of this.listPages()) {
+    for (const name of (prelistedPages ?? this.listPages())) {
       const content = this.readPage(name) ?? '';
       const lc = content.toLowerCase();
       let score = 0;
@@ -117,7 +117,7 @@ export class SyntheticWiki {
     const parts: string[] = [];
     const q = (query ?? '').trim();
     if (q) {
-      const hits = this.search(q, 3);
+      const hits = this.search(q, 3, pages);
       if (hits.length > 0) {
         parts.push('Relevant existing pages (read these back — do not re-derive):');
         for (const h of hits) parts.push(`- [[${h.page}]] ${h.snippet}`);

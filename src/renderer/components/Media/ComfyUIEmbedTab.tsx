@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useMediaStore } from '../../stores/mediaStore';
 import { WorkflowGraphCanvas } from './WorkflowGraphCanvas';
 
@@ -44,7 +45,22 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
     setCustomWorkflowOverride,
     refreshAll,
     refreshGallery,
-  } = useMediaStore();
+  } = useMediaStore(
+    useShallow((s) => ({
+      config: s.config,
+      health: s.health,
+      inventory: s.inventory,
+      activeJob: s.activeJob,
+      visualGraphMode: s.visualGraphMode,
+      customWorkflowJson: s.customWorkflowJson,
+      customWorkflowOverrides: s.customWorkflowOverrides,
+      setVisualGraphMode: s.setVisualGraphMode,
+      setCustomWorkflowDraft: s.setCustomWorkflowDraft,
+      setCustomWorkflowOverride: s.setCustomWorkflowOverride,
+      refreshAll: s.refreshAll,
+      refreshGallery: s.refreshGallery,
+    })),
+  );
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const activeWorkspaceRef = useRef(workspaceRoot);

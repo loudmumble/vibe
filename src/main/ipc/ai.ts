@@ -154,7 +154,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
     try {
       if (provider === 'ollama' || !provider) {
         const url = getOllamaUrl(baseUrl);
-        const res = await fetch(`${url}/api/ps`);
+        const res = await fetch(`${url}/api/ps`, { signal: AbortSignal.timeout(5_000) });
         if (!res.ok) return { success: true, models: [] };
         const data = (await res.json()) as { models?: Array<{ name: string; size_vram: number; expires_at: string }> };
         return {
@@ -789,6 +789,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelName, name: modelName }),
+        signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
       const data = (await res.json()) as {

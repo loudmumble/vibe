@@ -24,9 +24,26 @@ const streamOllama = async (
   maxTokens?: number,
   images?: Array<{ media_type: string; data: string }>,
 ): Promise<string> => {
+  let pendingChunk: string | null = null;
+  let rafId: number | null = null;
+  const flushChunk = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (pendingChunk === null) return;
+    const text = pendingChunk;
+    pendingChunk = null;
+    if (isRequestActive()) {
+      useAIStore.getState().updateMessage(sessionId, messageId, text);
+    }
+  };
   const unsub = window.electronAPI.onOllamaStreamChunk((accumulated: string) => {
     if (!isRequestActive()) return;
-    useAIStore.getState().updateMessage(sessionId, messageId, accumulated);
+    pendingChunk = accumulated;
+    if (rafId === null) {
+      rafId = window.requestAnimationFrame(flushChunk);
+    }
   });
   try {
     const result = await window.electronAPI.chatOllamaStream(
@@ -37,12 +54,21 @@ const streamOllama = async (
       maxTokens,
       images,
     );
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    pendingChunk = null;
     if (!isRequestActive()) return '';
     if (!result.success) throw new Error(result.error || 'Ollama streaming failed');
     const response = result.response ?? '';
     useAIStore.getState().updateMessage(sessionId, messageId, response);
     return response;
   } finally {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     unsub();
   }
 };

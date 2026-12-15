@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback, Suspense, lazy, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useEditorStore } from './stores/editorStore';
 import { useAIStore, AIProvider } from './stores/aiStore';
 import { useGameStore } from './stores/gameStore';
@@ -60,7 +61,7 @@ const MentorPanel       = lazy(() => import('./components/Mentor/MentorPanel'));
 const MemoryPanel       = lazy(() => import('./components/Memory/MemoryPanel'));
 const DeepResearchPanel = lazy(() => import('./components/Manus/DeepResearchPanel'));
 const AutoResearchPanel = lazy(() => import('./components/Research/AutoResearchPanel'));
-import BinaryAnalysisPanel from './components/Binary/BinaryAnalysisPanel';
+const BinaryAnalysisPanel = lazy(() => import('./components/Binary/BinaryAnalysisPanel'));
 const WorkflowsPanel = lazy(() => import('./components/Workflows/WorkflowsPanel'));
 const LibraryPanel = lazy(() => import('./components/Library/LibraryPanel'));
 const MojoDojoPanel = lazy(() => import('./components/MojoDojo/MojoDojoPanel'));
@@ -69,8 +70,8 @@ const EmailPanel        = lazy(() => import('./components/Email/EmailPanel'));
 const CalendarPanel     = lazy(() => import('./components/Calendar/CalendarPanel'));
 const ArchMentorPanel   = lazy(() => import('./components/ArchMentor/ArchMentorPanel'));
 const MediaPanel        = lazy(() => import('./components/Media/MediaPanel'));
-import { MediaViewer } from './components/Editor/MediaViewer';
-import { ComfyUIEmbedTab } from './components/Media/ComfyUIEmbedTab';
+const MediaViewer       = lazy(() => import('./components/Editor/MediaViewer').then((m) => ({ default: m.MediaViewer })));
+const ComfyUIEmbedTab   = lazy(() => import('./components/Media/ComfyUIEmbedTab').then((m) => ({ default: m.ComfyUIEmbedTab })));
 import { isMediaFilePath } from './utils/mediaFiles';
 
 /**
@@ -298,11 +299,28 @@ const App: React.FC = () => {
   const [visitedBottom, setVisitedBottom] = useState<Set<BottomPanel>>(() => new Set<BottomPanel>(['terminal']));
   const [visitedRight,  setVisitedRight]  = useState<Set<RightPanel>>(() => new Set<RightPanel>(['agent']));
 
-  const { addFile, files, toggleAutocomplete } = useEditorStore();
-  const { createSession }                      = useAIStore();
-  const { loadStats, incrementAction }         = useGameStore();
+  const { addFile, files, toggleAutocomplete } = useEditorStore(
+    useShallow((s) => ({
+      addFile: s.addFile,
+      files: s.files,
+      toggleAutocomplete: s.toggleAutocomplete,
+    })),
+  );
+  const createSession = useAIStore((s) => s.createSession);
+  const { loadStats, incrementAction } = useGameStore(
+    useShallow((s) => ({
+      loadStats: s.loadStats,
+      incrementAction: s.incrementAction,
+    })),
+  );
   const isOrchestratorActive = useOrchestratorStore(selectIsOrchestratorActive);
-  const { isRunning, abort, defaultModel: orchDefaultModel } = useOrchestratorStore();
+  const { isRunning, abort, defaultModel: orchDefaultModel } = useOrchestratorStore(
+    useShallow((s) => ({
+      isRunning: s.isRunning,
+      abort: s.abort,
+      defaultModel: s.defaultModel,
+    })),
+  );
   const firstRunComplete = firstRunDismissed || Boolean(orchDefaultModel);
 
   // Reactive selector — avoids stale closure bug from getState().activeFileId
@@ -1443,25 +1461,31 @@ const App: React.FC = () => {
                     </ErrorBoundary>
                   ) : edComfyTabActive ? (
                     <ErrorBoundary name="ComfyUI Graph">
-                      <ComfyUIEmbedTab
-                        workspaceRoot={currentPath || orchestratorCwd || ''}
-                        suspendEmbed={showQuickOpen || showCommandPalette || showShortcuts || orchExpanded || !firstRunComplete}
-                        onOpenAssetInEditor={(p) => void handleFileOpen(p)}
-                      />
+                      <Suspense fallback={<PanelLoader name="ComfyUI Graph" />}>
+                        <ComfyUIEmbedTab
+                          workspaceRoot={currentPath || orchestratorCwd || ''}
+                          suspendEmbed={showQuickOpen || showCommandPalette || showShortcuts || orchExpanded || !firstRunComplete}
+                          onOpenAssetInEditor={(p) => void handleFileOpen(p)}
+                        />
+                      </Suspense>
                     </ErrorBoundary>
                   ) : activeFile?.binaryInfo ? (
-                    <BinaryAnalysisPanel
-                      filePath={activeFile.path}
-                      fileName={activeFile.name}
-                      fileSize={activeFile.binaryInfo.fileSize}
-                    />
+                    <Suspense fallback={<PanelLoader name="Binary Analysis" />}>
+                      <BinaryAnalysisPanel
+                        filePath={activeFile.path}
+                        fileName={activeFile.name}
+                        fileSize={activeFile.binaryInfo.fileSize}
+                      />
+                    </Suspense>
                   ) : activeFile && isMediaFilePath(activeFile.path) ? (
-                    <MediaViewer
-                      filePath={activeFile.path}
-                      fileName={activeFile.name}
-                      workspaceRoot={currentPath || orchestratorCwd || ''}
-                      onOpenMediaStudio={() => switchRightPanel('media')}
-                    />
+                    <Suspense fallback={<PanelLoader name="Media Viewer" />}>
+                      <MediaViewer
+                        filePath={activeFile.path}
+                        fileName={activeFile.name}
+                        workspaceRoot={currentPath || orchestratorCwd || ''}
+                        onOpenMediaStudio={() => switchRightPanel('media')}
+                      />
+                    </Suspense>
                   ) : (
                     <Suspense fallback={<PanelLoader name="Editor" />}>
                       <CodeEditor />
@@ -1479,18 +1503,22 @@ const App: React.FC = () => {
                           className="text-subtext0 hover:text-red text-xs px-1 cursor-pointer">×</button>
                       </div>
                       {edSplitFile?.binaryInfo ? (
-                        <BinaryAnalysisPanel
-                          filePath={edSplitFile.path}
-                          fileName={edSplitFile.name}
-                          fileSize={edSplitFile.binaryInfo.fileSize}
-                        />
+                        <Suspense fallback={<PanelLoader name="Binary Analysis" />}>
+                          <BinaryAnalysisPanel
+                            filePath={edSplitFile.path}
+                            fileName={edSplitFile.name}
+                            fileSize={edSplitFile.binaryInfo.fileSize}
+                          />
+                        </Suspense>
                       ) : edSplitFile && isMediaFilePath(edSplitFile.path) ? (
-                        <MediaViewer
-                          filePath={edSplitFile.path}
-                          fileName={edSplitFile.name}
-                          workspaceRoot={currentPath || orchestratorCwd || ''}
-                          onOpenMediaStudio={() => switchRightPanel('media')}
-                        />
+                        <Suspense fallback={<PanelLoader name="Media Viewer" />}>
+                          <MediaViewer
+                            filePath={edSplitFile.path}
+                            fileName={edSplitFile.name}
+                            workspaceRoot={currentPath || orchestratorCwd || ''}
+                            onOpenMediaStudio={() => switchRightPanel('media')}
+                          />
+                        </Suspense>
                       ) : (
                         <Suspense fallback={<PanelLoader name="Editor" />}>
                           <CodeEditor splitFileId={edSplitFileId} />
@@ -1563,25 +1591,31 @@ const App: React.FC = () => {
                       <ErrorBoundary name="Tutor"><Suspense fallback={<PanelLoader name="Tutor" />}><TutorPanel /></Suspense></ErrorBoundary>
                     ) : edComfyTabActive ? (
                       <ErrorBoundary name="ComfyUI Graph">
-                        <ComfyUIEmbedTab
-                          workspaceRoot={currentPath || orchestratorCwd || ''}
-                          suspendEmbed={showQuickOpen || showCommandPalette || showShortcuts || !firstRunComplete}
-                          onOpenAssetInEditor={(p) => void handleFileOpen(p)}
-                        />
+                        <Suspense fallback={<PanelLoader name="ComfyUI Graph" />}>
+                          <ComfyUIEmbedTab
+                            workspaceRoot={currentPath || orchestratorCwd || ''}
+                            suspendEmbed={showQuickOpen || showCommandPalette || showShortcuts || !firstRunComplete}
+                            onOpenAssetInEditor={(p) => void handleFileOpen(p)}
+                          />
+                        </Suspense>
                       </ErrorBoundary>
                     ) : activeFile?.binaryInfo ? (
-                      <BinaryAnalysisPanel
-                        filePath={activeFile.path}
-                        fileName={activeFile.name}
-                        fileSize={activeFile.binaryInfo.fileSize}
-                      />
+                      <Suspense fallback={<PanelLoader name="Binary Analysis" />}>
+                        <BinaryAnalysisPanel
+                          filePath={activeFile.path}
+                          fileName={activeFile.name}
+                          fileSize={activeFile.binaryInfo.fileSize}
+                        />
+                      </Suspense>
                     ) : activeFile && isMediaFilePath(activeFile.path) ? (
-                      <MediaViewer
-                        filePath={activeFile.path}
-                        fileName={activeFile.name}
-                        workspaceRoot={currentPath || orchestratorCwd || ''}
-                        onOpenMediaStudio={() => switchRightPanel('media')}
-                      />
+                      <Suspense fallback={<PanelLoader name="Media Viewer" />}>
+                        <MediaViewer
+                          filePath={activeFile.path}
+                          fileName={activeFile.name}
+                          workspaceRoot={currentPath || orchestratorCwd || ''}
+                          onOpenMediaStudio={() => switchRightPanel('media')}
+                        />
+                      </Suspense>
                     ) : (
                       <Suspense fallback={<PanelLoader name="Editor" />}>
                         <CodeEditor />
@@ -1598,18 +1632,22 @@ const App: React.FC = () => {
                           className="text-subtext0 hover:text-red text-xs px-1 cursor-pointer">×</button>
                       </div>
                       {edSplitFile?.binaryInfo ? (
-                        <BinaryAnalysisPanel
-                          filePath={edSplitFile.path}
-                          fileName={edSplitFile.name}
-                          fileSize={edSplitFile.binaryInfo.fileSize}
-                        />
+                        <Suspense fallback={<PanelLoader name="Binary Analysis" />}>
+                          <BinaryAnalysisPanel
+                            filePath={edSplitFile.path}
+                            fileName={edSplitFile.name}
+                            fileSize={edSplitFile.binaryInfo.fileSize}
+                          />
+                        </Suspense>
                       ) : edSplitFile && isMediaFilePath(edSplitFile.path) ? (
-                        <MediaViewer
-                          filePath={edSplitFile.path}
-                          fileName={edSplitFile.name}
-                          workspaceRoot={currentPath || orchestratorCwd || ''}
-                          onOpenMediaStudio={() => switchRightPanel('media')}
-                        />
+                        <Suspense fallback={<PanelLoader name="Media Viewer" />}>
+                          <MediaViewer
+                            filePath={edSplitFile.path}
+                            fileName={edSplitFile.name}
+                            workspaceRoot={currentPath || orchestratorCwd || ''}
+                            onOpenMediaStudio={() => switchRightPanel('media')}
+                          />
+                        </Suspense>
                       ) : (
                         <Suspense fallback={<PanelLoader name="Editor" />}>
                           <CodeEditor splitFileId={edSplitFileId} />

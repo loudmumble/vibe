@@ -1,5 +1,5 @@
 import { ipcMain, BrowserWindow, dialog } from 'electron';
-import { execSync, execFileSync, execFile, spawnSync } from 'child_process';
+import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -19,31 +19,45 @@ function expandHome(filePath: string): string {
   return filePath;
 }
 
+const STATIC_SENSITIVE_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /^\/etc\/shadow(?:\/|$)/, label: '/etc/shadow' },
+  { pattern: /^\/etc\/gshadow(?:\/|$)/, label: '/etc/gshadow' },
+  { pattern: /^\/etc\/passwd(?:\/|$)/, label: '/etc/passwd' },
+  { pattern: /^\/etc\/sudoers(?:\/|$)/, label: '/etc/sudoers' },
+  { pattern: /^\/etc\/ssh(?:\/|$)/, label: '/etc/ssh' },
+];
+let cachedSensitiveHomeKey = '';
+let cachedSensitivePatterns: Array<{ pattern: RegExp; label: string }> = [];
+
+function getSensitivePatternsForHome(): ReadonlyArray<{ pattern: RegExp; label: string }> {
+  const home = os.homedir();
+  const realHome = realpathOfTarget(home);
+  const key = `${home}\0${realHome}`;
+  if (key === cachedSensitiveHomeKey && cachedSensitivePatterns.length > 0) {
+    return cachedSensitivePatterns;
+  }
+  const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
+  cachedSensitiveHomeKey = key;
+  cachedSensitivePatterns = [
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.ssh(?:[/\\\\]|$)`), label: '~/.ssh' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.gnupg(?:[/\\\\]|$)`), label: '~/.gnupg' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.aws(?:[/\\\\]|$)`), label: '~/.aws' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe_config\\.json$`), label: '~/.vibe_config.json' },
+    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe(?:[/\\\\]|$)`), label: '~/.vibe' },
+    ...STATIC_SENSITIVE_PATTERNS,
+  ];
+  return cachedSensitivePatterns;
+}
+
 /** Check if a path targets a hard-blocked sensitive location (follows symlinks). */
 export function checkAgentSensitivePath(filePath: string, cwd?: string): string | null {
   const expanded = expandHome(filePath);
   const resolved = cwd ? path.resolve(cwd, expanded) : path.resolve(expanded);
   const real = realpathOfTarget(resolved);
   const candidates = real !== resolved ? [resolved, real] : [resolved];
-
-  const home = os.homedir();
-  const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const realHome = realpathOfTarget(home);
-  const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
-
-  const sensitivePatterns: Array<{ pattern: RegExp; label: string }> = [
-    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.ssh(?:[/\\\\]|$)`), label: '~/.ssh' },
-    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.gnupg(?:[/\\\\]|$)`), label: '~/.gnupg' },
-    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.aws(?:[/\\\\]|$)`), label: '~/.aws' },
-    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe_config\\.json$`), label: '~/.vibe_config.json' },
-    { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe(?:[/\\\\]|$)`), label: '~/.vibe' },
-    { pattern: /^\/etc\/shadow(?:\/|$)/, label: '/etc/shadow' },
-    { pattern: /^\/etc\/gshadow(?:\/|$)/, label: '/etc/gshadow' },
-    { pattern: /^\/etc\/passwd(?:\/|$)/, label: '/etc/passwd' },
-    { pattern: /^\/etc\/sudoers(?:\/|$)/, label: '/etc/sudoers' },
-    { pattern: /^\/etc\/ssh(?:\/|$)/, label: '/etc/ssh' },
-  ];
+  const sensitivePatterns = getSensitivePatternsForHome();
 
   for (const candidate of candidates) {
     for (const { pattern, label } of sensitivePatterns) {
@@ -65,18 +79,19 @@ function getAgentJailContext(cwd?: string): { cwd: string; pathJailOverride: boo
 
 function execGitAsync(
   args: string[],
-  cwd: string,
+  cwd: string | undefined,
   timeoutMs = 60_000,
+  maxBuffer = 5 * 1024 * 1024,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     execFile(
       'git',
       args,
       {
-        cwd,
+        ...(cwd ? { cwd } : {}),
         encoding: 'utf-8',
         timeout: timeoutMs,
-        maxBuffer: 5 * 1024 * 1024,
+        maxBuffer,
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
       },
       (err, stdout, stderr) => {
@@ -93,6 +108,8 @@ function execGitAsync(
   });
 }
 
+const MAX_BINARY_HEX_READ_BYTES = 1024 * 1024;
+
 /**
  * Check if buffer contains binary data by looking for null bytes in first 8KB
  */
@@ -107,7 +124,7 @@ function isBinaryBuffer(buf: Buffer): boolean {
 /**
  * Generate hex dump from buffer
  */
-function hexDump(buf: Buffer, maxBytes: number = 1024 * 1024): string {
+function hexDump(buf: Buffer, maxBytes: number = MAX_BINARY_HEX_READ_BYTES, totalBytes?: number): string {
   const HEX_BYTES_PER_LINE = 16;
   const lines: string[] = [];
   const len = Math.min(buf.length, maxBytes);
@@ -119,8 +136,9 @@ function hexDump(buf: Buffer, maxBytes: number = 1024 * 1024): string {
     lines.push(`${offset.toString(16).padStart(8, '0')}  ${hex.padEnd(HEX_BYTES_PER_LINE * 3 - 1)}  |${ascii}|`);
   }
 
-  if (buf.length > maxBytes) {
-    lines.push(`\n... (${buf.length} bytes total, showing first ${maxBytes})`);
+  const effectiveTotal = totalBytes ?? buf.length;
+  if (effectiveTotal > maxBytes) {
+    lines.push(`\n... (${effectiveTotal} bytes total, showing first ${maxBytes})`);
   }
 
   return lines.join('\n');
@@ -133,23 +151,59 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('file:read', async (_e, filePath: string) => {
     try {
-      const buf = await fs.promises.readFile(filePath);
-      const isBinary = isBinaryBuffer(buf);
+      const PROBE_BYTES = 8192;
+      const fh = await fs.promises.open(filePath, 'r');
+      let stat: fs.Stats;
+      let probeBuf: Buffer;
+      let probeRead: number;
+      try {
+        stat = await fh.stat();
+        probeBuf = Buffer.alloc(PROBE_BYTES);
+        const res = await fh.read(probeBuf, 0, PROBE_BYTES, 0);
+        probeRead = res.bytesRead;
 
-      if (isBinary) {
-        // For binary files, return hex dump with flag
-        const hexContent = hexDump(buf);
-        return {
-          success: true,
-          content: hexContent,
-          isBinary: true,
-          fileSize: buf.length,
-          message: `Binary file (${buf.length.toLocaleString()} bytes). Showing hex dump.`,
-        };
+        if (probeRead > 0 && isBinaryBuffer(probeBuf.subarray(0, probeRead))) {
+          // Read at most 1 MB for binary hex dumps instead of loading huge binaries into RAM.
+          const readLen = stat.size > 0
+            ? Math.min(stat.size, MAX_BINARY_HEX_READ_BYTES)
+            : MAX_BINARY_HEX_READ_BYTES;
+          let binBuf: Buffer;
+          if (probeRead < PROBE_BYTES && (stat.size === 0 || stat.size <= probeRead)) {
+            binBuf = probeBuf.subarray(0, probeRead);
+          } else if (readLen <= probeRead) {
+            binBuf = probeBuf.subarray(0, readLen);
+          } else {
+            binBuf = Buffer.alloc(readLen);
+            probeBuf.copy(binBuf, 0, 0, probeRead);
+            let offset = probeRead;
+            while (offset < readLen) {
+              const r = await fh.read(binBuf, offset, readLen - offset, offset);
+              if (r.bytesRead <= 0) break;
+              offset += r.bytesRead;
+            }
+            binBuf = binBuf.subarray(0, offset);
+          }
+          const reportedSize = stat.size > 0 ? stat.size : binBuf.length;
+          const hexContent = hexDump(binBuf, MAX_BINARY_HEX_READ_BYTES, reportedSize);
+          return {
+            success: true,
+            content: hexContent,
+            isBinary: true,
+            fileSize: reportedSize,
+            message: `Binary file (${reportedSize.toLocaleString()} bytes). Showing hex dump.`,
+          };
+        }
+      } finally {
+        await fh.close();
       }
 
-      // For text files, decode as UTF-8
-      const content = buf.toString('utf-8');
+      // For text files, reuse the probe buffer only when EOF was reached during the probe;
+      // files reporting stat.size === 0 (e.g. procfs/sysfs) that filled the probe buffer
+      // still fall through to full readFile.
+      const content =
+        probeRead < PROBE_BYTES && (stat.size === 0 || stat.size <= probeRead)
+          ? probeBuf.subarray(0, probeRead).toString('utf-8')
+          : await fs.promises.readFile(filePath, 'utf-8');
       return { success: true, content, isBinary: false };
     } catch (err: unknown) {
       log.error('file:read', err);
@@ -367,13 +421,15 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
       const args = ['-rn'];
       if (filePattern) args.push('--include=' + filePattern);
       args.push('--', query, dir);
-      const proc = spawnSync('grep', args, {
-        encoding: 'utf-8',
-        maxBuffer: 2 * 1024 * 1024,
-        cwd: dir,
-        timeout: 15000,
+      const stdout = await new Promise<string>((resolve) => {
+        execFile(
+          'grep',
+          args,
+          { encoding: 'utf-8', maxBuffer: 2 * 1024 * 1024, cwd: dir, timeout: 15_000 },
+          (_err, out) => resolve(out || ''),
+        );
       });
-      const result = (proc.stdout || '').split('\n').slice(0, 100).join('\n');
+      const result = stdout.split('\n').slice(0, 100).join('\n');
       return { success: true, result: result || '(no matches)' };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err), result: '' };
@@ -382,11 +438,26 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   // ─── Git operations ──────────────────────────────────────────────────────
 
+  const resolveCurrentBranch = async (cwd: string): Promise<string> => {
+    try {
+      const { stdout } = await execGitAsync(['branch', '--show-current'], cwd, 10_000);
+      if (stdout.trim()) return stdout.trim();
+    } catch { /* fall through */ }
+    try {
+      const { stdout } = await execGitAsync(['rev-parse', '--abbrev-ref', 'HEAD'], cwd, 10_000);
+      return stdout.trim();
+    } catch {
+      return '';
+    }
+  };
+
   ipcMain.handle('git:status', async (_e, cwd: string) => {
     try {
-      const short  = execSync('git status --porcelain', { cwd, encoding: 'utf-8' });
-      const branch = execSync('git branch --show-current 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo ""', { cwd, encoding: 'utf-8' }).trim();
-      return { success: true, short, branch };
+      const [statusRes, branch] = await Promise.all([
+        execGitAsync(['status', '--porcelain'], cwd, 15_000),
+        resolveCurrentBranch(cwd),
+      ]);
+      return { success: true, short: statusRes.stdout, branch };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
     }
@@ -394,9 +465,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('git:diff', async (_e, cwd: string, staged: boolean) => {
     try {
-      const cmd  = staged ? 'git diff --staged' : 'git diff';
-      const diff = execSync(cmd, { cwd, encoding: 'utf-8', maxBuffer: 5 * 1024 * 1024 });
-      return { success: true, diff };
+      const args = staged ? ['diff', '--staged'] : ['diff'];
+      const { stdout } = await execGitAsync(args, cwd, 30_000, 5 * 1024 * 1024);
+      return { success: true, diff: stdout };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
     }
@@ -404,71 +475,112 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   ipcMain.handle('git:log', async (_e, cwd: string) => {
     try {
-      const gitLog = execSync('git log --oneline -30 --decorate', { cwd, encoding: 'utf-8' });
-      return { success: true, log: gitLog };
+      const { stdout } = await execGitAsync(['log', '--oneline', '-30', '--decorate'], cwd, 15_000);
+      return { success: true, log: stdout };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
     }
   });
 
-  ipcMain.handle('git:stage', async (_e, cwd: string, files: string[]) => {
+  // Per-repository async mutation queue so concurrent stage/unstage/commit/checkout/patch
+  // requests targeting the same repository never race on .git/index.lock, while distinct
+  // repositories remain fully concurrent.
+  const gitMutationQueues = new Map<string, Promise<unknown>>();
+  const resolveGitQueueKey = async (dirPath: string): Promise<string> => {
+    const resolved = path.resolve(dirPath);
     try {
-      execFileSync('git', ['add', '--', ...files], { cwd });
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
+      const top = (await execGitAsync(['-C', resolved, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
+      if (top) return path.resolve(top);
+    } catch {
+      // Fallback to normalized directory path if not yet a valid git repo
     }
+    return resolved;
+  };
+  const enqueueGitMutation = async <T>(dirPath: string, fn: () => Promise<T>): Promise<T> => {
+    const key = await resolveGitQueueKey(dirPath);
+    const prev = gitMutationQueues.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    gitMutationQueues.set(key, tail);
+    tail.finally(() => {
+      if (gitMutationQueues.get(key) === tail) {
+        gitMutationQueues.delete(key);
+      }
+    });
+    return next;
+  };
+
+  ipcMain.handle('git:stage', async (_e, cwd: string, files: string[]) => {
+    return enqueueGitMutation(cwd, async () => {
+      try {
+        await execGitAsync(['add', '--', ...files], cwd, 30_000);
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
+      }
+    });
   });
 
   ipcMain.handle('git:unstage', async (_e, cwd: string, files: string[]) => {
-    try {
-      let hasHead = true;
+    return enqueueGitMutation(cwd, async () => {
       try {
-        execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd, stdio: 'ignore' });
-      } catch {
-        hasHead = false;
+        let hasHead = true;
+        try {
+          await execGitAsync(['rev-parse', '--verify', 'HEAD'], cwd, 10_000);
+        } catch {
+          hasHead = false;
+        }
+        if (hasHead) {
+          await execGitAsync(['reset', '-q', 'HEAD', '--', ...files], cwd, 30_000);
+        } else {
+          // 0-commit repo: HEAD does not exist yet — remove from index via git rm --cached
+          await execGitAsync(['rm', '--cached', '-q', '-r', '--', ...files], cwd, 30_000);
+        }
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
       }
-      if (hasHead) {
-        execFileSync('git', ['reset', '-q', 'HEAD', '--', ...files], { cwd });
-      } else {
-        // 0-commit repo: HEAD does not exist yet — remove from index via git rm --cached
-        execFileSync('git', ['rm', '--cached', '-q', '-r', '--', ...files], { cwd });
-      }
-      return { success: true };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
-    }
+    });
   });
 
   ipcMain.handle('git:commit', async (_e, cwd: string, message: string) => {
-    try {
-      const output = execFileSync('git', ['commit', '-m', message], { cwd, encoding: 'utf-8' });
-      return { success: true, output };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
-    }
+    return enqueueGitMutation(cwd, async () => {
+      try {
+        const { stdout } = await execGitAsync(['commit', '-m', message], cwd, 60_000);
+        return { success: true, output: stdout };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
+      }
+    });
   });
 
   ipcMain.handle('git:branches', async (_e, cwd: string) => {
     try {
-      const output  = execSync('git branch -a', { cwd, encoding: 'utf-8' });
-      const current = execSync('git branch --show-current 2>/dev/null || echo ""', { cwd, encoding: 'utf-8' }).trim();
-      return { success: true, output, current };
+      const [branchesRes, current] = await Promise.all([
+        execGitAsync(['branch', '-a'], cwd, 15_000),
+        resolveCurrentBranch(cwd),
+      ]);
+      return { success: true, output: branchesRes.stdout, current };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
     }
   });
 
   ipcMain.handle('git:checkout', async (_e, cwd: string, branch: string) => {
-    try {
-      if (typeof branch !== 'string' || !branch.trim() || branch.trim().startsWith('-')) {
-        return { success: false, error: `Invalid branch name: ${String(branch)}` };
-      }
-      const output = execFileSync('git', ['checkout', branch.trim()], { cwd, encoding: 'utf-8' });
-      return { success: true, output };
-    } catch (err: unknown) {
-      return { success: false, error: errMsg(err) };
+    if (typeof branch !== 'string' || !branch.trim() || branch.trim().startsWith('-')) {
+      return { success: false, error: `Invalid branch name: ${String(branch)}` };
     }
+    return enqueueGitMutation(cwd, async () => {
+      try {
+        const { stdout } = await execGitAsync(['checkout', branch.trim()], cwd, 30_000);
+        return { success: true, output: stdout };
+      } catch (err: unknown) {
+        return { success: false, error: errMsg(err) };
+      }
+    });
   });
 
   // Remote operations. git writes progress/errors to stderr, so surface that.
@@ -478,9 +590,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
     return s || errMsg(err);
   };
   // Deterministic precondition: the current branch must have a configured upstream.
-  const hasUpstream = (cwd: string): boolean => {
+  const hasUpstream = async (cwd: string): Promise<boolean> => {
     try {
-      execFileSync('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { cwd, stdio: 'ignore' });
+      await execGitAsync(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd, 10_000);
       return true;
     } catch { return false; }
   };
@@ -490,9 +602,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('git:file-at-head', async (_e, absPath: string) => {
     try {
       const dir = path.dirname(absPath);
-      const root = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim();
+      const root = (await execGitAsync(['-C', dir, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
       const rel = path.relative(root, absPath);
-      const content = execFileSync('git', ['-C', root, 'show', `HEAD:${rel}`], { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+      const { stdout: content } = await execGitAsync(['-C', root, 'show', `HEAD:${rel}`], undefined, 30_000, 10 * 1024 * 1024);
       return { success: true, content };
     } catch {
       // Untracked/new file, not a repo, or no HEAD — treat as "no original".
@@ -504,9 +616,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('git:blame', async (_e, absPath: string) => {
     try {
       const dir = path.dirname(absPath);
-      const root = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim();
+      const root = (await execGitAsync(['-C', dir, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
       const rel = path.relative(root, absPath);
-      const blame = execFileSync('git', ['-C', root, 'blame', '--porcelain', '--', rel], { encoding: 'utf-8', maxBuffer: 20 * 1024 * 1024 });
+      const { stdout: blame } = await execGitAsync(['-C', root, 'blame', '--porcelain', '--', rel], undefined, 30_000, 20 * 1024 * 1024);
       return { success: true, blame };
     } catch {
       return { success: false };
@@ -517,9 +629,9 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('git:diff-file', async (_e, absPath: string) => {
     try {
       const dir = path.dirname(absPath);
-      const root = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim();
+      const root = (await execGitAsync(['-C', dir, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
       const rel = path.relative(root, absPath);
-      const diff = execFileSync('git', ['-C', root, 'diff', '--', rel], { encoding: 'utf-8', maxBuffer: 20 * 1024 * 1024 });
+      const { stdout: diff } = await execGitAsync(['-C', root, 'diff', '--', rel], undefined, 30_000, 20 * 1024 * 1024);
       return { success: true, diff };
     } catch (err: unknown) {
       return { success: false, error: errMsg(err) };
@@ -528,25 +640,27 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
 
   // Apply a (single-hunk) patch to the index (stage) or reverse it on the working tree (revert).
   ipcMain.handle('git:apply-patch', async (_e, absPath: string, patch: string, mode: 'stage' | 'revert' | 'unstage') => {
-    let tmp = '';
-    try {
-      const dir = path.dirname(absPath);
-      const root = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim();
-      tmp = path.join(os.tmpdir(), `vibe-hunk-${Date.now()}-${Math.random().toString(36).slice(2)}.patch`);
-      await fs.promises.writeFile(tmp, patch.endsWith('\n') ? patch : patch + '\n');
-      const args = ['-C', root, 'apply'];
-      if (mode === 'stage') args.push('--cached');
-      else if (mode === 'unstage') args.push('--cached', '-R');
-      else if (mode === 'revert') args.push('-R');
-      args.push(tmp);
-      execFileSync('git', args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
-      return { success: true };
-    } catch (err: unknown) {
-      const e = err as { stderr?: Buffer | string; message?: string };
-      return { success: false, error: (e.stderr ?? '').toString().trim() || e.message || String(err) };
-    } finally {
-      if (tmp) { try { await fs.promises.unlink(tmp); } catch { /* ignore */ } }
-    }
+    const dir = path.dirname(absPath);
+    return enqueueGitMutation(dir, async () => {
+      let tmp = '';
+      try {
+        const root = (await execGitAsync(['-C', dir, 'rev-parse', '--show-toplevel'], undefined, 10_000)).stdout.trim();
+        tmp = path.join(os.tmpdir(), `vibe-hunk-${Date.now()}-${Math.random().toString(36).slice(2)}.patch`);
+        await fs.promises.writeFile(tmp, patch.endsWith('\n') ? patch : patch + '\n');
+        const args = ['-C', root, 'apply'];
+        if (mode === 'stage') args.push('--cached');
+        else if (mode === 'unstage') args.push('--cached', '-R');
+        else if (mode === 'revert') args.push('-R');
+        args.push(tmp);
+        await execGitAsync(args, undefined, 30_000);
+        return { success: true };
+      } catch (err: unknown) {
+        const e = err as { stderr?: Buffer | string; message?: string };
+        return { success: false, error: (e.stderr ?? '').toString().trim() || e.message || String(err) };
+      } finally {
+        if (tmp) { try { await fs.promises.unlink(tmp); } catch { /* ignore */ } }
+      }
+    });
   });
 
   ipcMain.handle('git:fetch', async (_e, cwd: string) => {
@@ -560,7 +674,7 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle('git:pull', async (_e, cwd: string) => {
-    if (!hasUpstream(cwd)) {
+    if (!(await hasUpstream(cwd))) {
       return { success: false, error: 'No upstream configured for the current branch. Set one with: git branch --set-upstream-to=<remote>/<branch>' };
     }
     try {
@@ -573,7 +687,7 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
   });
 
   ipcMain.handle('git:push', async (_e, cwd: string) => {
-    if (!hasUpstream(cwd)) {
+    if (!(await hasUpstream(cwd))) {
       return { success: false, error: 'No upstream configured for the current branch. Push explicitly first with: git push -u <remote> <branch>' };
     }
     try {

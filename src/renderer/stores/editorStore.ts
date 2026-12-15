@@ -2,6 +2,9 @@ import { logger } from '../utils/logger';
 const log = logger.child('EditorStore');
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { createDebouncedLocalStorage } from './debouncedStorage';
+
+const { storage: editorPersistStorage } = createDebouncedLocalStorage(0);
 import {
   DEFAULT_ACCENT_COLOR,
   sanitizeAccentColor,
@@ -474,6 +477,7 @@ export const useEditorStore = create<EditorState>()(
     }),
     {
       name: 'vibe-editor',
+      storage: editorPersistStorage,
       partialize: (state) => ({
         fontSize: state.fontSize,
         themeId: state.themeId,

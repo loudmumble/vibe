@@ -59,11 +59,20 @@ function isLocalProvider(providerId: ProviderId | null): boolean {
   return providerId === 'ollama' || providerId === 'llamacpp';
 }
 
+const MAX_CACHE_CLOCKS = 128;
 const clocks = new Map<string, SessionClockEntry>();
 
 function getOrCreate(sessionId: string): SessionClockEntry {
   let entry = clocks.get(sessionId);
   if (!entry) {
+    // Evict oldest entries if map grows beyond backstop cap
+    while (clocks.size >= MAX_CACHE_CLOCKS) {
+      const oldestKey = clocks.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = clocks.get(oldestKey);
+      if (oldest?.idleTimer) clearTimeout(oldest.idleTimer);
+      clocks.delete(oldestKey);
+    }
     entry = {
       providerId: null,
       model: null,

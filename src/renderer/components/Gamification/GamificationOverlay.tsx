@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useGameStore, calculateLevel } from '../../stores/gameStore';
 import { useAIStore } from '../../stores/aiStore';
 import { useEditorStore } from '../../stores/editorStore';
@@ -6,7 +7,17 @@ import { useOrchestratorStore, selectIsOrchestratorActive } from '../../stores/o
 import type { SystemResourcesData } from '../../types/electron';
 
 export const GamificationOverlay: React.FC = () => {
-  const { stats, recentXPGain, showLevelUp, levelUpLevel, setShowLevelUp, newAchievement, setNewAchievement } = useGameStore();
+  const { stats, recentXPGain, showLevelUp, levelUpLevel, setShowLevelUp, newAchievement, setNewAchievement } = useGameStore(
+    useShallow((s) => ({
+      stats: s.stats,
+      recentXPGain: s.recentXPGain,
+      showLevelUp: s.showLevelUp,
+      levelUpLevel: s.levelUpLevel,
+      setShowLevelUp: s.setShowLevelUp,
+      newAchievement: s.newAchievement,
+      setNewAchievement: s.setNewAchievement,
+    })),
+  );
   const [showXP, setShowXP] = useState(false);
 
   useEffect(() => {
@@ -31,13 +42,22 @@ export const GamificationOverlay: React.FC = () => {
     }
   }, [newAchievement, setNewAchievement]);
 
-  // Persist stats periodically
+  // Persist stats periodically using a stable interval (reading latest state via getState()
+  // so active XP gains do not continuously reset the 30s timer) plus a beforeunload flush.
   useEffect(() => {
-    const interval = setInterval(async () => {
-      try { await window.electronAPI.saveStats(stats as unknown as Record<string, unknown>); } catch (_saveErr: unknown) { console.warn('Failed to persist stats:', _saveErr); }
-    }, 30000);
-    return () => clearInterval(interval);
-  }, [stats]);
+    const saveNow = () => {
+      const latest = useGameStore.getState().stats;
+      void window.electronAPI?.saveStats(latest as unknown as Record<string, unknown>).catch((_saveErr: unknown) => {
+        console.warn('Failed to persist stats:', _saveErr);
+      });
+    };
+    const interval = setInterval(saveNow, 30000);
+    window.addEventListener('beforeunload', saveNow);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('beforeunload', saveNow);
+    };
+  }, []);
 
   return (
     <>
@@ -80,9 +100,16 @@ interface StatusBarProps {
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
-  const { stats } = useGameStore();
+  const stats = useGameStore((s) => s.stats);
   const { level, progress, xpForNext: _ } = calculateLevel(stats.xp);
-  const { ollamaStatus, anthropicConfigured, provider, model: aiModel } = useAIStore();
+  const { ollamaStatus, anthropicConfigured, provider, model: aiModel } = useAIStore(
+    useShallow((s) => ({
+      ollamaStatus: s.ollamaStatus,
+      anthropicConfigured: s.anthropicConfigured,
+      provider: s.provider,
+      model: s.model,
+    })),
+  );
   const {
     contextUsage,
     contextLimit,
@@ -90,10 +117,20 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onTogglePanel }) => {
     cacheClock,
     defaultModel: orchModel,
     providers: orchProviders,
-  } = useOrchestratorStore();
+  } = useOrchestratorStore(
+    useShallow((s) => ({
+      contextUsage: s.contextUsage,
+      contextLimit: s.contextLimit,
+      throughput: s.throughput,
+      cacheClock: s.cacheClock,
+      defaultModel: s.defaultModel,
+      providers: s.providers,
+    })),
+  );
   const orchActive = useOrchestratorStore(selectIsOrchestratorActive);
   const orchConnected = orchProviders.some(p => p.isConfigured) || ollamaStatus === 'connected';
-  const { autocompleteEnabled, toggleAutocomplete } = useEditorStore();
+  const autocompleteEnabled = useEditorStore((s) => s.autocompleteEnabled);
+  const toggleAutocomplete = useEditorStore((s) => s.toggleAutocomplete);
   const [resources, setResources] = useState<SystemResourcesData | null>(null);
   const [ccRunning, setCcRunning] = useState(false);
   const [ccAvailable, setCcAvailable] = useState(false);
