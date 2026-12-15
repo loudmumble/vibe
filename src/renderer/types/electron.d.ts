@@ -1,6 +1,14 @@
 import type { PublishConfig, DetectResult, PreviewResult, PublishRunResult, RegistryEntry } from '../../main/publish/publish-types';
 import type { MobileServerConfig } from '../../main/mobile-server-config';
-import type { IcmStatusIpcResult, IcmGraphIpcResult, IcmReadFileIpcResult } from '../../main/orchestrator/icm-types';
+import type {
+  IcmStatusIpcResult,
+  IcmGraphIpcResult,
+  IcmReadFileIpcResult,
+  IcmStageCheckIpcResult,
+  IcmInstantiateTemplateIpcResult,
+  IcmStageSnapshotIpcResult,
+  IcmStageDiffIpcResult,
+} from '../../main/orchestrator/icm-types';
 
 export interface MobileConfigResult {
   success: boolean;
@@ -760,6 +768,10 @@ export interface ElectronAPI {
   orchestratorIcmStatus:           ()                                   => Promise<IcmStatusIpcResult>;
   orchestratorIcmGraph:            ()                                   => Promise<IcmGraphIpcResult>;
   orchestratorIcmReadFile:         (graphCwd: string, relPath: string)  => Promise<IcmReadFileIpcResult>;
+  orchestratorIcmCheckStage:       (contextFile: string, mode?: 'auto' | 'pass' | 'fail', reason?: string) => Promise<IcmStageCheckIpcResult>;
+  orchestratorIcmInstantiateTemplate: (templateName: string, destinationRelPath: string, instanceName?: string) => Promise<IcmInstantiateTemplateIpcResult>;
+  orchestratorIcmSnapshotStage:    (contextFile: string)                => Promise<IcmStageSnapshotIpcResult>;
+  orchestratorIcmStageDiff:        (contextFile: string)                => Promise<IcmStageDiffIpcResult>;
   orchestratorModels:              ()                                   => Promise<IpcResult>;
   orchestratorRefreshModels:       ()                                   => Promise<IpcResult>;
   orchestratorSetCwd:              (cwd: string)                         => Promise<IpcResult>;

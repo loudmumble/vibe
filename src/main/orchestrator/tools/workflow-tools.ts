@@ -20,6 +20,12 @@ import type { ToolContext, ToolDefinition, ToolResult } from '../types';
 import type { ProviderRegistry } from '../providers/registry';
 import { runFreshReview, type FreshReviewFixRef } from '../fresh-review-runner';
 import { redactSecrets } from '../secret-redactor';
+import {
+  isKeepOutExemptRelPath,
+  isPublishableKeepOutFile,
+  loadKeepOutTerms,
+  scanTextForKeepOut,
+} from '../icm-keepout';
 
 const execFileAsync = promisify(execFile);
 
@@ -323,7 +329,7 @@ async function scanBranchCommitsForSecrets(
   let patchText = '';
   try {
     // `-m` diffs every outgoing merge commit against each parent so merge-resolution credentials are scanned
-    const gitArgs = ['log', '-p', '-m', '--no-color', ...logRangeArgs];
+    const gitArgs = ['-c', 'core.quotePath=false', 'log', '-p', '-m', '--no-color', ...logRangeArgs];
     const { stdout } = await execFileAsync('git', gitArgs, {
       cwd,
       timeout: 30_000,
@@ -350,6 +356,50 @@ async function scanBranchCommitsForSecrets(
       reason:
         'Blocked: pre-push secret scan detected potential credentials, tokens, or private keys in commits on this branch. Scrub them from git history or use Vibe’s sanitized Git ▸ Publish pipeline.',
     };
+  }
+
+  // Automatic ICM _meta/keep-out.txt guard across outgoing commits (fail-closed)
+  const keepOut = loadKeepOutTerms(cwd);
+  if (keepOut.exists) {
+    if (keepOut.error) {
+      return {
+        clean: false,
+        reason: `Blocked: _meta/keep-out.txt exists but could not be safely loaded (${keepOut.error}). Push aborted.`,
+      };
+    }
+    if (keepOut.terms.length > 0) {
+      let currentFile: string | null = null;
+      const violatedFiles = new Set<string>();
+      for (const line of patchText.split(/\r?\n/)) {
+        if (line.startsWith('+++ b/')) {
+          currentFile = line.slice('+++ b/'.length).trim();
+          continue;
+        }
+        if (line.startsWith('+++ /dev/null') || line.startsWith('diff --git ')) {
+          if (line.startsWith('+++ /dev/null')) currentFile = null;
+          continue;
+        }
+        if (
+          currentFile &&
+          line.startsWith('+') &&
+          !line.startsWith('+++ ') &&
+          !isKeepOutExemptRelPath(currentFile) &&
+          isPublishableKeepOutFile(currentFile)
+        ) {
+          const addedText = line.slice(1);
+          if (scanTextForKeepOut(addedText, keepOut.terms, 1).length > 0) {
+            violatedFiles.add(currentFile);
+          }
+        }
+      }
+      if (violatedFiles.size > 0) {
+        const list = Array.from(violatedFiles).sort().slice(0, 5).join(', ');
+        return {
+          clean: false,
+          reason: `Blocked by _meta/keep-out.txt guard: outgoing commits add forbidden keep-out phrase(s) in publishable file(s): ${list}. Scrub them from branch history before pushing.`,
+        };
+      }
+    }
   }
 
   return { clean: true };

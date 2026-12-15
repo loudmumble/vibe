@@ -108,6 +108,7 @@ export class MythosAgentLoop {
   private currentUltrawork = false;
   private currentGstack = false;
   private currentEnableWebSearch = false;
+  private currentIcmStageContext: import('../icm-types').IcmStageRunContext | null = null;
 
   constructor(options: {
     window: BrowserWindow;
@@ -180,6 +181,7 @@ export class MythosAgentLoop {
     this.currentUltrawork = Boolean(options.ultraworkEnabled || runSettings.ultraworkEnabled);
     this.currentGstack = Boolean(options.gstackEnabled || runSettings.gstackEnabled);
     this.currentEnableWebSearch = Boolean(options.enableWebSearch);
+    this.currentIcmStageContext = options.icmStageContext ?? null;
 
     // Resolve approvalMode: prefer value passed from IPC handler (stable for run);
     // fall back to provider settings, then safe default.
@@ -800,6 +802,7 @@ export class MythosAgentLoop {
       planMode,
       goalContract: this.sessionManager.getGoalContract(),
       goalEnrichmentBlock: null,
+      icmStageContext: this.currentIcmStageContext,
     });
     // CRITICAL: Strip tool calls from reasoning pass history. The model sees previous
     // tool calls and re-generates them, causing the recurrence loop to repeat the same
@@ -969,6 +972,7 @@ export class MythosAgentLoop {
       contextUsagePct,
       goalContract: this.sessionManager.getGoalContract(),
       goalWorkflowConfig: mythosGoalConfig,
+      icmStageContext: this.currentIcmStageContext,
     });
     if (this.currentUltrawork) {
       supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');

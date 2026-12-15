@@ -597,6 +597,8 @@ export class PiAgentLoop {
         contextUsagePct,
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
+        goalEnrichmentBlock: iteration === 0 ? options.goalEnrichmentBlock : null,
+        icmStageContext: options.icmStageContext ?? null,
         goalEnrichmentBlock: iteration === 1 ? options.goalEnrichmentBlock : null,
       });
       const { activeTools } = harnessPrompt;
@@ -605,12 +607,13 @@ export class PiAgentLoop {
       for (const content of harnessPrompt.supplementaryBlocks) {
         supplementaryBlocks.push({ label: 'harness', content });
       }
-      // Project knowledge wiki read-back (FIX_PLAN E3) — search the agent-owned
-      // wiki for the current query and inject top hits instead of re-deriving.
-      const lastUserMsg = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
-      const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(lastUserMsg);
-      if (wikiBlock) {
-        supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
+      // Project knowledge wiki read-back (FIX_PLAN E3) — skipped during strict ICM stage runs
+      if (!options.icmStageContext) {
+        const lastUserMsg = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
+        const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(lastUserMsg);
+        if (wikiBlock) {
+          supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
+        }
       }
       if (ultraworkEnabled) {
         supplementaryBlocks.push({ label: 'ultrawork', content: '<ultrawork_directive>\nYou are in ULTRAWORK mode. Non-negotiable rules:\n1. MANDATORY PLANNING: Before any implementation, analyze the full scope. Use sub-agents for research.\n2. PARALLEL EXECUTION: Fire multiple tool calls simultaneously whenever possible. Never sequential when parallel is available.\n3. ZERO SHORTCUTS: No "simplified versions", no "you can extend later", no partial implementations.\n4. EVIDENCE REQUIRED: Nothing is "done" without proof — build output, test results, or verifiable behavior.\n5. NO STOPPING EARLY: If you encounter an error, fix it. If you need clarification, ask. Never silently stop.\n6. COMPLETE OR FAIL: Either deliver 100% of the requested work, or explicitly report what blocked you and why.\n</ultrawork_directive>' });

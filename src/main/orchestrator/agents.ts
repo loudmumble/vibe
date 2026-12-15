@@ -405,7 +405,7 @@ const WIKI_TOOLS = [
 
 // ICM Architect: folder-structure-as-agent-architecture helper tools.
 const ICM_TOOLS = [
-  'icm_install_tools', 'icm_validate',
+  'icm_install_tools', 'icm_validate', 'icm_stage_check', 'icm_instantiate_template',
 ] as const;
 
 const ALL_TOOLS = [

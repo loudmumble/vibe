@@ -393,6 +393,7 @@ export class LegacyAgentLoop {
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
         goalEnrichmentBlock: iteration === 0 ? options.goalEnrichmentBlock : null,
+        icmStageContext: options.icmStageContext ?? null,
       });
       if (options.ultraworkEnabled || iterSettings.ultraworkEnabled) {
         supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');

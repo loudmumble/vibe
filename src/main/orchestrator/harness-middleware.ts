@@ -48,6 +48,7 @@ import {
 } from './goal-contract';
 import { runGoalVerificationLoop } from './geometric-reasoner';
 import type { SessionManager } from './session-manager';
+import type { IcmStageRunContext } from './icm-types';
 
 export const PLAN_MODE_PROMPT_BLOCK =
   '<plan_mode>\nPlan Mode (read-only) is active. Mutating tools are blocked by the harness until Plan Mode is exited.\n</plan_mode>';
@@ -193,6 +194,24 @@ export interface HarnessPromptContextParams<
   goalContract?: GoalContract | null;
   goalWorkflowConfig?: Partial<GoalWorkflowConfig>;
   goalEnrichmentBlock?: string | null;
+  /** Optional active ICM stage context for "prevent, don't compress" scoping. */
+  icmStageContext?: IcmStageRunContext | null;
+}
+
+/**
+ * Strictly narrow an already-authorized tool list to the subset declared by an
+ * ICM stage contract's frontmatter `tools:` field. Never widens permissions:
+ * any tool not already present in `eligibleTools` is ignored. Preserves
+ * `task_complete` whenever it was already eligible so the agent loop can finish cleanly.
+ */
+export function narrowToolsForIcmStage<T extends { id: string }>(
+  eligibleTools: T[],
+  allowedTools: readonly string[] | null | undefined,
+): T[] {
+  if (!allowedTools || allowedTools.length === 0) return eligibleTools;
+  const allowSet = new Set(allowedTools.map((id) => id.trim()).filter(Boolean));
+  allowSet.add('task_complete');
+  return eligibleTools.filter((t) => allowSet.has(t.id));
 }
 
 export interface HarnessPromptContextResult<
@@ -291,6 +310,7 @@ export function buildWorkspaceContextBlock(cwd: string): string | null {
  * Assemble the shared harness prompt context for any orchestrator engine:
  *  - Connected workspace context (`<workspace_context>`)
  *  - Hierarchical project rules (`AGENTS.md`, `CLAUDE.md`, `.vibe/rules/*.md`)
+ *    OR tightly scoped ICM stage context ("prevent, don't compress") when active
  *  - Session-aware tool partitioning (`activeTools` vs `deferredTools`)
  *  - Compact deferred tool catalog for on-demand `tool_search` hydration
  *  - Optional `<plan_mode>` read-only block when `planMode` is true
@@ -318,14 +338,20 @@ export function buildHarnessPromptContext<
     }
   }
 
-  const pinnedBlock = buildPinnedContextBlock(getPinnedContextFolders(params.cwd));
-  if (pinnedBlock) {
-    supplementaryBlocks.push(pinnedBlock);
-  }
+  if (params.icmStageContext) {
+    // ICM stage-scoped execution ("prevent, don't compress"): load ONLY the stage's
+    // L0 + L1 + L2 + declared Inputs instead of broad project rules & pinned folders.
+    supplementaryBlocks.push(params.icmStageContext.promptBlock);
+  } else {
+    const pinnedBlock = buildPinnedContextBlock(getPinnedContextFolders(params.cwd));
+    if (pinnedBlock) {
+      supplementaryBlocks.push(pinnedBlock);
+    }
 
-  const projectRules = loadProjectRules(params.cwd);
-  if (projectRules.combined) {
-    supplementaryBlocks.push(projectRules.combined);
+    const projectRules = loadProjectRules(params.cwd);
+    if (projectRules.combined) {
+      supplementaryBlocks.push(projectRules.combined);
+    }
   }
 
   if (params.planMode) {
@@ -353,6 +379,9 @@ export function buildHarnessPromptContext<
   }
   if (params.goalContract && goalConfig.strictDeterministicTools) {
     eligibleTools = eligibleTools.filter((t) => isGoalStrictAllowedTool(t.id));
+  }
+  if (params.icmStageContext?.allowedTools?.length) {
+    eligibleTools = narrowToolsForIcmStage(eligibleTools, params.icmStageContext.allowedTools);
   }
 
   const { activeTools, deferredTools } = partitionToolsForSession(

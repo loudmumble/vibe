@@ -169,6 +169,8 @@ export type BuiltinToolId =
   | 'read_skill_resource'
   | 'icm_install_tools'
   | 'icm_validate'
+  | 'icm_stage_check'
+  | 'icm_instantiate_template'
   | 'run_fresh_review'
   | 'write_handoff_doc'
   | 'land_side_branch_pr';
@@ -646,6 +648,10 @@ export interface EngineRunOptions {
   // ── Unattended / Autonomous Turn Guardrail ─────────────────────────
   /** True for autonomous runs (AutoResearch, BatchRunner, Meta-Harness): blocks shipping code. */
   unattended?: boolean;
+
+  // ── ICM Stage-Scoped Execution ("Prevent, Don't Compress") ─────────
+  /** Optional active ICM stage contract + tight context bundle + tool narrowing. */
+  icmStageContext?: import('./icm-types').IcmStageRunContext;
 }
 
 // ─── Orchestrator State (for renderer) ──────────────────────────────────────

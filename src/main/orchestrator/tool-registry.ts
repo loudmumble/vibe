@@ -52,7 +52,7 @@ export {
   ToolResult,
 };
 
-const AGENT_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'wiki_write', 'autoresearch_program_write', 'library_add_file', 'icm_install_tools']);
+const AGENT_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'wiki_write', 'autoresearch_program_write', 'library_add_file', 'icm_install_tools', 'icm_instantiate_template', 'icm_stage_check']);
 const AGENT_EXECUTE_TOOLS = new Set([
   'bash', 'shell_execute', 'delegate', 'resume_subagent',
   'browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect',
@@ -61,7 +61,7 @@ const AGENT_EXECUTE_TOOLS = new Set([
   'mona_pattern_create', 'mona_pattern_offset', 'mona_badchars', 'mona_xor_encode',
   'attack_path_generate', 'exploit_guidance_get', 'athena_ingest',
   'atlas_matrix_get', 'probe_payload_select', 'evasion_mutate',
-  'gdb_run', 'heap_analyze', 'icm_validate',
+  'gdb_run', 'heap_analyze', 'icm_validate', 'icm_stage_check',
   'process_start', 'process_output', 'process_input', 'process_stop', 'process_list',
   'autoresearch_start', 'autoresearch_stop',
   'benchmark_run', 'benchmark_stop', 'benchmark_generate_tasks',

@@ -562,29 +562,32 @@ export class AgentLoop {
     // If we exceed the budget, lower-priority blocks are dropped.
     const supplementaryBlocks: Array<{ label: string; content: string }> = [];
 
-    // Project context is highest priority — it's the immediate working context
-    // For local models with small context, cap project context to preserve room
-    // for tool descriptions and conversation history.
-    const projectContextBudget = contextLimit <= 16384 ? Math.floor(systemPromptBudgetChars * 0.4) : undefined;
-    const projectContext = await this.buildProjectContext(this.cwd, projectContextBudget);
-    if (projectContext) {
-      supplementaryBlocks.push({ label: 'project-context', content: projectContext });
+    // Project context is highest priority — it's the immediate working context.
+    // When running an ICM stage, inject ONLY the tight stage context bundle ("prevent, don't compress").
+    if (options.icmStageContext) {
+      supplementaryBlocks.push({ label: 'icm-stage-context', content: options.icmStageContext.promptBlock });
+    } else {
+      const projectContextBudget = contextLimit <= 16384 ? Math.floor(systemPromptBudgetChars * 0.4) : undefined;
+      const projectContext = await this.buildProjectContext(this.cwd, projectContextBudget);
+      if (projectContext) {
+        supplementaryBlocks.push({ label: 'project-context', content: projectContext });
+      }
     }
 
-    // Persistent memory
-    if (this.memoryStore) {
+    // Persistent memory (skipped during strict ICM stage runs to protect stage budget)
+    if (this.memoryStore && !options.icmStageContext) {
       const memoryBlock = this.memoryStore.buildContextBlock();
       if (memoryBlock) {
         supplementaryBlocks.push({ label: 'memory', content: memoryBlock });
       }
     }
 
-    // Project knowledge wiki read-back (FIX_PLAN E3): inject existing wiki
-    // knowledge for the current query so the agent reads it back instead of
-    // re-deriving via RAG. Budget-gated; empty when no wiki exists.
-    const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(userMessage);
-    if (wikiBlock) {
-      supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
+    // Project knowledge wiki read-back (FIX_PLAN E3): skipped during strict ICM stage runs
+    if (!options.icmStageContext) {
+      const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(userMessage);
+      if (wikiBlock) {
+        supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
+      }
     }
 
     // Ultrawork directive (user-enabled, important when active)
@@ -612,7 +615,7 @@ export class AgentLoop {
 
     // Seeds.json boot context is LOWEST priority — large and not essential for task execution.
     // Only inject for cloud models or models with large context windows (>16K tokens).
-    if (contextLimit > 16384) {
+    if (contextLimit > 16384 && !options.icmStageContext) {
       const seeds = loadSeeds();
       if (seeds) {
         supplementaryBlocks.push({ label: 'seeds-boot', content: generateBootContext(seeds) });
@@ -622,7 +625,13 @@ export class AgentLoop {
     // Build unified tool definitions from agent's allowed tools
     const browserToolIds = ['browser_navigate', 'browser_screenshot', 'browser_click', 'browser_type', 'browser_inspect', 'youtube_transcript'];
     const extraBlockedTools = options.browserVerify === false ? browserToolIds : [];
-    const unifiedTools = this.buildUnifiedTools(agent, extraBlockedTools);
+    const baseUnifiedTools = this.buildUnifiedTools(agent, extraBlockedTools);
+    const stageAllowSet = options.icmStageContext?.allowedTools?.length
+      ? new Set([...options.icmStageContext.allowedTools.map((id) => id.trim()).filter(Boolean), 'task_complete'])
+      : null;
+    const unifiedTools = stageAllowSet && baseUnifiedTools
+      ? baseUnifiedTools.filter((t) => stageAllowSet.has(t.name))
+      : baseUnifiedTools;
 
     // CRITICAL SAFETY NET: if toolRegistry is empty, log it explicitly.
     // This catches the case where initializeOrchestrator() failed before

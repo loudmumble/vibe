@@ -3,6 +3,7 @@ import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { unifiedDiff } from './diff-utils';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
+import { checkWriteAgainstKeepOut } from '../icm-keepout';
 
 export const editFileTool: ToolDefinition = {
   id: 'edit_file',
@@ -76,6 +77,12 @@ export const editFileTool: ToolDefinition = {
 
     // Replace first occurrence only
     const updated = content.slice(0, idx) + String(newText) + content.slice(idx + oldStr.length);
+
+    // Automatic ICM _meta/keep-out.txt leak guard on publishable text/markdown artifacts
+    const keepOutCheck = checkWriteAgainstKeepOut(ctx.cwd, filePath, updated);
+    if (!keepOutCheck.allowed) {
+      return { success: false, output: keepOutCheck.reason, error: 'Keep-out violation' };
+    }
 
     // Write back
     try {
