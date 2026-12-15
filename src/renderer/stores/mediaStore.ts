@@ -60,9 +60,15 @@ interface MediaStoreState {
   ) => void;
   applyRemix: (prompt: string, negativePrompt?: string, seed?: string) => void;
   setActiveJob: (ev: MediaProgressEvent | null) => void;
+  setLocalProcess: (status: MediaLocalProcessStatus | null) => void;
   sendToImageStudio: (filePath: string, mode: ImageStudioMode) => void;
   sendToVideoStudio: (filePath: string, mode: VideoStudioMode) => void;
   refreshAll: (workspaceRoot?: string) => Promise<void>;
+  pollHealth: () => Promise<{
+    online: boolean;
+    health: MediaComfyHealth | null;
+    localProcess: MediaLocalProcessStatus | null;
+  }>;
   refreshGallery: (workspaceRoot?: string) => Promise<void>;
 }
 
@@ -73,6 +79,34 @@ let lastComfyConnectionKey: string | null = null;
 function computeComfyConnectionKey(cfg: MediaComfyConfig | null | undefined): string | null {
   if (!cfg) return null;
   return `${cfg.baseUrl.trim()}|${cfg.authScheme}|${cfg.hasApiKey ? '1' : '0'}`;
+}
+
+export function getLatestComfyLogLine(proc: MediaLocalProcessStatus | null | undefined): string | null {
+  if (!proc?.logs?.length) return null;
+  for (let i = proc.logs.length - 1; i >= 0; i--) {
+    const line = proc.logs[i]?.trim();
+    if (line) return line;
+  }
+  return null;
+}
+
+export function formatLocalComfyExitReason(proc: MediaLocalProcessStatus | null | undefined): string {
+  const code = proc?.lastExitCode;
+  const logs = proc?.logs ?? [];
+  const meaningful = logs.filter(
+    (l) =>
+      l.trim().length > 0 &&
+      !l.startsWith('[vibe] Checking PyTorch') &&
+      !l.startsWith('[vibe] Starting local ComfyUI') &&
+      !l.startsWith('[vibe] ComfyUI exited'),
+  );
+  const tail = (meaningful.length > 0 ? meaningful : logs)
+    .slice(-2)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(' | ');
+  const codePart = code !== undefined && code !== null ? ` (code ${code})` : '';
+  return `Local ComfyUI exited before coming online${codePart}${tail ? `: ${tail.slice(0, 260)}` : ''}`;
 }
 
 export const useMediaStore = create<MediaStoreState>((set, get) => ({
@@ -147,6 +181,7 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
       }
       return { activeJob: { ...activeJob } };
     }),
+  setLocalProcess: (localProcess) => set({ localProcess }),
   sendToImageStudio: (filePath, mode) =>
     set({
       activeSubTab: 'image',
@@ -159,6 +194,47 @@ export const useMediaStore = create<MediaStoreState>((set, get) => ({
         ? { activeSubTab: 'video', videoMode: 'img2vid', selectedSourceImage: filePath }
         : { activeSubTab: 'video', videoMode: 'edit', selectedSourceVideo: filePath },
     ),
+
+  pollHealth: async () => {
+    try {
+      const prevOnline = Boolean(get().health?.online);
+      const healthRes = await window.electronAPI.mediaHealth();
+      if (!healthRes.success) {
+        return {
+          online: Boolean(get().health?.online),
+          health: get().health,
+          localProcess: get().localProcess,
+        };
+      }
+      const patch: Partial<MediaStoreState> = {};
+      if (healthRes.health) patch.health = healthRes.health;
+      if (healthRes.ffmpeg) patch.ffmpeg = healthRes.ffmpeg;
+      if (healthRes.localProcess) patch.localProcess = healthRes.localProcess;
+      set(patch);
+
+      const nowOnline = Boolean(healthRes.health?.online);
+      if (nowOnline && (!prevOnline || !get().inventory)) {
+        const expectedConnKey = lastComfyConnectionKey;
+        const invRes = await window.electronAPI.mediaInventory();
+        if (expectedConnKey !== null && lastComfyConnectionKey !== expectedConnKey) {
+          // Server changed while inventory request was in flight
+        } else if (invRes.success && invRes.inventory) {
+          set({ inventory: invRes.inventory });
+        }
+      }
+      return {
+        online: nowOnline,
+        health: healthRes.health ?? get().health,
+        localProcess: healthRes.localProcess ?? get().localProcess,
+      };
+    } catch {
+      return {
+        online: Boolean(get().health?.online),
+        health: get().health,
+        localProcess: get().localProcess,
+      };
+    }
+  },
 
   refreshAll: async (workspaceRoot) => {
     set({ loading: true, error: null });

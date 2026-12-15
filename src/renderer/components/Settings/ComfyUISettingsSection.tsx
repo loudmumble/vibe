@@ -1,5 +1,6 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { MediaComfyConfig, MediaComfyHealth, MediaLocalProcessStatus } from '../../types/electron';
+import { formatLocalComfyExitReason, getLatestComfyLogLine } from '../../stores/mediaStore';
 
 export interface ComfyUISettingsHandle {
   savePending: () => Promise<{ success: boolean; error?: string }>;
@@ -27,7 +28,10 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
   const [colabConnect, setColabConnect] = useState('');
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [startingLocal, setStartingLocal] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
   const initializedRef = useRef(false);
+  const startRequestInFlightRef = useRef(false);
 
   const applyConfigToDraft = useCallback((cfg: MediaComfyConfig) => {
     setConfig(cfg);
@@ -57,11 +61,55 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
       if (healthRes.ffmpeg) setFfmpegOk(healthRes.ffmpeg.ffmpeg);
       if (healthRes.localProcess) setLocalProc(healthRes.localProcess);
     }
+    return {
+      online: Boolean(healthRes.health?.online),
+      health: healthRes.health ?? null,
+      localProcess: healthRes.localProcess ?? cfgRes.localProcess ?? null,
+    };
   }, [applyConfigToDraft]);
 
   useEffect(() => {
     void refreshStatus(true);
   }, [refreshStatus]);
+
+  const isLocalBooting = !health?.online && (startingLocal || Boolean(localProc?.running) || Boolean(localProc?.starting));
+
+  // Continuously poll health while local ComfyUI is booting until it comes online or exits
+  useEffect(() => {
+    if (!isLocalBooting) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const tick = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await refreshStatus(false);
+        if (cancelled) return;
+        if (res.online) {
+          setStartingLocal(false);
+          setStatus({
+            ok: true,
+            text: `Local ComfyUI is online${res.health?.gpuName ? ` (${res.health.gpuName})` : ''}.`,
+          });
+        } else if (!startRequestInFlightRef.current && !res.localProcess?.running && !res.localProcess?.starting) {
+          setStartingLocal(false);
+          setStatus({ ok: false, text: formatLocalComfyExitReason(res.localProcess) });
+          setShowLogs(true);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isLocalBooting, refreshStatus]);
 
   const hasPendingChanges = useCallback((): boolean => {
     if (!initializedRef.current || !config) return false;
@@ -135,7 +183,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
     await refreshStatus(true);
   };
 
-  const isStandby = !health?.online && !localProc?.running && Boolean(config?.localComfyDir?.trim()) && (health?.isLocal ?? true) && config?.autoStartLocal !== false;
+  const isStandby = !health?.online && !isLocalBooting && Boolean(config?.localComfyDir?.trim()) && (health?.isLocal ?? true) && config?.autoStartLocal !== false;
 
   return (
     <div className="bg-surface0/40 border border-surface1 rounded-lg p-3 space-y-2.5 mt-3">
@@ -147,7 +195,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
               className={`text-[10px] px-1.5 py-0.5 rounded ${
                 health?.online
                   ? 'bg-green/20 text-green'
-                  : localProc?.running
+                  : isLocalBooting
                     ? 'bg-blue/20 text-blue'
                     : isStandby
                       ? 'bg-teal/20 text-teal'
@@ -156,7 +204,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
             >
               {health?.online
                 ? '● Online'
-                : localProc?.running
+                : isLocalBooting
                   ? '◌ Starting…'
                   : isStandby
                     ? '○ Standby (auto-start)'
@@ -228,10 +276,17 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
               placeholder="/home/user/.local/share/vibe/ComfyUI (contains main.py)"
               className="input text-xs flex-1"
             />
-            {localProc?.running ? (
+            {localProc?.running || isLocalBooting ? (
               <button
                 type="button"
-                onClick={async () => { await window.electronAPI.mediaStopLocal(); await refreshStatus(false); }}
+                onClick={async () => {
+                  startRequestInFlightRef.current = false;
+                  setStartingLocal(false);
+                  const r = await window.electronAPI.mediaStopLocal();
+                  if (r.status) setLocalProc(r.status);
+                  setStatus({ ok: true, text: 'Stopped local ComfyUI.' });
+                  await refreshStatus(false);
+                }}
                 className="px-2.5 py-1 text-xs rounded bg-red/20 text-red hover:bg-red/30"
               >
                 Stop
@@ -239,17 +294,50 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
             ) : (
               <button
                 type="button"
+                disabled={startingLocal}
                 onClick={async () => {
-                  const r = await window.electronAPI.mediaStartLocal(localComfyDir || undefined);
-                  setStatus({ ok: r.success, text: r.success ? 'Local ComfyUI starting…' : (r.error || 'Failed to start') });
-                  setTimeout(() => void refreshStatus(false), 2500);
+                  setStartingLocal(true);
+                  startRequestInFlightRef.current = true;
+                  setStatus({ ok: true, text: 'Starting local ComfyUI… (loading PyTorch & custom nodes)' });
+                  try {
+                    const r = await window.electronAPI.mediaStartLocal(localComfyDir || undefined);
+                    startRequestInFlightRef.current = false;
+                    if (!r.success) {
+                      setStartingLocal(false);
+                      setStatus({ ok: false, text: r.error || 'Failed to start' });
+                      void refreshStatus(false);
+                      return;
+                    }
+                    if (r.status) setLocalProc(r.status);
+                    const res = await refreshStatus(false);
+                    if (res.online) {
+                      setStartingLocal(false);
+                      setStatus({
+                        ok: true,
+                        text: `Local ComfyUI is online${res.health?.gpuName ? ` (${res.health.gpuName})` : ''}.`,
+                      });
+                    } else if (!res.localProcess?.running && !res.localProcess?.starting) {
+                      setStartingLocal(false);
+                      setStatus({ ok: false, text: formatLocalComfyExitReason(res.localProcess) });
+                      setShowLogs(true);
+                    }
+                  } catch (err) {
+                    startRequestInFlightRef.current = false;
+                    setStartingLocal(false);
+                    setStatus({ ok: false, text: err instanceof Error ? err.message : 'Failed to start' });
+                  }
                 }}
-                className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30"
+                className="px-2.5 py-1 text-xs rounded bg-green/20 text-green hover:bg-green/30 disabled:opacity-45"
               >
                 Start
               </button>
             )}
           </div>
+          {isLocalBooting && getLatestComfyLogLine(localProc) && (
+            <div className="mt-1 text-[10px] font-mono text-blue truncate" title={getLatestComfyLogLine(localProc) ?? ''}>
+              {getLatestComfyLogLine(localProc)}
+            </div>
+          )}
         </label>
       </div>
 
@@ -316,7 +404,24 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
       </div>
 
       {status && (
-        <p className={`text-[11px] ${status.ok ? 'text-green' : 'text-red'}`}>{status.text}</p>
+        <div className="flex items-center justify-between gap-2">
+          <p className={`text-[11px] ${status.ok ? 'text-green' : 'text-red'}`}>{status.text}</p>
+          {localProc && localProc.logs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowLogs((v) => !v)}
+              className="text-[10px] px-1.5 py-0.5 rounded bg-surface1 text-subtext1 hover:text-text shrink-0"
+            >
+              {showLogs ? 'Hide Logs' : 'View Logs'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {showLogs && localProc && localProc.logs.length > 0 && (
+        <pre className="max-h-32 overflow-y-auto text-[10px] font-mono text-subtext1 bg-crust border border-surface1 rounded p-2 whitespace-pre-wrap break-all">
+          {localProc.logs.slice(-50).join('\n')}
+        </pre>
       )}
     </div>
   );

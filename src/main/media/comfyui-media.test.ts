@@ -1066,4 +1066,91 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('POSITIVE & NEGATIVE: reports starting state during GPU probe, injects PYTHONUNBUFFERED/VIRTUAL_ENV, and preserves crash stderr through close', async () => {
+    if (process.platform === 'win32') return;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-startup-'));
+    try {
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      const venvRoot = path.join(comfyDir, 'venv');
+      const venvBin = path.join(venvRoot, 'bin');
+      fs.mkdirSync(venvBin, { recursive: true, mode: 0o755 });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock comfy\n', { mode: 0o644 });
+      fs.writeFileSync(path.join(venvRoot, 'pyvenv.cfg'), 'home = /usr/bin\n', { mode: 0o644 });
+
+      const fakePython = path.join(venvBin, 'python');
+      fs.writeFileSync(
+        fakePython,
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "-c" ]; then exit 2; fi',
+          'echo "PYTHONUNBUFFERED=$PYTHONUNBUFFERED"',
+          'echo "VIRTUAL_ENV=$VIRTUAL_ENV"',
+          'echo "ARGS=$*"',
+          'echo "ModuleNotFoundError: No module named \'fake_comfy_dep\'" >&2',
+          'exit 1',
+        ].join('\n') + '\n',
+        { mode: 0o755 },
+      );
+
+      // 1. POSITIVE: While async PyTorch GPU probe is pending, getStatus() reports running: true, starting: true
+      let releaseProbe!: (val: boolean) => void;
+      const probeSpy = vi
+        .spyOn(localComfyProcess as unknown as { needsCpuFlagAsync: (p: string) => Promise<boolean> }, 'needsCpuFlagAsync')
+        .mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              releaseProbe = resolve;
+            }),
+        );
+      try {
+        const startPromise = localComfyProcess.start(comfyDir, fakePython, 'http://127.0.0.1:8188');
+        await new Promise((r) => setTimeout(r, 10));
+        const midStatus = localComfyProcess.getStatus();
+        expect(midStatus.running).toBe(true);
+        expect(midStatus.starting).toBe(true);
+        localComfyProcess.stop();
+        releaseProbe(true);
+        const cancelled = await startPromise;
+        expect(cancelled.ok).toBe(false);
+      } finally {
+        probeSpy.mockRestore();
+      }
+
+      // 2. POSITIVE & NEGATIVE: Fast-crashing ComfyUI preserves PYTHONUNBUFFERED, VIRTUAL_ENV, --cpu, and full stderr traceback
+      const started = await localComfyProcess.start(comfyDir, fakePython, 'http://127.0.0.1:8188');
+      expect(started.ok).toBe(true);
+
+      const deadline = Date.now() + 5_000;
+      let finalStatus = localComfyProcess.getStatus();
+      while (Date.now() < deadline && (finalStatus.running || !finalStatus.logs.some((l) => l.includes('exited with code 1')))) {
+        await new Promise((r) => setTimeout(r, 30));
+        finalStatus = localComfyProcess.getStatus();
+      }
+
+      expect(finalStatus.running).toBe(false);
+      expect(finalStatus.lastExitCode).toBe(1);
+      const joined = finalStatus.logs.join('\n');
+      expect(joined).toContain('PYTHONUNBUFFERED=1');
+      expect(joined).toContain(`VIRTUAL_ENV=${venvRoot}`);
+      expect(joined).toContain('--cpu');
+      expect(joined).toContain("ModuleNotFoundError: No module named 'fake_comfy_dep'");
+
+      // 3. NEGATIVE: ensureReady surfaces the real crash stderr tail in its error message
+      const readyRes = await localComfyProcess.ensureReady(async () => false, {
+        customDir: comfyDir,
+        customPython: fakePython,
+        baseUrl: 'http://127.0.0.1:8188',
+        timeoutMs: 3_000,
+      });
+      expect(readyRes.ok).toBe(false);
+      if (!readyRes.ok) {
+        expect(readyRes.error).toMatch(/code 1/i);
+        expect(readyRes.error).toContain("ModuleNotFoundError: No module named 'fake_comfy_dep'");
+      }
+    } finally {
+      localComfyProcess.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

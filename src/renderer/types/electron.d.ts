@@ -2319,8 +2319,11 @@ export interface MediaComfyInventory {
 
 export interface MediaLocalProcessStatus {
   running: boolean;
+  starting?: boolean;
+  stopping?: boolean;
   pid?: number;
   dir?: string;
+  port?: string;
   startedAt?: number;
   lastExitCode?: number | null;
   logs: string[];

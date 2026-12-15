@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { MediaGalleryItemInfo, MediaProbeData, MediaWorkflowParam } from '../../types/electron';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
 import {
+  formatLocalComfyExitReason,
+  getLatestComfyLogLine,
   useMediaStore,
   type ImageStudioMode,
   type MediaSubTab,
@@ -62,10 +64,12 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     setCustomWorkflowOverridesForRevision,
     setCustomWorkflowOverride,
     setActiveJob,
+    setLocalProcess,
     sendToImageStudio,
     sendToVideoStudio,
     applyRemix,
     refreshAll,
+    pollHealth,
     refreshGallery,
   } = useMediaStore();
 
@@ -79,6 +83,10 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [cfgAutoStartLocal, setCfgAutoStartLocal] = useState(true);
   const [colabInput, setColabInput] = useState('');
   const [setupMsg, setSetupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [startingLocal, setStartingLocal] = useState(false);
+  const [showLocalLogs, setShowLocalLogs] = useState(false);
+  const [startupElapsedSec, setStartupElapsedSec] = useState(0);
+  const startupStartedAtRef = useRef<number | null>(null);
 
   // Image Studio state
   const [prompt, setPrompt] = useState('');
@@ -271,6 +279,140 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     });
     return () => unsub();
   }, [workspaceRoot, refreshAll, refreshGallery, setActiveJob]);
+
+  const startRequestInFlightRef = useRef(false);
+
+  const isLocalBooting =
+    !health?.online &&
+    (startingLocal || Boolean(localProcess?.running) || Boolean(localProcess?.starting));
+
+  // Continuously poll health while local ComfyUI is booting until it comes online or exits
+  useEffect(() => {
+    if (!isLocalBooting) {
+      if (health?.online && startingLocal) {
+        setStartingLocal(false);
+      }
+      startupStartedAtRef.current = null;
+      return;
+    }
+
+    if (startupStartedAtRef.current === null) {
+      startupStartedAtRef.current = localProcess?.startedAt ?? Date.now();
+    }
+    setStartupElapsedSec(Math.max(0, Math.floor((Date.now() - startupStartedAtRef.current) / 1000)));
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const tick = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        if (startupStartedAtRef.current !== null) {
+          setStartupElapsedSec(Math.max(0, Math.floor((Date.now() - startupStartedAtRef.current) / 1000)));
+        }
+        const res = await pollHealth();
+        if (cancelled) return;
+        if (res.online) {
+          startupStartedAtRef.current = null;
+          setStartingLocal(false);
+          setBanner({
+            ok: true,
+            text: `Local ComfyUI is online${res.health?.gpuName ? ` (${res.health.gpuName})` : ''} — ready to generate.`,
+          });
+          setSetupMsg(null);
+        } else if (!startRequestInFlightRef.current && !res.localProcess?.running && !res.localProcess?.starting) {
+          startupStartedAtRef.current = null;
+          setStartingLocal(false);
+          const reason = formatLocalComfyExitReason(res.localProcess);
+          setBanner({ ok: false, text: reason });
+          setSetupMsg({ ok: false, text: reason });
+          setShowLocalLogs(true);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const elapsedTimer = window.setInterval(() => {
+      if (startupStartedAtRef.current !== null) {
+        setStartupElapsedSec(Math.max(0, Math.floor((Date.now() - startupStartedAtRef.current) / 1000)));
+      }
+    }, 1000);
+    const pollTimer = window.setInterval(() => {
+      void tick();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(elapsedTimer);
+      window.clearInterval(pollTimer);
+    };
+  }, [isLocalBooting, health?.online, startingLocal, localProcess?.startedAt, pollHealth]);
+
+  const handleStartLocal = async (customDir?: string, fromSetup = false) => {
+    if (startingLocal) return;
+    setStartingLocal(true);
+    startRequestInFlightRef.current = true;
+    startupStartedAtRef.current = Date.now();
+    setStartupElapsedSec(0);
+    const initialMsg = { ok: true, text: 'Starting local ComfyUI… (loading PyTorch & custom nodes)' };
+    setBanner(initialMsg);
+    if (fromSetup) setSetupMsg(initialMsg);
+    try {
+      const r = await window.electronAPI.mediaStartLocal(customDir);
+      startRequestInFlightRef.current = false;
+      if (!r.success) {
+        setStartingLocal(false);
+        startupStartedAtRef.current = null;
+        const errMsg = { ok: false, text: r.error || 'Failed to start local ComfyUI' };
+        setBanner(errMsg);
+        if (fromSetup) setSetupMsg(errMsg);
+        void pollHealth();
+        return;
+      }
+      if (r.status) {
+        setLocalProcess(r.status);
+      }
+      // Run an immediate health check in case ComfyUI is already listening or exited quickly
+      const res = await pollHealth();
+      if (res.online) {
+        setStartingLocal(false);
+        startupStartedAtRef.current = null;
+        setBanner({
+          ok: true,
+          text: `Local ComfyUI is online${res.health?.gpuName ? ` (${res.health.gpuName})` : ''} — ready to generate.`,
+        });
+        if (fromSetup) setSetupMsg(null);
+      } else if (!res.localProcess?.running && !res.localProcess?.starting) {
+        setStartingLocal(false);
+        startupStartedAtRef.current = null;
+        const reason = formatLocalComfyExitReason(res.localProcess);
+        setBanner({ ok: false, text: reason });
+        if (fromSetup) setSetupMsg({ ok: false, text: reason });
+        setShowLocalLogs(true);
+      }
+    } catch (err) {
+      startRequestInFlightRef.current = false;
+      setStartingLocal(false);
+      startupStartedAtRef.current = null;
+      const errMsg = { ok: false, text: err instanceof Error ? err.message : 'Failed to start local ComfyUI' };
+      setBanner(errMsg);
+      if (fromSetup) setSetupMsg(errMsg);
+    }
+  };
+
+  const handleStopLocal = async () => {
+    startRequestInFlightRef.current = false;
+    setStartingLocal(false);
+    startupStartedAtRef.current = null;
+    const r = await window.electronAPI.mediaStopLocal();
+    if (r.status) {
+      setLocalProcess(r.status);
+    }
+    setBanner({ ok: true, text: 'Stopped local ComfyUI.' });
+    await pollHealth();
+  };
 
   // Sync config into Setup inputs
   useEffect(() => {
@@ -991,7 +1133,14 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       ? `${((health.vramFreeBytes ?? 0) / 1024 ** 3).toFixed(1)}/${(health.vramTotalBytes / 1024 ** 3).toFixed(1)} GB VRAM`
       : null;
 
-  const isStandby = canAutoStartLocal && !localProcess?.running;
+  const isStandby = canAutoStartLocal && !isLocalBooting;
+  const latestLocalLog = getLatestComfyLogLine(localProcess);
+  const hasLocalCrash =
+    !health?.online &&
+    !isLocalBooting &&
+    localProcess?.lastExitCode !== undefined &&
+    localProcess?.lastExitCode !== null &&
+    localProcess.lastExitCode !== 0;
 
   return (
     <div className="flex flex-col h-full bg-base text-text text-xs overflow-hidden">
@@ -1003,7 +1152,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
             className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
               health?.online
                 ? 'bg-green/20 text-green'
-                : localProcess?.running
+                : isLocalBooting
                   ? 'bg-blue/20 text-blue'
                   : isStandby
                     ? 'bg-teal/20 text-teal'
@@ -1012,8 +1161,8 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
             title={
               health?.online
                 ? health.baseUrl
-                : localProcess?.running
-                  ? 'Local ComfyUI process is starting…'
+                : isLocalBooting
+                  ? (latestLocalLog || 'Local ComfyUI process is starting…')
                   : isStandby
                     ? `Local ComfyUI ready at ${config?.localComfyDir} — starts automatically when generating (keeps VRAM free when idle)`
                     : (health?.error || health?.baseUrl || 'ComfyUI status')
@@ -1021,29 +1170,47 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
           >
             {health?.online
               ? `● ComfyUI${health.gpuName ? ` · ${health.gpuName.slice(0, 18)}` : ''}`
-              : localProcess?.running
-                ? '◌ ComfyUI Starting…'
+              : isLocalBooting
+                ? `◌ ComfyUI Starting…${startupElapsedSec > 0 ? ` (${startupElapsedSec}s)` : ''}`
                 : isStandby
                   ? '○ ComfyUI Standby'
                   : '○ ComfyUI Offline'}
           </span>
-          {!health?.online && !localProcess?.running && hasLocalComfy && (
+          {!health?.online && !isLocalBooting && hasLocalComfy && (
             <button
               type="button"
-              onClick={async () => {
-                const r = await window.electronAPI.mediaStartLocal();
-                setBanner({
-                  ok: r.success,
-                  text: r.success ? 'Starting local ComfyUI…' : (r.error || 'Failed to start local ComfyUI'),
-                });
-                if (r.success) {
-                  setTimeout(() => void refreshAll(workspaceRoot), 3000);
-                }
-              }}
-              className="px-1.5 py-0.5 rounded bg-green/20 hover:bg-green/30 text-[10px] text-green font-medium"
+              disabled={startingLocal}
+              onClick={() => void handleStartLocal(undefined, false)}
+              className="px-1.5 py-0.5 rounded bg-green/20 hover:bg-green/30 text-[10px] text-green font-medium disabled:opacity-45"
               title="Launch local ComfyUI now to browse checkpoints or open the Live Graph"
             >
               ▶ Start
+            </button>
+          )}
+          {isLocalBooting && (
+            <button
+              type="button"
+              onClick={() => void handleStopLocal()}
+              className="px-1.5 py-0.5 rounded bg-red/20 hover:bg-red/30 text-[10px] text-red font-medium"
+              title="Cancel and stop local ComfyUI startup"
+            >
+              ■ Stop
+            </button>
+          )}
+          {localProcess && localProcess.logs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowLocalLogs((v) => !v)}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                hasLocalCrash
+                  ? 'bg-red/20 text-red hover:bg-red/30'
+                  : showLocalLogs
+                    ? 'bg-mauve/25 text-mauve'
+                    : 'bg-surface0 text-subtext1 hover:bg-surface1'
+              }`}
+              title="Toggle local ComfyUI stdout/stderr logs"
+            >
+              {hasLocalCrash ? '⚠ Logs' : '📋 Logs'}
             </button>
           )}
           {vramLabel && <span className="text-[10px] text-subtext0">{vramLabel}</span>}
@@ -1060,7 +1227,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => openComfyGraphTab(health?.online ? 'live' : 'canvas')}
+            onClick={() => openComfyGraphTab(health?.online || isLocalBooting ? 'live' : 'canvas')}
             className="px-2 py-0.5 rounded bg-mauve/20 hover:bg-mauve/30 text-[11px] text-mauve font-medium"
             title="Open full-screen ComfyUI Live Graph & Vibe Node Canvas in center tab"
           >
@@ -1140,13 +1307,10 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                   placeholder="/home/user/.local/share/vibe/ComfyUI"
                   className="input text-xs flex-1"
                 />
-                {localProcess?.running ? (
+                {localProcess?.running || isLocalBooting ? (
                   <button
                     type="button"
-                    onClick={async () => {
-                      await window.electronAPI.mediaStopLocal();
-                      await refreshAll(workspaceRoot);
-                    }}
+                    onClick={() => void handleStopLocal()}
                     className="px-2 py-1 rounded bg-red/20 text-red hover:bg-red/30"
                   >
                     Stop Local
@@ -1154,12 +1318,9 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                 ) : (
                   <button
                     type="button"
-                    onClick={async () => {
-                      const r = await window.electronAPI.mediaStartLocal(cfgLocalDir || undefined);
-                      setSetupMsg({ ok: r.success, text: r.success ? 'Started local ComfyUI process.' : (r.error || 'Start failed') });
-                      setTimeout(() => void refreshAll(workspaceRoot), 2500);
-                    }}
-                    className="px-2 py-1 rounded bg-green/20 text-green hover:bg-green/30"
+                    disabled={startingLocal}
+                    onClick={() => void handleStartLocal(cfgLocalDir || undefined, true)}
+                    className="px-2 py-1 rounded bg-green/20 text-green hover:bg-green/30 disabled:opacity-45"
                   >
                     Start Local
                   </button>
@@ -1233,6 +1394,76 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
           {setupMsg && (
             <div className={setupMsg.ok ? 'text-green' : 'text-red'}>{setupMsg.text}</div>
           )}
+        </div>
+      )}
+
+      {/* Live Local ComfyUI Startup Progress Strip */}
+      {isLocalBooting && (
+        <div className="px-3 py-1.5 bg-blue/10 border-b border-blue/25 flex items-center justify-between gap-2 text-[11px]">
+          <div className="min-w-0 flex items-center gap-2">
+            <span className="text-blue font-medium shrink-0">
+              ◌ Starting local ComfyUI ({startupElapsedSec}s)…
+            </span>
+            {latestLocalLog && (
+              <span className="text-subtext0 font-mono text-[10px] truncate" title={latestLocalLog}>
+                {latestLocalLog}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {localProcess && localProcess.logs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowLocalLogs((v) => !v)}
+                className="px-1.5 py-0.5 rounded bg-surface0 text-subtext1 hover:text-text text-[10px]"
+              >
+                {showLocalLogs ? 'Hide Logs' : 'View Logs'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleStopLocal()}
+              className="px-1.5 py-0.5 rounded bg-red/20 text-red hover:bg-red/30 text-[10px]"
+            >
+              ■ Stop
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Local ComfyUI Process Logs */}
+      {showLocalLogs && localProcess && localProcess.logs.length > 0 && (
+        <div className="px-3 py-2 bg-crust border-b border-surface1 space-y-1">
+          <div className="flex items-center justify-between text-[10px] text-subtext0">
+            <span className="font-medium text-subtext1">
+              Local ComfyUI Output
+              {localProcess.pid ? ` (PID ${localProcess.pid})` : ''}
+              {localProcess.lastExitCode !== undefined && localProcess.lastExitCode !== null
+                ? ` · exit code ${localProcess.lastExitCode}`
+                : ''}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {!health?.online && !isLocalBooting && hasLocalComfy && (
+                <button
+                  type="button"
+                  onClick={() => void handleStartLocal(undefined, false)}
+                  className="px-1.5 py-0.5 rounded bg-green/20 text-green hover:bg-green/30"
+                >
+                  ↻ Retry Start
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowLocalLogs(false)}
+                className="px-1 text-subtext0 hover:text-text"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <pre className="max-h-36 overflow-y-auto text-[10px] font-mono text-subtext1 bg-base/80 border border-surface0 rounded p-2 whitespace-pre-wrap break-all">
+            {localProcess.logs.slice(-60).join('\n')}
+          </pre>
         </div>
       )}
 

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { useMediaStore } from '../../stores/mediaStore';
+import { formatLocalComfyExitReason, useMediaStore } from '../../stores/mediaStore';
 import { WorkflowGraphCanvas } from './WorkflowGraphCanvas';
 
 export interface ComfyUIEmbedTabProps {
@@ -36,6 +36,7 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
     config,
     health,
     inventory,
+    localProcess,
     activeJob,
     visualGraphMode,
     customWorkflowJson,
@@ -43,13 +44,16 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
     setVisualGraphMode,
     setCustomWorkflowDraft,
     setCustomWorkflowOverride,
+    setLocalProcess,
     refreshAll,
+    pollHealth,
     refreshGallery,
   } = useMediaStore(
     useShallow((s) => ({
       config: s.config,
       health: s.health,
       inventory: s.inventory,
+      localProcess: s.localProcess,
       activeJob: s.activeJob,
       visualGraphMode: s.visualGraphMode,
       customWorkflowJson: s.customWorkflowJson,
@@ -57,7 +61,9 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
       setVisualGraphMode: s.setVisualGraphMode,
       setCustomWorkflowDraft: s.setCustomWorkflowDraft,
       setCustomWorkflowOverride: s.setCustomWorkflowOverride,
+      setLocalProcess: s.setLocalProcess,
       refreshAll: s.refreshAll,
+      pollHealth: s.pollHealth,
       refreshGallery: s.refreshGallery,
     })),
   );
@@ -65,14 +71,21 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const activeWorkspaceRef = useRef(workspaceRoot);
   activeWorkspaceRef.current = workspaceRoot;
+  const startRequestInFlightRef = useRef(false);
   const [embedError, setEmbedError] = useState<string | null>(null);
   const [pendingApprovalOrigin, setPendingApprovalOrigin] = useState<string | null>(null);
   const [embedLoading, setEmbedLoading] = useState(false);
+  const [startingLocal, setStartingLocal] = useState(false);
   const [selectedPreset, setSelectedPreset] = useState('image-txt2img');
   const [running, setRunning] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const shouldShowLiveEmbed = visualGraphMode === 'live' && !suspendEmbed;
+  const hasLocalComfy = Boolean(config?.localComfyDir?.trim()) && (health?.isLocal ?? true);
+  const isLocalBooting =
+    !health?.online &&
+    (startingLocal || Boolean(localProcess?.running) || Boolean(localProcess?.starting));
+  const isStandby = !health?.online && !isLocalBooting && hasLocalComfy && config?.autoStartLocal !== false;
+  const shouldShowLiveEmbed = visualGraphMode === 'live' && !suspendEmbed && !isLocalBooting;
 
   const readHostBounds = useCallback(() => {
     const el = hostRef.current;
@@ -92,6 +105,50 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
       void refreshAll(workspaceRoot);
     }
   }, [config, workspaceRoot, refreshAll]);
+
+  // Continuously poll health while local ComfyUI is booting so the Live Graph auto-connects
+  useEffect(() => {
+    if (!isLocalBooting) {
+      if (health?.online && startingLocal) {
+        setStartingLocal(false);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+    const tick = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await pollHealth();
+        if (cancelled) return;
+        if (res.online) {
+          setStartingLocal(false);
+          setEmbedError(null);
+          setStatusBanner({
+            ok: true,
+            text: `Local ComfyUI is online${res.health?.gpuName ? ` (${res.health.gpuName})` : ''}.`,
+          });
+        } else if (!startRequestInFlightRef.current && !res.localProcess?.running && !res.localProcess?.starting) {
+          setStartingLocal(false);
+          const reason = formatLocalComfyExitReason(res.localProcess);
+          setEmbedError(reason);
+          setStatusBanner({ ok: false, text: reason });
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isLocalBooting, health?.online, startingLocal, pollHealth]);
 
   // Manage native Electron WebContentsView lifecycle & bounds sync
   useEffect(() => {
@@ -157,11 +214,15 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
     };
   }, []);
 
-  const handleReloadEmbed = async () => {
+  const handleReloadEmbed = useCallback(async () => {
     setEmbedError(null);
     setPendingApprovalOrigin(null);
     setEmbedLoading(true);
-    const res = await window.electronAPI.mediaEmbedReload();
+    const bounds = readHostBounds();
+    const res =
+      bounds && bounds.width >= 10 && bounds.height >= 10
+        ? await window.electronAPI.mediaEmbedShow(bounds)
+        : await window.electronAPI.mediaEmbedReload();
     setEmbedLoading(false);
     if (!res.success) {
       setEmbedError(res.error || 'Failed to reload ComfyUI');
@@ -169,6 +230,66 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
         setPendingApprovalOrigin(res.pendingOrigin);
       }
     }
+  }, [readHostBounds]);
+
+  // If ComfyUI transitions from offline -> online externally while an error overlay is shown, auto-connect
+  const prevOnlineRef = useRef(Boolean(health?.online));
+  useEffect(() => {
+    const nowOnline = Boolean(health?.online);
+    if (nowOnline && !prevOnlineRef.current && shouldShowLiveEmbed && embedError && !pendingApprovalOrigin) {
+      void handleReloadEmbed();
+    }
+    prevOnlineRef.current = nowOnline;
+  }, [health?.online, shouldShowLiveEmbed, embedError, pendingApprovalOrigin, handleReloadEmbed]);
+
+  const handleStartLocal = async () => {
+    if (startingLocal) return;
+    setStartingLocal(true);
+    startRequestInFlightRef.current = true;
+    setEmbedError(null);
+    setStatusBanner({ ok: true, text: 'Starting local ComfyUI… (loading PyTorch & custom nodes)' });
+    try {
+      const r = await window.electronAPI.mediaStartLocal();
+      startRequestInFlightRef.current = false;
+      if (!r.success) {
+        setStartingLocal(false);
+        const msg = r.error || 'Failed to start local ComfyUI';
+        setEmbedError(msg);
+        setStatusBanner({ ok: false, text: msg });
+        void pollHealth();
+        return;
+      }
+      if (r.status) setLocalProcess(r.status);
+      const res = await pollHealth();
+      if (res.online) {
+        setStartingLocal(false);
+        setEmbedError(null);
+        setStatusBanner({
+          ok: true,
+          text: `Local ComfyUI is online${res.health?.gpuName ? ` (${res.health.gpuName})` : ''}.`,
+        });
+      } else if (!res.localProcess?.running && !res.localProcess?.starting) {
+        setStartingLocal(false);
+        const reason = formatLocalComfyExitReason(res.localProcess);
+        setEmbedError(reason);
+        setStatusBanner({ ok: false, text: reason });
+      }
+    } catch (err) {
+      startRequestInFlightRef.current = false;
+      setStartingLocal(false);
+      const msg = err instanceof Error ? err.message : 'Failed to start local ComfyUI';
+      setEmbedError(msg);
+      setStatusBanner({ ok: false, text: msg });
+    }
+  };
+
+  const handleStopLocal = async () => {
+    startRequestInFlightRef.current = false;
+    setStartingLocal(false);
+    const r = await window.electronAPI.mediaStopLocal();
+    if (r.status) setLocalProcess(r.status);
+    setStatusBanner({ ok: true, text: 'Stopped local ComfyUI.' });
+    await pollHealth();
   };
 
   const handleApprovePendingOrigin = async () => {
@@ -312,10 +433,22 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
           </div>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-              health?.online ? 'bg-green/20 text-green' : 'bg-surface0 text-subtext0'
+              health?.online
+                ? 'bg-green/20 text-green'
+                : isLocalBooting
+                  ? 'bg-blue/20 text-blue'
+                  : isStandby
+                    ? 'bg-teal/20 text-teal'
+                    : 'bg-surface0 text-subtext0'
             }`}
           >
-            {health?.online ? '● Online' : '○ Offline'}
+            {health?.online
+              ? '● Online'
+              : isLocalBooting
+                ? '◌ Starting…'
+                : isStandby
+                  ? '○ Standby'
+                  : '○ Offline'}
           </span>
           {config?.baseUrl && (
             <span className="text-[10px] text-overlay1 font-mono truncate max-w-[220px]" title={config.baseUrl}>
@@ -327,10 +460,30 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           {visualGraphMode === 'live' ? (
             <>
+              {!health?.online && !isLocalBooting && hasLocalComfy && (
+                <button
+                  type="button"
+                  disabled={startingLocal}
+                  onClick={() => void handleStartLocal()}
+                  className="px-2 py-0.5 rounded bg-green/20 text-green hover:bg-green/30 font-medium disabled:opacity-45"
+                >
+                  ▶ Start Local
+                </button>
+              )}
+              {isLocalBooting && (
+                <button
+                  type="button"
+                  onClick={() => void handleStopLocal()}
+                  className="px-2 py-0.5 rounded bg-red/20 text-red hover:bg-red/30 font-medium"
+                >
+                  ■ Stop
+                </button>
+              )}
               <button
                 type="button"
+                disabled={isLocalBooting}
                 onClick={() => void handleReloadEmbed()}
-                className="px-2 py-0.5 rounded bg-surface0 text-subtext1 hover:text-text"
+                className="px-2 py-0.5 rounded bg-surface0 text-subtext1 hover:text-text disabled:opacity-45"
               >
                 ↻ Reload
               </button>
@@ -417,8 +570,37 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
         <div ref={hostRef} className="relative flex-1 min-h-0 bg-crust flex items-center justify-center">
           {suspendEmbed ? (
             <div className="text-xs text-subtext0">Embedded ComfyUI paused while modal overlay is open…</div>
+          ) : isLocalBooting ? (
+            <div className="max-w-lg w-full text-center space-y-2.5 p-5">
+              <div className="text-sm font-medium text-blue">◌ Starting local ComfyUI…</div>
+              <p className="text-[11px] text-subtext0">
+                Loading PyTorch and custom nodes at <code className="text-text">{config?.baseUrl || 'http://127.0.0.1:8188'}</code>.
+                The live graph will appear automatically as soon as ComfyUI is ready.
+              </p>
+              {localProcess && localProcess.logs.length > 0 && (
+                <pre className="text-left max-h-36 overflow-y-auto text-[10px] font-mono text-subtext1 bg-base border border-surface1 rounded p-2 whitespace-pre-wrap break-all">
+                  {localProcess.logs.slice(-12).join('\n')}
+                </pre>
+              )}
+              <div className="flex justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void handleStopLocal()}
+                  className="px-3 py-1 rounded bg-red/20 text-red text-xs hover:bg-red/30"
+                >
+                  ■ Cancel Startup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisualGraphMode('canvas')}
+                  className="px-3 py-1 rounded bg-mauve/25 text-mauve text-xs hover:bg-mauve/35"
+                >
+                  🕸️ Switch to Vibe Node Canvas
+                </button>
+              </div>
+            </div>
           ) : embedError ? (
-            <div className="max-w-md text-center space-y-2 p-4">
+            <div className="max-w-lg text-center space-y-2 p-4">
               <div className="text-xs text-red">{embedError}</div>
               {pendingApprovalOrigin ? (
                 <p className="text-[11px] text-subtext0">
@@ -431,6 +613,11 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
                   <strong className="text-mauve">Vibe Node Canvas</strong> to inspect and edit workflows offline.
                 </p>
               )}
+              {!pendingApprovalOrigin && localProcess && localProcess.logs.length > 0 && (
+                <pre className="text-left max-h-32 overflow-y-auto text-[10px] font-mono text-subtext1 bg-base border border-surface1 rounded p-2 whitespace-pre-wrap break-all">
+                  {localProcess.logs.slice(-12).join('\n')}
+                </pre>
+              )}
               <div className="flex justify-center flex-wrap gap-2 pt-1">
                 {pendingApprovalOrigin ? (
                   <button
@@ -441,13 +628,25 @@ export const ComfyUIEmbedTab: React.FC<ComfyUIEmbedTabProps> = ({
                     ✓ Approve &amp; Load {pendingApprovalOrigin}
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleReloadEmbed()}
-                    className="px-3 py-1 rounded bg-surface0 text-text text-xs hover:bg-surface1"
-                  >
-                    ↻ Retry Live ComfyUI
-                  </button>
+                  <>
+                    {hasLocalComfy && (
+                      <button
+                        type="button"
+                        disabled={startingLocal}
+                        onClick={() => void handleStartLocal()}
+                        className="px-3 py-1 rounded bg-green/25 text-green text-xs font-medium hover:bg-green/35 disabled:opacity-45"
+                      >
+                        ▶ Start Local ComfyUI
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleReloadEmbed()}
+                      className="px-3 py-1 rounded bg-surface0 text-text text-xs hover:bg-surface1"
+                    >
+                      ↻ Retry Live ComfyUI
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
