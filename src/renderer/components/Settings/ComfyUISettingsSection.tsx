@@ -23,6 +23,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
   const [outputDir, setOutputDir] = useState('.vibe/media');
   const [localComfyDir, setLocalComfyDir] = useState('');
   const [autoFreeVram, setAutoFreeVram] = useState(true);
+  const [autoStartLocal, setAutoStartLocal] = useState(true);
   const [colabConnect, setColabConnect] = useState('');
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -34,6 +35,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
     setOutputDir(cfg.outputDir);
     setLocalComfyDir(cfg.localComfyDir || '');
     setAutoFreeVram(cfg.autoFreeVram);
+    setAutoStartLocal(cfg.autoStartLocal !== false);
     initializedRef.current = true;
   }, []);
 
@@ -68,10 +70,11 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
       (outputDir.trim() || '.vibe/media') !== config.outputDir ||
       localComfyDir.trim() !== (config.localComfyDir || '') ||
       autoFreeVram !== config.autoFreeVram ||
+      autoStartLocal !== (config.autoStartLocal !== false) ||
       apiKey.trim().length > 0 ||
       clearApiKey
     );
-  }, [config, baseUrl, outputDir, localComfyDir, autoFreeVram, apiKey, clearApiKey]);
+  }, [config, baseUrl, outputDir, localComfyDir, autoFreeVram, autoStartLocal, apiKey, clearApiKey]);
 
   const handleSave = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
     setSaving(true);
@@ -84,6 +87,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
         outputDir: outputDir.trim() || '.vibe/media',
         localComfyDir: localComfyDir.trim(),
         autoFreeVram,
+        autoStartLocal,
       });
       if (!res.success) {
         const errMsg = res.error || 'Failed to save ComfyUI settings';
@@ -105,7 +109,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
     } finally {
       setSaving(false);
     }
-  }, [baseUrl, apiKey, clearApiKey, outputDir, localComfyDir, autoFreeVram, applyConfigToDraft, refreshStatus]);
+  }, [baseUrl, apiKey, clearApiKey, outputDir, localComfyDir, autoFreeVram, autoStartLocal, applyConfigToDraft, refreshStatus]);
 
   useImperativeHandle(ref, () => ({
     savePending: async () => {
@@ -131,14 +135,32 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
     await refreshStatus(true);
   };
 
+  const isStandby = !health?.online && !localProc?.running && Boolean(config?.localComfyDir?.trim()) && (health?.isLocal ?? true) && config?.autoStartLocal !== false;
+
   return (
     <div className="bg-surface0/40 border border-surface1 rounded-lg p-3 space-y-2.5 mt-3">
       <div className="flex items-center justify-between">
         <div>
           <h4 className="text-xs font-semibold text-text flex items-center gap-1.5">
             🎬 ComfyUI &amp; Media Studio
-            <span className={`text-[10px] px-1.5 py-0.5 rounded ${health?.online ? 'bg-green/20 text-green' : 'bg-surface1 text-subtext0'}`}>
-              {health?.online ? '● Online' : '○ Offline'}
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded ${
+                health?.online
+                  ? 'bg-green/20 text-green'
+                  : localProc?.running
+                    ? 'bg-blue/20 text-blue'
+                    : isStandby
+                      ? 'bg-teal/20 text-teal'
+                      : 'bg-surface1 text-subtext0'
+              }`}
+            >
+              {health?.online
+                ? '● Online'
+                : localProc?.running
+                  ? '◌ Starting…'
+                  : isStandby
+                    ? '○ Standby (auto-start)'
+                    : '○ Offline'}
             </span>
             <span className={`text-[10px] px-1.5 py-0.5 rounded ${ffmpegOk ? 'bg-blue/15 text-blue' : 'bg-yellow/15 text-yellow'}`}>
               {ffmpegOk ? 'FFmpeg ✓' : 'FFmpeg missing'}
@@ -203,7 +225,7 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
             <input
               value={localComfyDir}
               onChange={(e) => setLocalComfyDir(e.target.value)}
-              placeholder="/path/to/ComfyUI (contains main.py)"
+              placeholder="/home/user/.local/share/vibe/ComfyUI (contains main.py)"
               className="input text-xs flex-1"
             />
             {localProc?.running ? (
@@ -231,21 +253,32 @@ export const ComfyUISettingsSection = forwardRef<ComfyUISettingsHandle>((_, ref)
         </label>
       </div>
 
-      <div className="flex items-center justify-between gap-2">
-        <label className="flex items-center gap-1.5 text-[11px] text-subtext1">
-          <input
-            type="checkbox"
-            checked={autoFreeVram}
-            onChange={(e) => setAutoFreeVram(e.target.checked)}
-            className="accent-mauve"
-          />
-          Auto-free ComfyUI VRAM after local jobs (avoids LLM OOM)
-        </label>
+      <div className="flex items-end justify-between gap-2">
+        <div className="space-y-1">
+          <label className="flex items-center gap-1.5 text-[11px] text-subtext1">
+            <input
+              type="checkbox"
+              checked={autoStartLocal}
+              onChange={(e) => setAutoStartLocal(e.target.checked)}
+              className="accent-mauve"
+            />
+            Auto-start local ComfyUI on demand (keeps VRAM free when idle)
+          </label>
+          <label className="flex items-center gap-1.5 text-[11px] text-subtext1">
+            <input
+              type="checkbox"
+              checked={autoFreeVram}
+              onChange={(e) => setAutoFreeVram(e.target.checked)}
+              className="accent-mauve"
+            />
+            Auto-free ComfyUI VRAM after local jobs (avoids LLM OOM)
+          </label>
+        </div>
         <button
           type="button"
           disabled={saving}
           onClick={() => void handleSave()}
-          className="px-3 py-1 text-xs rounded bg-mauve/25 text-mauve hover:bg-mauve/35 font-medium"
+          className="px-3 py-1 text-xs rounded bg-mauve/25 text-mauve hover:bg-mauve/35 font-medium shrink-0"
         >
           {saving ? 'Saving…' : 'Save Media Config'}
         </button>

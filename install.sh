@@ -10,6 +10,7 @@
 #   ./install.sh --interactive Wizard with prompts
 #   ./install.sh --minimal     Core dependencies only
 #   ./install.sh --with-ollama Also install/configure Ollama
+#   ./install.sh --no-comfyui  Skip local ComfyUI Media Studio setup
 #   ./install.sh --help        Show usage
 # ============================================================================
 
@@ -36,7 +37,7 @@ OLLAMA_MODELS_OPTIONAL=(
     "llama-scout"
 )
 LOG_FILE="${SCRIPT_DIR}/.install.log"
-TOTAL_PHASES=13
+TOTAL_PHASES=14
 CURRENT_PHASE=0
 
 # ─── Colors & Output ────────────────────────────────────────────────────────
@@ -508,6 +509,37 @@ install_system_deps() {
         error "Missing required commands after install: ${missing[*]}"
         error "Please install them manually and re-run setup"
         exit 1
+    fi
+
+    # Install optional FFmpeg separately so repo/mirror issues never block core packages.
+    if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+        success "FFmpeg already installed ($(ffmpeg -version 2>/dev/null | head -1))"
+    else
+        local ffmpeg_pkg="ffmpeg"
+        if [[ "$DISTRO_FAMILY" == "fedora" ]]; then
+            if dnf info ffmpeg &>/dev/null 2>&1; then
+                ffmpeg_pkg="ffmpeg"
+            elif dnf info ffmpeg-free &>/dev/null 2>&1; then
+                ffmpeg_pkg="ffmpeg-free"
+            else
+                ffmpeg_pkg=""
+            fi
+        fi
+
+        if [[ -n "$ffmpeg_pkg" ]]; then
+            if run_with_spinner "Installing optional FFmpeg (${ffmpeg_pkg}) for Media Studio" \
+                pkg_install "$ffmpeg_pkg"; then
+                if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+                    success "FFmpeg verified ($(ffmpeg -version 2>/dev/null | head -1))"
+                else
+                    warn "Installed ${ffmpeg_pkg}, but ffmpeg/ffprobe not both on PATH"
+                fi
+            else
+                warn "Optional FFmpeg (${ffmpeg_pkg}) installation failed — Media Studio video/image editing will be unavailable until ffmpeg is installed"
+            fi
+        else
+            warn "No FFmpeg package found in configured repositories — Media Studio video/image editing will be unavailable until ffmpeg is installed"
+        fi
     fi
 
     success "System build dependencies verified"
@@ -1585,7 +1617,1046 @@ configure_ollama_performance() {
     done
 }
 
-# ─── Phase 8: Optional Security Tools ───────────────────────────────────────
+# ─── Phase 12: Media Studio (ComfyUI + FFmpeg) ──────────────────────────────
+
+COMFYUI_WANTED=""
+COMFYUI_DEFAULT_DIR="${HOME}/.local/share/vibe/ComfyUI"
+COMFYUI_INSTALL_DIR=""
+COMFYUI_PYTHON_BIN=""
+COMFYUI_AUTO_START_LOCAL="true"
+COMFYUI_BASE_URL="http://127.0.0.1:8188"
+COMFYUI_IS_LOOPBACK="true"
+COMFYUI_PORT="8188"
+COMFYUI_STATUS="skipped"
+COMFYUI_SERVICE_INSTALLED=false
+COMFYUI_SERVICE_FILE=""
+
+get_comfyui_service_file() {
+    local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+    printf '%s/systemd/user/vibe-comfyui.service\n' "${xdg_cfg%/}"
+}
+
+# Returns 0 if ~/.vibe/media-config.json explicitly cleared localComfyDir ("").
+is_comfyui_explicitly_cleared() {
+    local media_cfg="$HOME/.vibe/media-config.json"
+    [[ -f "$media_cfg" ]] || return 1
+    VIBE_MEDIA_CFG="$media_cfg" python3 -c '
+import json, os, sys
+try:
+    with open(os.environ["VIBE_MEDIA_CFG"], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and isinstance(data.get("localComfyDir"), str) and data["localComfyDir"].strip() == "":
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+' 2>/dev/null
+}
+
+# Verify that a ComfyUI directory (and optional interpreter) has safe ownership and
+# permissions along BOTH original path components AND resolved symlink referents
+# before executing any code or pip commands inside it.
+# - Rejects group-write and world-write bits (`S_IWGRP | S_IWOTH`) for both root
+#   and non-root execution, including on root-owned system trees.
+# - Under root (euid == 0): every component of the original path, resolved targets,
+#   entry files (main.py, requirements.txt), and the venv package/startup paths
+#   (pyvenv.cfg, site-packages, .pth/sitecustomize/usercustomize) MUST be owned by
+#   uid 0 and not group/world-writable.
+# - Under non-root: preserves ordinary venv symlinks (e.g. venv/bin/python -> /usr/bin/python3)
+#   when both the symlink/parent components and destination have trusted ownership
+#   (`euid` or `0` for read-only system trees/interpreters) without group/world write.
+verify_comfyui_tree_security() {
+    local target_dir="$1"
+    local py_bin="${2:-}"
+    local access_mode="${3:-write}"
+
+    VIBE_CHECK_DIR="$target_dir" \
+    VIBE_CHECK_PY="$py_bin" \
+    VIBE_CHECK_MODE="$access_mode" \
+    python3 -I -c '
+import glob, os, stat, sys
+
+euid = os.geteuid()
+raw_target_dir = os.path.abspath(os.path.expanduser(os.environ["VIBE_CHECK_DIR"]))
+raw_py_bin = os.environ.get("VIBE_CHECK_PY", "").strip()
+mode_req = os.environ.get("VIBE_CHECK_MODE", "write")
+allow_root_tree = (mode_req == "readonly")
+
+def check_stat(st: os.stat_result, allow_root_owner: bool = False, is_symlink: bool = False) -> bool:
+    if euid == 0:
+        if st.st_uid != 0:
+            return False
+        if not is_symlink and (stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
+            return False
+        return True
+    allowed_uids = (euid, 0) if allow_root_owner else (euid,)
+    if st.st_uid not in allowed_uids:
+        return False
+    if not is_symlink and (stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
+        return False
+    return True
+
+def check_original_and_resolved(raw_path: str, allow_root_owner: bool = False, require_file: bool = False, require_dir: bool = False) -> bool:
+    if not os.path.isabs(raw_path):
+        return False
+    # 1. Walk every prefix component of the ORIGINAL path (lstat) so an untrusted
+    #    user cannot control or swap an intermediate symlink/parent component.
+    parts = os.path.normpath(raw_path).split(os.sep)
+    cur = os.sep
+    for i, part in enumerate(parts):
+        if i == 0:
+            st = os.lstat(os.sep)
+            if not check_stat(st, allow_root_owner=True):
+                return False
+            continue
+        if not part:
+            continue
+        cur = os.path.join(cur, part)
+        st = os.lstat(cur)
+        is_link = stat.S_ISLNK(st.st_mode)
+        is_leaf = (i == len(parts) - 1)
+        # Ancestor dirs may be root-owned (e.g. /home, /opt, /usr); leaf uses allow_root_owner.
+        if not check_stat(st, allow_root_owner=(True if not is_leaf else allow_root_owner), is_symlink=is_link):
+            return False
+
+    # 2. Check the canonical resolved path and all of its ancestors as well.
+    real_path = os.path.realpath(raw_path)
+    if require_dir and not os.path.isdir(real_path):
+        return False
+    if require_file and not os.path.isfile(real_path):
+        return False
+    real_parts = real_path.split(os.sep)
+    rcur = os.sep
+    for i, part in enumerate(real_parts):
+        if i == 0:
+            st = os.lstat(os.sep)
+            if not check_stat(st, allow_root_owner=True):
+                return False
+            continue
+        if not part:
+            continue
+        rcur = os.path.join(rcur, part)
+        st = os.lstat(rcur)
+        is_leaf = (i == len(real_parts) - 1)
+        if not check_stat(st, allow_root_owner=(True if not is_leaf else allow_root_owner)):
+            return False
+    return True
+
+def check_venv_runtime_trust(py_path: str) -> bool:
+    # For a venv interpreter (parent dir is bin/ with sibling pyvenv.cfg), verify
+    # pyvenv.cfg, lib/python*/site-packages, and startup hook files (.pth,
+    # sitecustomize.py, usercustomize.py) have trusted ownership and no group/world write.
+    bin_dir = os.path.dirname(os.path.normpath(py_path))
+    venv_root = os.path.dirname(bin_dir)
+    pyvenv_cfg = os.path.join(venv_root, "pyvenv.cfg")
+    if not os.path.isfile(pyvenv_cfg):
+        return True
+    if not check_original_and_resolved(venv_root, allow_root_owner=True, require_dir=True):
+        return False
+    if not check_original_and_resolved(pyvenv_cfg, allow_root_owner=True, require_file=True):
+        return False
+    for sp in glob.glob(os.path.join(venv_root, "lib", "python*", "site-packages")) + \
+              glob.glob(os.path.join(venv_root, "lib64", "python*", "site-packages")):
+        if not check_original_and_resolved(sp, allow_root_owner=True, require_dir=True):
+            return False
+        for hook_name in ("sitecustomize.py", "usercustomize.py"):
+            hp = os.path.join(sp, hook_name)
+            if os.path.lexists(hp):
+                if not check_original_and_resolved(hp, allow_root_owner=True, require_file=True):
+                    return False
+        for pth in glob.glob(os.path.join(sp, "*.pth")):
+            if not check_original_and_resolved(pth, allow_root_owner=True, require_file=True):
+                return False
+    return True
+
+try:
+    if not check_original_and_resolved(raw_target_dir, allow_root_owner=allow_root_tree, require_dir=True):
+        sys.exit(1)
+
+    main_py = os.path.join(raw_target_dir, "main.py")
+    if os.path.lexists(main_py):
+        if not check_original_and_resolved(main_py, allow_root_owner=allow_root_tree, require_file=True):
+            sys.exit(1)
+
+    req_txt = os.path.join(raw_target_dir, "requirements.txt")
+    if os.path.lexists(req_txt):
+        if not check_original_and_resolved(req_txt, allow_root_owner=allow_root_tree, require_file=True):
+            sys.exit(1)
+
+    if raw_py_bin:
+        if not os.path.isabs(raw_py_bin):
+            sys.exit(1)
+        if not check_original_and_resolved(raw_py_bin, allow_root_owner=True, require_file=True):
+            sys.exit(1)
+        if not check_venv_runtime_trust(raw_py_bin):
+            sys.exit(1)
+except Exception:
+    sys.exit(1)
+sys.exit(0)
+' 2>/dev/null
+}
+
+# Read a validated absolute interpreter path from ~/.vibe/media-config.json when it
+# is configured for the exact directory `expected_dir`.
+read_configured_comfyui_python() {
+    local expected_dir="$1"
+    local media_cfg="$HOME/.vibe/media-config.json"
+    [[ -f "$media_cfg" ]] || return 1
+
+    VIBE_MEDIA_CFG="$media_cfg" \
+    VIBE_EXPECTED_DIR="$expected_dir" \
+    python3 -I -c '
+import json, os, sys
+try:
+    with open(os.environ["VIBE_MEDIA_CFG"], "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        sys.exit(1)
+    cfg_dir = (cfg.get("localComfyDir") or "").strip()
+    cfg_py = (cfg.get("localPythonPath") or "").strip()
+    if not cfg_dir or not cfg_py:
+        sys.exit(1)
+    if os.path.realpath(os.path.expanduser(cfg_dir)) != os.path.realpath(os.path.expanduser(os.environ["VIBE_EXPECTED_DIR"])):
+        sys.exit(1)
+    exp_py = os.path.expanduser(cfg_py)
+    if os.path.isabs(exp_py) and os.path.isfile(exp_py) and os.access(exp_py, os.X_OK):
+        print(exp_py)
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+' 2>/dev/null
+}
+
+# Verify that a Python interpreter satisfies core ComfyUI runtime imports AND
+# every applicable package listed in requirements.txt (when present).
+verify_comfyui_requirements_installed() {
+    local py_bin="$1"
+    local req_file="${2:-}"
+    [[ -n "$py_bin" && -x "$py_bin" ]] || return 1
+
+    VIBE_REQ_FILE="$req_file" "$py_bin" -I -c '
+import importlib.metadata, os, re, sys
+
+# 1. Core runtime imports must succeed
+import torch, aiohttp, safetensors, PIL  # noqa: F401
+
+req_file = os.environ.get("VIBE_REQ_FILE", "").strip()
+if not req_file or not os.path.isfile(req_file):
+    sys.exit(0)
+
+try:
+    from packaging.markers import Marker
+except Exception:
+    Marker = None
+
+def marker_applies(marker_str: str) -> bool:
+    m = marker_str.strip()
+    if not m:
+        return True
+    if Marker is not None:
+        try:
+            return bool(Marker(m).evaluate())
+        except Exception:
+            return True
+    # Conservative fallback if packaging is absent: skip obvious non-Linux markers
+    if sys.platform.startswith("linux"):
+        if re.search(r"sys_platform\s*==\s*[\x27\"](win32|darwin|cygwin)[\x27\"]", m):
+            return False
+        if re.search(r"platform_system\s*==\s*[\x27\"](Windows|Darwin)[\x27\"]", m):
+            return False
+    return True
+
+req_name_re = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+def check_req_file(path: str, seen: set[str]) -> bool:
+    real = os.path.realpath(path)
+    if real in seen or not os.path.isfile(real):
+        return True
+    seen.add(real)
+    base_dir = os.path.dirname(real)
+    with open(real, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith(("-r ", "--requirement ")):
+                nested = line.split(None, 1)[1].strip()
+                if not check_req_file(os.path.join(base_dir, nested), seen):
+                    return False
+                continue
+            if line.startswith(("-", "--", "git+", "http://", "https://")):
+                continue
+            if ";" in line:
+                spec_part, marker_part = line.split(";", 1)
+                if not marker_applies(marker_part):
+                    continue
+            else:
+                spec_part = line
+            m = req_name_re.match(spec_part)
+            if not m:
+                continue
+            dist_name = m.group(1)
+            try:
+                importlib.metadata.distribution(dist_name)
+            except importlib.metadata.PackageNotFoundError:
+                return False
+    return True
+
+sys.exit(0 if check_req_file(req_file, set()) else 1)
+' &>/dev/null 2>&1
+}
+
+# Compute an environment-bound stamp combining requirements.txt SHA-256 with the
+# exact Python interpreter identity (realpath, sys.prefix, Python version).
+compute_comfyui_requirements_stamp() {
+    local py_bin="$1"
+    local req_file="$2"
+    [[ -n "$py_bin" && -x "$py_bin" && -f "$req_file" ]] || return 1
+    local req_hash=""
+    req_hash="$(sha256sum "$req_file" 2>/dev/null | awk '{print $1}' || true)"
+    [[ -n "$req_hash" ]] || return 1
+    local env_id=""
+    env_id="$("$py_bin" -I -c 'import os, sys; print(f"{os.path.realpath(sys.executable)}|{os.path.realpath(sys.prefix)}|{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+    [[ -n "$env_id" ]] || return 1
+    printf '%s|%s\n' "$req_hash" "$env_id"
+}
+
+# Resolve effective (localComfyDir, localPythonPath, autoStartLocal, baseUrl, isLoopback, port)
+# from a media-config JSON file and verify tree security + core runtime imports (isolated mode -I).
+verify_comfyui_config_file() {
+    local cfg_file="$1"
+    [[ -f "$cfg_file" ]] || return 1
+
+    local resolved=""
+    resolved="$(VIBE_MEDIA_CFG="$cfg_file" python3 -I -c '
+import json, os, shutil, sys
+from urllib.parse import urlparse
+try:
+    with open(os.environ["VIBE_MEDIA_CFG"], "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        sys.exit(1)
+    d = (cfg.get("localComfyDir") or "").strip()
+    if not d or not os.path.isabs(d) or not os.path.isfile(os.path.join(d, "main.py")):
+        sys.exit(1)
+    py = (cfg.get("localPythonPath") or "").strip()
+    if not py:
+        for cand in (os.path.join(d, "venv", "bin", "python"), os.path.join(d, ".venv", "bin", "python")):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                py = cand
+                break
+    if not py:
+        py = shutil.which("python3") or ""
+    elif not os.path.isabs(py):
+        py = shutil.which(py) or ""
+    if not py or not os.path.isfile(py) or not os.access(py, os.X_OK):
+        sys.exit(1)
+    auto_start = "false" if cfg.get("autoStartLocal") is False else "true"
+    base_url = (cfg.get("baseUrl") or "http://127.0.0.1:8188").strip() or "http://127.0.0.1:8188"
+    is_loopback = "false"
+    port = "8188"
+    try:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
+            is_loopback = "true"
+            if parsed.port:
+                port = str(parsed.port)
+            else:
+                port = "443" if parsed.scheme == "https" else "80"
+    except Exception:
+        pass
+    print(d)
+    print(py)
+    print(auto_start)
+    print(base_url)
+    print(is_loopback)
+    print(port)
+except Exception:
+    sys.exit(1)
+' 2>/dev/null || true)"
+    [[ -n "$resolved" ]] || return 1
+
+    local eff_dir eff_py eff_auto eff_base eff_loopback eff_port
+    eff_dir="$(printf '%s\n' "$resolved" | sed -n '1p')"
+    eff_py="$(printf '%s\n' "$resolved" | sed -n '2p')"
+    eff_auto="$(printf '%s\n' "$resolved" | sed -n '3p')"
+    eff_base="$(printf '%s\n' "$resolved" | sed -n '4p')"
+    eff_loopback="$(printf '%s\n' "$resolved" | sed -n '5p')"
+    eff_port="$(printf '%s\n' "$resolved" | sed -n '6p')"
+    [[ -n "$eff_dir" && -n "$eff_py" ]] || return 1
+
+    verify_comfyui_tree_security "$eff_dir" "$eff_py" "readonly" || return 1
+    "$eff_py" -I -c "import torch, aiohttp, safetensors, PIL" &>/dev/null 2>&1 || return 1
+
+    VERIFIED_COMFY_DIR="$eff_dir"
+    VERIFIED_COMFY_PY="$eff_py"
+    VERIFIED_COMFY_AUTO_START="$eff_auto"
+    VERIFIED_COMFY_BASE_URL="${eff_base:-http://127.0.0.1:8188}"
+    VERIFIED_COMFY_IS_LOOPBACK="${eff_loopback:-false}"
+    VERIFIED_COMFY_PORT="${eff_port:-8188}"
+    return 0
+}
+
+verify_effective_comfyui_handoff() {
+    verify_comfyui_config_file "$HOME/.vibe/media-config.json"
+}
+
+detect_existing_comfyui_dir() {
+    local ignore_cleared="${1:-false}"
+    local media_cfg="$HOME/.vibe/media-config.json"
+    if [[ -f "$media_cfg" ]]; then
+        local configured_state=""
+        configured_state="$(VIBE_MEDIA_CFG="$media_cfg" python3 -I -c '
+import json, os
+try:
+    with open(os.environ["VIBE_MEDIA_CFG"], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "localComfyDir" in data:
+        raw = data.get("localComfyDir")
+        if isinstance(raw, str) and raw.strip() == "":
+            print("__CLEARED__")
+        elif isinstance(raw, str) and raw.strip():
+            d = os.path.expanduser(raw.strip())
+            if os.path.isabs(d) and os.path.isfile(os.path.join(d, "main.py")):
+                print(d)
+except Exception:
+    pass
+' 2>/dev/null || true)"
+        if [[ "$configured_state" == "__CLEARED__" ]]; then
+            if [[ "$ignore_cleared" != "true" ]]; then
+                return 1
+            fi
+        elif [[ -n "$configured_state" ]]; then
+            echo "$configured_state"
+            return 0
+        fi
+    fi
+
+    local candidate
+    for candidate in "$COMFYUI_DEFAULT_DIR" "$HOME/ComfyUI" "/opt/ComfyUI"; do
+        if [[ -f "${candidate}/main.py" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Stage merged ~/.vibe/media-config.json into an exclusively created temp file
+# inside a trusted config directory, validate the resulting effective directory
+# + interpreter + runtime imports, and publish atomically ONLY if validation succeeds
+# (leaving any previous ~/.vibe/media-config.json untouched on failure).
+write_and_validate_media_studio_config() {
+    local comfy_dir="$1"
+    local python_bin="$2"
+    local force_replace="${3:-0}"
+    local media_cfg="$HOME/.vibe/media-config.json"
+    local cfg_dir
+    cfg_dir="$(dirname "$media_cfg")"
+
+    if [[ ! -d "$cfg_dir" ]]; then
+        if [[ $EUID -eq 0 ]]; then
+            local ancestor="$cfg_dir"
+            while [[ ! -e "$ancestor" && "$ancestor" != "/" ]]; do
+                ancestor="$(dirname "$ancestor")"
+            done
+            verify_comfyui_tree_security "$ancestor" "" "write" || return 1
+        fi
+        ( umask 077 && mkdir -p "$cfg_dir" && chmod 700 "$cfg_dir" 2>/dev/null ) || return 1
+    fi
+
+    # Require trusted ownership & no group/world write on destination directory,
+    # and refuse to follow a symlink at the target config path.
+    verify_comfyui_tree_security "$cfg_dir" "" "write" || return 1
+    if [[ -L "$media_cfg" ]]; then
+        return 1
+    fi
+
+    local tmp_cfg=""
+    tmp_cfg="$(
+        umask 077
+        VIBE_MEDIA_CFG="$media_cfg" \
+        VIBE_CFG_DIR="$cfg_dir" \
+        VIBE_COMFY_DIR="$comfy_dir" \
+        VIBE_COMFY_PY="$python_bin" \
+        VIBE_FORCE_REPLACE="$force_replace" \
+        python3 -I -c '
+import json, os, sys, tempfile
+cfg_path = os.path.expanduser(os.environ["VIBE_MEDIA_CFG"])
+cfg_dir = os.path.expanduser(os.environ["VIBE_CFG_DIR"])
+comfy_dir = os.environ["VIBE_COMFY_DIR"]
+comfy_py = os.environ["VIBE_COMFY_PY"]
+force_replace = os.environ.get("VIBE_FORCE_REPLACE") == "1"
+tmp_path = None
+try:
+    if os.path.islink(cfg_path):
+        raise RuntimeError("Refusing to write through symlink media-config.json")
+    cfg = {}
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg = loaded
+    cfg.setdefault("baseUrl", "http://127.0.0.1:8188")
+    cfg.setdefault("authScheme", "none")
+    cfg.setdefault("outputDir", ".vibe/media")
+    cfg.setdefault("autoFreeVram", True)
+    cfg.setdefault("allowLanHttp", False)
+    cfg.setdefault("autoStartLocal", True)
+
+    raw_dir = cfg.get("localComfyDir")
+    explicitly_cleared = isinstance(raw_dir, str) and raw_dir.strip() == ""
+    if explicitly_cleared and not force_replace:
+        cfg["localComfyDir"] = ""
+    else:
+        existing_dir = raw_dir.strip() if isinstance(raw_dir, str) else ""
+        preserved_dir = bool(existing_dir) and os.path.isabs(existing_dir) and os.path.isfile(os.path.join(existing_dir, "main.py"))
+        if preserved_dir:
+            same_dir = bool(comfy_dir) and os.path.realpath(existing_dir) == os.path.realpath(comfy_dir)
+            existing_py = (cfg.get("localPythonPath") or "").strip() if isinstance(cfg.get("localPythonPath"), str) else ""
+            if same_dir:
+                # Setup selected and validated comfy_py for this exact directory
+                # (preserving a working configured interpreter or replacing a rejected one).
+                if comfy_py:
+                    cfg["localPythonPath"] = comfy_py
+            elif comfy_py and (not existing_py or not os.path.isabs(existing_py) or not os.path.isfile(existing_py)):
+                cfg["localPythonPath"] = comfy_py
+        else:
+            cfg["localComfyDir"] = comfy_dir
+            if comfy_py:
+                cfg["localPythonPath"] = comfy_py
+            else:
+                cfg.pop("localPythonPath", None)
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".media-config.stage.", dir=cfg_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+    print(tmp_path)
+except Exception as e:
+    print(f"media-config stage failed: {e}", file=sys.stderr)
+    sys.exit(1)
+'
+    )" || return 1
+
+    if [[ -z "$tmp_cfg" || ! -f "$tmp_cfg" ]]; then
+        return 1
+    fi
+
+    # Validate merged directory + interpreter BEFORE replacing the live config file.
+    if ! verify_comfyui_config_file "$tmp_cfg"; then
+        rm -f "$tmp_cfg"
+        return 1
+    fi
+
+    if [[ -L "$media_cfg" ]]; then
+        rm -f "$tmp_cfg"
+        return 1
+    fi
+
+    if ! VIBE_TMP_CFG="$tmp_cfg" VIBE_MEDIA_CFG="$media_cfg" python3 -I -c '
+import os, sys
+tmp_p = os.environ["VIBE_TMP_CFG"]
+dst_p = os.environ["VIBE_MEDIA_CFG"]
+if os.path.islink(dst_p):
+    sys.exit(1)
+os.replace(tmp_p, dst_p)
+os.chmod(dst_p, 0o600)
+' 2>/dev/null; then
+        rm -f "$tmp_cfg"
+        return 1
+    fi
+    return 0
+}
+
+install_comfyui_user_service() {
+    local comfy_dir="$1"
+    local python_bin="$2"
+    local comfy_port="${3:-8188}"
+
+    COMFYUI_SERVICE_INSTALLED=false
+    COMFYUI_SERVICE_FILE="$(get_comfyui_service_file)"
+
+    if ! command -v systemctl &>/dev/null; then
+        return 0
+    fi
+
+    if [[ ! "$comfy_port" =~ ^[0-9]+$ ]] || (( comfy_port < 1 || comfy_port > 65535 )); then
+        comfy_port="8188"
+    fi
+
+    local service_dir
+    service_dir="$(dirname "$COMFYUI_SERVICE_FILE")"
+    if [[ ! -d "$service_dir" ]]; then
+        if [[ $EUID -eq 0 ]]; then
+            local ancestor="$service_dir"
+            while [[ ! -e "$ancestor" && "$ancestor" != "/" ]]; do
+                ancestor="$(dirname "$ancestor")"
+            done
+            if ! verify_comfyui_tree_security "$ancestor" "" "write"; then
+                warn "Skipping systemd user unit creation: destination ${ancestor} is not safely owned by uid=${EUID}"
+                return 0
+            fi
+        fi
+        ( umask 022 && mkdir -p "$service_dir" ) || return 0
+    fi
+
+    if ! verify_comfyui_tree_security "$service_dir" "" "write" || [[ -L "$COMFYUI_SERVICE_FILE" ]]; then
+        warn "Skipping systemd user unit creation: ${service_dir} or unit path failed ownership/symlink checks for uid=${EUID}"
+        return 0
+    fi
+
+    local extra_args=""
+    if ! "$python_bin" -I -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" &>/dev/null 2>&1; then
+        extra_args=" --cpu"
+    fi
+
+    VIBE_SVC_FILE="$COMFYUI_SERVICE_FILE" \
+    VIBE_SVC_DIR="$service_dir" \
+    VIBE_COMFY_DIR="$comfy_dir" \
+    VIBE_COMFY_PY="$python_bin" \
+    VIBE_COMFY_PORT="$comfy_port" \
+    VIBE_COMFY_EXTRA="$extra_args" \
+    python3 -I -c '
+import os, sys, tempfile
+svc_file = os.environ["VIBE_SVC_FILE"]
+svc_dir = os.environ["VIBE_SVC_DIR"]
+comfy_dir = os.environ["VIBE_COMFY_DIR"]
+py_bin = os.environ["VIBE_COMFY_PY"]
+port = os.environ.get("VIBE_COMFY_PORT", "8188")
+extra = os.environ.get("VIBE_COMFY_EXTRA", "")
+if os.path.islink(svc_file):
+    sys.exit(1)
+def esc_pct(val: str) -> str:
+    return val.replace("%", "%%")
+def q(val: str) -> str:
+    return "\"" + val.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%") + "\""
+content = f"""[Unit]
+Description=Vibe Local ComfyUI Media Studio Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory={esc_pct(comfy_dir)}
+ExecStart={q(py_bin)} {q(os.path.join(comfy_dir, "main.py"))} --listen 127.0.0.1 --port {port}{extra}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+fd, tmp_path = tempfile.mkstemp(prefix=".vibe-comfyui.service.", dir=svc_dir)
+try:
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    if os.path.islink(svc_file):
+        raise RuntimeError("Refusing to replace symlink service file")
+    os.replace(tmp_path, svc_file)
+except Exception:
+    if os.path.exists(tmp_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    sys.exit(1)
+' >> "$LOG_FILE" 2>&1 || return 0
+
+    if [[ -f "$COMFYUI_SERVICE_FILE" ]]; then
+        COMFYUI_SERVICE_INSTALLED=true
+    fi
+
+    systemctl --user daemon-reload >> "$LOG_FILE" 2>&1 || true
+    info "Installed optional systemd user unit: ${COMFYUI_SERVICE_FILE} (port ${comfy_port}, disabled by default so VRAM stays free when idle)"
+
+    if [[ "$MODE" == "interactive" ]]; then
+        local enable_svc
+        enable_svc="$(ask_yn "Enable vibe-comfyui.service to keep ComfyUI always running at login? (Default: No)" "n")"
+        if [[ "$enable_svc" == "y" ]]; then
+            if systemctl --user enable --now vibe-comfyui.service >> "$LOG_FILE" 2>&1; then
+                success "Enabled and started vibe-comfyui.service on http://127.0.0.1:${comfy_port}"
+            else
+                warn "Could not start vibe-comfyui.service — you can start local ComfyUI from Media Studio"
+            fi
+        fi
+    fi
+}
+
+# Pick the best available host Python interpreter for creating a fresh ComfyUI venv
+# (prefers Python 3.12/3.11 when a GPU is present and default python3 is 3.14+).
+select_venv_base_python() {
+    local has_gpu=false
+    if (command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null 2>&1) || \
+       [[ -e /dev/kfd ]] || command -v rocminfo &>/dev/null; then
+        has_gpu=true
+    fi
+
+    local default_py
+    default_py="$(command -v python3 || true)"
+    if [[ "$has_gpu" == true && -n "$default_py" ]]; then
+        local py_minor=""
+        py_minor="$("$default_py" -I -c 'import sys; print(sys.version_info.minor if sys.version_info.major == 3 else 0)' 2>/dev/null || echo 0)"
+        if [[ "$py_minor" -ge 14 ]]; then
+            local cand
+            for cand in python3.12 python3.13 python3.11; do
+                if command -v "$cand" &>/dev/null; then
+                    command -v "$cand"
+                    return 0
+                fi
+            done
+        fi
+    fi
+    echo "$default_py"
+}
+
+setup_media_studio() {
+    step "Media Studio (ComfyUI & FFmpeg)"
+
+    COMFYUI_INSTALL_DIR=""
+    COMFYUI_PYTHON_BIN=""
+    COMFYUI_AUTO_START_LOCAL="true"
+    COMFYUI_BASE_URL="http://127.0.0.1:8188"
+    COMFYUI_IS_LOOPBACK="true"
+    COMFYUI_PORT="8188"
+    COMFYUI_SERVICE_INSTALLED=false
+    COMFYUI_SERVICE_FILE="$(get_comfyui_service_file)"
+
+    if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+        success "FFmpeg ready ($(ffmpeg -version 2>/dev/null | head -1))"
+    else
+        warn "FFmpeg not found — install ffmpeg with your system package manager for Media Studio video/image editing"
+    fi
+
+    if [[ "$COMFYUI_WANTED" == "false" ]]; then
+        info "Skipping ComfyUI setup (--no-comfyui)"
+        COMFYUI_STATUS="skipped"
+        return 0
+    fi
+
+    # Respect an explicit empty localComfyDir ("") clear marker unless --with-comfyui was explicitly requested.
+    if [[ "$COMFYUI_WANTED" != "true" ]] && is_comfyui_explicitly_cleared; then
+        info "Local ComfyUI was explicitly cleared in ~/.vibe/media-config.json — skipping (pass --with-comfyui to override)"
+        COMFYUI_STATUS="skipped"
+        return 0
+    fi
+
+    # Detect existing ComfyUI installation first (never clobber user installs).
+    # Propagate COMFYUI_WANTED so explicit --with-comfyui overrides a clear marker
+    # and still discovers an existing working $HOME/ComfyUI or /opt/ComfyUI.
+    local existing_dir=""
+    existing_dir="$(detect_existing_comfyui_dir "$COMFYUI_WANTED" || true)"
+
+    if [[ "$MODE" == "minimal" && "$COMFYUI_WANTED" != "true" ]]; then
+        if [[ -n "$existing_dir" ]]; then
+            local py_existing=""
+            py_existing="$(read_configured_comfyui_python "$existing_dir" || true)"
+            if [[ -z "$py_existing" ]]; then
+                for cand in "${existing_dir}/venv/bin/python" "${existing_dir}/.venv/bin/python"; do
+                    if [[ -x "$cand" ]]; then py_existing="$cand"; break; fi
+                done
+            fi
+            if [[ -z "$py_existing" ]]; then
+                py_existing="$(command -v python3 || true)"
+            fi
+            if [[ -z "$py_existing" ]] || ! verify_comfyui_tree_security "$existing_dir" "$py_existing" "readonly"; then
+                warn "Skipping discovered ComfyUI at ${existing_dir} — directory or interpreter ownership/permissions are unsafe for current user (uid=${EUID})"
+                COMFYUI_STATUS="skipped"
+                return 0
+            fi
+            if write_and_validate_media_studio_config "$existing_dir" "$py_existing" 0; then
+                COMFYUI_INSTALL_DIR="$VERIFIED_COMFY_DIR"
+                COMFYUI_PYTHON_BIN="$VERIFIED_COMFY_PY"
+                COMFYUI_AUTO_START_LOCAL="$VERIFIED_COMFY_AUTO_START"
+                COMFYUI_BASE_URL="$VERIFIED_COMFY_BASE_URL"
+                COMFYUI_IS_LOOPBACK="$VERIFIED_COMFY_IS_LOOPBACK"
+                COMFYUI_PORT="$VERIFIED_COMFY_PORT"
+                COMFYUI_STATUS="detected"
+                if [[ "$COMFYUI_IS_LOOPBACK" != "true" ]]; then
+                    success "Detected existing local ComfyUI at ${COMFYUI_INSTALL_DIR} (passed checks; preserving remote baseUrl=${COMFYUI_BASE_URL}) → saved to ~/.vibe/media-config.json"
+                else
+                    success "Detected existing ComfyUI at ${COMFYUI_INSTALL_DIR} (autoStartLocal=${COMFYUI_AUTO_START_LOCAL}, baseUrl=${COMFYUI_BASE_URL}) → saved to ~/.vibe/media-config.json"
+                fi
+            else
+                warn "Detected ComfyUI at ${existing_dir}, but runtime prerequisites or config validation failed (existing ~/.vibe/media-config.json preserved)"
+                COMFYUI_STATUS="failed"
+            fi
+        else
+            info "Minimal mode — skipping ComfyUI installation (re-run with --with-comfyui to install)"
+        fi
+        return 0
+    fi
+
+    if [[ "$MODE" == "interactive" && "$COMFYUI_WANTED" != "true" && -z "$existing_dir" ]]; then
+        local answer
+        answer="$(ask_yn "Install local ComfyUI for Media Studio? (GPU-detected PyTorch venv; ~2.5-4 GB CUDA/ROCm or ~300 MB CPU)" "y")"
+        if [[ "$answer" != "y" ]]; then
+            info "Skipping local ComfyUI install (you can connect a remote server or Google Colab in Media Studio)"
+            return 0
+        fi
+    fi
+
+    local target_dir="${existing_dir:-$COMFYUI_DEFAULT_DIR}"
+    local is_external_existing=false
+    if [[ -n "$existing_dir" && "$existing_dir" != "$COMFYUI_DEFAULT_DIR" ]]; then
+        is_external_existing=true
+        success "Found existing ComfyUI installation at ${existing_dir}"
+    fi
+
+    # Enforce strict ownership/provenance checks before executing or cloning in a tree,
+    # especially when install.sh is invoked as root (uid 0).
+    if [[ -d "$target_dir" ]]; then
+        local check_mode="write"
+        [[ "$is_external_existing" == true ]] && check_mode="readonly"
+        if ! verify_comfyui_tree_security "$target_dir" "" "$check_mode"; then
+            warn "Refusing to execute ComfyUI provisioning in ${target_dir}: directory ownership/permissions are unsafe for uid=${EUID}. Run install.sh as the owning user or pass --no-comfyui."
+            COMFYUI_STATUS="failed"
+            return 0
+        fi
+    elif [[ $EUID -eq 0 ]]; then
+        local ancestor="$target_dir"
+        while [[ ! -e "$ancestor" && "$ancestor" != "/" ]]; do
+            ancestor="$(dirname "$ancestor")"
+        done
+        if ! verify_comfyui_tree_security "$ancestor" "" "write"; then
+            warn "Refusing to provision ComfyUI as root under non-root directory ${ancestor}. Run install.sh as the target desktop user or pass --no-comfyui."
+            COMFYUI_STATUS="failed"
+            return 0
+        fi
+    fi
+
+    # 1. Clone ComfyUI if not already present (umask 022 ensures no group/world-write bits)
+    if [[ ! -f "${target_dir}/main.py" ]]; then
+        ( umask 022 && mkdir -p "$(dirname "$target_dir")" )
+        info "Cloning ComfyUI to ${target_dir}..."
+        if run_with_spinner "Cloning ComfyUI (shallow)" \
+            bash -c 'umask 022 && git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$1"' _ "$target_dir"; then
+            success "ComfyUI cloned to ${target_dir}"
+        else
+            warn "ComfyUI clone failed — check ${LOG_FILE}. Media Studio can still use remote/Colab ComfyUI."
+            COMFYUI_STATUS="failed"
+            return 0
+        fi
+    fi
+
+    # 2. Separate read-only reuse of a working configured/external interpreter from
+    #    package provisioning (which ALWAYS targets an installer-owned venv).
+    local py_bin=""
+    local py_is_target_venv=false
+    local reuse_readonly_py=false
+    local configured_py=""
+    configured_py="$(read_configured_comfyui_python "$target_dir" || true)"
+    if [[ -n "$configured_py" ]]; then
+        if verify_comfyui_tree_security "$target_dir" "$configured_py" "readonly"; then
+            if verify_comfyui_requirements_installed "$configured_py" "${target_dir}/requirements.txt"; then
+                py_bin="$configured_py"
+                reuse_readonly_py=true
+            else
+                info "Configured localPythonPath (${configured_py}) is missing required packages — will provision an isolated ComfyUI venv instead of modifying it"
+            fi
+        else
+            warn "Configured localPythonPath (${configured_py}) failed ownership/permission checks — ignoring"
+        fi
+    fi
+
+    if [[ -z "$py_bin" ]]; then
+        for cand in "${target_dir}/venv/bin/python" "${target_dir}/.venv/bin/python"; do
+            if [[ -x "$cand" ]]; then
+                py_bin="$cand"
+                py_is_target_venv=true
+                break
+            fi
+        done
+    fi
+
+    if [[ -n "$py_bin" ]] && ! verify_comfyui_tree_security "$target_dir" "$py_bin" "$([[ "$reuse_readonly_py" == true || "$is_external_existing" == true ]] && echo readonly || echo write)"; then
+        warn "Refusing to execute untrusted Python interpreter ${py_bin} under uid=${EUID}. Run install.sh as the owning user or fix permissions."
+        COMFYUI_STATUS="failed"
+        return 0
+    fi
+
+    if [[ "$reuse_readonly_py" == true ]] || \
+       ( [[ "$is_external_existing" == true && -n "$py_bin" ]] && verify_comfyui_requirements_installed "$py_bin" "${target_dir}/requirements.txt" ); then
+        success "Reusing existing ComfyUI Python environment (${py_bin})"
+    else
+        # Whenever setup must install packages, NEVER mutate an external/system interpreter —
+        # always direct installation into an installer-owned virtual environment inside target_dir.
+        if [[ "$py_is_target_venv" != true ]]; then
+            py_bin=""
+        fi
+
+        # Modifying an existing tree (creating venv / running pip) requires write-ownership safety.
+        if ! verify_comfyui_tree_security "$target_dir" "$py_bin" "write"; then
+            warn "Refusing to modify ComfyUI environment in ${target_dir}: ownership/permissions are not safely owned by uid=${EUID}."
+            COMFYUI_STATUS="failed"
+            return 0
+        fi
+
+        if [[ -z "$py_bin" ]]; then
+            local venv_dir="${target_dir}/venv"
+            # Reject a pre-existing symlink, non-directory, or untrusted destination at ${target_dir}/venv
+            # before running privileged `python -m venv`.
+            if [[ -L "$venv_dir" ]]; then
+                warn "Refusing to create ComfyUI venv over symlink ${venv_dir}"
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+            if [[ -e "$venv_dir" ]]; then
+                if [[ ! -d "$venv_dir" ]] || ! verify_comfyui_tree_security "$venv_dir" "" "write"; then
+                    warn "Refusing to create ComfyUI venv in untrusted existing path ${venv_dir}"
+                    COMFYUI_STATUS="failed"
+                    return 0
+                fi
+            fi
+
+            local base_py
+            base_py="$(select_venv_base_python)"
+            if [[ -z "$base_py" ]]; then
+                warn "No python3 executable found on PATH — cannot create ComfyUI venv"
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+            if ! verify_comfyui_tree_security "$target_dir" "$base_py" "readonly"; then
+                warn "Refusing to run untrusted base Python interpreter ${base_py} under uid=${EUID}"
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+            info "Creating isolated Python virtual environment for ComfyUI (${base_py})..."
+            if run_with_spinner "Creating ComfyUI venv" \
+                bash -c 'umask 022 && "$1" -m venv "$2"' _ "$base_py" "$venv_dir"; then
+                py_bin="${venv_dir}/bin/python"
+                py_is_target_venv=true
+                success "Created ComfyUI venv at ${venv_dir}"
+            else
+                warn "Failed to create ComfyUI Python venv (ensure python3-venv is installed)"
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+        fi
+
+        # 3. Install GPU-matched & Python-version-compatible PyTorch if not already present
+        if "$py_bin" -I -c "import torch" &>/dev/null 2>&1; then
+            local torch_v
+            torch_v="$("$py_bin" -I -c "import torch; print(torch.__version__)" 2>/dev/null || echo "installed")"
+            success "PyTorch already installed in ComfyUI venv (${torch_v})"
+        else
+            local venv_py_ver venv_py_major venv_py_minor
+            venv_py_ver="$("$py_bin" -I -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "3.12")"
+            venv_py_major="${venv_py_ver%%.*}"
+            venv_py_minor="${venv_py_ver#*.}"
+
+            local torch_index="https://download.pytorch.org/whl/cpu"
+            local gpu_label="CPU fallback (no local NVIDIA/AMD GPU detected)"
+            if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null 2>&1; then
+                if [[ "$venv_py_major" == "3" && "$venv_py_minor" -le 12 ]]; then
+                    torch_index="https://download.pytorch.org/whl/cu124"
+                    gpu_label="NVIDIA CUDA (cu124, Python ${venv_py_ver})"
+                elif [[ "$venv_py_major" == "3" && "$venv_py_minor" -eq 13 ]]; then
+                    torch_index="https://download.pytorch.org/whl/cu126"
+                    gpu_label="NVIDIA CUDA (cu126, Python ${venv_py_ver})"
+                else
+                    warn "NVIDIA GPU detected, but Python ${venv_py_ver} lacks official cu124/cu126 PyTorch wheels; falling back to CPU wheels (install python3.12 for CUDA acceleration)"
+                    torch_index="https://download.pytorch.org/whl/cpu"
+                    gpu_label="CPU fallback (Python ${venv_py_ver} incompatible with CUDA wheel index)"
+                fi
+            elif [[ -e /dev/kfd ]] || command -v rocminfo &>/dev/null; then
+                if [[ "$venv_py_major" == "3" && "$venv_py_minor" -le 12 ]]; then
+                    torch_index="https://download.pytorch.org/whl/rocm6.2"
+                    gpu_label="AMD ROCm (rocm6.2, Python ${venv_py_ver})"
+                elif [[ "$venv_py_major" == "3" && "$venv_py_minor" -eq 13 ]]; then
+                    torch_index="https://download.pytorch.org/whl/rocm6.3"
+                    gpu_label="AMD ROCm (rocm6.3, Python ${venv_py_ver})"
+                else
+                    warn "AMD ROCm GPU detected, but Python ${venv_py_ver} lacks official rocm6.2/rocm6.3 PyTorch wheels; falling back to CPU wheels (install python3.12 for ROCm acceleration)"
+                    torch_index="https://download.pytorch.org/whl/cpu"
+                    gpu_label="CPU fallback (Python ${venv_py_ver} incompatible with ROCm wheel index)"
+                fi
+            fi
+
+            info "Detected Media Studio compute target: ${gpu_label}"
+            run_with_spinner "Upgrading pip in ComfyUI venv" \
+                bash -c 'umask 022 && "$1" -m pip install --upgrade pip' _ "$py_bin" || true
+
+            info "Installing PyTorch (${gpu_label}) into ComfyUI venv (this may take a few minutes)..."
+            if run_with_output "pip install torch (${gpu_label})" \
+                bash -c 'umask 022 && "$1" -m pip install torch torchvision torchaudio --index-url "$2"' _ "$py_bin" "$torch_index"; then
+                success "PyTorch installed (${gpu_label})"
+            else
+                warn "PyTorch installation failed — check ${LOG_FILE}. You can retry later or use Colab ComfyUI."
+                COMFYUI_STATUS="failed"
+                return 0
+            fi
+        fi
+
+        # 4. Install ComfyUI requirements.txt (idempotent via environment-bound stamp + full requirement verification)
+        if [[ -f "${target_dir}/requirements.txt" ]]; then
+            local expected_stamp=""
+            local stamp_file="${target_dir}/.vibe-requirements.sha256"
+            expected_stamp="$(compute_comfyui_requirements_stamp "$py_bin" "${target_dir}/requirements.txt" || true)"
+            local prev_stamp=""
+            [[ -f "$stamp_file" && ! -L "$stamp_file" ]] && prev_stamp="$(cat "$stamp_file" 2>/dev/null || true)"
+
+            if [[ -n "$expected_stamp" && "$expected_stamp" == "$prev_stamp" ]] && \
+               verify_comfyui_requirements_installed "$py_bin" "${target_dir}/requirements.txt"; then
+                success "ComfyUI Python dependencies already up to date"
+            else
+                info "Installing ComfyUI requirements..."
+                if run_with_spinner "Installing ComfyUI requirements.txt" \
+                    bash -c 'umask 022 && "$1" -m pip install -r "$2"' _ "$py_bin" "${target_dir}/requirements.txt"; then
+                    if [[ -n "$expected_stamp" && ! -L "$stamp_file" ]]; then
+                        ( umask 022 && printf "%s\n" "$expected_stamp" > "$stamp_file" )
+                    fi
+                    success "ComfyUI requirements installed"
+                else
+                    warn "ComfyUI requirements installation failed — check ${LOG_FILE}. Skipping ComfyUI configuration and service setup."
+                    COMFYUI_STATUS="failed"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+
+    # 5. Stage, validate effective config + interpreter imports, and atomically publish ~/.vibe/media-config.json
+    local force_cfg=0
+    [[ "$COMFYUI_WANTED" == "true" ]] && force_cfg=1
+    if ! write_and_validate_media_studio_config "$target_dir" "$py_bin" "$force_cfg"; then
+        warn "ComfyUI handoff validation or ~/.vibe/media-config.json write failed — previous config preserved; skipping service setup"
+        COMFYUI_STATUS="failed"
+        return 0
+    fi
+
+    # Align installer state and systemd unit with the exact validated effective config
+    COMFYUI_INSTALL_DIR="$VERIFIED_COMFY_DIR"
+    COMFYUI_PYTHON_BIN="$VERIFIED_COMFY_PY"
+    COMFYUI_AUTO_START_LOCAL="$VERIFIED_COMFY_AUTO_START"
+    COMFYUI_BASE_URL="$VERIFIED_COMFY_BASE_URL"
+    COMFYUI_IS_LOOPBACK="$VERIFIED_COMFY_IS_LOOPBACK"
+    COMFYUI_PORT="$VERIFIED_COMFY_PORT"
+    success "Configured ~/.vibe/media-config.json (localComfyDir=${COMFYUI_INSTALL_DIR}, baseUrl=${COMFYUI_BASE_URL}, autoStartLocal=${COMFYUI_AUTO_START_LOCAL})"
+
+    # 6. Install optional systemd --user service using the verified interpreter and effective loopback port
+    install_comfyui_user_service "$COMFYUI_INSTALL_DIR" "$COMFYUI_PYTHON_BIN" "$COMFYUI_PORT"
+
+    COMFYUI_STATUS="installed"
+    if [[ "$COMFYUI_IS_LOOPBACK" != "true" ]]; then
+        success "Local ComfyUI installation passed checks (preserving remote baseUrl=${COMFYUI_BASE_URL}; on-demand local auto-start is inactive while remote endpoint is configured)"
+    elif [[ "$COMFYUI_AUTO_START_LOCAL" == "true" ]]; then
+        success "Media Studio ComfyUI ready on ${COMFYUI_BASE_URL} (auto-starts on demand when generating)"
+    else
+        success "Media Studio ComfyUI ready on ${COMFYUI_BASE_URL} (autoStartLocal=false — start manually in Media Studio or via systemd)"
+    fi
+}
+
+# ─── Phase 13: Optional Security Tools ──────────────────────────────────────
 
 install_optional_tools() {
     step "Optional Security Tools"
@@ -1717,7 +2788,7 @@ install_ghidra_prompt() {
     fi
 }
 
-# ─── Phase 10: Final Verification ───────────────────────────────────────────
+# ─── Phase 14: Final Verification ───────────────────────────────────────────
 
 final_verification() {
     step "Verification"
@@ -1790,6 +2861,30 @@ final_verification() {
     fi
 
     ((checks_total++))
+    if command -v ffmpeg &>/dev/null && command -v ffprobe &>/dev/null; then
+        success "FFmpeg & ffprobe (Media Studio)"
+        ((checks_passed++))
+    else
+        warn "FFmpeg/ffprobe missing — install ffmpeg for Media Studio video/image editing"
+        ((checks_passed++))  # non-blocking
+    fi
+
+    ((checks_total++))
+    if [[ ( "$COMFYUI_STATUS" == "installed" || "$COMFYUI_STATUS" == "detected" ) && -n "$COMFYUI_INSTALL_DIR" ]] && verify_effective_comfyui_handoff; then
+        if [[ "$VERIFIED_COMFY_IS_LOOPBACK" != "true" ]]; then
+            success "ComfyUI local (${VERIFIED_COMFY_DIR}, verified; remote baseUrl=${VERIFIED_COMFY_BASE_URL} preserved)"
+        elif [[ "$VERIFIED_COMFY_AUTO_START" == "true" ]]; then
+            success "ComfyUI local (${VERIFIED_COMFY_DIR}, verified, auto-start on demand at ${VERIFIED_COMFY_BASE_URL})"
+        else
+            success "ComfyUI local (${VERIFIED_COMFY_DIR}, verified, manual start — autoStartLocal=false)"
+        fi
+        ((checks_passed++))
+    else
+        warn "ComfyUI not configured locally (use --with-comfyui or connect Google Colab in Media Studio)"
+        ((checks_passed++))  # non-blocking
+    fi
+
+    ((checks_total++))
     case "${OLLAMA_MODE:-}" in
         local)
             if curl -sf http://localhost:11434/api/tags &>/dev/null; then
@@ -1843,6 +2938,22 @@ print_summary() {
     substep "${BOLD}Re-package:${NC}    npm run package"
     printf "\n"
 
+    if [[ ( "$COMFYUI_STATUS" == "installed" || "$COMFYUI_STATUS" == "detected" ) && -n "$COMFYUI_INSTALL_DIR" && -f "${COMFYUI_INSTALL_DIR}/main.py" ]]; then
+        info "Media Studio (ComfyUI + FFmpeg):"
+        if [[ "$COMFYUI_IS_LOOPBACK" != "true" ]]; then
+            substep "ComfyUI dir:   ${COMFYUI_INSTALL_DIR} (local checks passed; remote baseUrl=${COMFYUI_BASE_URL} preserved)"
+        elif [[ "$COMFYUI_AUTO_START_LOCAL" == "true" ]]; then
+            substep "ComfyUI dir:   ${COMFYUI_INSTALL_DIR} (auto-starts on demand at ${COMFYUI_BASE_URL} to keep VRAM free)"
+        else
+            substep "ComfyUI dir:   ${COMFYUI_INSTALL_DIR} (manual start — autoStartLocal=false)"
+        fi
+        substep "Add models:    ${COMFYUI_INSTALL_DIR}/models/checkpoints/"
+        if [[ "$COMFYUI_SERVICE_INSTALLED" == true && -n "$COMFYUI_SERVICE_FILE" && -f "$COMFYUI_SERVICE_FILE" ]]; then
+            substep "Always-on svc: systemctl --user enable --now vibe-comfyui.service (port ${COMFYUI_PORT})"
+        fi
+        printf "\n"
+    fi
+
     case "${OLLAMA_MODE:-}" in
         local)
             info "Ollama (local):"
@@ -1875,8 +2986,10 @@ usage() {
     printf "${BOLD}Options:${NC}\n"
     printf "  (no flags)     Full install (default; non-interactive)\n"
     printf "  --interactive  Run the wizard with prompts (-i)\n"
-    printf "  --minimal      Core dependencies only\n"
+    printf "  --minimal      Core dependencies only (skips ComfyUI)\n"
     printf "  --with-ollama         Also install/configure Ollama\n"
+    printf "  --with-comfyui        Install/configure local ComfyUI even in --minimal mode\n"
+    printf "  --no-comfyui          Skip local ComfyUI Media Studio installation\n"
     printf "  --service-account     Opt in to legacy separate 'vibe-agent' system account (default: zero-root bwrap)\n"
     printf "  --no-service-account  Explicitly skip the legacy 'vibe-agent' service account (default)\n"
     printf "  --help                Show this help (-h)\n\n"
@@ -1894,6 +3007,8 @@ main() {
             --minimal) MODE="minimal"; shift ;;
             --auto)    shift ;;  # back-compat no-op: full install is the default
             --with-ollama) OLLAMA_WANTED="true"; shift ;;
+            --with-comfyui) COMFYUI_WANTED="true"; shift ;;
+            --no-comfyui) COMFYUI_WANTED="false"; shift ;;
             --service-account) SERVICE_ACCOUNT_WANTED="true"; shift ;;
             --no-service-account) SERVICE_ACCOUNT_WANTED="false"; shift ;;
             --help|-h) usage; exit 0 ;;
@@ -1930,8 +3045,9 @@ main() {
     setup_ollama                # Phase 10
     configure_ollama_performance # Phase 11
     write_baseline_config        # Write ~/.vibe_config.json with defaults
-    install_optional_tools      # Phase 12
-    final_verification          # Phase 13
+    setup_media_studio          # Phase 12: ComfyUI + FFmpeg Media Studio
+    install_optional_tools      # Phase 13
+    final_verification          # Phase 14
     print_summary
 }
 
