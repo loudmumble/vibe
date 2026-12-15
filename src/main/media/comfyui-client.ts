@@ -19,6 +19,7 @@ import WebSocket from 'ws';
 import {
   buildComfyAuthHeaders,
   isLoopbackComfyUrl,
+  isTrustedLocalComfyTree,
   loadComfyUIConfig,
   sanitizeRelativeOutputDir,
   validateComfyEndpointUrl,
@@ -288,6 +289,7 @@ export class ComfyUIClient {
     endpointPath: string,
     init: RequestInit = {},
     timeoutMs = 15_000,
+    allowRedirectResponse = false,
   ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -304,7 +306,7 @@ export class ComfyUIClient {
           ...(init.headers as Record<string, string> | undefined),
         },
       });
-      if (res.status >= 300 && res.status < 400) {
+      if (!allowRedirectResponse && res.status >= 300 && res.status < 400) {
         throw new Error(`ComfyUI request to ${endpointPath} was redirected (HTTP ${res.status}); redirects are blocked`);
       }
       return res;
@@ -418,12 +420,13 @@ export class ComfyUIClient {
 
   /**
    * Check whether ANY HTTP server/proxy is already listening on a loopback ComfyUI
-   * endpoint (even if that proxy restricts the diagnostic `/system_stats` route with
-   * 401/403/404/405). Returns false only when the connection fails (e.g. ECONNREFUSED).
+   * endpoint (including proxies that redirect `/system_stats` with 3xx or restrict
+   * it with 401/403/404/405), without following redirects. Returns false only when
+   * the connection fails (e.g. ECONNREFUSED).
    */
   private async isLoopbackEndpointListening(cfg: ComfyUIConfig): Promise<boolean> {
     try {
-      const res = await this.safeFetch(cfg, '/system_stats', {}, 3_000);
+      const res = await this.safeFetch(cfg, '/system_stats', {}, 3_000, true);
       return res.status > 0;
     } catch {
       return false;
@@ -439,14 +442,23 @@ export class ComfyUIClient {
     if (cfg.autoStartLocal === false) return;
     const localDir = cfg.localComfyDir?.trim();
     if (!localDir) return;
-    const mainPy = path.join(path.resolve(localDir), 'main.py');
+    const resolvedDir = path.resolve(localDir);
+    const mainPy = path.join(resolvedDir, 'main.py');
     if (!fs.existsSync(mainPy)) return;
 
     // If a server or loopback proxy is already listening on this endpoint (even one
-    // restricting `/system_stats`), use it directly instead of trying to spawn a
-    // conflicting local ComfyUI process on the same port.
+    // redirecting or restricting `/system_stats`), use it directly instead of trying
+    // to spawn a conflicting local ComfyUI process on the same port.
     if (await this.isLoopbackEndpointListening(cfg)) {
       return;
+    }
+
+    // Refuse automatic execution if the local ComfyUI directory or interpreter has
+    // unsafe POSIX ownership or group/world-write permissions.
+    if (!isTrustedLocalComfyTree(resolvedDir, cfg.localPythonPath)) {
+      throw new Error(
+        `Refused to auto-start local ComfyUI at "${resolvedDir}": directory or Python interpreter has unsafe ownership or group/world-write permissions`,
+      );
     }
 
     const ready = await localComfyProcess.ensureReady(
@@ -454,7 +466,7 @@ export class ComfyUIClient {
       {
         signal: opts.signal,
         onStatus: opts.onStatus,
-        customDir: localDir,
+        customDir: resolvedDir,
         customPython: cfg.localPythonPath,
         baseUrl: cfg.baseUrl,
       },
@@ -500,6 +512,9 @@ export class ComfyUIClient {
       allowAutoStart: opts.allowAutoStart,
       signal: opts.signal,
     });
+    if (opts.signal?.aborted) {
+      throw new Error('ComfyUI image upload cancelled');
+    }
     const cleaned = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'vibe_upload.png';
     const ext = path.extname(cleaned) || '.png';
     const stem = path.basename(cleaned, ext).slice(0, 64) || 'vibe_upload';
@@ -514,7 +529,7 @@ export class ComfyUIClient {
     return this.fetchJson<{ name: string; subfolder: string; type: string }>(
       cfg,
       '/upload/image',
-      { method: 'POST', body: form },
+      { method: 'POST', body: form, signal: opts.signal },
       30_000,
     );
   }

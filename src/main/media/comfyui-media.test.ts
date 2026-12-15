@@ -942,4 +942,128 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('POSITIVE & NEGATIVE: treats 3xx loopback proxy redirect as listening, propagates AbortSignal to uploadImageBuffer POST, and rejects group/world-writable trees', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-round3-'));
+    const cfgMod = await import('./comfyui-config');
+    try {
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      fs.mkdirSync(comfyDir, { recursive: true, mode: 0o755 });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock\n', { encoding: 'utf8', mode: 0o644 });
+
+      // 1. Loopback proxy returning HTTP 302 on /system_stats is treated as already listening
+      //    without enabling redirect following.
+      const ensureSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+      let seenRedirectMode: string | undefined;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init?: RequestInit) => {
+          seenRedirectMode = init?.redirect;
+          return new Response('', { status: 302, headers: { location: 'https://other.example/' } });
+        }),
+      );
+      try {
+        const client = new ComfyUIClient();
+        await client.ensureLocalComfyReady({
+          allowAutoStart: true,
+          configOverride: {
+            baseUrl: 'http://127.0.0.1:8188',
+            authScheme: 'none',
+            outputDir: '.vibe/media',
+            localComfyDir: comfyDir,
+            autoFreeVram: true,
+            autoStartLocal: true,
+            allowLanHttp: false,
+          },
+        });
+        expect(seenRedirectMode).toBe('manual');
+        expect(ensureSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+        ensureSpy.mockRestore();
+      }
+
+      // 2. uploadImageBuffer forwards opts.signal to the /upload/image POST and aborts before POST if cancelled during readiness
+      const uploadAc = new AbortController();
+      let postCalls = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (String(url).endsWith('/system_stats')) {
+            // Simulate cancellation arriving while readiness check returns
+            uploadAc.abort();
+            return new Response('{}', { status: 200 });
+          }
+          postCalls++;
+          expect(init?.signal).toBeDefined();
+          return new Response(JSON.stringify({ name: 'a.png', subfolder: '', type: 'input' }), { status: 200 });
+        }),
+      );
+      try {
+        const client = new ComfyUIClient();
+        await expect(
+          client.uploadImageBuffer(
+            makeMinimalPng(),
+            'test.png',
+            {
+              baseUrl: 'http://127.0.0.1:8188',
+              authScheme: 'none',
+              outputDir: '.vibe/media',
+              localComfyDir: comfyDir,
+              autoFreeVram: true,
+              autoStartLocal: true,
+              allowLanHttp: false,
+            },
+            { allowAutoStart: true, signal: uploadAc.signal },
+          ),
+        ).rejects.toThrow(/cancelled/i);
+        expect(postCalls).toBe(0);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      // 3. POSIX ownership/permission trust: accepts 0755/0644 user-owned dir, rejects group-writable 0775
+      if (process.platform !== 'win32') {
+        expect(cfgMod.isTrustedLocalComfyTree(comfyDir)).toBe(true);
+        expect(detectLocalComfyInstall([comfyDir])?.localComfyDir).toBe(comfyDir);
+
+        fs.chmodSync(comfyDir, 0o775);
+        expect(cfgMod.isTrustedLocalComfyTree(comfyDir)).toBe(false);
+        expect(detectLocalComfyInstall([comfyDir])).toBeNull();
+
+        // Auto-start also refuses to launch an untrusted group-writable directory when endpoint is offline
+        const startSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => {
+            throw new Error('ECONNREFUSED');
+          }),
+        );
+        try {
+          const client = new ComfyUIClient();
+          await expect(
+            client.ensureLocalComfyReady({
+              allowAutoStart: true,
+              configOverride: {
+                baseUrl: 'http://127.0.0.1:8188',
+                authScheme: 'none',
+                outputDir: '.vibe/media',
+                localComfyDir: comfyDir,
+                autoFreeVram: true,
+                autoStartLocal: true,
+                allowLanHttp: false,
+              },
+            }),
+          ).rejects.toThrow(/unsafe ownership or group\/world-write permissions/i);
+          expect(startSpy).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllGlobals();
+          startSpy.mockRestore();
+          fs.chmodSync(comfyDir, 0o755);
+        }
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

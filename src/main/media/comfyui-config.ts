@@ -264,8 +264,160 @@ function getConfigPath(): string {
 }
 
 /**
+ * Verify that a local ComfyUI directory, its `main.py`, and (when supplied) its
+ * Python interpreter and virtual environment metadata have safe POSIX ownership
+ * and permissions (no group/world write bits, trusted owner along both original
+ * path components and resolved canonical targets).
+ *
+ * Mirrors the security policy enforced by `install.sh`'s `verify_comfyui_tree_security`.
+ */
+export function isTrustedLocalComfyTree(dir: string, pythonBin?: string): boolean {
+  if (!dir || !path.isAbsolute(dir)) return false;
+  if (process.platform === 'win32' || typeof process.getuid !== 'function') {
+    return true;
+  }
+
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : process.getuid();
+  const checkStat = (
+    st: fs.Stats,
+    opts: { allowRootOwner: boolean; isSymlink?: boolean; isAncestorDir?: boolean },
+  ): boolean => {
+    const mode = st.mode & 0o7777;
+    if (euid === 0) {
+      if (st.uid !== 0) return false;
+      if (!opts.isSymlink && (mode & 0o022) !== 0) {
+        if (!(opts.isAncestorDir && (mode & 0o1000) !== 0 && (mode & 0o020) === 0)) {
+          // Allow root-owned sticky directories such as /tmp (01777) only as ancestors
+          if (!(opts.isAncestorDir && (mode & 0o1000) !== 0)) return false;
+        }
+      }
+      return true;
+    }
+    const ownerOk = st.uid === euid || (opts.allowRootOwner && st.uid === 0);
+    if (!ownerOk) return false;
+    if (!opts.isSymlink && (mode & 0o022) !== 0) {
+      // Root-owned sticky directories (e.g. /tmp, /var/tmp) prevent non-owners from
+      // replacing entries owned by euid inside them; allow only as ancestor dirs.
+      if (!(opts.isAncestorDir && st.uid === 0 && (mode & 0o1000) !== 0)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const checkOriginalAndResolved = (
+    rawPath: string,
+    opts: { allowRootOwner: boolean; requireFile?: boolean; requireDir?: boolean },
+  ): boolean => {
+    if (!path.isAbsolute(rawPath)) return false;
+    const normalized = path.normalize(rawPath);
+    const parts = normalized.split(path.sep).filter(Boolean);
+
+    // 1. Walk original path components via lstat so untrusted symlinks/parents fail closed.
+    let cur: string = path.sep;
+    try {
+      const rootSt = fs.lstatSync(cur);
+      if (!checkStat(rootSt, { allowRootOwner: true, isAncestorDir: true })) return false;
+      for (let i = 0; i < parts.length; i++) {
+        cur = path.join(cur, parts[i]);
+        const st = fs.lstatSync(cur);
+        const isLink = st.isSymbolicLink();
+        const isLeaf = i === parts.length - 1;
+        if (
+          !checkStat(st, {
+            allowRootOwner: isLeaf ? opts.allowRootOwner : true,
+            isSymlink: isLink,
+            isAncestorDir: !isLeaf && !isLink,
+          })
+        ) {
+          return false;
+        }
+      }
+
+      // 2. Walk canonical realpath components.
+      const realPath = fs.realpathSync(normalized);
+      const realSt = fs.statSync(realPath);
+      if (opts.requireDir && !realSt.isDirectory()) return false;
+      if (opts.requireFile && !realSt.isFile()) return false;
+
+      const realParts = realPath.split(path.sep).filter(Boolean);
+      let rcur: string = path.sep;
+      const rRootSt = fs.lstatSync(rcur);
+      if (!checkStat(rRootSt, { allowRootOwner: true, isAncestorDir: true })) return false;
+      for (let i = 0; i < realParts.length; i++) {
+        rcur = path.join(rcur, realParts[i]);
+        const st = fs.lstatSync(rcur);
+        const isLeaf = i === realParts.length - 1;
+        if (
+          !checkStat(st, {
+            allowRootOwner: isLeaf ? opts.allowRootOwner : true,
+            isAncestorDir: !isLeaf,
+          })
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const checkVenvRuntimeTrust = (pyPath: string): boolean => {
+    const binDir = path.dirname(path.normalize(pyPath));
+    const venvRoot = path.dirname(binDir);
+    const pyvenvCfg = path.join(venvRoot, 'pyvenv.cfg');
+    if (!fs.existsSync(pyvenvCfg)) return true;
+    if (!checkOriginalAndResolved(venvRoot, { allowRootOwner: true, requireDir: true })) return false;
+    if (!checkOriginalAndResolved(pyvenvCfg, { allowRootOwner: true, requireFile: true })) return false;
+
+    for (const libName of ['lib', 'lib64']) {
+      const libDir = path.join(venvRoot, libName);
+      if (!fs.existsSync(libDir)) continue;
+      let entries: string[] = [];
+      try {
+        entries = fs.readdirSync(libDir).filter((n) => n.startsWith('python'));
+      } catch {
+        continue;
+      }
+      for (const pySub of entries) {
+        const sp = path.join(libDir, pySub, 'site-packages');
+        if (!fs.existsSync(sp)) continue;
+        if (!checkOriginalAndResolved(sp, { allowRootOwner: true, requireDir: true })) return false;
+        try {
+          for (const child of fs.readdirSync(sp)) {
+            if (child === 'sitecustomize.py' || child === 'usercustomize.py' || child.endsWith('.pth')) {
+              const hookPath = path.join(sp, child);
+              if (!checkOriginalAndResolved(hookPath, { allowRootOwner: true, requireFile: true })) {
+                return false;
+              }
+            }
+          }
+        } catch {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  if (!checkOriginalAndResolved(dir, { allowRootOwner: true, requireDir: true })) return false;
+  const mainPy = path.join(dir, 'main.py');
+  if (!checkOriginalAndResolved(mainPy, { allowRootOwner: true, requireFile: true })) return false;
+
+  if (pythonBin && pythonBin.trim()) {
+    const pyTrim = pythonBin.trim();
+    if (!path.isAbsolute(pyTrim)) return false;
+    if (!checkOriginalAndResolved(pyTrim, { allowRootOwner: true, requireFile: true })) return false;
+    if (!checkVenvRuntimeTrust(pyTrim)) return false;
+  }
+
+  return true;
+}
+
+/**
  * Probe standard local installation paths (`~/.local/share/vibe/ComfyUI`,
- * `~/ComfyUI`, `/opt/ComfyUI`) for an existing ComfyUI installation (`main.py`).
+ * `~/ComfyUI`, `/opt/ComfyUI`) for an existing, safely owned ComfyUI installation (`main.py`).
  */
 export function detectLocalComfyInstall(
   extraCandidates: string[] = [],
@@ -293,6 +445,9 @@ export function detectLocalComfyInstall(
             return false;
           }
         });
+        if (!isTrustedLocalComfyTree(dir, pyBin)) {
+          continue;
+        }
         return { localComfyDir: dir, ...(pyBin ? { localPythonPath: pyBin } : {}) };
       }
     } catch {

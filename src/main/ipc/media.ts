@@ -14,10 +14,12 @@ import {
 import {
   COMFYUI_COLAB_NOTEBOOK_URL,
   getPublicComfyUIConfig,
+  isLoopbackComfyUrl,
   loadComfyUIConfig,
   parseComfyColabConnectString,
   sanitizeRelativeOutputDir,
   saveComfyUIConfig,
+  validateComfyEndpointUrl,
   type ComfyUIConfig,
 } from '../media/comfyui-config';
 import {
@@ -164,6 +166,17 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
           success: false,
           error: 'Local ComfyUI launch configuration can only be modified from the desktop app',
         };
+      }
+      if (fromRpc && 'baseUrl' in safePatch && typeof safePatch.baseUrl === 'string') {
+        const current = loadComfyUIConfig();
+        const allowLanHttp = typeof safePatch.allowLanHttp === 'boolean' ? safePatch.allowLanHttp : current.allowLanHttp;
+        const urlCheck = validateComfyEndpointUrl(safePatch.baseUrl, { allowLanHttp });
+        if (urlCheck.ok && isLoopbackComfyUrl(urlCheck.url) && urlCheck.url !== current.baseUrl) {
+          return {
+            success: false,
+            error: 'Loopback ComfyUI endpoint changes can only be made from the desktop app',
+          };
+        }
       }
       const res = saveComfyUIConfig(safePatch);
       if (!res.ok) return { success: false, error: res.error };
