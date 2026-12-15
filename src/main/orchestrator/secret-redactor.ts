@@ -119,6 +119,18 @@ const SENSITIVE_OBJECT_KEY_RE =
 
 let globalRedactionEnabled = true;
 const registeredRuntimeSecrets = new Set<string>();
+let cachedSortedRuntimeSecrets: Array<[string, string]> = [];
+
+function formatLiteralMask(secret: string): string {
+  const hint = secret.length >= MIN_HINT_SECRET_LENGTH ? secret.slice(0, 4) : '';
+  return `${hint}***[REDACTED]`;
+}
+
+function rebuildRuntimeSecretCache(): void {
+  cachedSortedRuntimeSecrets = [...registeredRuntimeSecrets]
+    .sort((a, b) => b.length - a.length)
+    .map((s) => [s, formatLiteralMask(s)]);
+}
 
 /** Enable or disable local-session secret redaction (default: true). */
 export function setSecretRedactionEnabled(enabled: boolean): void {
@@ -145,18 +157,19 @@ export function setRuntimeSecretValues(secrets: Iterable<string | null | undefin
  * without clearing previously registered secrets.
  */
 export function addRuntimeSecretValues(secrets: Iterable<string | null | undefined>): void {
+  let changed = false;
   for (const s of secrets) {
     if (typeof s === 'string') {
       const trimmed = s.trim();
-      if (trimmed.length >= 12) {
+      if (trimmed.length >= 12 && !registeredRuntimeSecrets.has(trimmed)) {
         registeredRuntimeSecrets.add(trimmed);
+        changed = true;
       }
     }
   }
-}
-
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (changed || cachedSortedRuntimeSecrets.length !== registeredRuntimeSecrets.size) {
+    rebuildRuntimeSecretCache();
+  }
 }
 
 function maskOpaqueSecret(val: string): string {
@@ -178,20 +191,26 @@ export function redactSecrets(text: string, options: RedactOptions = {}): string
   let out = text;
 
   // 1. Registered + ad-hoc literal runtime secrets first (exact match, longest first)
-  const literals = new Set<string>(registeredRuntimeSecrets);
-  if (options.extraSecrets) {
+  if (!options.extraSecrets || options.extraSecrets.length === 0) {
+    for (let i = 0; i < cachedSortedRuntimeSecrets.length; i++) {
+      const [secret, masked] = cachedSortedRuntimeSecrets[i];
+      if (out.includes(secret)) {
+        out = out.split(secret).join(masked);
+      }
+    }
+  } else {
+    const literals = new Set<string>(registeredRuntimeSecrets);
     for (const s of options.extraSecrets) {
       if (typeof s === 'string' && s.trim().length >= 12) {
         literals.add(s.trim());
       }
     }
-  }
-  if (literals.size > 0) {
-    const sorted = [...literals].sort((a, b) => b.length - a.length);
-    for (const secret of sorted) {
-      if (out.includes(secret)) {
-        const hint = secret.length >= MIN_HINT_SECRET_LENGTH ? secret.slice(0, 4) : '';
-        out = out.replace(new RegExp(escapeRegExp(secret), 'g'), `${hint}***[REDACTED]`);
+    if (literals.size > 0) {
+      const sorted = [...literals].sort((a, b) => b.length - a.length);
+      for (const secret of sorted) {
+        if (out.includes(secret)) {
+          out = out.split(secret).join(formatLiteralMask(secret));
+        }
       }
     }
   }

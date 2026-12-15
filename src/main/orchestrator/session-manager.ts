@@ -173,6 +173,17 @@ function buildSessionInfo(filePath: string): SessionInfo | null {
 
 // ─── Session Manager ─────────────────────────────────────────────────────────
 
+const NON_LANDMARK_TOOLS: ReadonlySet<string> = new Set([
+  'read_file', 'list_dir', 'glob', 'search_code', 'git_status', 'git_diff',
+  'git_log', 'git_show', 'decompile', 'binary_analyze', 'semantic_search',
+  'browser_navigate', 'browser_screenshot', 'youtube_transcript',
+]);
+
+const COMPRESSIBLE_TOOLS: ReadonlySet<string> = new Set([
+  'list_dir', 'glob', 'search_code', 'bash',
+  'browser_navigate', 'browser_screenshot', 'youtube_transcript',
+]);
+
 export class SessionManager {
   private sessionId: string = '';
   private sessionFile: string | undefined;
@@ -187,6 +198,9 @@ export class SessionManager {
 
   /** Index of session entries (excludes header) by id */
   private byId: Map<string, SessionEntry> = new Map();
+
+  /** O(1) lookup from toolCallId → tool name for _toolResultToMessage */
+  private toolCallIdToName: Map<string, string> = new Map();
 
   /** Resolved labels: targetId → label string */
   private labelsById: Map<string, string> = new Map();
@@ -355,6 +369,7 @@ export class SessionManager {
 
     this.fileEntries = [header];
     this.byId.clear();
+    this.toolCallIdToName.clear();
     this.labelsById.clear();
     this.leafId = null;
     this.entryCounter = 0;
@@ -643,10 +658,11 @@ export class SessionManager {
     let current = startId ? this.byId.get(startId) : undefined;
 
     while (current) {
-      path.unshift(current);
+      path.push(current);
       current = current.parentId ? this.byId.get(current.parentId) : undefined;
     }
 
+    path.reverse();
     return path;
   }
 
@@ -1267,11 +1283,6 @@ export class SessionManager {
         // Landmark detection → keep verbatim (only for non-read/search/diff tools)
         // High-volume read/search/diff observations are static and reproducible;
         // they should always go through Layer 1 micro-compaction rather than clogging context.
-        const NON_LANDMARK_TOOLS = new Set([
-          'read_file', 'list_dir', 'glob', 'search_code', 'git_status', 'git_diff',
-          'git_log', 'git_show', 'decompile', 'binary_analyze', 'semantic_search',
-          'browser_navigate', 'browser_screenshot', 'youtube_transcript'
-        ]);
         const isReadSearchDiff = msg.toolName && NON_LANDMARK_TOOLS.has(msg.toolName);
         if (!isReadSearchDiff && this._isLandmark(msg.content ?? '')) {
           result.push(msg);
@@ -1304,10 +1315,6 @@ export class SessionManager {
 
         // Selective micro-compaction: aggressively truncate high-volume read tools,
         // preserve decision-bearing tools (write, edit, git, delegate)
-        const COMPRESSIBLE_TOOLS = new Set([
-          'list_dir', 'glob', 'search_code', 'bash',
-          'browser_navigate', 'browser_screenshot', 'youtube_transcript',
-        ]);
         const content = msg.content ?? '';
         const toolName = msg.toolName ?? '';
         const isCompressible = COMPRESSIBLE_TOOLS.has(toolName);
@@ -1477,7 +1484,9 @@ export class SessionManager {
     const manager = new SessionManager(dbSession.cwd ?? process.cwd(), dir, true);
     manager.sessionId = sessionId;
     manager.sessionName = dbSession.title ?? undefined;
-    manager.sessionDb = db;
+    // Leave sessionFile/sessionDb detached during replay so appendMessage does not
+    // duplicate already-persisted SQLite rows or prematurely write JSONL.
+    manager.sessionDb = null;
 
     // Build a minimal header
     const header: SessionHeader = {
@@ -1511,6 +1520,15 @@ export class SessionManager {
 
       manager.appendMessage(orchMsg);
     }
+
+    if (manager.sessionName) {
+      manager.appendCustom('session_name', { name: manager.sessionName });
+    }
+
+    // Attach persistence paths and SQLite handle AFTER replay so future appends persist cleanly
+    manager.sessionFile = jsonlPath;
+    manager.transcriptFile = join(dir, `${sessionId}_full_transcript.md`);
+    manager.sessionDb = db;
 
     return manager;
   }
@@ -1565,10 +1583,33 @@ export class SessionManager {
     return id;
   }
 
+  /** Index tool call IDs for O(1) lookup by _toolResultToMessage. */
+  private _indexEntryToolCalls(entry: SessionEntry): void {
+    if (entry.type === 'tool_call') {
+      if (entry.toolCall.id && entry.toolCall.toolId) {
+        this.toolCallIdToName.set(entry.toolCall.id, entry.toolCall.toolId);
+      }
+      return;
+    }
+    if (
+      entry.type === 'message' &&
+      entry.message.role === 'assistant' &&
+      entry.message.toolCalls &&
+      entry.message.toolCalls.length > 0
+    ) {
+      for (const tc of entry.message.toolCalls) {
+        if (tc.id && tc.function?.name) {
+          this.toolCallIdToName.set(tc.id, tc.function.name);
+        }
+      }
+    }
+  }
+
   /** Append entry to the in-memory store, update index, advance leaf, persist. */
   private _appendEntry(entry: SessionEntry): void {
     this.fileEntries.push(entry);
     this.byId.set(entry.id, entry);
+    this._indexEntryToolCalls(entry);
     this.leafId = entry.id;
     this._persist(entry);
     this._persistToDb(entry);
@@ -1639,6 +1680,7 @@ export class SessionManager {
    */
   private _buildIndex(): void {
     this.byId.clear();
+    this.toolCallIdToName.clear();
     this.labelsById.clear();
     this.leafId = null;
     this.entryCounter = 0;
@@ -1648,6 +1690,7 @@ export class SessionManager {
       if (entry.type === 'session') continue;
 
       this.byId.set(entry.id, entry);
+      this._indexEntryToolCalls(entry);
       this.leafId = entry.id;
 
       // Resolve labels
@@ -1686,27 +1729,8 @@ export class SessionManager {
     entry: SessionToolResultEntry,
     attachScreenshot = false,
   ): OrchestratorMessage {
-    // Look up the corresponding tool call to resolve the tool name — check both legacy
-    // tool_call entries and assistant message.toolCalls (D-09).
-    let toolName: string | undefined;
-    for (const e of this.byId.values()) {
-      if (e.type === 'tool_call' && e.toolCall.id === entry.toolCallId) {
-        toolName = e.toolCall.toolId;
-        break;
-      }
-      if (
-        e.type === 'message' &&
-        e.message.role === 'assistant' &&
-        e.message.toolCalls &&
-        e.message.toolCalls.length > 0
-      ) {
-        const matched = e.message.toolCalls.find((tc) => tc.id === entry.toolCallId);
-        if (matched?.function?.name) {
-          toolName = matched.function.name;
-          break;
-        }
-      }
-    }
+    // O(1) lookup of tool name from indexed tool_call entries and assistant message.toolCalls (D-09).
+    const toolName = this.toolCallIdToName.get(entry.toolCallId);
 
     const screenshot =
       attachScreenshot && typeof entry.metadata?.screenshot === 'string' && entry.metadata.screenshot.length > 0
@@ -1737,27 +1761,6 @@ export class SessionManager {
       toolName,
       timestamp: new Date(entry.timestamp).getTime(),
     };
-  }
-
-  /** Estimate the character count of an entry's content for token estimation. */
-  private _estimateEntryChars(entry: SessionEntry): number {
-    switch (entry.type) {
-      case 'message':
-        return (entry.message.content ?? '').length;
-      case 'tool_call':
-        return (
-          JSON.stringify(entry.toolCall.input).length +
-          (entry.toolCall.toolId?.length ?? 0)
-        );
-      case 'tool_result':
-        return entry.output.length;
-      case 'compaction':
-        return entry.summary.length;
-      case 'branch_summary':
-        return entry.summary.length;
-      default:
-        return 0;
-    }
   }
 
   /**

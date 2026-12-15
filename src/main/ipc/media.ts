@@ -9,6 +9,7 @@ import { ipcMain, type BrowserWindow } from 'electron';
 import {
   comfyUIClient,
   extractPngMetadata,
+  extractPngMetadataFromBuffer,
   type ComfyJobProgressEvent,
 } from '../media/comfyui-client';
 import {
@@ -52,6 +53,7 @@ import { comfyUIEmbedController, type ComfyEmbedBounds } from '../media/comfyui-
 import { isPathAllowed, realpathOfTarget } from '../orchestrator/tools/path-jail';
 import { isRpcInvokeEvent } from '../ipc-bridge';
 import { workspaceManager } from '../workspace-manager';
+import { sendToActiveWindow } from './shared';
 
 const MEDIA_EXTS = new Set([
   '.png',
@@ -138,13 +140,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
   comfyUIEmbedController.attachWindow(mainWindow);
 
   const emitProgress = (ev: ComfyJobProgressEvent) => {
-    try {
-      if (!mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('media:progress', ev);
-      }
-    } catch {
-      // ignore window closed
-    }
+    sendToActiveWindow('media:progress', ev);
   };
 
   ipcMain.handle('media:get-config', () => {
@@ -423,7 +419,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     },
   );
 
-  ipcMain.handle('media:list-gallery', (event, workspaceRootRaw: string, subdir?: string) => {
+  ipcMain.handle('media:list-gallery', async (event, workspaceRootRaw: string, subdir?: string) => {
     try {
       const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
       const cfg = loadComfyUIConfig();
@@ -432,17 +428,27 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       if (!isPathAllowed(absDir, { cwd: workspaceRoot }, 'read')) {
         return { success: false, error: 'Gallery directory outside workspace boundary' };
       }
-      if (!fs.existsSync(absDir)) {
-        return { success: true, items: [], outputDir: relDir };
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(absDir, { withFileTypes: true });
+      } catch (readErr: unknown) {
+        if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return { success: true, items: [], outputDir: relDir };
+        }
+        throw readErr;
       }
-      const entries = fs.readdirSync(absDir, { withFileTypes: true });
       const items: MediaGalleryItem[] = [];
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         const ext = path.extname(entry.name).toLowerCase();
         if (!MEDIA_EXTS.has(ext)) continue;
         const full = path.join(absDir, entry.name);
-        const stat = fs.statSync(full);
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(full);
+        } catch {
+          continue;
+        }
         const meta = ext === '.png' ? extractPngMetadata(full) : {};
         items.push({
           filePath: full,
@@ -463,7 +469,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
-  ipcMain.handle('media:read-asset', (event, filePathRaw: string, workspaceRootRaw?: string) => {
+  ipcMain.handle('media:read-asset', async (event, filePathRaw: string, workspaceRootRaw?: string) => {
     try {
       const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
       const resolved = path.resolve(workspaceRoot, filePathRaw);
@@ -474,7 +480,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       if (!isPathAllowed(real, { cwd: workspaceRoot }, 'read')) {
         return { success: false, error: 'Refused to follow symlink outside workspace' };
       }
-      const stat = fs.statSync(real);
+      const stat = await fs.promises.stat(real);
       if (!stat.isFile()) {
         return { success: false, error: 'Target is not a regular file' };
       }
@@ -489,8 +495,9 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
         };
       }
       const mimeType = getMimeType(real);
-      const b64 = fs.readFileSync(real).toString('base64');
-      const metadata = ext === '.png' ? extractPngMetadata(real) : {};
+      const buf = await fs.promises.readFile(real);
+      const b64 = buf.toString('base64');
+      const metadata = ext === '.png' ? extractPngMetadataFromBuffer(buf) : {};
       return {
         success: true,
         filePath: real,
@@ -506,7 +513,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
-  ipcMain.handle('media:delete-asset', (event, filePathRaw: string, workspaceRootRaw?: string) => {
+  ipcMain.handle('media:delete-asset', async (event, filePathRaw: string, workspaceRootRaw?: string) => {
     try {
       const workspaceRoot = resolveWorkspaceRoot(event, workspaceRootRaw);
       const resolved = path.resolve(workspaceRoot, filePathRaw);
@@ -517,7 +524,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
       if (!MEDIA_EXTS.has(ext)) {
         return { success: false, error: 'Refused to delete non-media file via media:delete-asset' };
       }
-      fs.unlinkSync(resolved);
+      await fs.promises.unlink(resolved);
       return { success: true };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };

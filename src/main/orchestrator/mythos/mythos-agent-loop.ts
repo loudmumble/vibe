@@ -51,7 +51,7 @@ import { getAgent, getAgentSystemPrompt } from '../agents';
 import { DEFAULT_AGENT_MAX_ITERATIONS, resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { redactStreamEvent } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
-import { bumpContextGeneration, recordCacheEvent } from '../prompt-cache-clock';
+import { bumpContextGeneration, clearCacheClock, recordCacheEvent } from '../prompt-cache-clock';
 import { subagentStore } from '../subagent-store';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
@@ -84,7 +84,11 @@ const MD_CHECKBOX_REGEX = /^[-*]\s+\[[ xX→>✓✔]\]\s+/m;
  */
 
 export class MythosAgentLoop {
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly toolRegistry: ToolRegistry;
   private readonly sessionManager: SessionManager;
   private readonly modelManager: ModelManager;
@@ -801,10 +805,12 @@ export class MythosAgentLoop {
     // tool calls and re-generates them, causing the recurrence loop to repeat the same
     // commands. Reasoning passes are text-only — they must not see or produce tool calls.
     const messages: ProviderMessage[] = [
-      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock(); const q = [...maskedMessages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, mb, wb, ...harnessPrompt.supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
+      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock({ recordReference: false }); const q = [...maskedMessages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, mb, wb, ...harnessPrompt.supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
       ...maskedMessages.map(m => ({
-        role: m.role as 'user' | 'assistant' | 'system' | 'tool',
-        content: m.content || '',
+        role: (m.role === 'tool' ? 'user' : m.role) as 'user' | 'assistant' | 'system',
+        content: m.role === 'tool'
+          ? `[Tool result${m.toolName ? ` (${m.toolName})` : ''}]\n${m.content || ''}`
+          : (m.content || ''),
         // Pasted images: the reasoning passes need to see them too.
         ...(m.contentParts && m.contentParts.length > 0 ? { contentParts: m.contentParts } : {}),
         // Remove toolCalls from reasoning pass — model must not see them
@@ -981,16 +987,27 @@ export class MythosAgentLoop {
 
     const providerMessages: ProviderMessage[] = [
       { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock(); const q = [...sessionContext.messages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, taskListToolPrompt, mb, wb, ...supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
-      ...maskedMessages.map(m => ({
-        role: m.role,
-        content: m.content || '',
-        ...(m.contentParts && m.contentParts.length > 0 ? { contentParts: m.contentParts } : {}),
-        ...(m.toolCalls ? { toolCalls: m.toolCalls.map(tc => ({
-          id: tc.id,
-          name: tc.function.name,
-          arguments: tc.function.arguments
-        })) } : {})
-      })),
+      ...maskedMessages.map(m => {
+        if (m.role === 'tool') {
+          return {
+            role: 'tool' as const,
+            content: m.content || '',
+            ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+            ...(m.toolName ? { toolName: m.toolName } : {}),
+            ...(m.contentParts && m.contentParts.length > 0 ? { contentParts: m.contentParts } : {}),
+          };
+        }
+        return {
+          role: m.role,
+          content: m.content || '',
+          ...(m.contentParts && m.contentParts.length > 0 ? { contentParts: m.contentParts } : {}),
+          ...(m.toolCalls ? { toolCalls: m.toolCalls.map(tc => ({
+            id: tc.id,
+            name: tc.function.name,
+            arguments: tc.function.arguments
+          })) } : {})
+        };
+      }),
       // Coda acts on the Prelude+Recurrence reasoning. Without this the deep reasoning was
       // produced but never reached the acting pass, so the recurrence had no effect on output.
       ...(accumulatedPrefix && accumulatedPrefix.trim()
@@ -1385,6 +1402,7 @@ export class MythosAgentLoop {
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
+      clearCacheClock(subSessionId);
     }
     const subCtx = subSession.buildSessionContext();
     const persistedMsgs = subCtx.messages.map((m) => ({
@@ -1436,6 +1454,7 @@ export class MythosAgentLoop {
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
+      clearCacheClock(subSessionId);
     }
     const subCtx = subSession.buildSessionContext();
     const persistedMsgs = subCtx.messages.map((m) => ({

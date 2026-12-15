@@ -45,10 +45,9 @@ const BOTTOM_TABS: { id: BottomTab; icon: string; label: string }[] = [
 ];
 
 function EditorView() {
-  const { files, activeFileId } = useEditorStore();
-  const activeFile = files.find(f => f.id === activeFileId);
+  const hasActiveFile = useEditorStore((s) => s.files.some((f) => f.id === s.activeFileId));
 
-  if (!activeFile) {
+  if (!hasActiveFile) {
     return (
       <View style={styles.emptyEditor}>
         <Text style={styles.vibeTitle}>Vibe Mobile</Text>
@@ -67,7 +66,10 @@ function EditorView() {
 }
 
 function SettingsView() {
-  const { fontSize, setFontSize, wordWrap, setWordWrap } = useEditorStore();
+  const fontSize = useEditorStore((s) => s.fontSize);
+  const setFontSize = useEditorStore((s) => s.setFontSize);
+  const wordWrap = useEditorStore((s) => s.wordWrap);
+  const setWordWrap = useEditorStore((s) => s.setWordWrap);
   const aiStore = useAIStore();
   const conn = useConnectionStore((s) => s.connection);
 

@@ -382,21 +382,104 @@ export function clampProviderMessagesToBudget(
 
   log.warn(`${logPrefix} Assembled prompt exceeds model limit (${estimatedTokens} est. tokens vs ${maxPromptTokens} max) — clamping before send`);
 
-  // Trim oldest non-system messages first (preserving index 0 system prompt and compaction summaries)
+  // Trim oldest non-system messages first (preserving index 0 system prompt and compaction summaries).
+  // Keep assistant.toolCalls paired atomically with immediately following role === 'tool' results
+  // so cloud providers (Anthropic/OpenAI/Google) never receive orphaned tool_result blocks (HTTP 400).
   let trimIdx = 1;
   while (estimatedTokens > maxPromptTokens && trimIdx < providerMessages.length - 1) {
     if (providerMessages[trimIdx].role === 'system') {
       trimIdx++;
       continue;
     }
-    const removed = providerMessages.splice(trimIdx, 1)[0];
+    let groupLen = 1;
+    if (
+      providerMessages[trimIdx].role === 'assistant' &&
+      providerMessages[trimIdx].toolCalls &&
+      providerMessages[trimIdx].toolCalls!.length > 0
+    ) {
+      while (
+        trimIdx + groupLen < providerMessages.length &&
+        providerMessages[trimIdx + groupLen].role === 'tool'
+      ) {
+        groupLen++;
+      }
+      // Never split or delete the active trailing tool round at the end of the conversation
+      if (trimIdx + groupLen >= providerMessages.length) {
+        break;
+      }
+    }
+    const removed = providerMessages.splice(trimIdx, groupLen);
+    for (const r of removed) {
+      estimatedTokens -= estimateMsgTokens(r);
+    }
+  }
+
+  // Still over: trim historical system messages (keep index 0 live system prompt & trailing round)
+  let sysIdx = 1;
+  while (estimatedTokens > maxPromptTokens && sysIdx < providerMessages.length - 1) {
+    if (providerMessages[sysIdx].role !== 'system') {
+      sysIdx++;
+      continue;
+    }
+    const removed = providerMessages.splice(sysIdx, 1)[0];
     estimatedTokens -= estimateMsgTokens(removed);
   }
 
-  // Still over: trim historical system messages (keep index 0 live system prompt & final message)
-  while (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
-    const removed = providerMessages.splice(1, 1)[0];
-    estimatedTokens -= estimateMsgTokens(removed);
+  // Retained active trailing tool round: reduce content across ALL tool results in the
+  // trailing round while preserving assistant.toolCalls and every matching toolCallId.
+  if (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
+    let trailingToolStart = providerMessages.length;
+    while (trailingToolStart > 1 && providerMessages[trailingToolStart - 1].role === 'tool') {
+      trailingToolStart--;
+    }
+    const assistantIdx = trailingToolStart - 1;
+    if (
+      trailingToolStart < providerMessages.length &&
+      assistantIdx >= 1 &&
+      providerMessages[assistantIdx].role === 'assistant' &&
+      (providerMessages[assistantIdx].toolCalls?.length ?? 0) > 0
+    ) {
+      const nonToolTokens = providerMessages
+        .slice(0, trailingToolStart)
+        .reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+      const toolCount = providerMessages.length - trailingToolStart;
+      const availableForToolsTokens = Math.max(
+        toolCount * 32,
+        Math.floor((maxPromptTokens - nonToolTokens) * 0.9),
+      );
+      const totalToolChars = providerMessages
+        .slice(trailingToolStart)
+        .reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
+      const budgetToolChars = Math.max(toolCount * 64, availableForToolsTokens * CHARS_PER_TOKEN);
+
+      if (totalToolChars > budgetToolChars) {
+        const suffix = '\n\n[... truncated by safety layer]';
+        for (let i = trailingToolStart; i < providerMessages.length; i++) {
+          const msg = providerMessages[i];
+          if (!msg.content) continue;
+          const share = Math.max(
+            64,
+            Math.floor((msg.content.length / totalToolChars) * budgetToolChars) - suffix.length,
+          );
+          if (msg.content.length > share) {
+            msg.content = stripLoneSurrogates(msg.content.slice(0, share)) + suffix;
+          }
+        }
+        estimatedTokens = providerMessages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+      }
+
+      // If still over budget and the trailing assistant turn itself has a huge text preamble,
+      // trim only its text content (preserving toolCalls intact).
+      if (estimatedTokens > maxPromptTokens && providerMessages[assistantIdx].content) {
+        const maxAssistChars = Math.max(256, Math.floor(maxPromptTokens * 0.15 * CHARS_PER_TOKEN));
+        if (providerMessages[assistantIdx].content!.length > maxAssistChars) {
+          providerMessages[assistantIdx].content =
+            stripLoneSurrogates(providerMessages[assistantIdx].content!.slice(0, maxAssistChars)) +
+            '\n\n[... truncated by safety layer]';
+          estimatedTokens = providerMessages.reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+        }
+      }
+    }
   }
 
   // Extreme overflow: truncate huge last message or system prompt
@@ -408,10 +491,10 @@ export function clampProviderMessagesToBudget(
         lastMsg.content = stripLoneSurrogates(lastMsg.content.slice(0, allowedLastMsgChars)) + '\n\n[... truncated by safety layer]';
       }
     }
-    const userMsgTokens = providerMessages.length > 1
-      ? Math.ceil((providerMessages[providerMessages.length - 1].content ?? '').length / CHARS_PER_TOKEN)
-      : 0;
-    const availableForSystem = Math.max(1500, (maxPromptTokens - userMsgTokens) * CHARS_PER_TOKEN);
+    const nonSystemTokens = providerMessages
+      .slice(1)
+      .reduce((sum, m) => sum + estimateMsgTokens(m), 0);
+    const availableForSystem = Math.max(1500, (maxPromptTokens - nonSystemTokens) * CHARS_PER_TOKEN);
     if (providerMessages[0].role === 'system' && providerMessages[0].content && providerMessages[0].content.length > availableForSystem) {
       const limit = Math.floor(availableForSystem);
       providerMessages[0].content = stripLoneSurrogates(providerMessages[0].content.slice(0, limit)) + '\n\n[System prompt truncated to fit context window]';

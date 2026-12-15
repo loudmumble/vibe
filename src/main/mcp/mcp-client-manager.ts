@@ -15,10 +15,12 @@ import type { ToolParameterType } from '../orchestrator/types';
 import { MCPDefense } from '../orchestrator/security/mcp-defense';
 import {
   getMcpServer,
+  isMcpToolEnabledInConfig,
   listMcpServers,
   McpServerConfig,
   setMcpToolDisabled,
   setMcpToolPin,
+  setMcpToolPins,
 } from './mcp-config';
 
 export interface McpToolInfo {
@@ -440,7 +442,17 @@ export class McpClientManager {
       rs.timer = null;
       rs.nextRetryAt = undefined;
       if (rs.intentionalDisconnect || rs.authHalted) return;
-      void this.ensureConnected(id);
+      void this.ensureConnected(id)
+        .then((status) => {
+          if (!status.connected && !status.authHalted && !rs.intentionalDisconnect) {
+            this.scheduleReconnect(id, status.error ?? 'reconnect attempt failed');
+          }
+        })
+        .catch((err: unknown) => {
+          if (!rs.intentionalDisconnect && !rs.authHalted) {
+            this.scheduleReconnect(id, err instanceof Error ? err.message : String(err));
+          }
+        });
     }, delayMs);
     if (typeof rs.timer.unref === 'function') rs.timer.unref();
   }
@@ -744,6 +756,8 @@ export class McpClientManager {
     const nextTools: McpToolInfo[] = [];
     const nextRawTools = new Map<string, RawMcpTool>();
     const nextRegisteredIds = new Set<string>();
+    const newPins: Record<string, string> = {};
+    const toolsToRegister: Array<{ tool: RawMcpTool; registeredId: string }> = [];
 
     for (const tool of rawToolList) {
       const schemaHash = computeToolSchemaHash(tool);
@@ -769,7 +783,7 @@ export class McpClientManager {
       }
 
       if (!pinnedHash) {
-        setMcpToolPin(id, tool.name, schemaHash);
+        newPins[tool.name] = schemaHash;
       }
 
       nextTools.push({
@@ -782,8 +796,18 @@ export class McpClientManager {
       });
 
       if (!isDisabled) {
-        this.registerTool(id, client, conn, tool, registeredId, nextRegisteredIds);
+        toolsToRegister.push({ tool, registeredId });
       }
+    }
+
+    // Persist any newly discovered schema pins BEFORE registering tools in the
+    // registry so a failed pin write never leaves unpinned tools executable.
+    if (Object.keys(newPins).length > 0) {
+      setMcpToolPins(id, newPins);
+    }
+
+    for (const { tool, registeredId } of toolsToRegister) {
+      this.registerTool(id, client, conn, tool, registeredId, nextRegisteredIds);
     }
 
     // Unregister any previously registered tools that were removed, disabled, or quarantined
@@ -1004,8 +1028,7 @@ export class McpClientManager {
       execute: async (args: Record<string, unknown>, _ctx: ToolContext): Promise<ToolResult> => {
         const startedAt = Date.now();
         // Enforce persisted disable & active connection ownership before executing
-        const liveCfg = getMcpServer(serverId);
-        if (!liveCfg || (liveCfg.disabledTools ?? []).includes(tool.name)) {
+        if (!isMcpToolEnabledInConfig(serverId, tool.name)) {
           const reason = `MCP tool "${tool.name}" on server "${serverId}" is currently disabled`;
           return { success: false, output: reason, error: reason };
         }
@@ -1022,13 +1045,11 @@ export class McpClientManager {
           // attempt single-flight reconnect and re-validate tool registration before invoking.
           const reconnected = await this.ensureConnected(serverId);
           const healedConn = this.connections.get(serverId);
-          const postCfg = getMcpServer(serverId);
           const healedTool = healedConn?.tools.find((t) => t.name === tool.name);
           if (
             !reconnected.connected ||
             !healedConn ||
-            !postCfg ||
-            (postCfg.disabledTools ?? []).includes(tool.name) ||
+            !isMcpToolEnabledInConfig(serverId, tool.name) ||
             !healedTool ||
             healedTool.disabled ||
             healedTool.quarantined ||

@@ -996,6 +996,11 @@ useEffect(() => {
   // loadProviderModels is available for future UI use (provider model list loading)
   void loadProviderModels;
 
+  const undoTurnsById = useMemo(
+    () => new Map(undoTurns.map((t) => [t.turnEntryId, t] as const)),
+    [undoTurns],
+  );
+
   // ── Unified Slash Command & Workflow Palette ─────────────────────────────
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -1054,7 +1059,10 @@ useEffect(() => {
 
   // ── Auto-scroll orchestrator messages (paused when user scrolls up) ──────
   useEffect(() => {
-    if (!userScrolledRef.current) {
+    if (userScrolledRef.current) return;
+    if (streamingText && messagesContainerRef.current) {
+      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+    } else {
       orchMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [orchMessages, streamingText]);
@@ -2550,7 +2558,7 @@ useEffect(() => {
                       </div>
                     </div>
                     {(() => {
-                      const matchingTurn = undoTurns.find(t => t.turnEntryId === msg.entryId);
+                      const matchingTurn = msg.entryId ? undoTurnsById.get(msg.entryId) : undefined;
                       if (!matchingTurn) return null;
                       return (
                         <div className="ml-7 mt-0.5 flex items-center gap-1">
@@ -2765,8 +2773,7 @@ useEffect(() => {
                 <div className="flex-1"></div>
                 {tasks.some(t => t.status === 'completed' || t.status === 'aborted') && (
                   <button
-                    onClick={async () => {
-                      const useOrchestratorStore = (await import('../../stores/orchestratorStore')).useOrchestratorStore;
+                    onClick={() => {
                       useOrchestratorStore.getState().clearTasksByStatus(['completed', 'aborted']);
                     }}
                     className="text-[10px] bg-surface1 text-subtext0 hover:bg-surface2 hover:text-text transition-colors px-2 py-0.5 rounded flex items-center gap-1"
@@ -2777,8 +2784,7 @@ useEffect(() => {
                   </button>
                 )}
                 <button
-                  onClick={async () => {
-                    const useOrchestratorStore = (await import('../../stores/orchestratorStore')).useOrchestratorStore;
+                  onClick={() => {
                     useOrchestratorStore.getState().clearTasks();
                   }}
                   className="text-[10px] bg-red/20 text-red hover:bg-red/40 transition-colors px-2 py-0.5 rounded flex items-center gap-1"
@@ -2788,9 +2794,8 @@ useEffect(() => {
                   <span>Clear</span>
                 </button>
                 <button
-                  onClick={async () => {
+                  onClick={() => {
                     if (!window.confirm('Clear ALL saved tasks for this project (every session)? This cannot be undone.')) return;
-                    const useOrchestratorStore = (await import('../../stores/orchestratorStore')).useOrchestratorStore;
                     useOrchestratorStore.getState().clearProjectTasks();
                   }}
                   className="text-[10px] bg-red/10 text-red/80 hover:bg-red/30 transition-colors px-2 py-0.5 rounded flex items-center gap-1"
@@ -2801,7 +2806,6 @@ useEffect(() => {
                 </button>
                 <button
                   onClick={async () => {
-                    const useOrchestratorStore = (await import('../../stores/orchestratorStore')).useOrchestratorStore;
                     const success = await useOrchestratorStore.getState().compileBrain();
                     if (success) {
                       alert('Successfully compiled hybrid brain to /brain directory!');
@@ -2848,8 +2852,7 @@ useEffect(() => {
                             </span>
                           )}
                           <button
-                            onClick={async () => {
-                              const useOrchestratorStore = (await import('../../stores/orchestratorStore')).useOrchestratorStore;
+                            onClick={() => {
                               useOrchestratorStore.getState().deleteTask(t.id);
                             }}
                             className={`${t.priority ? 'ml-1' : 'ml-auto'} flex-shrink-0 text-overlay0 hover:text-red opacity-0 group-hover:opacity-100 transition-opacity`}

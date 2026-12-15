@@ -66,7 +66,7 @@ import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSessi
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
 import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
-import { bumpContextGeneration, recordCacheEvent, scheduleIdleCompaction } from '../prompt-cache-clock';
+import { bumpContextGeneration, clearCacheClock, recordCacheEvent, scheduleIdleCompaction } from '../prompt-cache-clock';
 import { subagentStore } from '../subagent-store';
 import { SessionManager } from '../session-manager';
 import { ModelManager } from '../model-manager';
@@ -74,7 +74,7 @@ import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt, cleanResponseText } from '../agents';
 import { SkillRegistry } from '../skills';
 import { PromptTemplateRegistry } from '../prompt-templates';
-import { ContextCompactor, getCompactionThreshold, capToolOutput } from '../compaction';
+import { ContextCompactor, getCompactionThreshold, capToolOutput, clampProviderMessagesToBudget } from '../compaction';
 import { resolveEffectiveContextLimit, DEFAULT_LOCAL_CONTEXT_LIMIT } from '../context-limit';
 import { TaskPersistence } from '../task-persistence';
 import { AgentLoop } from '../agent-loop';
@@ -199,7 +199,11 @@ export function extractMissingPathsFromOutput(output: string, cwd?: string): str
 
 export class PiAgentLoop {
   private readonly spendTracker = new SessionSpendTracker();
-  private readonly window: BrowserWindow;
+  private window: BrowserWindow;
+
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
   private readonly toolRegistry: ToolRegistry;
   private readonly sessionManager: SessionManager;
   private readonly modelManager: ModelManager;
@@ -569,7 +573,7 @@ export class PiAgentLoop {
       const effectiveThinkingBudget = thinkingOverride ?? 0;
       const systemPrompt = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], iterModelName, undefined, forceFullPrompt, effectiveThinkingBudget, contextLimit) +
         (offersTaskListTool(agent.id) && (agent.tools?.length ?? 0) > 0 ? '\n\n' + TASK_LIST_TOOL_PROMPT : '');
-      const memoryBlock = this.memoryStore?.buildContextBlock();
+      const memoryBlock = this.memoryStore?.buildContextBlock({ recordReference: iteration === 1 });
 
       setToolSearchCatalogProvider(() => this.toolRegistry.list());
       const compactionMode = iterSettings.compactionMode ?? 'hybrid';
@@ -593,7 +597,7 @@ export class PiAgentLoop {
         contextUsagePct,
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
-        goalEnrichmentBlock: iteration === 0 ? options.goalEnrichmentBlock : null,
+        goalEnrichmentBlock: iteration === 1 ? options.goalEnrichmentBlock : null,
       });
       const { activeTools } = harnessPrompt;
 
@@ -638,63 +642,14 @@ export class PiAgentLoop {
         }
       }
 
-      // ── FINAL PROMPT-SIZE CLAMP (mirrors agent-loop.ts) ──────────────────────
+      // ── FINAL PROMPT-SIZE CLAMP (shared with Legacy/Mythos/AgentLoop) ────────
       // Threshold-based compaction above can lag the real assembled prompt: it
       // targets a ratio, not a hard cap, and cannot shrink below the most-recent
       // preserved messages. Without a final clamp the prompt can still exceed the
       // model's actual context window — on llama.cpp that forces a full KV-cache
       // re-tokenize (the multi-minute stall). This is a size clamp (LOCKED §3),
-      // NOT a loop heuristic (§2), and does not touch CHARS_PER_TOKEN or context
-      // resolution. Reserve 35% of the window for output, same as agent-loop.
-      {
-        const reserveTokens = compactionMode === 'model'
-          ? Math.floor(contextLimit * 0.10)
-          : Math.floor(contextLimit * 0.35);
-        const maxPromptTokens = contextLimit - reserveTokens;
-        let estimatedTokens = providerMessages.reduce(
-          (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
-        );
-        if (estimatedTokens > maxPromptTokens) {
-          log.warn(`[PiAgent] Assembled prompt exceeds model limit (${estimatedTokens} est. tokens vs ${maxPromptTokens} max) — clamping before send`);
-          // Trim oldest non-system messages first (system-role = compaction summaries, most dense).
-          let trimIdx = 1;
-          while (estimatedTokens > maxPromptTokens && trimIdx < providerMessages.length - 1) {
-            if (providerMessages[trimIdx].role === 'system') { trimIdx++; continue; }
-            const removed = providerMessages.splice(trimIdx, 1)[0];
-            estimatedTokens -= Math.ceil(messageCharSize(removed) / CHARS_PER_TOKEN);
-          }
-          // Still over: trim system messages too (keep index 0 — the live system prompt).
-          while (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
-            const removed = providerMessages.splice(1, 1)[0];
-            estimatedTokens -= Math.ceil(messageCharSize(removed) / CHARS_PER_TOKEN);
-          }
-          // Extreme overflow: a single monster last message or system prompt is monopolizing context.
-          if (estimatedTokens > maxPromptTokens && providerMessages.length > 0) {
-            log.warn('[PiAgent] Extreme context overflow: still over limit after removing history — slicing last message / system prompt');
-            const lastMsg = providerMessages.length > 1 ? providerMessages[providerMessages.length - 1] : null;
-            if (lastMsg && lastMsg.content) {
-              const allowedLastMsgChars = Math.floor(maxPromptTokens * 0.6 * CHARS_PER_TOKEN);
-              if (lastMsg.content.length > allowedLastMsgChars) {
-                log.warn(`[PiAgent] Last message is huge (${lastMsg.content.length} chars) — truncating to ${allowedLastMsgChars} chars`);
-                lastMsg.content = lastMsg.content.slice(0, allowedLastMsgChars) + '\n\n[... truncated by safety layer]';
-              }
-            }
-            const userMsgTokens = providerMessages.length > 1
-              ? Math.ceil((providerMessages[providerMessages.length - 1].content ?? '').length / CHARS_PER_TOKEN)
-              : 0;
-            const availableForSystem = Math.max(1500, (maxPromptTokens - userMsgTokens) * CHARS_PER_TOKEN);
-            if (providerMessages[0].role === 'system' && providerMessages[0].content && providerMessages[0].content.length > availableForSystem) {
-              const limit = Math.floor(availableForSystem);
-              log.warn(`[PiAgent] System prompt too large (${providerMessages[0].content.length} chars) — truncating to ${limit} chars`);
-              providerMessages[0].content = providerMessages[0].content.slice(0, limit) + '\n\n[System prompt truncated to fit context window]';
-            }
-            estimatedTokens = providerMessages.reduce(
-              (sum, m) => sum + Math.ceil(messageCharSize(m) / CHARS_PER_TOKEN), 0,
-            );
-          }
-          log.info(`[PiAgent] After clamp: ${estimatedTokens} est. tokens, ${providerMessages.length} messages`);
-        }
-      }
+      // NOT a loop heuristic (§2), and preserves atomic tool rounds + UTF-16 surrogates.
+      clampProviderMessagesToBudget(providerMessages, contextLimit, compactionMode, '[PiAgent]');
 
       let responseText = '';
       let toolCalls: ToolCallRef[] = [];
@@ -1480,7 +1435,13 @@ export class PiAgentLoop {
       this.onEvent(safeEvent);
       return;
     }
-    this.window?.webContents?.send('orchestrator:stream', safeEvent);
+    if (this.window && !this.window.isDestroyed()) {
+      try {
+        this.window.webContents.send('orchestrator:stream', safeEvent);
+      } catch (_err: unknown) {
+        // Window may have been destroyed concurrently
+      }
+    }
   }
 
   // Sub-agent delegation: spawn an AgentLoop in an isolated in-memory session and
@@ -1532,6 +1493,7 @@ export class PiAgentLoop {
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
+      clearCacheClock(subSessionId);
     }
     const subCtx = subSession.buildSessionContext();
     const persistedMsgs = subCtx.messages.map((m) => ({
@@ -1594,6 +1556,7 @@ export class PiAgentLoop {
     } finally {
       if (parentNested) leaveNestedEngineSession(subSessionId);
       unregisterCompactionSession(subSessionId, subSession);
+      clearCacheClock(subSessionId);
     }
     const subCtx = subSession.buildSessionContext();
     const persistedMsgs = subCtx.messages.map((m) => ({

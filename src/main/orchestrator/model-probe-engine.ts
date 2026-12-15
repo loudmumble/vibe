@@ -388,6 +388,10 @@ export class ModelProbeEngine {
     this.providerRegistry = providerRegistry;
   }
 
+  public setWindow(window: BrowserWindow): void {
+    this.window = window;
+  }
+
   async probeAllModels(
     signal?: AbortSignal,
     selectedModels?: Array<{ providerId: string; modelId: string }>,

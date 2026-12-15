@@ -35,7 +35,8 @@ function fuzzyMatch(query: string, target: string): boolean {
 export function CommandPalette({ visible, onClose, onSwitchTab }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const inputRef = useRef<TextInput>(null);
-  const { files, addFile } = useEditorStore();
+  const files = useEditorStore((s) => s.files);
+  const addFile = useEditorStore((s) => s.addFile);
 
   // Focus input when modal opens
   useEffect(() => {

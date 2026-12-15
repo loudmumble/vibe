@@ -508,25 +508,42 @@ export const ClassicAgentPanel: React.FC = () => {
       }, { once: true });
       void originalAbort; // Ensure cleanup reference is captured
 
-      // Set up streaming listener for real-time text updates
+      // Set up streaming listener for real-time text updates (rAF-batched)
       let currentStreamMsgId: string | null = null;
+      let pendingStreamText: string | null = null;
+      let streamRafId: number | null = null;
+
+      const flushPendingStreamText = () => {
+        if (streamRafId !== null) {
+          window.cancelAnimationFrame(streamRafId);
+          streamRafId = null;
+        }
+        if (pendingStreamText === null) return;
+        const text = pendingStreamText;
+        pendingStreamText = null;
+        if (!currentStreamMsgId) {
+          const msgId = crypto.randomUUID();
+          currentStreamMsgId = msgId;
+          setMessages(prev => [...prev, {
+            id: msgId,
+            role: 'assistant' as const,
+            content: text,
+            ts: Date.now(),
+          }]);
+        } else {
+          const msgId = currentStreamMsgId;
+          setMessages(prev => prev.map(m =>
+            m.id === msgId ? { ...m, content: text } : m,
+          ));
+        }
+      };
+
       const streamCleanup = window.electronAPI.onOllamaAgentStream((rid, data) => {
         if (rid !== requestId) return;
         if (data.type === 'text' && data.accumulated) {
-          if (!currentStreamMsgId) {
-            const msgId = crypto.randomUUID();
-            currentStreamMsgId = msgId;
-            setMessages(prev => [...prev, {
-              id: msgId,
-              role: 'assistant' as const,
-              content: data.accumulated ?? '',
-              ts: Date.now(),
-            }]);
-          } else {
-            const msgId = currentStreamMsgId;
-            setMessages(prev => prev.map(m =>
-              m.id === msgId ? { ...m, content: data.accumulated ?? '' } : m,
-            ));
+          pendingStreamText = data.accumulated;
+          if (streamRafId === null) {
+            streamRafId = window.requestAnimationFrame(flushPendingStreamText);
           }
         }
       });
@@ -537,6 +554,7 @@ export const ClassicAgentPanel: React.FC = () => {
       try {
         while (iter < MAX_ITER && !abort.signal.aborted) {
           // Reset streaming message for this iteration
+          flushPendingStreamText();
           currentStreamMsgId = null;
 
           const fullMessages: OllamaMsg[] = [
@@ -553,6 +571,7 @@ export const ClassicAgentPanel: React.FC = () => {
             undefined,
             iter === 0 && images.length ? toImagePayload(images) : undefined,
           );
+          flushPendingStreamText();
 
           if (!result.success) {
             if (result.aborted) break;
@@ -665,9 +684,11 @@ export const ClassicAgentPanel: React.FC = () => {
           addMsg({ role: 'assistant', content: `Error: ${message}`, isError: true });
         }
       } finally {
-        // Clean up streaming listener
-        window.electronAPI.removeAllListeners('ollama:agent-stream');
-        void streamCleanup;
+        flushPendingStreamText();
+        // Clean up only this run's streaming listener instead of nuking all listeners
+        if (typeof streamCleanup === 'function') {
+          streamCleanup();
+        }
         setIsRunning(false);
         setAbortCtrl(null);
       }

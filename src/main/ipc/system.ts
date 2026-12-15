@@ -1,5 +1,5 @@
 import { app, ipcMain, BrowserWindow, shell, clipboard } from 'electron';
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import * as fs from 'fs';
 import { restartApiServer, stopApiServer, apiServerStatus } from '../api-server';
 import {
@@ -110,15 +110,22 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
   // ─── Optional tool detection ────────────────────────────────────────────
   ipcMain.handle('tools:detect', async () => {
     const TOOLS = ['ghidra', 'gdb', 'r2', 'checksec', 'strace', 'ltrace', 'pwndbg', 'radare2', 'pwntools', 'objdump', 'nm', 'strings', 'file'];
-    const results: Record<string, { found: boolean; path: string | null }> = {};
-    for (const tool of TOOLS) {
-      try {
-        const p = execFileSync('which', [tool], { encoding: 'utf-8' }).trim();
-        results[tool] = { found: p.length > 0, path: p || null };
-      } catch (_e: unknown) {
-        results[tool] = { found: false, path: null };
-      }
-    }
+    const entries = await Promise.all(
+      TOOLS.map(
+        (tool) =>
+          new Promise<[string, { found: boolean; path: string | null }]>((resolve) => {
+            execFile('which', [tool], { encoding: 'utf-8', timeout: 5_000 }, (err, stdout) => {
+              if (err) {
+                resolve([tool, { found: false, path: null }]);
+              } else {
+                const p = (stdout || '').trim();
+                resolve([tool, { found: p.length > 0, path: p || null }]);
+              }
+            });
+          }),
+      ),
+    );
+    const results: Record<string, { found: boolean; path: string | null }> = Object.fromEntries(entries);
     return { success: true, tools: results };
   });
 
