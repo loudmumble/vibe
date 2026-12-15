@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import IcmGraphModal from './IcmGraphModal';
+import IcmStageRunnerCard from './IcmStageRunnerCard';
 import type { IcmGraphData, IcmWorkspaceStatus } from '../../../main/orchestrator/icm-types';
 
 type WorkflowTab = 'speckit' | 'icm' | 'engineering';
@@ -590,6 +591,11 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ currentPath, onOpenIcmF
                   <span className="px-1.5 py-0.5 rounded border bg-surface1 text-subtext0 border-surface2">
                     {icmStatus.stageContextFiles.length} stages
                   </span>
+                  {icmStatus.hasKeepOutFile && (
+                    <span className="px-1.5 py-0.5 rounded border bg-green/15 text-green border-green/30" title="Automatic _meta/keep-out.txt write, stage, and /land publish guard active">
+                      keep-out ✓ ({icmStatus.keepOutTermCount ?? 0})
+                    </span>
+                  )}
                 </div>
               ) : (
                 <p className="text-[10px] text-subtext0">Checking active workspace…</p>
@@ -610,6 +616,15 @@ const WorkflowsPanel: React.FC<WorkflowsPanelProps> = ({ currentPath, onOpenIcmF
                 </div>
               )}
             </div>
+
+            {icmStatus && (
+              <IcmStageRunnerCard
+                icmStatus={icmStatus}
+                onRefresh={refreshIcmStatus}
+                onInjectPrompt={injectIntoChat}
+                onOpenFile={onOpenIcmFile}
+              />
+            )}
 
             <p className="text-[11px] text-subtext0 leading-relaxed">
               Interpretable Context Methodology: folder structure is the agent architecture (L0 AGENTS.md → L1 CONTEXT.md → L2 stage contracts).

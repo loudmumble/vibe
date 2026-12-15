@@ -3,6 +3,7 @@ import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { unifiedDiff } from './diff-utils';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
+import { checkWriteAgainstKeepOut } from '../icm-keepout';
 
 export const writeFileTool: ToolDefinition = {
   id: 'write_file',
@@ -28,6 +29,12 @@ export const writeFileTool: ToolDefinition = {
     // Working directory, or the temp folder; anything else needs the path-jail override.
     if (!isPathAllowed(filePath, ctx, 'write')) {
       return { success: false, output: pathDeniedMessage(String(rawPath ?? '.'), ctx, 'path') };
+    }
+
+    // Automatic ICM _meta/keep-out.txt leak guard on publishable text/markdown artifacts
+    const keepOutCheck = checkWriteAgainstKeepOut(ctx.cwd, filePath, String(content));
+    if (!keepOutCheck.allowed) {
+      return { success: false, output: keepOutCheck.reason, error: 'Keep-out violation' };
     }
 
     // Create parent directories

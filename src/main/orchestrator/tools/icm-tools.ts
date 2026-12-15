@@ -25,6 +25,15 @@ import { toolRunnerClient } from '../tool-runner-client';
 import { writeFileTool } from './write';
 import { bashTool } from './bash';
 import { runUnifiedCommand } from '../../sandbox/unified-bash-runner';
+import {
+  buildIcmStageSummaries,
+  discoverIcmTemplates,
+  inspectKeepOutStatus,
+  instantiateIcmTemplate,
+  lintIcmWorkspace,
+  parseIcmStageContract,
+  runIcmStageCheck,
+} from '../icm-stage-runner';
 
 export type { IcmWorkspaceStatus, IcmGraphNode, IcmGraphEdge, IcmGraphData, IcmReadFileIpcResult };
 
@@ -275,6 +284,10 @@ export function inspectIcmWorkspace(cwd: string): IcmWorkspaceStatus {
   }
 
   const isIcmWorkspace = (hasAgentsMd && hasContextMd) || stageContextFiles.length > 0 || installedScripts.length > 0;
+  const keepOutStatus = inspectKeepOutStatus(realCwd);
+  const stages = buildIcmStageSummaries(realCwd, stageContextFiles);
+  const lintWarnings = isIcmWorkspace ? lintIcmWorkspace(realCwd, stages) : [];
+  const templates = hasTemplatesDir ? discoverIcmTemplates(realCwd) : [];
 
   return {
     cwd: realCwd,
@@ -286,6 +299,11 @@ export function inspectIcmWorkspace(cwd: string): IcmWorkspaceStatus {
     installedScripts,
     stageContextFiles,
     graphPath,
+    hasKeepOutFile: keepOutStatus.hasKeepOutFile,
+    keepOutTermCount: keepOutStatus.keepOutTermCount,
+    stages,
+    lintWarnings,
+    templates,
   };
 }
 
@@ -879,4 +897,141 @@ export const icmValidateTool: ToolDefinition = {
   },
 };
 
-export const icmTools: ToolDefinition[] = [icmInstallToolsTool, icmValidateTool];
+export const icmStageCheckTool: ToolDefinition = {
+  id: 'icm_stage_check',
+  description:
+    'Run an ICM stage Stop-and-Check gate: scans stage outputs against _meta/keep-out.txt, executes any declared script check offline, and writes check.md ("pass" or "fail: <why>"). Cannot self-approve human checkpoints.',
+  parameters: [
+    {
+      name: 'stage_context',
+      type: 'string',
+      description: 'Relative path to the stage CONTEXT.md file (e.g. "01_research/CONTEXT.md").',
+      required: true,
+    },
+    {
+      name: 'mode',
+      type: 'string',
+      description: 'Check mode: "auto" (run script check + keep-out guard), "fail" (record fail: <reason>), or "pass" (allowed only for non-human model checks). Defaults to "auto".',
+      required: false,
+    },
+    {
+      name: 'reason',
+      type: 'string',
+      description: 'Optional concise note or failure reason recorded on line 1 of check.md.',
+      required: false,
+    },
+  ],
+  execute: async (args, ctx: ToolContext): Promise<ToolResult> => {
+    const stageContext = typeof args.stage_context === 'string' ? args.stage_context.trim() : '';
+    if (!stageContext) {
+      return { success: false, output: 'Missing required parameter: stage_context', error: 'Missing stage_context' };
+    }
+    const rawMode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : 'auto';
+    if (!['auto', 'pass', 'fail'].includes(rawMode)) {
+      return { success: false, output: `Invalid mode "${rawMode}". Expected "auto", "pass", or "fail".`, error: 'Invalid mode' };
+    }
+    const mode = rawMode as 'auto' | 'pass' | 'fail';
+
+    const targetAbs = path.resolve(ctx.cwd, stageContext);
+    if (!isPathAllowed(targetAbs, ctx, 'write')) {
+      return { success: false, output: pathDeniedMessage(stageContext, ctx, 'path'), error: 'Path outside workspace jail' };
+    }
+
+    // Never allow an agent to self-approve a human Stop-and-Check checkpoint!
+    if (mode === 'pass') {
+      const contract = parseIcmStageContract(ctx.cwd, stageContext);
+      if (contract && contract.checkKind === 'human') {
+        return {
+          success: false,
+          output: `Refused: stage "${contract.stageDir}" requires a human check (${contract.checkSummary}). Pause and let the user review the output and approve in Workflows -> ICM Architect.`,
+          error: 'Human checkpoint requires user approval',
+        };
+      }
+    }
+
+    const res = await runIcmStageCheck({
+      cwd: ctx.cwd,
+      contextRelPath: stageContext,
+      mode,
+      reason: typeof args.reason === 'string' ? args.reason : undefined,
+      signal: ctx.abort,
+    });
+
+    return {
+      success: res.success,
+      output: res.output || res.reason,
+      error: res.error,
+      metadata: {
+        status: res.status,
+        checkFile: res.checkFile,
+        keepOutViolations: res.keepOutViolations,
+      },
+    };
+  },
+};
+
+export const icmInstantiateTemplateTool: ToolDefinition = {
+  id: 'icm_instantiate_template',
+  description:
+    'Deterministically instantiate a file or folder scaffold by copying from _templates/ into a new workspace path (never overwrites existing files; optionally expands {{name}} and {{date}}).',
+  parameters: [
+    {
+      name: 'template_name',
+      type: 'string',
+      description: 'Template filename or folder name inside _templates/ (e.g. "stage-CONTEXT.md" or "pilot-run").',
+      required: true,
+    },
+    {
+      name: 'destination',
+      type: 'string',
+      description: 'Target relative path in the workspace (must not already exist).',
+      required: true,
+    },
+    {
+      name: 'instance_name',
+      type: 'string',
+      description: 'Optional display name substituted for {{name}} placeholders.',
+      required: false,
+    },
+  ],
+  execute: async (args, ctx: ToolContext): Promise<ToolResult> => {
+    const templateName = typeof args.template_name === 'string' ? args.template_name.trim() : '';
+    const destination = typeof args.destination === 'string' ? args.destination.trim() : '';
+    const instanceName = typeof args.instance_name === 'string' ? args.instance_name.trim() : undefined;
+    if (!templateName || !destination) {
+      return {
+        success: false,
+        output: 'Missing required parameters: template_name and destination.',
+        error: 'Missing parameters',
+      };
+    }
+
+    const destAbs = path.resolve(ctx.cwd, destination);
+    if (!isPathAllowed(destAbs, ctx, 'write')) {
+      return { success: false, output: pathDeniedMessage(destination, ctx, 'path'), error: 'Path outside workspace jail' };
+    }
+
+    const res = instantiateIcmTemplate({
+      cwd: ctx.cwd,
+      templateName,
+      destinationRelPath: destination,
+      instanceName,
+    });
+    if (!res.ok) {
+      return { success: false, output: res.error, error: res.error };
+    }
+    return {
+      success: true,
+      output: `Instantiated _templates/${templateName} -> ${destination} (${res.createdPaths.length} file${res.createdPaths.length === 1 ? '' : 's'} created: ${res.createdPaths.slice(0, 10).join(', ')}).`,
+      metadata: { createdPaths: res.createdPaths, primaryFile: res.primaryFile },
+    };
+  },
+};
+
+export const icmTools: ToolDefinition[] = [
+  icmInstallToolsTool,
+  icmValidateTool,
+  icmStageCheckTool,
+  icmInstantiateTemplateTool,
+];
+

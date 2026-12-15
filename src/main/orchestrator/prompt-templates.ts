@@ -519,6 +519,14 @@ Follow the 7-step safe migration protocol strictly (load \`references/core.md\` 
         filePath: 'built-in:icm',
         content: `Run \`icm_validate(mode="quotes")\` on the target directory ($ARGUMENTS, or current workspace if blank) to verify every verbatim quote against \`sources/raw/\` and check \`_meta/keep-out.txt\` boundaries. Report any mismatches or violations.`,
       },
+      {
+        name: 'icm.run',
+        description: 'Execute a single ICM stage with stage-scoped context (~8k budget), tool narrowing, and check.md Stop-and-Check gate',
+        category: 'icm',
+        source: 'builtin',
+        filePath: 'built-in:icm',
+        content: `Execute the ICM stage specified by \`$ARGUMENTS\` strictly following its L2 \`CONTEXT.md\` contract (Inputs, Process, Outputs, and Check). Stay within the stage's declared Inputs and Outputs, then stop at the \`## Check\` boundary.`,
+      },
     ];
 
     for (const t of icmTemplates) {

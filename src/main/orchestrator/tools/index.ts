@@ -51,7 +51,13 @@ import {
   bindSkillRegistryForRun,
   unbindSkillRegistryForRun,
 } from './skill-resources';
-import { icmInstallToolsTool, icmValidateTool, icmTools } from './icm-tools';
+import {
+  icmInstallToolsTool,
+  icmValidateTool,
+  icmStageCheckTool,
+  icmInstantiateTemplateTool,
+  icmTools,
+} from './icm-tools';
 import {
   runFreshReviewTool,
   writeHandoffDocTool,
@@ -120,6 +126,8 @@ export {
   unbindSkillRegistryForRun,
   icmInstallToolsTool,
   icmValidateTool,
+  icmStageCheckTool,
+  icmInstantiateTemplateTool,
   icmTools,
   runFreshReviewTool,
   writeHandoffDocTool,
