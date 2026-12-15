@@ -34,6 +34,31 @@ import {
 import { isPathAllowed, pathDeniedMessage, realpathOfTarget } from './path-jail';
 import { permissionStore } from '../permission-store';
 
+/**
+ * Fail-closed desktop-origin run registry for local ComfyUI on-demand auto-start.
+ * Only desktop-origin `orchestrator:prompt` and `orchestrator:chat-once` runs
+ * (never remote HTTP RPC runs) are granted permission to launch a desktop-owned
+ * ComfyUI host process. Keyed by both AbortSignal and run requestId (`ctx.messageId`).
+ */
+const desktopMediaAutoStartSignals = new WeakSet<AbortSignal>();
+const desktopMediaAutoStartRequestIds = new Set<string>();
+
+export function beginDesktopMediaAutoStart(signal: AbortSignal, requestId?: string): void {
+  if (signal) desktopMediaAutoStartSignals.add(signal);
+  if (requestId) desktopMediaAutoStartRequestIds.add(requestId);
+}
+
+export function endDesktopMediaAutoStart(signal: AbortSignal, requestId?: string): void {
+  if (signal) desktopMediaAutoStartSignals.delete(signal);
+  if (requestId) desktopMediaAutoStartRequestIds.delete(requestId);
+}
+
+export function isDesktopMediaAutoStartAllowed(signal: AbortSignal | undefined, requestId?: string): boolean {
+  if (signal && desktopMediaAutoStartSignals.has(signal)) return true;
+  if (requestId && desktopMediaAutoStartRequestIds.has(requestId)) return true;
+  return false;
+}
+
 function isInsideCanonicalWorkspace(targetAbs: string, cwd: string): boolean {
   const realRoot = realpathOfTarget(path.resolve(cwd));
   const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
@@ -112,6 +137,7 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
   ],
   async execute(args, ctx) {
     const mode = typeof args.mode === 'string' ? args.mode : 'txt2img';
+    const allowAutoStart = isDesktopMediaAutoStartAllowed(ctx.abort, ctx.messageId);
     const outputDir = sanitizeRelativeOutputDir(
       typeof args.outputDir === 'string' ? args.outputDir : loadComfyUIConfig().outputDir,
     );
@@ -120,6 +146,7 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
       return { success: false, output: pathDeniedMessage(outputDir, { cwd: ctx.cwd }, 'directory') };
     }
 
+    await comfyUIClient.ensureLocalComfyReady({ signal: ctx.abort, allowAutoStart });
     const inv = await comfyUIClient.getInventory();
     const checkpoint =
       (typeof args.checkpoint === 'string' && args.checkpoint.trim()) || inv.checkpoints[0] || '';
@@ -130,7 +157,10 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
       if (!isPathAllowed(srcAbs, { cwd: ctx.cwd }, 'read') || !isInsideCanonicalWorkspace(srcAbs, ctx.cwd)) {
         return { success: false, output: pathDeniedMessage(args.sourceImagePath, { cwd: ctx.cwd }, 'path') };
       }
-      const up = await comfyUIClient.uploadWorkspaceImage(srcAbs, ctx.cwd);
+      const up = await comfyUIClient.uploadWorkspaceImage(srcAbs, ctx.cwd, undefined, {
+        allowAutoStart,
+        signal: ctx.abort,
+      });
       uploadedName = up.name;
     }
 
@@ -191,6 +221,7 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
       outputSubdir: outputDir,
       label: `Agent ComfyUI ${mode}`,
       signal: ctx.abort,
+      allowAutoStart,
     });
     if (!res.ok) return { success: false, output: res.error };
     return {
@@ -218,6 +249,7 @@ export const comfyuiGenerateVideoTool: ToolDefinition = {
     { name: 'outputDir', type: 'string', description: 'Workspace-relative output directory', required: false },
   ],
   async execute(args, ctx) {
+    const allowAutoStart = isDesktopMediaAutoStartAllowed(ctx.abort, ctx.messageId);
     const outputDir = sanitizeRelativeOutputDir(
       typeof args.outputDir === 'string' ? args.outputDir : loadComfyUIConfig().outputDir,
     );
@@ -226,6 +258,7 @@ export const comfyuiGenerateVideoTool: ToolDefinition = {
       return { success: false, output: pathDeniedMessage(outputDir, { cwd: ctx.cwd }, 'directory') };
     }
 
+    await comfyUIClient.ensureLocalComfyReady({ signal: ctx.abort, allowAutoStart });
     const inv = await comfyUIClient.getInventory();
     const checkpoint =
       (typeof args.checkpoint === 'string' && args.checkpoint.trim()) || inv.checkpoints[0] || '';
@@ -237,7 +270,10 @@ export const comfyuiGenerateVideoTool: ToolDefinition = {
       if (!isPathAllowed(srcAbs, { cwd: ctx.cwd }, 'read') || !isInsideCanonicalWorkspace(srcAbs, ctx.cwd)) {
         return { success: false, output: pathDeniedMessage(args.sourceImagePath, { cwd: ctx.cwd }, 'path') };
       }
-      const up = await comfyUIClient.uploadWorkspaceImage(srcAbs, ctx.cwd);
+      const up = await comfyUIClient.uploadWorkspaceImage(srcAbs, ctx.cwd, undefined, {
+        allowAutoStart,
+        signal: ctx.abort,
+      });
       uploadedName = up.name;
     }
 
@@ -269,6 +305,7 @@ export const comfyuiGenerateVideoTool: ToolDefinition = {
       outputSubdir: outputDir,
       label: uploadedName ? 'Agent ComfyUI Img2Vid' : 'Agent ComfyUI Txt2Vid',
       signal: ctx.abort,
+      allowAutoStart,
     });
     if (!res.ok) return { success: false, output: res.error };
     return {
@@ -288,6 +325,7 @@ export const comfyuiRunWorkflowTool: ToolDefinition = {
     { name: 'outputDir', type: 'string', description: 'Workspace-relative output directory', required: false },
   ],
   async execute(args, ctx) {
+    const allowAutoStart = isDesktopMediaAutoStartAllowed(ctx.abort, ctx.messageId);
     const wfPathRaw = typeof args.workflowPath === 'string' ? args.workflowPath.trim() : '';
     if (!wfPathRaw) return { success: false, output: 'workflowPath is required' };
     const wfAbs = path.resolve(ctx.cwd, wfPathRaw);
@@ -330,6 +368,7 @@ export const comfyuiRunWorkflowTool: ToolDefinition = {
       outputSubdir: outputDir,
       label: `Agent Workflow (${path.basename(wfAbs)})`,
       signal: ctx.abort,
+      allowAutoStart,
     });
     if (!res.ok) return { success: false, output: res.error };
     return {

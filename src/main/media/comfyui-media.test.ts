@@ -6,10 +6,12 @@ import {
   COMFYUI_COLAB_NOTEBOOK_URL,
   DEFAULT_COMFYUI_CONFIG,
   buildComfyAuthHeaders,
+  detectLocalComfyInstall,
   parseComfyColabConnectString,
   sanitizeRelativeOutputDir,
   validateComfyEndpointUrl,
 } from './comfyui-config';
+import { localComfyProcess } from './local-comfy-process';
 import {
   applyCustomWorkflowParams,
   buildImg2ImgWorkflow,
@@ -728,6 +730,339 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       expect(snapshot.outputs?.[0].relativePath).toBe('.vibe/media/recovered_00001.png');
     } finally {
       vi.unstubAllGlobals();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POSITIVE & NEGATIVE: auto-detects local ComfyUI install and handles on-demand ensureReady cleanly', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-detect-'));
+    try {
+      const emptyDir = path.join(tmpDir, 'empty');
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      const venvBinDir = path.join(comfyDir, 'venv', 'bin');
+      fs.mkdirSync(emptyDir, { recursive: true });
+      fs.mkdirSync(venvBinDir, { recursive: true });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock comfy\n', 'utf8');
+      fs.writeFileSync(path.join(venvBinDir, 'python'), '#!/bin/sh\n', { mode: 0o755 });
+
+      const detected = detectLocalComfyInstall([emptyDir, comfyDir]);
+      expect(detected).toEqual({
+        localComfyDir: comfyDir,
+        localPythonPath: path.join(venvBinDir, 'python'),
+      });
+
+      // Already online: ensureReady returns startedNow: false without spawning anything
+      const startSpy = vi.spyOn(localComfyProcess, 'start');
+      const alreadyOnline = await localComfyProcess.ensureReady(async () => true);
+      expect(alreadyOnline).toEqual({ ok: true, startedNow: false });
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // Aborted before start: fails closed without spawning
+      const ac = new AbortController();
+      ac.abort();
+      const abortedRes = await localComfyProcess.ensureReady(async () => false, { signal: ac.signal });
+      expect(abortedRes.ok).toBe(false);
+      expect(startSpy).not.toHaveBeenCalled();
+
+      // Invalid directory (missing main.py): fails cleanly with actionable error
+      startSpy.mockRestore();
+      const missingRes = await localComfyProcess.ensureReady(async () => false, { customDir: emptyDir });
+      expect(missingRes.ok).toBe(false);
+      if (!missingRes.ok) {
+        expect(missingRes.error).toMatch(/main\.py not found/i);
+      }
+
+      // Per-caller abort isolation: cancelling caller 1 must NOT abort caller 2 waiting on the same shared startup
+      let resolveProbe = false;
+      const startMock = vi.spyOn(localComfyProcess, 'start').mockImplementation(async () => {
+        // Simulate a slow spawn/startup where server becomes online shortly after caller 1 aborts
+        setTimeout(() => {
+          resolveProbe = true;
+        }, 120);
+        return {
+          ok: true,
+          status: { running: true, pid: process.pid, dir: comfyDir, port: '8188', logs: [] },
+        };
+      });
+      // Prevent premature-exit short-circuit when start() is mocked (no real child spawned)
+      (localComfyProcess as unknown as { child: { exitCode: number | null } | null }).child = { exitCode: null };
+      try {
+        const ac1 = new AbortController();
+        const ac2 = new AbortController();
+        const p1 = localComfyProcess.ensureReady(async () => resolveProbe, {
+          customDir: comfyDir,
+          baseUrl: 'http://127.0.0.1:8188',
+          signal: ac1.signal,
+          timeoutMs: 3_000,
+        });
+        const p2 = localComfyProcess.ensureReady(async () => resolveProbe, {
+          customDir: comfyDir,
+          baseUrl: 'http://127.0.0.1:8188',
+          signal: ac2.signal,
+          timeoutMs: 3_000,
+        });
+        ac1.abort();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(r1.ok).toBe(false);
+        expect(r2).toEqual({ ok: true, startedNow: true });
+        expect(startMock).toHaveBeenCalledTimes(1);
+      } finally {
+        (localComfyProcess as unknown as { child: null }).child = null;
+        startMock.mockRestore();
+      }
+
+      // allowAutoStart: false (remote RPC path) must never invoke localComfyProcess.ensureReady
+      const ensureSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+      const client = new ComfyUIClient();
+      await client.ensureLocalComfyReady({
+        allowAutoStart: false,
+        configOverride: {
+          baseUrl: 'http://127.0.0.1:8188',
+          authScheme: 'none',
+          outputDir: '.vibe/media',
+          localComfyDir: comfyDir,
+          autoFreeVram: true,
+          autoStartLocal: true,
+          allowLanHttp: false,
+        },
+      });
+      expect(ensureSpy).not.toHaveBeenCalled();
+      ensureSpy.mockRestore();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POSITIVE & NEGATIVE: preserves explicit localComfyDir clear marker across subsequent partial saves', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-cfg-'));
+    const homeSpy = vi.spyOn(os, 'homedir').mockReturnValue(tmpHome);
+    const cfgMod = await import('./comfyui-config');
+    try {
+      // Create a discoverable ComfyUI directory inside mocked HOME
+      const comfyDir = path.join(tmpHome, 'ComfyUI');
+      fs.mkdirSync(comfyDir, { recursive: true });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock\n', 'utf8');
+
+      cfgMod.resetComfyUIConfigCacheForTests();
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBe(comfyDir);
+
+      // Explicitly clear localComfyDir
+      const cleared = cfgMod.saveComfyUIConfig({ localComfyDir: '' });
+      expect(cleared.ok).toBe(true);
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBeUndefined();
+
+      // Subsequent partial save omitting localComfyDir must preserve the clear marker on disk
+      const partial = cfgMod.saveComfyUIConfig({ autoFreeVram: false });
+      expect(partial.ok).toBe(true);
+
+      // Reload from disk with empty cache — must NOT resurrect auto-detected comfyDir
+      cfgMod.resetComfyUIConfigCacheForTests();
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBeUndefined();
+      expect(cfgMod.loadComfyUIConfig().autoFreeVram).toBe(false);
+
+      // Supplying a nonblank directory clears the cleared marker
+      const restored = cfgMod.saveComfyUIConfig({ localComfyDir: comfyDir });
+      expect(restored.ok).toBe(true);
+      cfgMod.resetComfyUIConfigCacheForTests();
+      expect(cfgMod.loadComfyUIConfig().localComfyDir).toBe(comfyDir);
+    } finally {
+      cfgMod.resetComfyUIConfigCacheForTests();
+      homeSpy.mockRestore();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('POSITIVE & NEGATIVE: cancels in-flight start on stop(), respects loopback proxies returning 403 on /system_stats, and enforces desktop-only auto-start grant', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-gen-'));
+    const mediaTools = await import('../orchestrator/tools/media-tools');
+    try {
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      fs.mkdirSync(comfyDir, { recursive: true });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock\n', 'utf8');
+
+      // 1. stop() during pending async CPU probe cancels startup cleanly without spawning
+      let finishProbe!: (v: boolean) => void;
+      const probeSpy = vi
+        .spyOn(localComfyProcess as unknown as { needsCpuFlagAsync: (p: string) => Promise<boolean> }, 'needsCpuFlagAsync')
+        .mockImplementationOnce(
+          () =>
+            new Promise<boolean>((resolve) => {
+              finishProbe = resolve;
+            }),
+        );
+      try {
+        const pendingStart = localComfyProcess.start(comfyDir, '/nonexistent-python-cancelled', 'http://127.0.0.1:8188');
+        await new Promise((r) => setTimeout(r, 10));
+        localComfyProcess.stop();
+        finishProbe(true);
+        const startRes = await pendingStart;
+        expect(startRes.ok).toBe(false);
+        if (!startRes.ok) {
+          expect(startRes.error).toMatch(/cancelled/i);
+        }
+      } finally {
+        probeSpy.mockRestore();
+      }
+
+      // 2. Loopback proxy returning HTTP 403 on /system_stats is treated as already listening (never invokes ensureReady)
+      const ensureSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('Forbidden', { status: 403 })),
+      );
+      try {
+        const client = new ComfyUIClient();
+        await client.ensureLocalComfyReady({
+          allowAutoStart: true,
+          configOverride: {
+            baseUrl: 'http://127.0.0.1:8188',
+            authScheme: 'none',
+            outputDir: '.vibe/media',
+            localComfyDir: comfyDir,
+            autoFreeVram: true,
+            autoStartLocal: true,
+            allowLanHttp: false,
+          },
+        });
+        expect(ensureSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+        ensureSpy.mockRestore();
+      }
+
+      // 3. Desktop-origin auto-start grant fails closed by default and revokes cleanly
+      const ac = new AbortController();
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(ac.signal, 'req-1')).toBe(false);
+      mediaTools.beginDesktopMediaAutoStart(ac.signal, 'req-1');
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(ac.signal, 'req-1')).toBe(true);
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(undefined, 'req-1')).toBe(true);
+      mediaTools.endDesktopMediaAutoStart(ac.signal, 'req-1');
+      expect(mediaTools.isDesktopMediaAutoStartAllowed(ac.signal, 'req-1')).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POSITIVE & NEGATIVE: treats 3xx loopback proxy redirect as listening, propagates AbortSignal to uploadImageBuffer POST, and rejects group/world-writable trees', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-comfy-round3-'));
+    const cfgMod = await import('./comfyui-config');
+    try {
+      const comfyDir = path.join(tmpDir, 'ComfyUI');
+      fs.mkdirSync(comfyDir, { recursive: true, mode: 0o755 });
+      fs.writeFileSync(path.join(comfyDir, 'main.py'), '# mock\n', { encoding: 'utf8', mode: 0o644 });
+
+      // 1. Loopback proxy returning HTTP 302 on /system_stats is treated as already listening
+      //    without enabling redirect following.
+      const ensureSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+      let seenRedirectMode: string | undefined;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init?: RequestInit) => {
+          seenRedirectMode = init?.redirect;
+          return new Response('', { status: 302, headers: { location: 'https://other.example/' } });
+        }),
+      );
+      try {
+        const client = new ComfyUIClient();
+        await client.ensureLocalComfyReady({
+          allowAutoStart: true,
+          configOverride: {
+            baseUrl: 'http://127.0.0.1:8188',
+            authScheme: 'none',
+            outputDir: '.vibe/media',
+            localComfyDir: comfyDir,
+            autoFreeVram: true,
+            autoStartLocal: true,
+            allowLanHttp: false,
+          },
+        });
+        expect(seenRedirectMode).toBe('manual');
+        expect(ensureSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+        ensureSpy.mockRestore();
+      }
+
+      // 2. uploadImageBuffer forwards opts.signal to the /upload/image POST and aborts before POST if cancelled during readiness
+      const uploadAc = new AbortController();
+      let postCalls = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (String(url).endsWith('/system_stats')) {
+            // Simulate cancellation arriving while readiness check returns
+            uploadAc.abort();
+            return new Response('{}', { status: 200 });
+          }
+          postCalls++;
+          expect(init?.signal).toBeDefined();
+          return new Response(JSON.stringify({ name: 'a.png', subfolder: '', type: 'input' }), { status: 200 });
+        }),
+      );
+      try {
+        const client = new ComfyUIClient();
+        await expect(
+          client.uploadImageBuffer(
+            makeMinimalPng(),
+            'test.png',
+            {
+              baseUrl: 'http://127.0.0.1:8188',
+              authScheme: 'none',
+              outputDir: '.vibe/media',
+              localComfyDir: comfyDir,
+              autoFreeVram: true,
+              autoStartLocal: true,
+              allowLanHttp: false,
+            },
+            { allowAutoStart: true, signal: uploadAc.signal },
+          ),
+        ).rejects.toThrow(/cancelled/i);
+        expect(postCalls).toBe(0);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      // 3. POSIX ownership/permission trust: accepts 0755/0644 user-owned dir, rejects group-writable 0775
+      if (process.platform !== 'win32') {
+        expect(cfgMod.isTrustedLocalComfyTree(comfyDir)).toBe(true);
+        expect(detectLocalComfyInstall([comfyDir])?.localComfyDir).toBe(comfyDir);
+
+        fs.chmodSync(comfyDir, 0o775);
+        expect(cfgMod.isTrustedLocalComfyTree(comfyDir)).toBe(false);
+        expect(detectLocalComfyInstall([comfyDir])).toBeNull();
+
+        // Auto-start also refuses to launch an untrusted group-writable directory when endpoint is offline
+        const startSpy = vi.spyOn(localComfyProcess, 'ensureReady');
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => {
+            throw new Error('ECONNREFUSED');
+          }),
+        );
+        try {
+          const client = new ComfyUIClient();
+          await expect(
+            client.ensureLocalComfyReady({
+              allowAutoStart: true,
+              configOverride: {
+                baseUrl: 'http://127.0.0.1:8188',
+                authScheme: 'none',
+                outputDir: '.vibe/media',
+                localComfyDir: comfyDir,
+                autoFreeVram: true,
+                autoStartLocal: true,
+                allowLanHttp: false,
+              },
+            }),
+          ).rejects.toThrow(/unsafe ownership or group\/world-write permissions/i);
+          expect(startSpy).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllGlobals();
+          startSpy.mockRestore();
+          fs.chmodSync(comfyDir, 0o755);
+        }
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
