@@ -6,6 +6,7 @@ import {
   buildIcmStageContextBundle,
   captureStageOutputSnapshot,
   checkPriorStagesGate,
+  collectStageSummariesForGate,
   computeStageHumanEditDiff,
   instantiateIcmTemplate,
   parseCheckMdContent,
@@ -14,7 +15,9 @@ import {
   runIcmStageCheck,
   writeStageCheckResult,
 } from './icm-stage-runner';
-import { buildHarnessPromptContext, narrowToolsForIcmStage } from './harness-middleware';
+import { buildHarnessPromptContext, buildStageAllowedToolSet, narrowToolsForIcmStage } from './harness-middleware';
+import { executeSingleToolCall } from './tool-pipeline';
+import { ToolRegistry } from './tool-registry';
 import { icmInstantiateTemplateTool, icmStageCheckTool, inspectIcmWorkspace } from './tools/icm-tools';
 import type { ToolContext } from './types';
 
@@ -138,7 +141,15 @@ describe('ICM Stage Runner, Scoping, Lint, Templates & Context Debugging (Phases
       makeCtx(tmpDir),
     );
     expect(selfApprove.success).toBe(false);
-    expect(selfApprove.error).toMatch(/Human checkpoint requires user approval/i);
+    expect(selfApprove.error).toMatch(/human checkpoint cannot be self-approved/i);
+
+    // NEGATIVE: Agent calling icm_stage_check(mode="pass") on a script checkpoint must ALSO be refused
+    const scriptSelfApprove = await icmStageCheckTool.execute(
+      { stage_context: '02_script/CONTEXT.md', mode: 'pass' },
+      makeCtx(tmpDir),
+    );
+    expect(scriptSelfApprove.success).toBe(false);
+    expect(scriptSelfApprove.error).toMatch(/script checkpoint cannot be self-approved/i);
 
     // Record fail: on stage 01 -> stage 02 remains hard-stopped with the exact failure reason
     const failRes = await runIcmStageCheck({
@@ -159,7 +170,7 @@ describe('ICM Stage Runner, Scoping, Lint, Templates & Context Debugging (Phases
     expect(gate.allowed).toBe(false);
     if (!gate.allowed) expect(gate.reason).toContain('Missing primary citation');
 
-    // Desktop human approves stage 01 -> writes "pass" -> stage 02 is now unlocked!
+    // Desktop human approves stage 01 -> writes "pass" with SHA-256 fingerprint -> stage 02 is now unlocked!
     const passRes = await runIcmStageCheck({
       cwd: tmpDir,
       contextRelPath: '01_research/CONTEXT.md',
@@ -167,11 +178,23 @@ describe('ICM Stage Runner, Scoping, Lint, Templates & Context Debugging (Phases
       reason: 'Verified citations',
     });
     expect(passRes.success).toBe(true);
-    expect(parseCheckMdContent('pass: Verified citations\n')).toEqual({ status: 'pass', reason: 'Verified citations' });
+    expect(parseCheckMdContent('pass: Verified citations\n')).toEqual({
+      status: 'pass',
+      reason: 'Verified citations',
+      fingerprint: null,
+    });
 
     status = inspectIcmWorkspace(tmpDir);
     gate = checkPriorStagesGate(status.stages!, '02_script/CONTEXT.md');
     expect(gate.allowed).toBe(true);
+
+    // NEGATIVE: Editing stage 01 output after passing invalidates the fingerprint-bound pass!
+    fs.writeFileSync(path.join(tmpDir, '01_research', 'output', 'research.md'), '# Research\nTampered after pass.\n', 'utf-8');
+    status = inspectIcmWorkspace(tmpDir);
+    const stage1 = status.stages?.find((s) => s.stageDir === '01_research');
+    expect(stage1?.checkStatus).toBe('pending');
+    gate = checkPriorStagesGate(status.stages!, '02_script/CONTEXT.md');
+    expect(gate.allowed).toBe(false);
   });
 
   it('Phase 1 + 3 NEGATIVE: runIcmStageCheck blocks human pass and writes fail when stage output leaks _meta/keep-out.txt', async () => {
@@ -358,5 +381,118 @@ describe('ICM Stage Runner, Scoping, Lint, Templates & Context Debugging (Phases
     expect(afterDiff.suggestedPrompt).toContain('_shared/voice.md');
     expect(afterDiff.suggestedPrompt).toContain('Tighter human-edited bullet list.');
     expect(afterDiff.suggestedPrompt).not.toContain('sk-1234567890abcdefghijklmnop');
+  });
+
+  it('NEGATIVE: collectStageSummariesForGate enforces prior-stage gate even for deep stages outside shallow discovery', () => {
+    // Depth > 2 (a/b/c/01_first & a/b/c/02_second) is not returned by inspectIcmWorkspace's depth-2 scan
+    fs.mkdirSync(path.join(tmpDir, 'a', 'b', 'c', '01_first'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'a', 'b', 'c', '01_first', 'CONTEXT.md'), '# 01_first\n\n## Check\nHuman review.\n', 'utf-8');
+    fs.mkdirSync(path.join(tmpDir, 'a', 'b', 'c', '02_second'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'a', 'b', 'c', '02_second', 'CONTEXT.md'), '# 02_second\n\n## Check\nHuman review.\n', 'utf-8');
+
+    const shallow = inspectIcmWorkspace(tmpDir).stages ?? [];
+    expect(shallow.some((s) => s.contextFile === 'a/b/c/02_second/CONTEXT.md')).toBe(false);
+
+    const gateStages = collectStageSummariesForGate(tmpDir, shallow, 'a/b/c/02_second/CONTEXT.md');
+    const gate = checkPriorStagesGate(gateStages, 'a/b/c/02_second/CONTEXT.md');
+    expect(gate.allowed).toBe(false);
+    if (!gate.allowed) {
+      expect(gate.blockedBy.contextFile).toBe('a/b/c/01_first/CONTEXT.md');
+    }
+  });
+
+  it('NEGATIVE: executeSingleToolCall enforces stageAllowedTools at dispatch time', async () => {
+    const registry = new ToolRegistry();
+    let executed = false;
+    registry.register({
+      id: 'bash',
+      description: 'shell',
+      parameters: [],
+      execute: async () => {
+        executed = true;
+        return { success: true, output: 'ran' };
+      },
+    });
+    registry.register({
+      id: 'read_file',
+      description: 'read',
+      parameters: [],
+      execute: async () => ({ success: true, output: 'ok' }),
+    });
+
+    const stageAllowed = buildStageAllowedToolSet(['read_file']);
+    const blocked = await executeSingleToolCall({
+      toolCall: { id: 'tc-1', function: { name: 'bash', arguments: '{}' } },
+      toolRegistry: registry,
+      toolCtx: makeCtx(tmpDir),
+      requestId: 'req-1',
+      cwd: tmpDir,
+      approvalMode: 'autoApproveAll',
+      stageAllowedTools: stageAllowed,
+    });
+    expect(blocked.denied).toBe(true);
+    expect(blocked.result.error).toBe('IcmStageToolDenied');
+    expect(executed).toBe(false);
+
+    const allowed = await executeSingleToolCall({
+      toolCall: { id: 'tc-2', function: { name: 'read_file', arguments: '{}' } },
+      toolRegistry: registry,
+      toolCtx: makeCtx(tmpDir),
+      requestId: 'req-2',
+      cwd: tmpDir,
+      approvalMode: 'autoApproveAll',
+      stageAllowedTools: stageAllowed,
+    });
+    expect(allowed.denied).toBe(false);
+    expect(allowed.result.success).toBe(true);
+  });
+
+  it('NEGATIVE: instantiateIcmTemplate rejects intermediate symlink components, blocks keep-out leaks, and leaves no partial directory on failure', () => {
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-tpl-outside-'));
+    try {
+      fs.writeFileSync(path.join(outsideDir, 'secret.md'), 'Leaked outside file\n', 'utf-8');
+      fs.mkdirSync(path.join(tmpDir, '_templates'), { recursive: true });
+      fs.symlinkSync(outsideDir, path.join(tmpDir, '_templates', 'linked_sub'));
+
+      // Intermediate symlink component must be rejected
+      const symRes = instantiateIcmTemplate({
+        cwd: tmpDir,
+        templateName: 'linked_sub/secret.md',
+        destinationRelPath: 'copied.md',
+      });
+      expect(symRes.ok).toBe(false);
+      expect(fs.existsSync(path.join(tmpDir, 'copied.md'))).toBe(false);
+
+      // Multi-file directory template where file #2 violates _meta/keep-out.txt (or {{name}} injects it):
+      // MUST fail BEFORE creating destination directory (zero partial tree!)
+      fs.mkdirSync(path.join(tmpDir, '_meta'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, '_meta', 'keep-out.txt'), 'ForbiddenClient\n', 'utf-8');
+      fs.mkdirSync(path.join(tmpDir, '_templates', 'multi-stage'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, '_templates', 'multi-stage', 'CONTEXT.md'), '# Clean {{name}}\n', 'utf-8');
+      fs.writeFileSync(path.join(tmpDir, '_templates', 'multi-stage', 'draft.md'), 'Contains ForbiddenClient.\n', 'utf-8');
+
+      const keepOutFail = instantiateIcmTemplate({
+        cwd: tmpDir,
+        templateName: 'multi-stage',
+        destinationRelPath: '04_leaked',
+      });
+      expect(keepOutFail.ok).toBe(false);
+      if (!keepOutFail.ok) expect(keepOutFail.error).toMatch(/_meta\/keep-out\.txt/i);
+      // Destination directory must NOT exist at all (zero partial tree!)
+      expect(fs.existsSync(path.join(tmpDir, '04_leaked'))).toBe(false);
+
+      // Clean template with forbidden phrase passed in {{name}} substitution must also be blocked!
+      fs.writeFileSync(path.join(tmpDir, '_templates', 'clean.md'), '# Report for {{name}}\n', 'utf-8');
+      const subFail = instantiateIcmTemplate({
+        cwd: tmpDir,
+        templateName: 'clean.md',
+        destinationRelPath: 'report.md',
+        instanceName: 'ForbiddenClient',
+      });
+      expect(subFail.ok).toBe(false);
+      expect(fs.existsSync(path.join(tmpDir, 'report.md'))).toBe(false);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });

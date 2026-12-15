@@ -66,7 +66,12 @@ const IcmStageRunnerCard: React.FC<IcmStageRunnerCardProps> = ({
     setBusyStage(stage.contextFile);
     setStageNotice(null);
     try {
-      const res = await window.electronAPI.orchestratorIcmCheckStage(stage.contextFile, mode, reason);
+      const res = await window.electronAPI.orchestratorIcmCheckStage(
+        stage.contextFile,
+        mode,
+        reason,
+        icmStatus.cwd,
+      );
       if (res.success) {
         setStageNotice({
           kind: 'success',
@@ -95,7 +100,7 @@ const IcmStageRunnerCard: React.FC<IcmStageRunnerCardProps> = ({
     // Capture a pre-edit snapshot first if one doesn't exist yet so human edits can feed "Debug Context"
     if (!stage.hasSnapshot) {
       try {
-        await window.electronAPI.orchestratorIcmSnapshotStage(stage.contextFile);
+        await window.electronAPI.orchestratorIcmSnapshotStage(stage.contextFile, icmStatus.cwd);
         void onRefresh();
       } catch {
         // Non-fatal
@@ -110,7 +115,7 @@ const IcmStageRunnerCard: React.FC<IcmStageRunnerCardProps> = ({
     setBusyStage(stage.contextFile);
     setStageNotice(null);
     try {
-      const res = await window.electronAPI.orchestratorIcmStageDiff(stage.contextFile);
+      const res = await window.electronAPI.orchestratorIcmStageDiff(stage.contextFile, icmStatus.cwd);
       if (!res.success) {
         setStageNotice({ kind: 'error', message: res.error ?? 'Failed to compute human-edit diff.' });
         return;
@@ -146,6 +151,7 @@ const IcmStageRunnerCard: React.FC<IcmStageRunnerCardProps> = ({
         selectedTemplate,
         templateDest.trim(),
         templateInstanceName.trim() || undefined,
+        icmStatus.cwd,
       );
       if (!res.success) {
         setStageNotice({ kind: 'error', message: res.error ?? 'Template instantiation failed.' });
