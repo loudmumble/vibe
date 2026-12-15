@@ -609,10 +609,12 @@ install_nodejs() {
                 fi
                 ;;
             debian|ubuntu)
-                if pkg_install nodejs npm; then
-                    success "Installed Node.js via apt"
+                if command -v npm &>/dev/null; then
+                    warn "Distro apt provides Node.js v${detected_major} (no separate v${NODE_MAX_MAJOR} apt package available) — continuing with v${detected_major}"
+                elif pkg_install nodejs npm; then
+                    success "Installed npm via apt"
                 else
-                    error "Failed to install Node.js via apt"
+                    error "Failed to install Node.js/npm via apt"
                     exit 1
                 fi
                 ;;
@@ -657,6 +659,11 @@ install_nodejs() {
 
     if [[ $detected_major -ge $NODE_MIN_MAJOR ]] && [[ $detected_major -le $NODE_MAX_MAJOR ]]; then
         success "Node.js meets requirement (v${NODE_MIN_MAJOR}-${NODE_MAX_MAJOR}, found v${detected_major})"
+        return 0
+    fi
+
+    if [[ $detected_major -gt $NODE_MAX_MAJOR ]]; then
+        warn "Proceeding with Node.js ${node_version:-v${detected_major}} (exceeds v${NODE_MAX_MAJOR} LTS ceiling — if native addons fail, switch to Node v${NODE_MAX_MAJOR} via nvm)"
         return 0
     fi
 
@@ -1003,6 +1010,7 @@ build_project() {
         success "Renderer built → dist/renderer/"
     else
         error "Renderer build failed — check ${LOG_FILE}"
+        [[ -r "$LOG_FILE" ]] && tail -n 20 "$LOG_FILE" >&2 || true
         exit 1
     fi
 
@@ -1010,6 +1018,7 @@ build_project() {
         success "Main process built → dist/main/"
     else
         error "Main process build failed — check ${LOG_FILE}"
+        [[ -r "$LOG_FILE" ]] && tail -n 20 "$LOG_FILE" >&2 || true
         exit 1
     fi
 
