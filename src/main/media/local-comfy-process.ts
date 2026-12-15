@@ -12,10 +12,11 @@ import { loadComfyUIConfig } from './comfyui-config';
 const MAX_LOG_LINES = 200;
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 const READY_POLL_INTERVAL_MS = 500;
-const CPU_PROBE_TIMEOUT_MS = 5_000;
+const CPU_PROBE_TIMEOUT_MS = 15_000;
 
 export interface LocalComfyProcessStatus {
   running: boolean;
+  starting?: boolean;
   stopping?: boolean;
   pid?: number;
   dir?: string;
@@ -23,6 +24,26 @@ export interface LocalComfyProcessStatus {
   startedAt?: number;
   lastExitCode?: number | null;
   logs: string[];
+}
+
+function buildPythonEnv(pythonBin: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONUNBUFFERED: '1',
+  };
+  if (path.isAbsolute(pythonBin)) {
+    const binDir = path.dirname(pythonBin);
+    const currentPath = env.PATH ?? '';
+    const pathParts = currentPath.split(path.delimiter).filter(Boolean);
+    if (!pathParts.includes(binDir)) {
+      env.PATH = currentPath ? `${binDir}${path.delimiter}${currentPath}` : binDir;
+    }
+    const venvRoot = path.dirname(binDir);
+    if (fs.existsSync(path.join(venvRoot, 'pyvenv.cfg'))) {
+      env.VIRTUAL_ENV = venvRoot;
+    }
+  }
+  return env;
 }
 
 function parsePortFromUrl(rawUrl?: string): string {
@@ -68,6 +89,7 @@ class LocalComfyProcessManager {
   private port: string | undefined;
   private lastExitCode: number | null | undefined;
   private startGeneration = 0;
+  private logRunId = 0;
   private readonly logRing: string[] = [];
   private startInFlight: {
     key: string;
@@ -118,7 +140,7 @@ class LocalComfyProcessManager {
             '-c',
             'import torch; has_gpu = bool(torch.cuda.is_available() or (getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available())); raise SystemExit(0 if has_gpu else 2)',
           ],
-          { stdio: 'ignore', shell: false },
+          { stdio: 'ignore', shell: false, env: buildPythonEnv(pythonBin) },
         );
       } catch {
         resolve(false);
@@ -142,8 +164,10 @@ class LocalComfyProcessManager {
 
   public getStatus(): LocalComfyProcessStatus {
     const alive = Boolean(this.child && this.child.exitCode === null);
+    const starting = Boolean(this.startInFlight && !alive && !this.stopping);
     return {
-      running: alive && !this.stopping,
+      running: (alive || starting) && !this.stopping,
+      starting,
       stopping: alive && this.stopping,
       pid: this.child?.pid,
       dir: this.dir,
@@ -209,11 +233,20 @@ class LocalComfyProcessManager {
     }
 
     const myGeneration = this.startGeneration;
+    const myRunId = ++this.logRunId;
+    this.logRing.length = 0;
+    this.lastExitCode = undefined;
+    this.dir = resolvedDir;
+    this.port = listenPort;
+    this.startedAt = Date.now();
+    this.pushLog(`[vibe] Checking PyTorch GPU availability via ${pythonBin}…`);
+
     const runStart = (async (): Promise<
       { ok: true; status: LocalComfyProcessStatus } | { ok: false; error: string }
     > => {
       const args = ['main.py', '--listen', '127.0.0.1', '--port', listenPort];
-      if (await this.needsCpuFlagAsync(pythonBin)) {
+      const useCpu = await this.needsCpuFlagAsync(pythonBin);
+      if (useCpu) {
         args.push('--cpu');
       }
 
@@ -238,37 +271,56 @@ class LocalComfyProcessManager {
 
       this.clearKillTimer();
       this.stopping = false;
-      this.logRing.length = 0;
       this.lastExitCode = undefined;
       this.dir = resolvedDir;
       this.port = listenPort;
       this.startedAt = Date.now();
-      this.pushLog(`[vibe] Starting local ComfyUI: ${pythonBin} ${args.join(' ')}`);
+      this.pushLog(
+        `[vibe] Starting local ComfyUI (${useCpu ? 'CPU mode' : 'GPU mode'}): ${pythonBin} ${args.join(' ')}`,
+      );
 
       const proc = spawn(pythonBin, args, {
         cwd: resolvedDir,
+        env: buildPythonEnv(pythonBin),
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
       });
       this.child = proc;
       processRegistry.register(proc);
 
-      proc.stdout?.on('data', (chunk: Buffer) => {
-        if (this.child !== proc) return;
-        for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
-      });
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        if (this.child !== proc) return;
-        for (const line of chunk.toString('utf8').split('\n')) this.pushLog(line);
-      });
+      const attachLogStream = (stream: NodeJS.ReadableStream | null) => {
+        if (!stream) return;
+        let remainder = '';
+        stream.on('data', (chunk: Buffer) => {
+          if (this.logRunId !== myRunId) return;
+          const text = remainder + chunk.toString('utf8');
+          const lines = text.split('\n');
+          remainder = lines.pop() ?? '';
+          for (const line of lines) this.pushLog(line);
+        });
+        stream.on('end', () => {
+          if (this.logRunId !== myRunId) return;
+          if (remainder) {
+            this.pushLog(remainder);
+            remainder = '';
+          }
+        });
+      };
+
+      attachLogStream(proc.stdout);
+      attachLogStream(proc.stderr);
+
       proc.on('exit', (code) => {
         processRegistry.unregister(proc);
         if (this.child !== proc) return;
         this.clearKillTimer();
         this.stopping = false;
         this.lastExitCode = code;
-        this.pushLog(`[vibe] ComfyUI exited with code ${String(code)}`);
         this.child = null;
+      });
+      proc.on('close', (code) => {
+        if (this.logRunId !== myRunId) return;
+        this.pushLog(`[vibe] ComfyUI exited with code ${String(code ?? this.lastExitCode ?? 'unknown')}`);
       });
 
       return await new Promise((resolve) => {
@@ -376,6 +428,7 @@ class LocalComfyProcessManager {
           // Scope readiness strictly to the child started for this generation so a
           // pre-stop wait never accepts a replacement process started later.
           if (!launchedChild || this.child !== launchedChild || launchedChild.exitCode !== null) {
+            await new Promise((r) => setTimeout(r, 40));
             const tail = this.logRing.slice(-6).join(' | ');
             return {
               ok: false,
