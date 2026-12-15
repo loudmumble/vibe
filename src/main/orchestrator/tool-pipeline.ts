@@ -141,6 +141,8 @@ export interface ExecuteSingleToolCallOptions {
   planMode?: boolean;
   /** Active compaction mode for enforcing model-only `compact_context` access. */
   compactionMode?: 'deterministic' | 'hybrid' | 'model';
+  /** Optional ICM stage-scoped tool allowlist enforced at dispatch time (never widens permissions). */
+  stageAllowedTools?: ReadonlySet<string> | null;
   /** Optional PreToolUse hook invoked before tool execution; can deny, modify input, or add context. */
   onPreToolUse?: (
     normalizedId: string,
@@ -235,6 +237,7 @@ export async function executeSingleToolCall(
     undoManager,
     planMode = false,
     compactionMode,
+    stageAllowedTools,
     onPreToolUse,
     onPostToolUse,
     onBeforeExecute,
@@ -285,6 +288,22 @@ export async function executeSingleToolCall(
       normalizedId,
       parsedArgs: {},
       result: { success: false, output: errOut, error: 'PlanModeReadOnly', terminate: false },
+      denied: true,
+      aborted: false,
+      durationMs: 0,
+      startedAt: now,
+    };
+  }
+
+  // 1c. Harness-enforced ICM stage tool allowlist: deterministically block tools outside the stage contract.
+  if (stageAllowedTools && stageAllowedTools.size > 0 && !stageAllowedTools.has(normalizedId)) {
+    const errOut = `ICM stage restriction: tool "${normalizedId}" is not permitted by the active stage contract.`;
+    log.warn(`${logPrefix} Blocked tool outside ICM stage allowlist: ${normalizedId}`);
+    return {
+      toolCallId: toolCall.id,
+      normalizedId,
+      parsedArgs: {},
+      result: { success: false, output: errOut, error: 'IcmStageToolDenied', terminate: false },
       denied: true,
       aborted: false,
       durationMs: 0,

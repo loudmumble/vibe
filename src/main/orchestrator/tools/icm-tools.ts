@@ -937,14 +937,25 @@ export const icmStageCheckTool: ToolDefinition = {
       return { success: false, output: pathDeniedMessage(stageContext, ctx, 'path'), error: 'Path outside workspace jail' };
     }
 
-    // Never allow an agent to self-approve a human Stop-and-Check checkpoint!
+    // Agents may ONLY record explicit "pass" for model checks — never for human OR script stages!
     if (mode === 'pass') {
       const contract = parseIcmStageContract(ctx.cwd, stageContext);
-      if (contract && contract.checkKind === 'human') {
+      if (!contract) {
         return {
           success: false,
-          output: `Refused: stage "${contract.stageDir}" requires a human check (${contract.checkSummary}). Pause and let the user review the output and approve in Workflows -> ICM Architect.`,
-          error: 'Human checkpoint requires user approval',
+          output: `Refused: stage contract not found or outside workspace: ${stageContext}`,
+          error: 'Stage contract not found',
+        };
+      }
+      if (contract.checkKind !== 'model') {
+        const guidance =
+          contract.checkKind === 'script'
+            ? `Run icm_stage_check(stage_context="${contract.contextFile}", mode="auto") to execute the declared script check instead.`
+            : 'Pause and let the user review the output and approve in Workflows -> ICM Architect.';
+        return {
+          success: false,
+          output: `Refused: stage "${contract.stageDir}" uses a ${contract.checkKind} check (${contract.checkSummary}). Agents cannot record an explicit "pass" for ${contract.checkKind} stages. ${guidance}`,
+          error: `${contract.checkKind} checkpoint cannot be self-approved`,
         };
       }
     }
@@ -1004,6 +1015,11 @@ export const icmInstantiateTemplateTool: ToolDefinition = {
         output: 'Missing required parameters: template_name and destination.',
         error: 'Missing parameters',
       };
+    }
+
+    const srcAbs = path.resolve(ctx.cwd, '_templates', templateName);
+    if (!isPathAllowed(srcAbs, ctx, 'read')) {
+      return { success: false, output: pathDeniedMessage(`_templates/${templateName}`, ctx, 'path'), error: 'Source path outside workspace jail' };
     }
 
     const destAbs = path.resolve(ctx.cwd, destination);

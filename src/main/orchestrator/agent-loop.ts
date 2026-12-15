@@ -315,6 +315,7 @@ export class AgentLoop {
   /** Set during run() — true when the caller has enabled auto-approve for this run */
   private currentRunAutoApprove = false;
   private currentPlanMode = false;
+  private currentStageAllowedTools: ReadonlySet<string> | null = null;
   private currentApprovalMode: import('./providers/types').ApprovalMode = 'destructiveReqConfirm';
   private currentApprovalFollowsToggle = false;
   /** Explicit thinkingBudget from options.agentOverride (keeps base-agent default disabled for ordinary runs). */
@@ -629,6 +630,7 @@ export class AgentLoop {
     const stageAllowSet = options.icmStageContext?.allowedTools?.length
       ? new Set([...options.icmStageContext.allowedTools.map((id) => id.trim()).filter(Boolean), 'task_complete'])
       : null;
+    this.currentStageAllowedTools = stageAllowSet;
     const unifiedTools = stageAllowSet && baseUnifiedTools
       ? baseUnifiedTools.filter((t) => stageAllowSet.has(t.name))
       : baseUnifiedTools;
@@ -2569,6 +2571,7 @@ export class AgentLoop {
       signal,
       undoManager: this.undoManager,
       compactionMode: this.providerRegistry.getSettings().compactionMode ?? 'hybrid',
+      stageAllowedTools: this.currentStageAllowedTools,
       ...harnessCallbacks,
       logPrefix: '[AgentLoop]',
       onBeforeExecute: (normalizedId, parsedArgs) => {

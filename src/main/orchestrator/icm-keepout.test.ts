@@ -189,4 +189,70 @@ describe('ICM _meta/keep-out.txt Guard (Phase 3)', () => {
       expect(badRes.violations[0].hits[0].lineNumber).toBe(1);
     }
   });
+
+  it('NEGATIVE: fails closed when _meta/keep-out.txt exceeds 1000 rules or when a publishable file exceeds scan cap', () => {
+    fs.mkdirSync(path.join(tmpDir, '_meta'), { recursive: true });
+    const manyRules = Array.from({ length: 1001 }, (_, i) => `term${i}`).join('\n');
+    fs.writeFileSync(path.join(tmpDir, '_meta', 'keep-out.txt'), manyRules, 'utf-8');
+
+    const loaded = loadKeepOutTerms(tmpDir);
+    expect(loaded.exists).toBe(true);
+    expect(loaded.error).toMatch(/exceeds maximum supported rule count/i);
+
+    const writeCheck = checkWriteAgainstKeepOut(tmpDir, path.join(tmpDir, 'draft.md'), 'Benign text');
+    expect(writeCheck.allowed).toBe(false);
+
+    // Valid small rule list + oversized (> 2 MiB) publishable output must fail closed
+    fs.writeFileSync(path.join(tmpDir, '_meta', 'keep-out.txt'), 'SecretPhrase\n', 'utf-8');
+    fs.mkdirSync(path.join(tmpDir, '01_stage', 'output'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '01_stage', 'output', 'huge.md'), 'a'.repeat(2 * 1024 * 1024 + 128), 'utf-8');
+
+    const scanRes = scanFilesForKeepOut(tmpDir, ['01_stage/output/huge.md']);
+    expect(scanRes.ok).toBe(false);
+    if (!scanRes.ok) expect(scanRes.error).toMatch(/exceeds .* scan limit/i);
+  });
+
+  it('NEGATIVE: land_side_branch_pr blocks a pure Git rename from exempt sources/raw/ into a publishable path', async () => {
+    const bareRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-icm-rename-remote-'));
+    try {
+      execFileSync('git', ['init', '--bare', bareRemote], { stdio: 'ignore' });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: tmpDir, stdio: 'ignore' });
+
+      // Commit protected phrase inside exempt sources/raw/ on main
+      fs.mkdirSync(path.join(tmpDir, 'sources', 'raw'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'sources', 'raw', 'interview.txt'), 'Off the record: TopSecretWitness\n', 'utf-8');
+      execFileSync('git', ['add', 'sources/raw/interview.txt'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'add raw source'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: tmpDir, stdio: 'ignore' });
+
+      execFileSync('git', ['checkout', '-b', 'feat/rename-leak'], { cwd: tmpDir, stdio: 'ignore' });
+      fs.mkdirSync(path.join(tmpDir, '_meta'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, '_meta', 'keep-out.txt'), 'TopSecretWitness\n', 'utf-8');
+
+      // Pure rename (100% similarity -> zero added `+` lines in git log -p) into publishable folder
+      fs.mkdirSync(path.join(tmpDir, '02_draft'), { recursive: true });
+      execFileSync('git', ['mv', 'sources/raw/interview.txt', '02_draft/published.txt'], { cwd: tmpDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '--no-gpg-sign', '-m', 'rename raw source'], { cwd: tmpDir, stdio: 'ignore' });
+
+      const ac = new AbortController();
+      beginLandAuthorization(ac.signal, 'land-rename-1');
+      try {
+        const res = await landSideBranchPrTool.execute(
+          { create_pr: false, base_branch: 'main' },
+          { cwd: tmpDir, agentId: 'build', sessionId: 's2', messageId: 'land-rename-1', abort: ac.signal },
+        );
+        expect(res.success).toBe(false);
+        expect(res.output).toMatch(/_meta\/keep-out\.txt/i);
+        expect(res.output).toContain('02_draft/published.txt');
+      } finally {
+        endLandAuthorization(ac.signal, 'land-rename-1');
+      }
+    } finally {
+      fs.rmSync(bareRemote, { recursive: true, force: true });
+    }
+  });
 });

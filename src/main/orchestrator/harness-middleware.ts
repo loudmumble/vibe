@@ -199,6 +199,21 @@ export interface HarnessPromptContextParams<
 }
 
 /**
+ * Build the normalized `ReadonlySet<string>` of tools permitted by an ICM stage
+ * contract (always including `task_complete` so the loop can conclude cleanly),
+ * or `null` when the stage declares no tool restriction.
+ */
+export function buildStageAllowedToolSet(
+  allowedTools: readonly string[] | null | undefined,
+): ReadonlySet<string> | null {
+  if (!allowedTools || allowedTools.length === 0) return null;
+  const allowSet = new Set(allowedTools.map((id) => id.trim()).filter(Boolean));
+  if (allowSet.size === 0) return null;
+  allowSet.add('task_complete');
+  return allowSet;
+}
+
+/**
  * Strictly narrow an already-authorized tool list to the subset declared by an
  * ICM stage contract's frontmatter `tools:` field. Never widens permissions:
  * any tool not already present in `eligibleTools` is ignored. Preserves
@@ -208,9 +223,8 @@ export function narrowToolsForIcmStage<T extends { id: string }>(
   eligibleTools: T[],
   allowedTools: readonly string[] | null | undefined,
 ): T[] {
-  if (!allowedTools || allowedTools.length === 0) return eligibleTools;
-  const allowSet = new Set(allowedTools.map((id) => id.trim()).filter(Boolean));
-  allowSet.add('task_complete');
+  const allowSet = buildStageAllowedToolSet(allowedTools);
+  if (!allowSet) return eligibleTools;
   return eligibleTools.filter((t) => allowSet.has(t.id));
 }
 

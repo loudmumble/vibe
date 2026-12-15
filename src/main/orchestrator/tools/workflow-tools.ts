@@ -21,6 +21,7 @@ import type { ProviderRegistry } from '../providers/registry';
 import { runFreshReview, type FreshReviewFixRef } from '../fresh-review-runner';
 import { redactSecrets } from '../secret-redactor';
 import {
+  MAX_SCAN_FILE_BYTES,
   isKeepOutExemptRelPath,
   isPublishableKeepOutFile,
   loadKeepOutTerms,
@@ -392,11 +393,94 @@ async function scanBranchCommitsForSecrets(
           }
         }
       }
+
+      // Also enumerate EVERY path touched in outgoing commits (including pure Git renames
+      // with zero added patch lines, e.g. `git mv sources/raw/a.txt 02_draft/a.txt`) and
+      // scan each non-exempt publishable destination blob at the exact scanned commitOid.
+      let touchedPaths: string[] = [];
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          ['-c', 'core.quotePath=false', 'log', '-m', '--name-only', '-z', '--pretty=format:', ...logRangeArgs],
+          { cwd, timeout: 30_000, maxBuffer: 8 * 1024 * 1024, signal },
+        );
+        touchedPaths = Array.from(
+          new Set(
+            stdout
+              .split('\0')
+              .map((p) => p.replace(/^\n+|\n+$/g, '').trim())
+              .filter(Boolean),
+          ),
+        );
+      } catch (err: unknown) {
+        return {
+          clean: false,
+          reason: `Blocked by _meta/keep-out.txt guard (fail-closed): failed to enumerate outgoing paths (${err instanceof Error ? err.message : String(err)}).`,
+        };
+      }
+
+      for (const relPath of touchedPaths) {
+        if (violatedFiles.has(relPath)) continue;
+        if (isKeepOutExemptRelPath(relPath) || !isPublishableKeepOutFile(relPath)) continue;
+
+        let blobSize = -1;
+        try {
+          const { stdout: treeOut } = await execFileAsync(
+            'git',
+            ['-c', 'core.quotePath=false', 'ls-tree', '-l', commitOid, '--', relPath],
+            { cwd, timeout: 10_000, signal },
+          );
+          const trimmed = treeOut.trim();
+          if (!trimmed) {
+            // File was deleted by commitOid; not present in published tree
+            continue;
+          }
+          // Format: "<mode> <type> <oid> <size>\t<path>"
+          const metaPart = trimmed.split('\t')[0] ?? '';
+          const cols = metaPart.trim().split(/\s+/);
+          if (cols[1] !== 'blob') continue;
+          blobSize = Number.parseInt(cols[3] ?? '', 10);
+          if (!Number.isFinite(blobSize) || blobSize < 0) {
+            return {
+              clean: false,
+              reason: `Blocked by _meta/keep-out.txt guard (fail-closed): could not determine blob size for "${relPath}" at ${commitOid.slice(0, 12)}.`,
+            };
+          }
+          if (blobSize > MAX_SCAN_FILE_BYTES) {
+            return {
+              clean: false,
+              reason: `Blocked by _meta/keep-out.txt guard (fail-closed): "${relPath}" (${blobSize} bytes) exceeds ${MAX_SCAN_FILE_BYTES}-byte scan limit.`,
+            };
+          }
+        } catch (err: unknown) {
+          return {
+            clean: false,
+            reason: `Blocked by _meta/keep-out.txt guard (fail-closed): failed to inspect "${relPath}" at ${commitOid.slice(0, 12)} (${err instanceof Error ? err.message : String(err)}).`,
+          };
+        }
+
+        try {
+          const { stdout: blobText } = await execFileAsync(
+            'git',
+            ['show', `${commitOid}:${relPath}`],
+            { cwd, timeout: 15_000, maxBuffer: MAX_SCAN_FILE_BYTES + 64 * 1024, signal },
+          );
+          if (scanTextForKeepOut(blobText, keepOut.terms, 1).length > 0) {
+            violatedFiles.add(relPath);
+          }
+        } catch (err: unknown) {
+          return {
+            clean: false,
+            reason: `Blocked by _meta/keep-out.txt guard (fail-closed): failed to read "${relPath}" at ${commitOid.slice(0, 12)} (${err instanceof Error ? err.message : String(err)}).`,
+          };
+        }
+      }
+
       if (violatedFiles.size > 0) {
         const list = Array.from(violatedFiles).sort().slice(0, 5).join(', ');
         return {
           clean: false,
-          reason: `Blocked by _meta/keep-out.txt guard: outgoing commits add forbidden keep-out phrase(s) in publishable file(s): ${list}. Scrub them from branch history before pushing.`,
+          reason: `Blocked by _meta/keep-out.txt guard: outgoing commits expose forbidden keep-out phrase(s) in publishable file(s): ${list}. Scrub them from branch history before pushing.`,
         };
       }
     }
