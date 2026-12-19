@@ -109,6 +109,16 @@ What Vibe reads from the server's `/props`:
 A 401/403 is reported as a wrong or missing API key. A llama-server serves only the model it was
 started with (no hot-swap), so tier routing across models needs separate server instances.
 
+### Orchestrator dictation
+
+Choose **Dictate** in the Orchestrator composer, speak, then choose **Stop mic**. Vibe adds the
+transcript to the editable draft. Review it before choosing **Send**.
+
+Transcription runs locally with whisper.cpp. On macOS, Vibe finds Homebrew's `whisper-cli`.
+The English model file `ggml-base.en.bin` goes in `~/.cache/vibe/whisper-models/`. See the
+[whisper.cpp setup instructions](https://github.com/ggml-org/whisper.cpp#quick-start) for the model.
+Allow microphone access when macOS asks. Each recording stops after 30 seconds.
+
 ### Anthropic (Claude)
 
 | Setting | Description |

@@ -12,5 +12,6 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false
   },
-  "include": ["src/main"]
+  "include": ["src/main"],
+  "exclude": ["src/main/**/*.test.ts"]
 }

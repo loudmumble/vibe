@@ -323,6 +323,8 @@ export interface ElectronAPI {
   clipboardReadImage: () => Promise<{ success: boolean; hasImage: boolean; dataUrl?: string; error?: string }>;
 
   // Voice Dictation (Whisper)
+  whisperMicrophoneAccess: () => Promise<{ allowed: boolean; error?: string }>;
+  whisperTranscribeRecording: (wav: Uint8Array) => Promise<{ success: boolean; text?: string; error?: string }>;
   whisperTranscribe: (audioPath: string) => Promise<{ success: boolean; text?: string; error?: string }>;
   whisperStatus:      () => Promise<{ success: boolean; available: boolean; error?: string }>;
 

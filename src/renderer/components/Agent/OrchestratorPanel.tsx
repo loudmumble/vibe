@@ -30,6 +30,7 @@ import SlashCommandPalette, {
   type SlashCommandItem,
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
+import { PromptDictation } from './PromptDictation';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
@@ -3526,6 +3527,16 @@ useEffect(() => {
                 rows={3}
               />
               <div className="flex flex-col gap-1 self-end">
+                {(!defaultEngine || defaultEngine === 'pi') && (
+                  <PromptDictation
+                    key={activeSessionId ?? ''}
+                    onTranscript={text => {
+                      setOrchInput(draft => draft.trimEnd() ? `${draft.trimEnd()} ${text}` : text);
+                      setSlashDismissed(true);
+                      orchInputRef.current?.focus();
+                    }}
+                  />
+                )}
                 {/* Session Quality Badge */}
                 {sessionQuality && (
                   <div className={`px-2 py-1 rounded text-[10px] font-mono ${

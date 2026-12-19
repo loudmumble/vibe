@@ -14,8 +14,10 @@
   },
   "homepage": "https://loudmumble.com",
   "scripts": {
-    "setup": "./install.sh",
-    "setup:minimal": "./install.sh --minimal",
+    "postinstall": "node scripts/prepare-mac-pty.cjs",
+    "setup": "node scripts/setup.cjs",
+    "setup:minimal": "node scripts/setup.cjs --minimal",
+    "setup:desktop": "npm ci && npm exec -- install-electron && npm exec -- electron-builder install-app-deps && node scripts/prepare-mac-pty.cjs && npm run build",
     "typecheck": "tsc --noEmit",
     "dev": "concurrently \"npm run dev:renderer\" \"npm run dev:main\"",
     "dev:renderer": "vite",
@@ -103,6 +105,7 @@
       "dist/**/*",
       "resources/**/*"
     ],
+    "afterPack": "scripts/prepare-mac-pty.cjs",
     "icon": "resources/icons/png/512x512.png",
     "linux": {
       "target": [
@@ -121,7 +124,12 @@
       ],
       "category": "public.app-category.developer-tools",
       "icon": "resources/icons/mac/icon.icns",
-      "darkModeSupport": true
+      "darkModeSupport": true,
+      "asarUnpack": ["node_modules/node-pty/**/spawn-helper"],
+      "entitlements": "resources/entitlements.mac.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Vibe uses the microphone when you dictate a prompt in the Orchestrator."
+      }
     },
     "win": {
       "target": [

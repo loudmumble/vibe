@@ -50,7 +50,12 @@ export class WhisperManager {
     candidates.push(
       path.join(__dirname, '..', '..', 'resources', 'bin', binaryName),
       path.join(os.homedir(), '.local', 'bin', binaryName),
+      path.join(os.homedir(), '.local', 'bin', platform === 'win32' ? 'whisper-cli.exe' : 'whisper-cli'),
     );
+    if (platform === 'darwin') {
+      candidates.push('/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli');
+    }
+    if (platform === 'linux') candidates.push('/usr/local/bin/whisper-cli', '/usr/bin/whisper-cli');
     for (const candidate of candidates) {
       if (fs.existsSync(candidate)) {
         this.binaryPath = candidate;
@@ -68,6 +73,7 @@ export class WhisperManager {
   }
 
   get available(): boolean {
+    if (!this._available) this.resolvePaths();
     return this._available;
   }
 
@@ -84,7 +90,6 @@ export class WhisperManager {
         '-m', this.modelPath!,
         '-f', audioPath,
         '--no-timestamps',
-        '-nt',
       ];
 
       let stdout = '';

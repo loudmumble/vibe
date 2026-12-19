@@ -1,6 +1,8 @@
-import { app, ipcMain, BrowserWindow, shell, clipboard } from 'electron';
+import { app, ipcMain, BrowserWindow, shell, clipboard, systemPreferences, type IpcMainInvokeEvent } from 'electron';
 import { execFile } from 'child_process';
 import * as fs from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { restartApiServer, stopApiServer, apiServerStatus } from '../api-server';
 import {
   loadMobileServerConfig,
@@ -15,6 +17,11 @@ import { getSandboxConfig, setSandboxConfig, type SandboxConfig } from '../sandb
 import { detectSandboxBackends, resolveSandboxBackend } from '../sandbox/execution-backend';
 import { writeCrashReport, type CrashReportInput } from '../security/crash-reporter';
 import { STATS_PATH, errMsg, setActiveWindow, getActiveWindow } from './shared';
+
+function isDesktopMainFrame(event: IpcMainInvokeEvent): boolean {
+  const window = getActiveWindow();
+  return Boolean(window && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame);
+}
 
 export function registerSystemHandlers(mainWindow: BrowserWindow): void {
   if (mainWindow) {
@@ -152,6 +159,48 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
   });
 
   // ── Voice Dictation (Whisper) ──────────────────────────────────────────────
+  ipcMain.handle('whisper:microphone-access', async (event) => {
+    if (!isDesktopMainFrame(event)) {
+      return { allowed: false, error: 'Voice recording is available in the desktop window.' };
+    }
+    if (process.platform !== 'darwin') return { allowed: true };
+
+    try {
+      const status = systemPreferences.getMediaAccessStatus('microphone');
+      if (status === 'granted') return { allowed: true };
+      if (status === 'denied' || status === 'restricted') return { allowed: false };
+      return { allowed: await systemPreferences.askForMediaAccess('microphone') };
+    } catch {
+      return { allowed: false, error: 'Vibe could not request microphone access from macOS.' };
+    }
+  });
+
+  ipcMain.handle('whisper:transcribe-recording', async (event, wav: Uint8Array) => {
+    if (!isDesktopMainFrame(event)) {
+      return { success: false, error: 'Voice recording is available in the desktop window.' };
+    }
+    if (!(wav instanceof Uint8Array) || wav.byteLength <= 44 || wav.byteLength > 2 * 1024 * 1024) {
+      return { success: false, error: 'The recording is empty or too long.' };
+    }
+
+    let directory: string | undefined;
+    try {
+      const { whisperManager } = await import('../whisper-manager');
+      if (!whisperManager.available) {
+        return { success: false, error: 'Install whisper.cpp and its local model to use dictation.' };
+      }
+      directory = await fs.promises.mkdtemp(join(tmpdir(), 'vibe-dictation-'));
+      const audioPath = join(directory, 'recording.wav');
+      await fs.promises.writeFile(audioPath, wav, { mode: 0o600 });
+      const { text, error } = await whisperManager.transcribe(audioPath);
+      return { success: !error, text, error };
+    } catch (_err) {
+      return { success: false, error: 'Vibe could not transcribe this recording.' };
+    } finally {
+      if (directory) await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
   ipcMain.handle('whisper:transcribe', async (_event, audioPath: string) => {
     try {
       const { whisperManager } = await import('../whisper-manager');

@@ -204,7 +204,8 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('pty:create', async (_e, cwd?: string, command?: string, customSessionName?: string) => {
     try {
       const id = crypto.randomUUID();
-      const shell = process.env.SHELL || (process.platform === 'win32' ? 'powershell.exe' : 'bash');
+      const windows = process.platform === 'win32';
+      const shell = windows ? 'powershell.exe' : (process.env.SHELL || 'bash');
       const finalCommand = command;
 
       // Resolve cwd: prefer the provided path, fall back to app working directory, then home
@@ -213,11 +214,13 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
       // Use TMUX for built-in terminal persistence
       const sessionName = customSessionName || `vibe-term-${id.slice(0, 8)}`;
       let useTmux = false;
-      try {
-        execFileSync('tmux', ['-V'], { stdio: 'ignore' });
-        useTmux = true;
-      } catch {
-        log.warn('[pty:create] tmux not found, falling back to raw shell');
+      if (!windows) {
+        try {
+          execFileSync('tmux', ['-V'], { stdio: 'ignore' });
+          useTmux = true;
+        } catch {
+          log.warn('[pty:create] tmux not found, falling back to raw shell');
+        }
       }
 
       let ptyArgs: string[];
@@ -236,7 +239,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         if (finalCommand) {
           // When no tmux, just run the command in the shell (as login shell for PATH)
           executable = shell;
-          ptyArgs = ['-l', '-c', finalCommand];
+          ptyArgs = windows ? ['-NoProfile', '-Command', finalCommand] : ['-l', '-c', finalCommand];
         } else {
           executable = shell;
           ptyArgs = [];

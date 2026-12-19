@@ -874,6 +874,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   clipboardReadImage: () => ipcRenderer.invoke('clipboard:read-image'),
 
   // ─── Voice Dictation (Whisper) ──────────────────────────────────────────────
+  whisperMicrophoneAccess: () => ipcRenderer.invoke('whisper:microphone-access'),
+  whisperTranscribeRecording: (wav: Uint8Array) => ipcRenderer.invoke('whisper:transcribe-recording', wav),
   whisperTranscribe: (audioPath: string) => ipcRenderer.invoke('whisper:transcribe', audioPath),
   whisperStatus:               ()                                      => ipcRenderer.invoke('whisper:status'),
 

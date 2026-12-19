@@ -1,0 +1,88 @@
+name: Native desktop smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Terminal and dictation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15]
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install and build Vibe for the runner
+        shell: bash
+        run: |
+          node --test scripts/setup.test.cjs
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            npm run setup:desktop
+          else
+            npm run setup
+          fi
+
+      - name: Prepare the Linux display and Electron sandbox helper
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          fi
+          sudo install -o root -g root -m 4755 node_modules/electron/dist/chrome-sandbox /usr/local/lib/vibe-ci-chrome-sandbox
+          echo 'CHROME_DEVEL_SANDBOX=/usr/local/lib/vibe-ci-chrome-sandbox' >> "$GITHUB_ENV"
+
+      - name: Check out whisper.cpp and its prerecorded speech sample
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: 9386f239401074690479731c1e41683fbbeac557
+          path: smoke-assets/whisper
+          persist-credentials: false
+
+      - name: Build native Whisper and verify the model fixture
+        shell: bash
+        run: |
+          cmake_options=(
+            -DCMAKE_BUILD_TYPE=Release
+            -DBUILD_SHARED_LIBS=OFF
+            -DGGML_NATIVE=OFF
+            -DGGML_METAL=OFF
+            -DWHISPER_BUILD_TESTS=OFF
+          )
+          cmake -S smoke-assets/whisper -B smoke-assets/build "${cmake_options[@]}"
+          cmake --build smoke-assets/build --config Release --target whisper-cli --parallel 2
+          model_url=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+          curl --fail --location --silent --show-error --retry 3 "$model_url" -o smoke-assets/ggml-base.en.bin
+          node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); const digest = crypto.createHash("sha256").update(fs.readFileSync("smoke-assets/ggml-base.en.bin")).digest("hex"); if (digest !== "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002") throw new Error("Whisper model checksum mismatch");'
+
+      - name: Start Vibe and verify native terminal and dictation
+        shell: bash
+        run: |
+          args=(smoke-assets/ggml-base.en.bin smoke-assets/whisper/samples/jfk.wav)
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            node scripts/smoke-desktop.cjs smoke-assets/build/bin/Release/whisper-cli.exe "${args[@]}"
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            xvfb-run -a node scripts/smoke-desktop.cjs smoke-assets/build/bin/whisper-cli "${args[@]}"
+          else
+            node scripts/smoke-desktop.cjs smoke-assets/build/bin/whisper-cli "${args[@]}"
+          fi
