@@ -626,7 +626,7 @@ export interface ElectronAPI {
   spawn:        (cmd: string, args: string[], opts: Record<string, unknown>) => Promise<IpcResult>;
 
   // ─── PTY ──────────────────────────────────────────────────────────────────
-  ptyCreate:    (cwd?: string, command?: string, sessionName?: string) => Promise<IpcResult>;
+  ptyCreate:    (cwd?: string, command?: string | { filePath: string }, sessionName?: string) => Promise<IpcResult>;
   ptyWrite:     (id: string, data: string)                          => Promise<IpcResult>;
   ptyResize:    (id: string, cols: number, rows: number)            => Promise<IpcResult>;
   ptyKill:      (id: string)                                        => Promise<IpcResult>;

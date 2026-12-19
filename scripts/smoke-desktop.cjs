@@ -90,6 +90,22 @@ async function verifyDesktop(window, profile, recording) {
   await waitFor(window, 'Orchestrator Dictate control', () => Boolean(document.querySelector('button[aria-label="Dictate prompt"]')));
   await inWindow(window, () => document.querySelector('button[title="Skip tour (Esc)"]')?.click());
 
+  // Verify the selected file actually runs, not only that the PTY opens.
+  const filePath = path.join(profile, "O'Brien terminal check.cjs");
+  const marker = path.join(profile, 'file-ran.txt');
+  fs.writeFileSync(filePath, "require('node:fs').writeFileSync('file-ran.txt', __filename)");
+  const result = await inWindow(window, (cwd, filePath) =>
+    window.electronAPI.ptyCreate(cwd, { filePath }), profile, filePath);
+  assert.ok(result.success, result.error);
+  try {
+    for (let i = 0; i < 150 && !fs.existsSync(marker); i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(fs.readFileSync(marker, 'utf8'), fs.realpathSync(filePath));
+  } finally {
+    await inWindow(window, id => window.electronAPI.ptyKill(id), result.id);
+  }
+
   const terminalCommand = process.platform === 'win32'
     ? "Write-Output ('VIBE_' + 'TERMINAL_SMOKE')\r"
     : "printf '%s%s\\n' VIBE_ TERMINAL_SMOKE\r";
@@ -138,9 +154,9 @@ async function verifyDesktop(window, profile, recording) {
     field.focus();
   }, fs.readFileSync(recording).toString('base64'));
 
-  const draftPrefix = 'Existing editable draft.';
+  const draftPrefix = 'Existing editable draft.  \n```text\n';
   window.webContents.insertText(draftPrefix);
-  await waitFor(window, 'existing draft', () => document.querySelector('textarea[data-agent-input]')?.value === 'Existing editable draft.');
+  await waitFor(window, 'existing draft', () => document.querySelector('textarea[data-agent-input]')?.value === 'Existing editable draft.  \n```text\n');
   await inWindow(window, () => document.querySelector('button[aria-label="Dictate prompt"]').click());
   await waitFor(window, 'recording to start', () => Boolean(document.querySelector('button[aria-label="Stop recording"]')));
   await waitFor(window, 'fixture audio to finish', () => document.documentElement.dataset.smokeAudioEnded === 'true');
@@ -154,5 +170,6 @@ async function verifyDesktop(window, profile, recording) {
     const field = document.querySelector('textarea[data-agent-input]');
     return !field.readOnly && !field.disabled && Boolean(document.querySelector('button[title="Send"]:enabled'));
   }), 'The transcript must remain editable and wait for Send');
+  assert.deepEqual(fs.readdirSync(path.join(profile, 'electron', 'dictation-tmp')), []);
   console.log(`Desktop dictation passed on ${process.platform}/${process.arch}`);
 }

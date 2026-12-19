@@ -26,7 +26,6 @@ import BottomPanelComponent from './components/BottomPanel';
 import { useOrchestratorStore, selectIsOrchestratorActive } from './stores/orchestratorStore';
 import WalkthroughOverlay from './components/Walkthrough/WalkthroughOverlay';
 import { FirstRunSetup } from './components/Setup/FirstRunSetup';
-import { shellQuote } from './utils/shellQuote';
 import { applyThemeToDocument } from './utils/theme';
 // Lazy panel imports — only loaded when first activated
 const CodeEditor         = lazy(() => import('./components/Editor/CodeEditor'));
@@ -673,20 +672,9 @@ const App: React.FC = () => {
     const handleRunInTerminal = (e: Event) => {
       const detail = (e as CustomEvent).detail as { filePath?: string; command?: string } | undefined;
       switchBottomPanel('terminal');
-      let cmd = detail?.command ?? '';
-      if (!cmd && detail?.filePath) {
-        const fp = detail.filePath;
-        const q = shellQuote(fp);
-        if (fp.endsWith('.py')) cmd = `python3 ${q}`;
-        else if (fp.endsWith('.js') || fp.endsWith('.mjs') || fp.endsWith('.cjs')) cmd = `node ${q}`;
-        else if (fp.endsWith('.ts') || fp.endsWith('.tsx')) cmd = `npx tsx ${q}`;
-        else if (fp.endsWith('.sh') || fp.endsWith('.bash')) cmd = `bash ${q}`;
-        else if (fp.endsWith('.rb')) cmd = `ruby ${q}`;
-        else if (fp.endsWith('.go')) cmd = `go run ${q}`;
-        else cmd = q;
-      }
+      const cmd = detail?.command || (detail?.filePath ? { filePath: detail.filePath } : undefined);
       if (cmd) {
-        const name = detail?.filePath ? detail.filePath.split('/').pop() || 'Run' : 'Run';
+        const name = detail?.filePath?.split(/[\\/]/).pop() || 'Run';
         setTimeout(() => {
           window.dispatchEvent(new CustomEvent('launch-custom-terminal-tab', { detail: { command: cmd, name } }));
         }, 100);

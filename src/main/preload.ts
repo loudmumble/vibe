@@ -73,7 +73,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   spawn:          (cmd: string, args: string[], opts: Record<string, unknown>)=> ipcRenderer.invoke('shell:spawn', cmd, args, opts),
 
   // PTY
-  ptyCreate:      (cwd?: string, command?: string, sessionName?: string) => ipcRenderer.invoke('pty:create', cwd, command, sessionName),
+  ptyCreate:      (cwd?: string, command?: string | { filePath: string }, sessionName?: string) => ipcRenderer.invoke('pty:create', cwd, command, sessionName),
   ptyWrite:       (id: string, data: string)              => ipcRenderer.invoke('pty:write', id, data),
   ptyResize:      (id: string, cols: number, rows: number)=> ipcRenderer.invoke('pty:resize', id, cols, rows),
   ptyKill:        (id: string)                            => ipcRenderer.invoke('pty:kill', id),

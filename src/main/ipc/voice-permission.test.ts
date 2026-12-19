@@ -13,7 +13,7 @@ const state = vi.hoisted(() => {
 });
 
 vi.mock('electron', () => ({
-  app: { on: vi.fn() },
+  app: { on: vi.fn(), getPath: () => 'mock-profile' },
   ipcMain: { handle: (name: string, fn: (event: unknown) => Promise<unknown>) => state.handlers.set(name, fn) },
   systemPreferences: { getMediaAccessStatus: state.status, askForMediaAccess: state.ask },
 }));
@@ -65,4 +65,9 @@ describe('Orchestrator microphone permission', () => {
     expect(state.status).not.toHaveBeenCalled();
     expect(state.ask).not.toHaveBeenCalled();
   });
+});
+
+it.each(['whisper:transcribe', 'whisper:transcribe-recording'])('rejects subframe calls to %s', async channel => {
+  await expect(state.handlers.get(channel)!({ ...mainFrame, senderFrame: {} }))
+    .resolves.toMatchObject({ success: false, error: expect.stringContaining('desktop window') });
 });

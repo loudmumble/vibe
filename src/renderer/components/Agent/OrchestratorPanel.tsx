@@ -30,6 +30,7 @@ import SlashCommandPalette, {
   type SlashCommandItem,
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
+import { appendDictation } from './appendDictation';
 import { PromptDictation } from './PromptDictation';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
@@ -3531,7 +3532,7 @@ useEffect(() => {
                   <PromptDictation
                     key={activeSessionId ?? ''}
                     onTranscript={text => {
-                      setOrchInput(draft => draft.trimEnd() ? `${draft.trimEnd()} ${text}` : text);
+                      setOrchInput(draft => appendDictation(draft, text));
                       setSlashDismissed(true);
                       orchInputRef.current?.focus();
                     }}

@@ -1017,6 +1017,10 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
         provideCodeLenses: (model) => {
           const lang = model.getLanguageId();
           const code = model.getValue();
+          // Monaco interprets a Windows drive letter as a URI scheme. Keep the original path.
+          const runPath = useEditorStore.getState().files.find(file =>
+            file.path && monaco.Uri.parse(file.path).toString() === model.uri.toString()
+          )?.path ?? model.uri.fsPath;
           const lenses: Array<{
             range: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number };
             id: string;
@@ -1026,7 +1030,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
           for (const s of extractSymbols(code, lang).filter(sym => sym.kind === 'function')) {
             const range = { startLineNumber: s.line, startColumn: 1, endLineNumber: s.line, endColumn: 1 };
             if (s.name === 'main' || s.name === 'exploit') {
-              lenses.push({ range, id: `run-${s.line}`, command: { id: 'vibe.runInTerminal', title: '▶ Run in Terminal', arguments: [model.uri.path] } });
+              lenses.push({ range, id: `run-${s.line}`, command: { id: 'vibe.runInTerminal', title: '▶ Run in Terminal', arguments: [runPath] } });
             }
             lenses.push({ range, id: `debug-${s.line}`, command: { id: 'vibe.debugFunction', title: '🐛 Debug', arguments: [model.uri.path, s.name] } });
           }
@@ -1038,7 +1042,7 @@ const CodeEditor: React.FC<CodeEditorProps> = ({ splitFileId } = {}) => {
                 lenses.push({
                   range: { startLineNumber: i + 1, startColumn: 1, endLineNumber: i + 1, endColumn: 1 },
                   id: `runmain-${i}`,
-                  command: { id: 'vibe.runInTerminal', title: '▶ Run in Terminal', arguments: [model.uri.path] },
+                  command: { id: 'vibe.runInTerminal', title: '▶ Run in Terminal', arguments: [runPath] },
                 });
               }
             });

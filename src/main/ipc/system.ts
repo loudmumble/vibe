@@ -1,8 +1,7 @@
 import { app, ipcMain, BrowserWindow, shell, clipboard, systemPreferences, type IpcMainInvokeEvent } from 'electron';
 import { execFile } from 'child_process';
 import * as fs from 'fs';
-import { tmpdir } from 'os';
-import { join } from 'path';
+import { recordingFiles } from './recording-files';
 import { restartApiServer, stopApiServer, apiServerStatus } from '../api-server';
 import {
   loadMobileServerConfig,
@@ -158,6 +157,9 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
     }
   });
 
+  const recordings = recordingFiles(app.getPath('userData'));
+  void recordings.recover();
+
   // ── Voice Dictation (Whisper) ──────────────────────────────────────────────
   ipcMain.handle('whisper:microphone-access', async (event) => {
     if (!isDesktopMainFrame(event)) {
@@ -183,25 +185,22 @@ export function registerSystemHandlers(mainWindow: BrowserWindow): void {
       return { success: false, error: 'The recording is empty or too long.' };
     }
 
-    let directory: string | undefined;
     try {
       const { whisperManager } = await import('../whisper-manager');
       if (!whisperManager.available) {
         return { success: false, error: 'Install whisper.cpp and its local model to use dictation.' };
       }
-      directory = await fs.promises.mkdtemp(join(tmpdir(), 'vibe-dictation-'));
-      const audioPath = join(directory, 'recording.wav');
-      await fs.promises.writeFile(audioPath, wav, { mode: 0o600 });
-      const { text, error } = await whisperManager.transcribe(audioPath);
+      const { text, error } = await recordings.withAudio(wav, file => whisperManager.transcribe(file));
       return { success: !error, text, error };
     } catch (_err) {
       return { success: false, error: 'Vibe could not transcribe this recording.' };
-    } finally {
-      if (directory) await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {});
     }
   });
 
-  ipcMain.handle('whisper:transcribe', async (_event, audioPath: string) => {
+  ipcMain.handle('whisper:transcribe', async (event, audioPath: string) => {
+    if (!isDesktopMainFrame(event)) {
+      return { success: false, error: 'Transcription is available in the desktop window.' };
+    }
     try {
       const { whisperManager } = await import('../whisper-manager');
       if (!whisperManager.available) {
