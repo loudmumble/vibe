@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -10,9 +11,9 @@ export default defineConfig({
     setupFiles: ['src/renderer/test-setup.ts'],
     // Mock electron and native modules since we're testing in Node
     alias: {
-      electron: new URL('./src/test-utils/electron-mock.ts', import.meta.url).pathname,
-      'electron-log': new URL('./src/test-utils/electron-log-mock.ts', import.meta.url).pathname,
-      'node-pty': new URL('./src/test-utils/node-pty-mock.ts', import.meta.url).pathname,
+      electron: fileURLToPath(new URL('./src/test-utils/electron-mock.ts', import.meta.url)),
+      'electron-log': fileURLToPath(new URL('./src/test-utils/electron-log-mock.ts', import.meta.url)),
+      'node-pty': fileURLToPath(new URL('./src/test-utils/node-pty-mock.ts', import.meta.url)),
     },
   },
 });

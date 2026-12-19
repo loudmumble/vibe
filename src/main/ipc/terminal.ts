@@ -1,3 +1,4 @@
+import { terminalLaunch, type TerminalRequest } from './terminal-launch';
 import { app, ipcMain, BrowserWindow } from 'electron';
 import { spawn, exec, execFile, execFileSync, spawnSync } from 'child_process';
 import * as pty from 'node-pty';
@@ -201,11 +202,13 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
 
   // ─── PTY (real interactive terminal) ─────────────────────────────────────
 
-  ipcMain.handle('pty:create', async (_e, cwd?: string, command?: string, customSessionName?: string) => {
+  ipcMain.handle('pty:create', async (_e, cwd?: string, command?: TerminalRequest, customSessionName?: string) => {
     try {
       const id = crypto.randomUUID();
-      const shell = process.env.SHELL || (process.platform === 'win32' ? 'powershell.exe' : 'bash');
-      const finalCommand = command;
+      const windows = process.platform === 'win32';
+      const launch = terminalLaunch(process.platform, process.env.SHELL, command);
+      const env = buildSafePtyEnv();
+      if (launch.tsFile) env.VIBE_TS_FILE = launch.tsFile;
 
       // Resolve cwd: prefer the provided path, fall back to app working directory, then home
       const resolvedCwd = cwd || process.cwd() || os.homedir();
@@ -213,34 +216,21 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
       // Use TMUX for built-in terminal persistence
       const sessionName = customSessionName || `vibe-term-${id.slice(0, 8)}`;
       let useTmux = false;
-      try {
-        execFileSync('tmux', ['-V'], { stdio: 'ignore' });
-        useTmux = true;
-      } catch {
-        log.warn('[pty:create] tmux not found, falling back to raw shell');
+      if (!windows && typeof command !== 'object') {
+        try {
+          execFileSync('tmux', ['-V'], { stdio: 'ignore' });
+          useTmux = true;
+        } catch {
+          log.warn('[pty:create] tmux not found, falling back to raw shell');
+        }
       }
 
-      let ptyArgs: string[];
-      let executable: string;
-
+      let { executable, args: ptyArgs } = launch;
       if (useTmux) {
         ptyArgs = ['new-session', '-A', '-s', sessionName, '-c', resolvedCwd];
-        if (finalCommand) {
-          // Pass the command to run within the new session using a login shell to ensure PATH is correct
-          ptyArgs.push('bash', '-l', '-c', finalCommand);
-        } else {
-          ptyArgs.push(shell);
-        }
+        if (typeof command === 'string' && command) ptyArgs.push('bash', '-l', '-c', command);
+        else ptyArgs.push(executable);
         executable = 'tmux';
-      } else {
-        if (finalCommand) {
-          // When no tmux, just run the command in the shell (as login shell for PATH)
-          executable = shell;
-          ptyArgs = ['-l', '-c', finalCommand];
-        } else {
-          executable = shell;
-          ptyArgs = [];
-        }
       }
 
       const ptyProc = pty.spawn(executable, ptyArgs, {
@@ -248,7 +238,7 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
         cols: 100,
         rows: 30,
         cwd: resolvedCwd,
-        env: buildSafePtyEnv(),
+        env,
       });
       ptyProc.onData((data) => {
         sendToActiveWindow('pty:data', id, data);

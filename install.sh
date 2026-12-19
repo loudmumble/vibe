@@ -3,7 +3,7 @@
 # Vibe — One-Command Setup Wizard
 # ============================================================================
 # Supports: Arch Linux, Kali Linux, Ubuntu, Debian, Pop!_OS, Fedora
-# Windows:  Detects WSL and guides accordingly
+# macOS: native desktop. Windows: install.ps1 or Linux setup under WSL.
 #
 # Usage:
 #   ./install.sh               Full install (default; non-interactive)
@@ -19,6 +19,27 @@ set -euo pipefail
 # ─── Constants ───────────────────────────────────────────────────────────────
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$(uname -s)" == Darwin ]]; then
+    cd "$SCRIPT_DIR"
+    for arg in "$@"; do
+        case "$arg" in
+            --minimal) ;;
+            --help|-h) echo "macOS desktop: npm run setup [-- --minimal]. Launch with npm start."; exit 0 ;;
+            *) echo "Unsupported macOS setup option: $arg" >&2; exit 2 ;;
+        esac
+    done
+    for cmd in node npm python3; do
+        command -v "$cmd" >/dev/null || { echo "Missing $cmd. Install Node.js 24 with npm and Python 3." >&2; exit 1; }
+    done
+    node -e 'if (parseInt(process.versions.node) < 22 || (parseInt(process.versions.node) === 22 && +process.versions.node.split(".")[1] < 12)) process.exit(1)' || {
+        echo "Use Node.js 22.12 or newer (24 recommended)." >&2; exit 1;
+    }
+    xcrun --find clang >/dev/null || { echo "Install Xcode Command Line Tools with xcode-select --install." >&2; exit 1; }
+    PUPPETEER_SKIP_DOWNLOAD=true npm run setup:desktop
+    echo "Vibe built. Run npm start from the checkout."
+    exit 0
+fi
+
 # Single source of truth: package.json version (no duplicate VERSION file).
 VIBE_VERSION="v$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/package.json" 2>/dev/null | head -1)"
 [ "$VIBE_VERSION" = "v" ] && VIBE_VERSION="v0.0.0"

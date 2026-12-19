@@ -6,14 +6,37 @@ Complete installation instructions for development, production builds, and packa
 
 ## Quick Start (One Command)
 
-Clone the repo and run the setup wizard — it handles everything:
+Install Git and Node.js with npm, then run the same command on Linux, macOS and native Windows. On Windows, Command Prompt works even when PowerShell blocks npm.ps1.
 
-```bash
+```sh
 git clone https://github.com/loudmumble/vibe.git
 cd vibe
-chmod +x install.sh
-./install.sh
+npm run setup
 ```
+
+Node detects the host. Linux and WSL use the existing distro installer. macOS and Windows build the Electron desktop from the lockfile, replacing the checkout’s node_modules. Close Vibe before rebuilding. No release certificate or administrator account is needed for the native desktop build. Run **`npm start`** in the checkout to launch it.
+
+| Host | Prerequisites and direct entry point |
+| --- | --- |
+| macOS | Native Node.js 24 recommended (minimum 22.12), Python 3 and Xcode Command Line Tools (`xcode-select --install`). Direct command `./install.sh`. |
+| Windows | Node.js 24 recommended (minimum 22.12) and Windows PowerShell. For native compilation install Python 3 and Visual Studio 2022 Build Tools with Desktop development with C++ and the Windows SDK. Direct command `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` applies only to that process. |
+| Linux / WSL | Use Linux Node.js 20–22 and Bash. Direct command `./install.sh` can bootstrap Node. See below for system changes. |
+
+Use `npm run setup -- --help` for platform options. `npm run setup:minimal` selects Linux core dependencies and the same desktop build on macOS and Windows. Other Linux flags do not apply on native desktop installs.
+
+The integrated terminal uses node-pty. The separate Rust mux is optional for the desktop. On macOS with Rust and Cargo installed, run `npm run build:mux` for the Unix socket backend. Native Windows setup skips that backend.
+
+### Optional local dictation
+
+Install [whisper.cpp](https://github.com/ggml-org/whisper.cpp#quick-start) for your machine. Copy [ggml-base.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin) to `.cache/vibe/whisper-models/` under your home directory. Create missing folders first.
+
+- **macOS arm64 or x64** — install `whisper-cpp` with Homebrew or put `whisper-cli` in `~/.local/bin/`.
+- **Linux arm64 or x64** — place executable `whisper-cli` in `~/.local/bin/`, `/usr/local/bin/` or `/usr/bin/`.
+- **Windows x64** — copy `whisper-cli.exe` and its required DLLs into `%USERPROFILE%\.local\bin`. The model belongs in `%USERPROFILE%\.cache\vibe\whisper-models`.
+
+Restart Vibe, open Orchestrator and choose Dictate. Allow microphone access, speak and stop. Check that the draft remains editable until you press Send.
+
+## Linux and WSL setup
 
 `./install.sh` auto-detects your distro and does the full install non-interactively: system dependencies,
 Node.js 20–22 LTS verification (auto-downgrading incompatible Node 24+ runtimes where native addons fail

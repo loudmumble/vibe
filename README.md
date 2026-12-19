@@ -33,8 +33,12 @@ Originally inspired by opencode and massively grown over time, absorbed numerous
 ```bash
 git clone https://github.com/loudmumble/vibe.git
 cd vibe
-./install.sh
+npm run setup
 ```
+
+Install Git and Node.js with npm first. Setup detects Linux (including WSL), macOS or native Windows. Use Node 24 for macOS and Windows, then launch with `npm start`. See [native build prerequisites and optional dictation](INSTALL.md) before installing.
+
+**Linux and WSL**
 
 `install.sh` detects your distro (Arch, Kali, Ubuntu, Debian, Fedora), installs dependencies (including Node.js 20–22 LTS ceiling enforcement and optional Zig toolchain setup), builds TypeScript + Vite frontend, VibeMux (with its in-house Rust VT engine), and the agent tool runner, creates the `vibe-agent` service account that agent tools run as, packages an AppImage and .deb, and optionally sets up Ollama. A bare `./install.sh` does the full install; flags only customize it.
 

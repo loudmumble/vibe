@@ -323,6 +323,8 @@ export interface ElectronAPI {
   clipboardReadImage: () => Promise<{ success: boolean; hasImage: boolean; dataUrl?: string; error?: string }>;
 
   // Voice Dictation (Whisper)
+  whisperMicrophoneAccess: () => Promise<{ allowed: boolean; error?: string }>;
+  whisperTranscribeRecording: (wav: Uint8Array) => Promise<{ success: boolean; text?: string; error?: string }>;
   whisperTranscribe: (audioPath: string) => Promise<{ success: boolean; text?: string; error?: string }>;
   whisperStatus:      () => Promise<{ success: boolean; available: boolean; error?: string }>;
 
@@ -624,7 +626,7 @@ export interface ElectronAPI {
   spawn:        (cmd: string, args: string[], opts: Record<string, unknown>) => Promise<IpcResult>;
 
   // ─── PTY ──────────────────────────────────────────────────────────────────
-  ptyCreate:    (cwd?: string, command?: string, sessionName?: string) => Promise<IpcResult>;
+  ptyCreate:    (cwd?: string, command?: string | { filePath: string }, sessionName?: string) => Promise<IpcResult>;
   ptyWrite:     (id: string, data: string)                          => Promise<IpcResult>;
   ptyResize:    (id: string, cols: number, rows: number)            => Promise<IpcResult>;
   ptyKill:      (id: string)                                        => Promise<IpcResult>;

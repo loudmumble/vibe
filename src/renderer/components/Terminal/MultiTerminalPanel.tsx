@@ -66,7 +66,7 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
     };
   }, []);
 
-  const createTerminal = useCallback(async (customCommand?: string, customName?: string) => {
+  const createTerminal = useCallback(async (customCommand?: string | { filePath: string }, customName?: string) => {
     const id     = `term-${Date.now()}`;
     const name   = customName || `Terminal ${termCounter}`;
     if (!customName) setTermCounter(c => c + 1);
@@ -120,7 +120,7 @@ const MultiTerminalPanel: React.FC<Props> = ({ initialCwd }) => {
   // Listen for launch events
   useEffect(() => {
     const handleLaunchCustom = (e: Event) => {
-      const detail = (e as CustomEvent).detail as { command: string; name: string };
+      const detail = (e as CustomEvent).detail as { command: string | { filePath: string }; name: string };
       if (detail?.command) {
         void createTerminal(detail.command, detail.name || 'Terminal');
       }
