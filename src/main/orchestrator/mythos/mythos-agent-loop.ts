@@ -145,10 +145,10 @@ export class MythosAgentLoop {
 
   // ─── Loop-guard state ───────────────────────────────────────────────────────
   private recentToolSignatures: string[] = [];
-  private readonly DOOM_LOOP_THRESHOLD = 3;
+  private readonly DOOM_LOOP_THRESHOLD = 5;
   private consecutiveErrorCount = 0;
   private consecutiveReadOnlyIters = 0;
-  private static readonly READ_ONLY_LOOP_THRESHOLD = 15;
+  private static readonly READ_ONLY_LOOP_THRESHOLD = 40;
   // Coda stall guard: consecutive outer iterations where the Coda produced
   // only text (no tool calls, no explicit signal). Each outer iteration burns
   // a full Prelude+Recurrence+Coda cycle — stopping early saves significant compute.
@@ -568,11 +568,12 @@ export class MythosAgentLoop {
       const continueTasks = AgentLoop.parseTaskList(finalResult.text ?? '');
       const hasIncompleteTasks = continueTasks.some((t) => t.status !== 'completed');
 
-      if (normalizedText.length > 0 && (planMode || (!ralphLoop && !hasIncompleteTasks))) {
+      // In normal mode (!ralphLoop) or Plan Mode, let the model decide when a task is done.
+      if (normalizedText.length > 0 && (planMode || !ralphLoop)) {
         log.info(
           planMode
             ? '[OpenMythos] Plan Mode text-only response — stopping cleanly'
-            : '[OpenMythos] Text-only response with no incomplete tasks — stopping cleanly',
+            : '[OpenMythos] Text-only response in normal mode — stopping cleanly',
         );
         break;
       }
@@ -605,16 +606,18 @@ export class MythosAgentLoop {
         break;
       }
       if (ralphLoop) ralphIteration++;
-      const taskListBlock = hasIncompleteTasks
-        ? '\n\nCurrent task list (for reference — keep working through it):\n' +
+      const taskListBlock = ralphLoop && hasIncompleteTasks
+        ? '\n\nCurrent task list (for reference):\n' +
           continueTasks.map(t => '- [' + (t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ') + '] ' + t.content).join('\n')
         : '';
       const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxLabel}] ` : '';
-      const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
+      const nudgeBody = normalizedText.length === 0
+        ? 'Your last response was empty. Please reply with your next tool call or final answer.'
+        : 'If there are remaining steps, continue with the next one. If the task is already complete, reply with <promise>DONE</promise> to finish. If you need user input or a decision first, emit <ask_user>your question</ask_user>.';
       this.sessionManager.appendMessage({
         id: crypto.randomUUID(),
         role: 'user',
-        content: `${ralphPrefix}${emptyNote}Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>. If you need the user's permission, a decision, or clarification before continuing — including "should I proceed?" or any work the user scoped as read-only/approval-first — you MUST output <ask_user>your question here</ask_user> now. A plain-text question is IGNORED and this loop will continue without an answer.${taskListBlock}`,
+        content: `${ralphPrefix}${nudgeBody}${taskListBlock}`,
         agentId,
         timestamp: Date.now(),
       });

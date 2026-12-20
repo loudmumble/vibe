@@ -33,9 +33,9 @@ import type { ProviderRegistry } from '../providers/registry';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const DOOM_LOOP_THRESHOLD = 3;
+const DOOM_LOOP_THRESHOLD = 5;
 const MAX_DOOM_RECOVERIES = 2;
-const READ_ONLY_LOOP_THRESHOLD = 15;
+const READ_ONLY_LOOP_THRESHOLD = 40;
 
 /** Tools that are read-only in ClaudeCode */
 const CC_READ_ONLY_TOOLS = new Set([

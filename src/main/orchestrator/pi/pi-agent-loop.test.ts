@@ -251,6 +251,76 @@ describe('PiAgentLoop', () => {
       expect(doneEvents[0]).toMatchObject({ type: 'done', doneReason: 'stop' });
     });
 
+    it('stops cleanly on plain text-only response in normal mode without nudging even when an earlier task_list had unchecked items', async () => {
+      const { provider, requests } = makeMockProvider([
+        [
+          {
+            type: 'text',
+            text: '<task_list><task status="in_progress">Check config</task><task status="pending">Summarize findings</task></task_list>',
+          },
+          {
+            type: 'tool_calls',
+            toolCalls: [{ id: 'tc-cfg', name: 'read_file', arguments: { path: 'config.json' } }],
+          },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        [
+          {
+            type: 'text',
+            text: 'All done! Here are the findings.\n\nOptional follow-ups:\n- [ ] Add extra logging later\n⬜ Consider caching',
+          },
+          { type: 'done', doneReason: 'stop' },
+        ],
+        [
+          { type: 'text', text: 'Should never be nudged.' },
+          { type: 'done', doneReason: 'stop' },
+        ],
+      ]);
+      const { loop, events } = makeHarness({
+        provider,
+        tools: [
+          {
+            id: 'read_file',
+            description: 'Read a file',
+            parameters: [{ name: 'path', type: 'string', description: 'path', required: true }],
+            execute: async () => ({ success: true, output: '{"ok":true}' }),
+          },
+        ],
+      });
+
+      await loop.run({
+        requestId: 'req-normal-stale-tasks-stop',
+        agentId: 'build',
+        userMessage: 'Inspect config and report findings',
+        approvalMode: 'autoApproveAll',
+      });
+
+      expect(requests).toHaveLength(2);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({ type: 'done', doneReason: 'stop' });
+    });
+
+    it('stops cleanly after 3 consecutive empty responses in normal mode without looping indefinitely', async () => {
+      const emptyTurn: ProviderStreamChunk[] = [{ type: 'done', doneReason: 'stop' }];
+      const { provider, requests } = makeMockProvider([emptyTurn, emptyTurn, emptyTurn, emptyTurn, emptyTurn]);
+      const { loop, events } = makeHarness({ provider });
+
+      await loop.run({
+        requestId: 'req-empty-cap',
+        agentId: 'build',
+        userMessage: 'Hello',
+        maxIterOverride: 10,
+      });
+
+      // Initial empty reply + 3 recovery attempts = 4 provider calls, then error stop
+      expect(requests).toHaveLength(4);
+      expect(events.some((e) => e.type === 'error' && e.error.includes('empty responses'))).toBe(true);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({ type: 'done', doneReason: 'error' });
+    });
+
     it('stops cleanly on plain text-only response in Plan Mode without nudging', async () => {
       const { provider, requests } = makeMockProvider([
         [
@@ -660,9 +730,9 @@ describe('PiAgentLoop', () => {
       expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(true);
     });
 
-    it('injects a non-stopping COURSE CORRECTION nudge after 6 turns of identical boilerplate text without file edits', async () => {
+    it('injects a non-stopping COURSE CORRECTION nudge after 10 turns of identical boilerplate text without file edits', async () => {
       const { provider, requests } = makeMockProvider([
-        ...Array.from({ length: 6 }, (_, i) => [
+        ...Array.from({ length: 10 }, (_, i) => [
           {
             type: 'text' as const,
             text: "I'll continue resolving all issues systematically to bring this project to A+ grade.",
@@ -705,9 +775,11 @@ describe('PiAgentLoop', () => {
         approvalMode: 'autoApproveAll',
       });
 
-      // Turn 7 should have received the COURSE CORRECTION user nudge
+      // Turn 11 should have received the COURSE CORRECTION user nudge (not earlier at turn 7)
       const turn7Messages = requests[6]?.messages ?? [];
-      expect(turn7Messages.some((m) => m.role === 'user' && m.content.includes('COURSE CORRECTION:'))).toBe(true);
+      expect(turn7Messages.some((m) => m.role === 'user' && m.content.includes('COURSE CORRECTION:'))).toBe(false);
+      const turn11Messages = requests[10]?.messages ?? [];
+      expect(turn11Messages.some((m) => m.role === 'user' && m.content.includes('COURSE CORRECTION:'))).toBe(true);
       // Should NOT have terminated as doom_loop
       const doneEvents = events.filter((e) => e.type === 'done');
       expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(false);
@@ -826,8 +898,10 @@ describe('PiAgentLoop', () => {
       expect(engine.isDoomLoop([{ id: '2', name: 'bash', arguments: { command: `${longPrefix}file2.js\nconsole.log(2);\nEOF` } }])).toBe(false);
       expect(engine.isDoomLoop([{ id: '3', name: 'bash', arguments: { command: `${longPrefix}file3.js\nconsole.log(3);\nEOF` } }])).toBe(false);
 
-      // Identical calls 3 times in a row still trigger
+      // Identical calls 5 times in a row still trigger (relaxed from 3)
       const sameCmd = { id: 'x', name: 'bash', arguments: { command: `${longPrefix}same.js\nconsole.log(0);\nEOF` } };
+      expect(engine.isDoomLoop([sameCmd])).toBe(false);
+      expect(engine.isDoomLoop([sameCmd])).toBe(false);
       expect(engine.isDoomLoop([sameCmd])).toBe(false);
       expect(engine.isDoomLoop([sameCmd])).toBe(false);
       expect(engine.isDoomLoop([sameCmd])).toBe(true);
@@ -897,8 +971,8 @@ describe('PiAgentLoop', () => {
         approvalMode: 'autoApproveAll',
       });
 
-      // Must stop well before maxIterOverride (3 x 4 = 12 calls), not run all 20 turns
-      expect(callCount).toBeLessThanOrEqual(12);
+      // Must stop well before maxIterOverride (3 x 5 = 15 calls), not run all 20 turns
+      expect(callCount).toBeLessThanOrEqual(15);
       const doneEvents = events.filter((e) => e.type === 'done');
       expect(doneEvents.some((e) => e.doneReason === 'doom_loop')).toBe(true);
 
@@ -928,6 +1002,11 @@ describe('PiAgentLoop', () => {
           { type: 'done', doneReason: 'tool_calls' },
         ],
         [
+          { type: 'text', text: '' },
+          { type: 'tool_calls', toolCalls: [{ id: 'p4', name: 'bash', arguments: { command: 'stat internal/cloudfox/engine.go' } }] },
+          { type: 'done', doneReason: 'tool_calls' },
+        ],
+        [
           { type: 'text', text: 'Got it, engine.go does not exist. Here is my plan. <promise>DONE</promise>' },
           { type: 'done', doneReason: 'stop' },
         ],
@@ -954,7 +1033,9 @@ describe('PiAgentLoop', () => {
               success: false,
               output: String(args.command).startsWith('head')
                 ? "STDERR:\nhead: cannot open 'internal/cloudfox/engine.go' for reading: No such file or directory"
-                : 'cat: internal/cloudfox/engine.go: No such file or directory',
+                : String(args.command).startsWith('stat')
+                  ? "stat: cannot statx 'internal/cloudfox/engine.go': No such file or directory"
+                  : 'cat: internal/cloudfox/engine.go: No such file or directory',
             }),
           },
         ],
@@ -968,15 +1049,15 @@ describe('PiAgentLoop', () => {
         approvalMode: 'autoApproveAll',
       });
 
-      // Turn 4 should have received the targeted missing-path nudge
-      const turn4UserMsgs = (requests[3]?.messages ?? []).filter((m) => m.role === 'user').map((m) => m.content);
-      expect(turn4UserMsgs.some((c) => c.includes('STOP REPEATING:') && c.includes('internal/cloudfox/engine.go'))).toBe(true);
+      // Turn 5 should have received the targeted missing-path nudge (after 4 missing-path probes)
+      const turn5UserMsgs = (requests[4]?.messages ?? []).filter((m) => m.role === 'user').map((m) => m.content);
+      expect(turn5UserMsgs.some((c) => c.includes('STOP REPEATING:') && c.includes('internal/cloudfox/engine.go'))).toBe(true);
       expect(events.some((e) => e.type === 'done' && e.doneReason === 'stop')).toBe(true);
     });
 
     it('still triggers STOP REPEATING and doom_loop stop when repeating the exact same mutating bash command', async () => {
       const { provider, requests } = makeMockProvider(
-        Array.from({ length: 15 }, (_, i) => [
+        Array.from({ length: 18 }, (_, i) => [
           { type: 'text', text: '' },
           {
             type: 'tool_calls',
@@ -1006,7 +1087,7 @@ describe('PiAgentLoop', () => {
         approvalMode: 'autoApproveAll',
       });
 
-      expect(requests.length).toBeLessThanOrEqual(12);
+      expect(requests.length).toBeLessThanOrEqual(15);
       expect(events.some((e) => e.type === 'done' && e.doneReason === 'doom_loop')).toBe(true);
     });
 

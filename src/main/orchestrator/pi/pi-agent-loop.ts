@@ -413,9 +413,9 @@ export class PiAgentLoop {
     const recentArgsSignatures: string[] = [];
     const recentCallKeyTurns: string[][] = [];
     const missingPathHits = new Map<string, number>();
-    const IDENTICAL_TOOL_LOOP_THRESHOLD = 4;
-    const IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD = 4;
-    const MISSING_PATH_LOOP_THRESHOLD = 3;
+    const IDENTICAL_TOOL_LOOP_THRESHOLD = 5;
+    const IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD = 5;
+    const MISSING_PATH_LOOP_THRESHOLD = 4;
     const MAX_TOOL_LOOP_RECOVERIES = 2;
     const CYCLIC_WINDOW_SIZE = 6;
     const MUTATING_TOOLS = new Set([
@@ -424,10 +424,13 @@ export class PiAgentLoop {
     ]);
     // Boilerplate assistant-text repetition tracker (nudge-only, never stops on its own):
     // breaks autoregressive repetition lock-in when a local model repeats the exact same
-    // status line for 6+ consecutive tool turns without editing any file.
+    // status line for 10+ consecutive tool turns without editing any file.
     let lastToolTurnAssistantText = '';
     let consecutiveIdenticalAssistantText = 0;
-    const IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD = 6;
+    const IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD = 10;
+    // Empty-response recovery cap in normal mode so repeated blank replies stop promptly.
+    let consecutiveEmptyResponses = 0;
+    const MAX_CONSECUTIVE_EMPTY_RESPONSES = 3;
 
     const triggerMemoryExtraction = (text: string): void => {
       if (this.memoryStore && text.length > 0 && !signal?.aborted) {
@@ -1117,8 +1120,8 @@ export class PiAgentLoop {
             }
             log.warn(`[PiAgent] Tool doom loop detected (${repeatedTools}${repeatedMissingPath ? `, missing: ${repeatedMissingPath}` : ''}) — recovery nudge ${toolLoopRecoveryCount}/${MAX_TOOL_LOOP_RECOVERIES}`);
             const nudgeContent = hitMissingPathLoop && !hitExactOutputLoop && !hitArgsOnlyLoop
-              ? `STOP REPEATING: \`${repeatedMissingPath}\` does NOT exist (you tried to read or inspect it ${repeatedMissingHits} times). Stop checking for nonexistent files. Use only exact paths returned by list_dir, glob, or search_code, follow the user's original instructions (do NOT edit files if only a review or plan was requested), or respond directly to the user.`
-              : `STOP REPEATING: You just ran \`${repeatedTools}\` with repeated arguments ${hitExactOutputLoop ? IDENTICAL_TOOL_LOOP_THRESHOLD : IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD} times without making progress. Do NOT re-run the same command or query again. Follow the user's original instructions: inspect a different existing file (using exact paths from list_dir/glob/search_code), apply a change only if edits were requested, present your findings/plan directly if you have enough information, or ask for help using <ask_user>...</ask_user>.`;
+              ? `STOP REPEATING: \`${repeatedMissingPath}\` does not exist (checked ${repeatedMissingHits} times). Use only exact paths returned by list_dir, glob, or search_code — or if you already have what you need, present your answer directly to finish.`
+              : `STOP REPEATING: \`${repeatedTools}\` was called with repeated arguments ${hitExactOutputLoop ? IDENTICAL_TOOL_LOOP_THRESHOLD : IDENTICAL_TOOL_ARGS_LOOP_THRESHOLD} times without new results. Try a different approach/path, or if you already have enough information, present your final response directly to finish.`;
             this.sessionManager.appendMessage({
               id: crypto.randomUUID(),
               role: 'user',
@@ -1129,7 +1132,7 @@ export class PiAgentLoop {
           }
 
           // Nudge-only guard against autoregressive boilerplate text lock-in
-          // (e.g. repeating the exact same status sentence 6+ turns without progress).
+          // (e.g. repeating the exact same status sentence 10+ turns without progress).
           const normalizedTurnText = responseText.replace(/\s+/g, ' ').trim();
           if (!doomLoopNudgedThisTurn && normalizedTurnText.length >= 20) {
             if (normalizedTurnText === lastToolTurnAssistantText) {
@@ -1144,7 +1147,7 @@ export class PiAgentLoop {
               this.sessionManager.appendMessage({
                 id: crypto.randomUUID(),
                 role: 'user',
-                content: 'COURSE CORRECTION: You have repeated the exact same status message for 6 turns in a row without making progress. Stop repeating exploratory commands. Follow the user\'s original instructions: inspect a different existing file with read_file, apply a direct change only if edits were requested, or summarize your findings/plan and finish with <promise>DONE</promise>.',
+                content: `COURSE CORRECTION: You have repeated the exact same status message for ${IDENTICAL_TOOL_TEXT_NUDGE_THRESHOLD} turns in a row. If you still have concrete steps left, take a different action; if you already have enough information, summarize your findings and finish.`,
                 agentId,
                 timestamp: Date.now(),
               });
@@ -1194,7 +1197,7 @@ export class PiAgentLoop {
       // Parse from the RAW responseText (the stored/displayed message has task markup
       // stripped, so parsing that would always find nothing). Parse BEFORE the
       // stop/continue decision so task state is always current, and retain the last
-      // non-empty list (lastTasks) for re-injection into the steering nudge below.
+      // non-empty list (lastTasks) for optional reference in Ralph-Loop mode.
       {
         // An update_task_list call is the model's explicit report; otherwise
         // read a <task_list> (or checkbox list) from the reply text as before.
@@ -1215,17 +1218,12 @@ export class PiAgentLoop {
       // ── TOOL-CALL PATH: always continue ─────────────────────────────────────
       // When the model executed tool calls this iteration, the loop must continue
       // so the model can see the tool results and decide on the next action.
-      // DO NOT fall through to the text-only stop logic below — that path is only
-      // correct when the model produced text with NO tool calls (pure answer).
       if (toolCalls.length > 0) {
+        consecutiveEmptyResponses = 0;
         continue;
       }
 
-      // ── EXPLICIT CONTROL SIGNALS — the ONLY clean stops for a text-only turn ──
-      // Detected from the model's RAW text via the shared detector. Natural-language
-      // completion/question regexes are deliberately NOT used here: they cause
-      // false-positive premature stops, which is THE recurring regression in this
-      // codebase. A text-only response is NEVER a stop on its own.
+      // ── EXPLICIT CONTROL SIGNALS ─────────────────────────────────────────────
       const signals = AgentLoop.detectControlSignals(responseText);
       if (signals.askUser) {
         log.info('[PiAgent] <ask_user> signal — yielding to user for input');
@@ -1250,18 +1248,42 @@ export class PiAgentLoop {
       const normalizedText = responseText.trim();
       const hasIncompleteTasks = lastTasks.some((t) => t.status !== 'completed');
 
-      // Stop cleanly on a non-empty text-only response when:
-      //  - Plan Mode is active (interactive planning/discussion), OR
-      //  - Normal mode (!ralphLoop) with no incomplete tasks remaining.
-      // Only nudge on empty responses, explicit incomplete tasks, or Ralph-Loop mode.
-      if (normalizedText.length > 0 && (planMode || (!ralphLoop && !hasIncompleteTasks))) {
-        log.info(
-          planMode
-            ? '[PiAgent] Plan Mode text-only response — stopping cleanly'
-            : '[PiAgent] Text-only response with no incomplete tasks — stopping cleanly',
-        );
-        triggerMemoryExtraction(responseText);
-        break;
+      // In normal mode (!ralphLoop) or Plan Mode, trust the model to decide when a
+      // task is done: any non-empty text-only response (no tool calls) stops cleanly
+      // without injecting continuation nudges (even if an earlier task list or prose
+      // checklist had unchecked items). Only empty replies or explicit Ralph-Loop
+      // mode continue automatically.
+      if (normalizedText.length > 0) {
+        consecutiveEmptyResponses = 0;
+        if (planMode || !ralphLoop) {
+          log.info(
+            planMode
+              ? '[PiAgent] Plan Mode text-only response — stopping cleanly'
+              : '[PiAgent] Text-only response in normal mode — stopping cleanly',
+          );
+          triggerMemoryExtraction(responseText);
+          break;
+        }
+      } else {
+        consecutiveEmptyResponses++;
+        if (consecutiveEmptyResponses > MAX_CONSECUTIVE_EMPTY_RESPONSES) {
+          log.warn(`[PiAgent] Stopped after ${consecutiveEmptyResponses} consecutive empty responses`);
+          traceHadErrors = true;
+          finalDoneReason = 'error';
+          this.emit({
+            type: 'error',
+            requestId,
+            error: `Stopped after ${consecutiveEmptyResponses} consecutive empty responses from the model.`,
+          });
+          this.emit({
+            type: 'done',
+            requestId,
+            doneReason: 'error',
+            contextUsage: this.sessionManager.getTokenUsage(),
+            contextLimit,
+          });
+          return;
+        }
       }
 
       // ── REPETITION GUARD: 3 consecutive IDENTICAL text-only responses → stop ──
@@ -1279,7 +1301,7 @@ export class PiAgentLoop {
         break;
       }
 
-      // ── CONTINUATION NUDGE (Ralph-Loop, incomplete tasks, or empty reply) ───
+      // ── CONTINUATION NUDGE (Ralph-Loop or empty reply recovery) ──────────────
       stallCount++;
       if (stallCount > STALLED_LOOP_THRESHOLD) {
         log.warn(`[PiAgent] Stall guard: ${stallCount} consecutive no-progress iterations — stopping`);
@@ -1293,20 +1315,22 @@ export class PiAgentLoop {
         }
       }
 
-      // Re-inject the task list ONLY when there are incomplete tasks remaining.
-      const taskListBlock = hasIncompleteTasks
-        ? '\n\nCurrent task list (for reference — keep working through it):\n' +
+      // Re-inject the task list ONLY in Ralph-Loop when there are incomplete tasks remaining.
+      const taskListBlock = ralphLoop && hasIncompleteTasks
+        ? '\n\nCurrent task list (for reference):\n' +
           lastTasks.map(t => {
             const mark = t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ';
             return `- [${mark}] ${t.content}`;
           }).join('\n')
         : '';
       const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxLabel}] ` : '';
-      const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
+      const nudgeBody = normalizedText.length === 0
+        ? 'Your last response was empty. Please reply with your next tool call or final answer.'
+        : 'If there are remaining steps, continue with the next one. If the task is already complete, reply with <promise>DONE</promise> to finish. If you need user input or a decision first, emit <ask_user>your question</ask_user>.';
       this.sessionManager.appendMessage({
         id: crypto.randomUUID(),
         role: 'user',
-        content: `${ralphPrefix}${emptyNote}Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>. If you need the user's permission, a decision, or clarification before continuing — including "should I proceed?" or any work the user scoped as read-only/approval-first — you MUST output <ask_user>your question here</ask_user> now. A plain-text question is IGNORED and this loop will continue without an answer.${taskListBlock}`,
+        content: `${ralphPrefix}${nudgeBody}${taskListBlock}`,
         agentId,
         timestamp: Date.now(),
       });

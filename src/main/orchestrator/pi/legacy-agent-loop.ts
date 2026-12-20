@@ -88,7 +88,7 @@ import type { PassiveOptimizer } from '../passive-optimizer';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const DOOM_LOOP_THRESHOLD = 3;
+const DOOM_LOOP_THRESHOLD = 5;
 const MAX_DOOM_RECOVERIES = 2;
 const STALLED_LOOP_THRESHOLD = 8;
 
@@ -683,11 +683,12 @@ export class LegacyAgentLoop {
       const continueTasks = AgentLoop.parseTaskList(responseText);
       const hasIncompleteTasks = continueTasks.some((t) => t.status !== 'completed');
 
-      if (normalizedText.length > 0 && (planMode || (!ralphLoop && !hasIncompleteTasks))) {
+      // In normal mode (!ralphLoop) or Plan Mode, let the model decide when a task is done.
+      if (normalizedText.length > 0 && (planMode || !ralphLoop)) {
         log.info(
           planMode
             ? '[Legacy] Plan Mode text-only response — stopping cleanly'
-            : '[Legacy] Text-only response with no incomplete tasks — stopping cleanly',
+            : '[Legacy] Text-only response in normal mode — stopping cleanly',
         );
         break;
       }
@@ -707,30 +708,23 @@ export class LegacyAgentLoop {
         }
       }
 
-      // Early preamble nudge (legacy heuristic): if the model emitted only a short
-      // "let me..." preamble, prod it to act now. Returns [] for everything else.
-      const steering = await this.getSteeringMessages(responseText, iteration, agentId, maxIterations);
-      if (steering.length > 0) {
-        for (const s of steering) this.sessionManager.appendMessage(s);
-        iteration++;
-        continue;
-      }
-
       if (ralphLoop && ralphIteration >= ralphMaxIterations) {
         log.warn(`[Legacy] Ralph-Loop max iterations (${ralphMaxLabel}) reached — stopping`);
         break;
       }
       if (ralphLoop) ralphIteration++;
-      const taskListBlock = hasIncompleteTasks
-        ? '\n\nCurrent task list (for reference — keep working through it):\n' +
+      const taskListBlock = ralphLoop && hasIncompleteTasks
+        ? '\n\nCurrent task list (for reference):\n' +
           continueTasks.map(t => '- [' + (t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ') + '] ' + t.content).join('\n')
         : '';
       const ralphPrefix = ralphLoop ? `[Ralph-Loop ${ralphIteration}/${ralphMaxLabel}] ` : '';
-      const emptyNote = normalizedText.length === 0 ? 'Your last response was empty. ' : '';
+      const nudgeBody = normalizedText.length === 0
+        ? 'Your last response was empty. Please reply with your next tool call or final answer.'
+        : 'If there are remaining steps, continue with the next one. If the task is already complete, reply with <promise>DONE</promise> to finish. If you need user input or a decision first, emit <ask_user>your question</ask_user>.';
       this.sessionManager.appendMessage({
         id: this.genId(),
         role: 'user',
-        content: `${ralphPrefix}${emptyNote}Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>. If you need the user's permission, a decision, or clarification before continuing — including "should I proceed?" or any work the user scoped as read-only/approval-first — you MUST output <ask_user>your question here</ask_user> now. A plain-text question is IGNORED and this loop will continue without an answer.${taskListBlock}`,
+        content: `${ralphPrefix}${nudgeBody}${taskListBlock}`,
         agentId,
         timestamp: Date.now(),
       });
@@ -1253,24 +1247,6 @@ export class LegacyAgentLoop {
       });
     }
     return results;
-  }
-
-  private async getSteeringMessages(responseText: string, iteration: number, agentId: AgentId, maxIterations: number): Promise<OrchestratorMessage[]> {
-    // Only nudge on short preamble text — long responses are analysis, late iterations respect model pace.
-    const text = responseText.trim();
-    if (text.length === 0 || text.length > 500) return [];
-    if (iteration < 1 || iteration >= maxIterations - 2) return [];
-
-    const isPreamble = /^(sure|okay|yes|let me|i'll|of course|absolutely|no problem|got it|understood|right|well|so|now|next|first|let's)/i.test(text);
-    if (!isPreamble) return [];
-
-    return [{
-      id: this.genId(),
-      role: 'user',
-      content: 'Please proceed with implementing your plan. Use the available tools to make concrete changes.',
-      agentId,
-      timestamp: Date.now(),
-    }];
   }
 
   // ─── Doom-loop detection ─────────────────────────────────────────────────────

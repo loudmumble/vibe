@@ -236,8 +236,8 @@ export function isSyntheticHarnessMessage(text: string): boolean {
     /^STOP:\s+You (?:have )?called\b/i.test(trimmed) ||
     /^COURSE CORRECTION:/i.test(trimmed) ||
     /^Your previous response was cut off while making tool calls\b/i.test(trimmed) ||
-    /^Your last response was empty\b/i.test(trimmed) ||
-    /^(?:\[Ralph-Loop \d+\/\d+\]\s*)?(?:Your last response was empty\.\s*)?Continue with the next step\b/i.test(trimmed) ||
+    /^(?:\[Ralph-Loop \d+\/[^\]]+\]\s*)?Your last response was empty\b/i.test(trimmed) ||
+    /^(?:\[Ralph-Loop \d+\/[^\]]+\]\s*)?(?:Your last response was empty\.\s*)?(?:Continue with the next step\b|If there are remaining steps, continue with the next one\.\s+If the task is already complete, reply with <promise>DONE<\/promise>)/i.test(trimmed) ||
     /^\[Observation(?:\s+from\s+[^\]]+)?\]/.test(trimmed) ||
     /^\[Geometric Reasoner Gate\b/i.test(trimmed)
   );
