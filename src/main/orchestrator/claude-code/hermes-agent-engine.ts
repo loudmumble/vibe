@@ -14,9 +14,9 @@ import type { SessionManager } from '../session-manager';
 import type { ModelManager } from '../model-manager';
 import type { ProviderRegistry } from '../providers/registry';
 
-const DOOM_LOOP_THRESHOLD = 3;
+const DOOM_LOOP_THRESHOLD = 5;
 const MAX_DOOM_RECOVERIES = 2;
-const READ_ONLY_LOOP_THRESHOLD = 15;
+const READ_ONLY_LOOP_THRESHOLD = 40;
 
 const HA_READ_ONLY_TOOLS = new Set([
   'read_file', 'list_directory', 'file_search', 'content_search',

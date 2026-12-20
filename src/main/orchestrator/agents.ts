@@ -1120,33 +1120,25 @@ export function getAgentSystemPrompt(
   if (!SKIP_TASK_LIST_AGENTS.has(agent.id) && !optimizedPersona.includes('<task_list>')) {
     parts.push(`
 <task_tracking>
-CRITICAL: You MUST emit a \`<task_list>\` XML block in EVERY text response when working on multi-step tasks.
-Example format:
+For complex multi-step tasks, you can emit a \`<task_list>\` XML block (or call \`update_task_list\`) so the IDE displays progress:
 <task_list>
 <task status="completed">Step 1 done</task>
 <task status="in_progress">Step 2 in progress</task>
 <task status="pending">Step 3 waiting</task>
 </task_list>
-- Re-emit the FULL list each time a status changes.
-- Valid statuses: pending, in_progress, completed.
-- Valid priorities: high, medium, low (optional).
-- If you emit tool calls ONLY (no text), still emit <task_list> before the tool calls.
+- Valid statuses: pending, in_progress, completed. Optional priority: high, medium, low.
+- Skip task lists for simple questions, single-step edits, or final summaries.
 </task_tracking>`);
   }
 
-  // Control-signal contract — applies to BOTH full and condensed prompts. The loop
-  // only stops on these explicit signals; a plain-text question is NOT a stop, so the
-  // model must use <ask_user> for any permission/decision, or autonomous/Ralph runs
-  // will continue past it (the gitlab-to-github read-only over-run).
+  // Control-signal contract — applies to BOTH full and condensed prompts.
+  // Normal mode lets the model stop cleanly on any non-empty text response;
+  // Ralph-Loop / autonomous runs rely on explicit <promise>DONE</promise> or <ask_user>.
   if (!SKIP_TASK_LIST_AGENTS.has(agent.id)) {
     parts.push(`
 <control_signals>
-When you need the user's permission, a decision, or clarification before continuing
-(e.g. "should I proceed?", "want me to apply the fixes?", or any task the user scoped
-as read-only/approval-first), you MUST emit <ask_user>your question</ask_user>.
-Do NOT ask in plain text — plain-text questions are IGNORED and the loop will continue
-WITHOUT the user's answer, especially under Ralph-Loop / autonomous mode.
-Emit <promise>DONE</promise> ONLY when the ENTIRE task is fully complete.
+In normal mode, you decide when a task is done: present your final response (or ask the user a question) without calling more tools and the turn will finish cleanly. You may also call \`task_complete\` or emit \`<promise>DONE</promise>\` to signal completion explicitly.
+When running in Ralph-Loop / autonomous mode, emit \`<promise>DONE</promise>\` once everything requested is complete, or \`<ask_user>your question</ask_user>\` whenever you need user permission, a decision, or clarification before continuing.
 </control_signals>`);
   }
 

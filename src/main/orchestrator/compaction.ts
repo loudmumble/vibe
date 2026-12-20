@@ -237,7 +237,7 @@ export function isSyntheticHarnessMessage(text: string): boolean {
     /^COURSE CORRECTION:/i.test(trimmed) ||
     /^Your previous response was cut off while making tool calls\b/i.test(trimmed) ||
     /^Your last response was empty\b/i.test(trimmed) ||
-    /^(?:\[Ralph-Loop \d+\/\d+\]\s*)?(?:Your last response was empty\.\s*)?Continue with the next step\b/i.test(trimmed) ||
+    /^(?:\[Ralph-Loop \d+\/[^\]]+\]\s*)?(?:Your last response was empty\.\s*)?(?:Continue with the next step|If there are remaining steps, continue)\b/i.test(trimmed) ||
     /^\[Observation(?:\s+from\s+[^\]]+)?\]/.test(trimmed) ||
     /^\[Geometric Reasoner Gate\b/i.test(trimmed)
   );

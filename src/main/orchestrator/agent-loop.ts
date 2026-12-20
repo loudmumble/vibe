@@ -137,7 +137,7 @@ interface RunOptions extends EngineRunOptions {
 
 // --- Constants ---
 
-const DOOM_LOOP_THRESHOLD = 3;
+const DOOM_LOOP_THRESHOLD = 5;
 /** Max doom loop recovery attempts before hard-stopping. When the model repeats
  * identical tool calls, we inject a recovery nudge instead of killing the loop.
  * After this many recoveries we give up entirely. */
@@ -148,15 +148,14 @@ const MAX_DOOM_RECOVERIES = 2;
  * Set to 3 because llama.cpp models often need 1-2 attempts to recover. */
 const CONSECUTIVE_ERROR_THRESHOLD = 3;
 /** Number of consecutive read-only iterations before force-stopping (prevents verify loops).
- * Set high (15) because review/analysis tasks legitimately need 10+ consecutive reads
- * (list_dir + read_file per source file). The old threshold of 6 killed agents mid-analysis. */
-const READ_ONLY_LOOP_THRESHOLD = 15;
+ * Set generously (40) because deep codebase audits legitimately read dozens of files. */
+const READ_ONLY_LOOP_THRESHOLD = 40;
 /** Time threshold (ms) for read-only guard — injects forced summary after 25 minutes of continuous read-only activity. */
 const READ_ONLY_TIME_GUARD_MS = 25 * 60 * 1000; // 25 minutes
 /** Tools that indicate an agent can write/execute — used to skip verify-loop detection for read-only agents. */
 const WRITE_OR_EXEC_TOOLS = new Set(['write_file', 'edit_file', 'bash', 'git_stage', 'git_commit', 'delegate']);
 const COMPACTION_THRESHOLD_RATIO = 0.75;
-const MAX_TOOL_NUDGE_RETRIES = 3;
+const MAX_TOOL_NUDGE_RETRIES = 2;
 /** Completion signals: if any of these appear in the response text the loop stops.
  * These strings indicate the model considers the task complete. */
 const COMPLETION_SIGNALS = [
@@ -1171,13 +1170,22 @@ export class AgentLoop {
         log.info('[AgentLoop] Extracted ' + toolCalls.length + ' tool call(s) from text');
       }
 
-      // No tool call recovery: model mentioned a tool name in text but didn't emit a call.
-      // Capped at MAX_TOOL_NUDGE_RETRIES to prevent infinite nudge loops.
-      // Use word-boundary matching to avoid false positives from prose containing
-      // tool names as substrings (e.g. "globally" matching "glob", "bash through" matching "bash").
-      // Only trigger on short responses (<500 chars) — long narrative responses are clearly
-      // descriptive, not failed tool calls.
-      if (toolCalls.length === 0 && responseText.length > 0 && responseText.length < 500 && toolNames.length > 0 && nudgeCount < MAX_TOOL_NUDGE_RETRIES) {
+      // No tool call recovery: for providers WITHOUT native tool-calling, if the model
+      // mentioned a tool name in a short reply without emitting a call (and without an
+      // explicit stop/ask signal), gently nudge once or twice. Skip when native tools
+      // are supported so mentioning tool names like "bash" or "read_file" in final prose
+      // never traps the model.
+      const earlySignals = AgentLoop.detectControlSignals(responseText);
+      if (
+        !iterSupportsNativeTools &&
+        !earlySignals.done &&
+        !earlySignals.askUser &&
+        toolCalls.length === 0 &&
+        responseText.length > 0 &&
+        responseText.length < 500 &&
+        toolNames.length > 0 &&
+        nudgeCount < MAX_TOOL_NUDGE_RETRIES
+      ) {
         const mentionedTool = toolNames.find((t) => {
           const escaped = t.replace(/[-_]/g, '[-_]');
           return new RegExp('\\b' + escaped + '\\b').test(responseText);
@@ -1197,7 +1205,7 @@ export class AgentLoop {
           const nudgeMsg: OrchestratorMessage = {
             id: genId(),
             role: 'user',
-            content: 'You mentioned using the "' + mentionedTool + '" tool but did not emit a proper tool call. Please call the tool using the correct format (JSON block or native tool_call). Do not describe the call — just execute it.',
+            content: 'You mentioned "' + mentionedTool + '" without emitting a tool call. If you intended to invoke it, emit the tool call directly; if you are finished, simply present your final answer.',
             agentId,
             timestamp: Date.now(),
           };
@@ -1687,7 +1695,33 @@ export class AgentLoop {
         return;
       }
 
-      // ── TEXT-ONLY, NO EXPLICIT SIGNAL → CONTINUE BY DEFAULT ──────────────────
+      const normalizedText = responseText.trim();
+      if (normalizedText.length > 0 && (this.currentPlanMode || !options.ralphLoop)) {
+        log.info(
+          this.currentPlanMode
+            ? '[AgentLoop] Plan Mode text-only response — stopping cleanly'
+            : '[AgentLoop] Text-only response in normal mode — stopping cleanly',
+        );
+        traceDoneReason = 'stop';
+        this.emit({
+          type: 'done',
+          requestId,
+          doneReason: 'stop',
+          contextUsage: this.sessionManager.getTokenUsage(),
+          contextLimit,
+          usage: responseUsage ? {
+            promptTokens: responseUsage.promptTokens,
+            completionTokens: responseUsage.completionTokens,
+            totalTokens: responseUsage.totalTokens,
+          } : undefined,
+        });
+        if (this.activeMuxPaneId) {
+          muxManager.socketClient.request('pane.report_agent', { pane_id: this.activeMuxPaneId, source: 'vibe', agent: 'AgentLoop', state: 'idle' }).catch(() => {});
+        }
+        return;
+      }
+
+      // ── CONTINUATION NUDGE (Ralph-Loop or empty reply recovery) ──────────────
       {
         const ralphLimit = options.ralphMaxIterations !== undefined
           ? resolveIterationLimit(options.ralphMaxIterations, 25)
@@ -1703,17 +1737,20 @@ export class AgentLoop {
           return;
         }
         const tasks = AgentLoop.parseTaskList(responseText);
-        const taskListBlock = tasks.length > 0
-          ? '\n\nCurrent task list (for reference — keep working through it):\n' +
+        const hasIncompleteTasks = tasks.some((t) => t.status !== 'completed');
+        const taskListBlock = options.ralphLoop && hasIncompleteTasks
+          ? '\n\nCurrent task list (for reference):\n' +
             tasks.map(t => '- [' + (t.status === 'completed' ? 'x' : t.status === 'in_progress' ? '→' : ' ') + '] ' + t.content).join('\n')
           : '';
-        const ralphPrefix = options.ralphLoop ? '[Ralph-Loop ' + this._ralphIteration + '/' + ralphMaxLabel + '] ' : '';
-        const emptyNote = responseText.trim().length === 0 ? 'Your last response was empty. ' : '';
         if (options.ralphLoop) this._ralphIteration += 1;
+        const ralphPrefix = options.ralphLoop ? '[Ralph-Loop ' + this._ralphIteration + '/' + ralphMaxLabel + '] ' : '';
+        const nudgeBody = normalizedText.length === 0
+          ? 'Your last response was empty. Please reply with your next tool call or final answer.'
+          : 'If there are remaining steps, continue with the next one. If the task is already complete, reply with <promise>DONE</promise> to finish. If you need user input or a decision first, emit <ask_user>your question</ask_user>.';
         this.sessionManager.appendMessage({
           id: genId(),
           role: 'user',
-          content: ralphPrefix + emptyNote + 'Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>. If you genuinely need input from the user before continuing, output <ask_user>your question here</ask_user>.' + taskListBlock,
+          content: ralphPrefix + nudgeBody + taskListBlock,
           agentId,
           timestamp: Date.now(),
         });

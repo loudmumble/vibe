@@ -155,6 +155,7 @@ describe('extractVerbatimUserRequests', () => {
       { role: 'user', content: 'STOP: You have called `read_file` with repeated arguments 3 times.' },
       { role: 'user', content: 'Your previous response was cut off while making tool calls (bash).' },
       { role: 'user', content: '[Ralph-Loop 2/5] Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>.' },
+      { role: 'user', content: '[Ralph-Loop 3/∞] If there are remaining steps, continue with the next one. If the task is already complete, reply with <promise>DONE</promise> to finish.' },
       { role: 'user', content: '[Observation from bash] exit 0' },
       { role: 'user', content: 'Also check the Go CLI error handling.' },
     ];
