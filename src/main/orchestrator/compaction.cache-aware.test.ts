@@ -156,12 +156,14 @@ describe('extractVerbatimUserRequests', () => {
       { role: 'user', content: 'Your previous response was cut off while making tool calls (bash).' },
       { role: 'user', content: '[Ralph-Loop 2/5] Continue with the next step. When ALL tasks are fully complete, output <promise>DONE</promise>.' },
       { role: 'user', content: '[Ralph-Loop 3/∞] If there are remaining steps, continue with the next one. If the task is already complete, reply with <promise>DONE</promise> to finish.' },
+      { role: 'user', content: '[Ralph-Loop 1/500] Your last response was empty. Please reply with your next tool call or final answer.' },
       { role: 'user', content: '[Observation from bash] exit 0' },
+      { role: 'user', content: 'If there are remaining steps, continue the migration for the auth module.' },
       { role: 'user', content: 'Also check the Go CLI error handling.' },
     ];
 
     expect(extractVerbatimUserRequests(msgs)).toBe(
-      '- Review this project end-to-end and present a plan BEFORE making ANY changes.\n- Also check the Go CLI error handling.',
+      '- Review this project end-to-end and present a plan BEFORE making ANY changes.\n- If there are remaining steps, continue the migration for the auth module.\n- Also check the Go CLI error handling.',
     );
   });
 });

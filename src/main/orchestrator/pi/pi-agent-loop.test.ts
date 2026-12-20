@@ -316,7 +316,9 @@ describe('PiAgentLoop', () => {
       // Initial empty reply + 3 recovery attempts = 4 provider calls, then error stop
       expect(requests).toHaveLength(4);
       expect(events.some((e) => e.type === 'error' && e.error.includes('empty responses'))).toBe(true);
-      expect(events.some((e) => e.type === 'done')).toBe(true);
+      const doneEvents = events.filter((e) => e.type === 'done');
+      expect(doneEvents).toHaveLength(1);
+      expect(doneEvents[0]).toMatchObject({ type: 'done', doneReason: 'error' });
     });
 
     it('stops cleanly on plain text-only response in Plan Mode without nudging', async () => {

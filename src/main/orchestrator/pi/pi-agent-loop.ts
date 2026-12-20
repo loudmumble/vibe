@@ -1268,12 +1268,21 @@ export class PiAgentLoop {
         consecutiveEmptyResponses++;
         if (consecutiveEmptyResponses > MAX_CONSECUTIVE_EMPTY_RESPONSES) {
           log.warn(`[PiAgent] Stopped after ${consecutiveEmptyResponses} consecutive empty responses`);
+          traceHadErrors = true;
+          finalDoneReason = 'error';
           this.emit({
             type: 'error',
             requestId,
             error: `Stopped after ${consecutiveEmptyResponses} consecutive empty responses from the model.`,
           });
-          break;
+          this.emit({
+            type: 'done',
+            requestId,
+            doneReason: 'error',
+            contextUsage: this.sessionManager.getTokenUsage(),
+            contextLimit,
+          });
+          return;
         }
       }
 
