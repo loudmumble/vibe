@@ -256,6 +256,21 @@ export class PiAgentLoop {
       this.parallelSlotId = options.parallelSlotId;
     }
     const { requestId, agentId, userMessage, signal } = options;
+    // Keep the normal Pi session and event lifecycle. A live, pinned text turn
+    // must never enter routing, plugin hooks, tools or cloud failover.
+    if (options.localDictation) {
+      if (!signal || signal.aborted) throw new Error('Dictation cancelled.');
+      await waitForNoPendingApprovals(signal);
+      const result = await options.localDictation(signal);
+      if (signal.aborted) throw new Error('Dictation cancelled.');
+      this.sessionManager.appendMessage({ id: requestId, role: 'user', content: userMessage, agentId, timestamp: Date.now() });
+      this.sessionManager.appendMessage({
+        id: crypto.randomUUID(), role: 'assistant', content: result.text, agentId, timestamp: Date.now(),
+      });
+      this.emit({ type: 'text', requestId, accumulated: result.text });
+      this.emit({ type: 'done', requestId, doneReason: 'stop' });
+      return;
+    }
     const forceFullPrompt = options.forceFullPrompt ?? false;
     const ralphLoop = options.ralphLoop ?? false;
     const ultraworkEnabled = options.ultraworkEnabled ?? false;

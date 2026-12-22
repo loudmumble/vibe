@@ -57,7 +57,8 @@ import { OrchestratorManager } from './orchestrator-manager';
 import { userMessageQueue } from './user-message-queue';
 import type { OrchestratorEngine } from './types';
 import { TaskPersistence, type TaskItem } from './task-persistence';
-import { getAgent, listAgents } from './agents';
+import { LocalPrefill, type LiveSession, loopbackServer } from './skydive';
+import { getAgent, getAgentSystemPrompt, listAgents } from './agents';
 import {
   createSecurityTools,
   setSkillResourceRegistryProvider,
@@ -224,6 +225,7 @@ let modelProbeEngine: ModelProbeEngine | null = null;
 let ollamaReprober: OllamaAutoReprober | null = null;
 let sessionDb: SessionDB | null = null;
 
+let dictation: { id: string; live: LiveSession; agent: string; next: number } | undefined;
 let orchestratorWindow: BrowserWindow | null = null;
 const BLOCKED_SUBAGENT_TYPES: ReadonlySet<string> = new Set(['run_start', 'done', 'iteration', 'agent_change']);
 const wrappedOrchestratorWebContents = new WeakSet<Electron.WebContents>();
@@ -240,6 +242,8 @@ function attachOrchestratorWindow(window: BrowserWindow): void {
   // doesn't pollute new conversations. Users can resume old sessions from the
   // session browser.
   window.webContents.on('did-navigate', () => {
+    dictation?.live.close();
+    dictation = undefined;
     if (activeRequestAbort) {
       activeRequestAbort.abort();
       activeRequestAbort = null;
@@ -1104,6 +1108,76 @@ function registerOrchestratorHandlers(): void {
   if (handlersRegistered) return;
   handlersRegistered = true;
 
+  // The renderer supplies only text and a recording nonce. Resolve credentials,
+  // model, server and history here, never from an IPC-provided URL.
+  ipcMain.handle('orchestrator:skydive', async (event, op: string, id: string, speech: string, text: string, sequence: number, expectedModel: string) => {
+    if (!orchestratorWindow || event.sender !== orchestratorWindow.webContents ||
+        event.senderFrame !== event.sender.mainFrame || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) {
+      throw new Error('Invalid desktop dictation.');
+    }
+    if (op === 'cancel') {
+      if (dictation?.id === id) {
+        dictation.live.close();
+        dictation = undefined;
+      }
+      return;
+    }
+    if (isRunning || runLock || !modelManager || !providerRegistry || !sessionManager || activeEngine !== 'pi') {
+      throw new Error('Skydive needs an idle Pi session.');
+    }
+    if (op === 'open' || op === 'check') {
+      const agent = activeAgent;
+      const assignment = modelManager.getAssignment(agent);
+      const provider = assignment?.provider;
+      if (!assignment || provider !== 'llamacpp' || assignment.modelName !== expectedModel || !providerRegistry.getProvider(provider)?.isConfigured()) {
+        throw new Error('Skydive requires an assigned local model.');
+      }
+      const config = providerRegistry.getSettings().providers[provider];
+      const model = assignment.modelName;
+      const session = sessionManager;
+      const leaf = session.getLeafId();
+      const sessionId = session.getSessionId();
+      const server = loopbackServer(config);
+      const history = session.buildSessionContext().messages;
+      if (history.some(m => m.contentParts?.length || m.toolCalls?.length || m.role === 'tool')) {
+        throw new Error('Skydive supports text-only history. Start a new session.');
+      }
+      const live = new LocalPrefill({
+        config, model,
+        context: [
+          { role: 'system', content: getAgentSystemPrompt(getAgent(agent), skillRegistry?.list() ?? [], [], model) +
+            '\nThis is a local text-only turn. Answer directly. Tools and network access are unavailable.' },
+          ...history.map(m => ({ role: m.role, content: m.content })),
+        ],
+        current: () => {
+          const assigned = modelManager?.getAssignment(agent);
+          const now = providerRegistry?.getSettings().providers[provider];
+          if (!now || assigned?.provider !== provider || assigned.modelName !== model) return false;
+          const target = loopbackServer(now);
+          return sessionManager === session && session.getLeafId() === leaf && session.getSessionId() === sessionId &&
+            activeAgent === agent && activeEngine === 'pi' && server.origin === target.origin && server.apiKey === target.apiKey;
+        },
+      });
+      if (op === 'check') {
+        if (dictation) throw new Error('Another recording is active.');
+        try { await live.open(); } finally { live.close(); }
+        return;
+      }
+      if (dictation?.id === id) throw new Error('Duplicate recording.');
+      dictation?.live.close();
+      dictation = { live, id, agent, next: 1 };
+      try { await live.open(); } catch (error) {
+        if (dictation?.live === live) dictation = undefined;
+        throw error;
+      }
+      return;
+    }
+    if (op !== 'partial' || !dictation || id !== dictation.id || sequence !== dictation.next ||
+        typeof text !== 'string' || typeof speech !== 'string') throw new Error('Stale dictation.');
+    dictation.next++;
+    await dictation.live.partial(text, speech);
+  });
+
   // ── orchestrator:prompt ────────────────────────────────────────────────
   ipcMain.handle(
     'orchestrator:prompt',
@@ -1118,7 +1192,7 @@ function registerOrchestratorHandlers(): void {
       engine: OrchestratorEngine = 'pi',
       useFullSystemPrompt?: boolean,
       images?: Array<{ media_type: string; data: string }>,
-      extraOptions?: { enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: ContentPart[] },
+      extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: ContentPart[] },
     ) => {
       log.info(`[orchestrator:prompt] RECEIVED: agentId=${agentId}, messageLen=${message?.length}, engine=${engine}`);
       if (!orchestratorManager || !sessionManager) {
@@ -1172,7 +1246,7 @@ function registerOrchestratorHandlers(): void {
 
         requestId = randomUUID();
         activeEngine = engine;
-        if (!fromRpc) {
+        if (!fromRpc && !extraOptions?.skydive) {
           beginDesktopMediaAutoStart(activeRequestAbort.signal, requestId);
           desktopMediaAutoStartSignal = activeRequestAbort.signal;
         }
@@ -1184,6 +1258,28 @@ function registerOrchestratorHandlers(): void {
         if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
           orchestratorWindow.webContents.send('orchestrator:stream', { type: 'run_start', requestId });
         }
+
+        if (extraOptions?.skydive) {
+          const { id, speech } = extraOptions.skydive;
+          if (fromRpc || engine !== 'pi' || !orchestratorWindow || event.sender !== orchestratorWindow.webContents ||
+              event.senderFrame !== event.sender.mainFrame || !dictation || id !== dictation.id ||
+              activeAgent !== dictation.agent || images?.length || extraOptions.attachments?.length) {
+            throw new Error('Skydive recording no longer belongs to this session.');
+          }
+          const { live } = dictation;
+          dictation = undefined;
+          try {
+            await selectedLoop.run({
+              requestId, agentId: activeAgent, userMessage: message, signal: activeRequestAbort.signal,
+              localDictation: signal => live.finish(message, speech, signal),
+            });
+            return { success: true, requestId };
+          } finally {
+            live.close();
+          }
+        }
+        dictation?.live.close();
+        dictation = undefined;
 
         if (typeof autoApprove === 'boolean' && autoApprove !== autoApproveEnabled) {
           autoApproveEnabled = autoApprove;

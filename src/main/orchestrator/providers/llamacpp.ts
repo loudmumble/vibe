@@ -1,3 +1,4 @@
+import { reservedServer } from '../skydive';
 /**
  * LlamaCpp Provider — local model inference via llama.cpp binary.
  *
@@ -492,6 +493,9 @@ export class LlamaCppProvider implements AIProvider {
 
   async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
     const mode = this.config?.mode ?? 'binary';
+    if (mode === 'server' && reservedServer(this.getServerBaseUrl())) {
+      throw new Error('Local slot reserved by Skydive.');
+    }
     log.info(`[LlamaCppProvider] Starting stream request (mode=${mode}, model=${request.model})`);
     
     try {

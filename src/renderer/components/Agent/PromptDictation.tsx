@@ -33,6 +33,10 @@ async function toWhisperWav(blob: Blob): Promise<Uint8Array> {
   node.connect(offline.destination);
   node.start();
   const samples = (await offline.startRendering()).getChannelData(0);
+  return encodeWhisperWav(samples);
+}
+
+export function encodeWhisperWav(samples: Float32Array): Uint8Array {
   const dataLength = samples.length * 2;
   const wav = new Uint8Array(44 + dataLength);
   const header = new DataView(wav.buffer);

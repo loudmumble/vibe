@@ -486,7 +486,8 @@ export interface OrchestratorState {
     text: string,
     images?: Array<{ media_type: string; data: string }>,
     attachments?: MultimodalAttachment[],
-  ) => Promise<void>;
+    skydive?: { id: string; speech: string },
+  ) => Promise<boolean>;
   abort: () => Promise<void>;
   pendingMessages: string[];
   restoredInputDraft: string | null;
@@ -1194,9 +1195,10 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     text: string,
     images?: Array<{ media_type: string; data: string }>,
     attachments?: MultimodalAttachment[],
+    skydive?: { id: string; speech: string },
   ) => {
     const { activeAgent, isRunning } = get();
-    if (isRunning) return;
+    if (isRunning || (skydive && get().activeEngine !== 'pi')) return false;
 
     const requestId = crypto.randomUUID().slice(0, 8);
 
@@ -1240,7 +1242,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         systemPromptOverride = useAIStore.getState().systemPrompt || undefined;
       } catch (_e: unknown) { void _e; }
 
-      const extraOptions =
+      const extraOptions = skydive ? { skydive } :
         get().webSearchEnabled || get().planMode || get().autoAuditEnabled || (attachments && attachments.length > 0)
           ? {
               enableWebSearch: get().webSearchEnabled || undefined,
@@ -1280,7 +1282,9 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             },
           ],
         }));
+        return false;
       }
+      return true;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       clearStreamBuffer();
@@ -1297,6 +1301,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         timestamp: Date.now(),
       };
       set((s) => ({ messages: [...s.messages, errorMsg] }));
+      return false;
     }
   },
 

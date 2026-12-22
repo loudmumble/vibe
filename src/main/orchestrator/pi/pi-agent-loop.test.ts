@@ -1220,3 +1220,34 @@ describe('PiAgentLoop', () => {
     });
   });
 });
+
+describe('Skydive finalization', () => {
+  it('persists one local turn without routing or interpreting model content as a tool', async () => {
+    const { provider, requests } = makeMockProvider([]);
+    const { loop, sessionManager, events } = makeHarness({ provider });
+    const localDictation = vi.fn().mockResolvedValue({ text: 'Local answer', reused: 45 });
+    await loop.run({
+      requestId: 'dictation', userMessage: 'Draft hello', agentId: 'build',
+      signal: new AbortController().signal, localDictation,
+    });
+    expect(requests).toHaveLength(0);
+    expect(localDictation).toHaveBeenCalledTimes(1);
+    expect(sessionManager.buildSessionContext().messages.map(m => [m.role, m.content])).toEqual([
+      ['user', 'Draft hello'], ['assistant', 'Local answer'],
+    ]);
+    expect(events.map(event => event.type)).toEqual(['text', 'done']);
+  });
+
+  it('does not publish or retry an unverified result', async () => {
+    const { provider, requests } = makeMockProvider([]);
+    const { loop, sessionManager, events } = makeHarness({ provider });
+    await expect(loop.run({
+      requestId: 'dictation', userMessage: 'Draft hello', agentId: 'build',
+      signal: new AbortController().signal,
+      localDictation: async () => { throw new Error('No speech reuse'); },
+    })).rejects.toThrow('No speech reuse');
+    expect(requests).toHaveLength(0);
+    expect(sessionManager.buildSessionContext().messages).toHaveLength(0);
+    expect(events).toHaveLength(0);
+  });
+});

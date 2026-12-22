@@ -33,8 +33,7 @@ import SlashCommandPalette, {
   type SlashCommandItem,
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
-import { appendDictation } from './appendDictation';
-import { PromptDictation } from './PromptDictation';
+import { Skydive } from './Skydive';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
@@ -3534,12 +3533,34 @@ useEffect(() => {
               />
               <div className="flex flex-col gap-1 self-end">
                 {(!defaultEngine || defaultEngine === 'pi') && (
-                  <PromptDictation
-                    key={activeSessionId ?? ''}
-                    onTranscript={text => {
-                      setOrchInput(draft => appendDictation(draft, text));
+                  <Skydive
+                    key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
+                    model={activeModelName}
+                    provider={activeModelProvider}
+                    draft={orchInput}
+                    blocked={orchIsRunning || activeEngine !== 'pi' || Boolean(orchImages.length || orchAttachments.length)}
+                    fill={text => {
+                      setOrchInput(text);
                       setSlashDismissed(true);
                       orchInputRef.current?.focus();
+                    }}
+                    submit={async (text, id, speech) => {
+                      const state = useOrchestratorStore.getState();
+                      if (state.activeSessionId !== activeSessionId) return false;
+                      if (state.isRunning || state.activeEngine !== 'pi') {
+                        setOrchInput(text);
+                        return false;
+                      }
+                      setSlashDismissed(true);
+                      setOrchInput('');
+                      userScrolledRef.current = false;
+                      const sent = await sendMessageToAgent(text.trim(), undefined, undefined, { id, speech })
+                        .catch(() => false);
+                      if (sent) promptHistory.addToHistory(text.trim());
+                      else if (useOrchestratorStore.getState().activeSessionId === activeSessionId) {
+                        setOrchInput(current => current ? text + '\n\n' + current : text);
+                      }
+                      return sent;
                     }}
                   />
                 )}

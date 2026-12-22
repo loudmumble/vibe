@@ -288,7 +288,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('ai:export-training-data', messages),
 
   // ─── Orchestrator ───────────────────────────────────────────────────────
-  orchestratorPrompt:     (message: string, agentId?: string, timeoutMs?: number, maxIterOverride?: number, systemPromptOverride?: string, autoApprove?: boolean, engine?: string, useFullSystemPrompt?: boolean, images?: Array<{ media_type: string; data: string }>, extraOptions?: { enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: Array<Record<string, unknown>> }) => ipcRenderer.invoke('orchestrator:prompt', message, agentId, timeoutMs, maxIterOverride, systemPromptOverride, autoApprove, engine, useFullSystemPrompt, images, extraOptions),
+  orchestratorPrompt:     (message: string, agentId?: string, timeoutMs?: number, maxIterOverride?: number, systemPromptOverride?: string, autoApprove?: boolean, engine?: string, useFullSystemPrompt?: boolean, images?: Array<{ media_type: string; data: string }>, extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: Array<Record<string, unknown>> }) => ipcRenderer.invoke('orchestrator:prompt', message, agentId, timeoutMs, maxIterOverride, systemPromptOverride, autoApprove, engine, useFullSystemPrompt, images, extraOptions),
   orchestratorAbort:      ()                                  => ipcRenderer.invoke('orchestrator:abort'),
   orchestratorChatOnce:   (chatId: string, message: string, agentId: string, options?: { maxIterations?: number; systemPromptOverride?: string }) => ipcRenderer.invoke('orchestrator:chat-once', chatId, message, agentId, options),
   orchestratorChatOnceAbort: (chatId: string)                 => ipcRenderer.invoke('orchestrator:chat-once-abort', chatId),
@@ -875,6 +875,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // ─── Voice Dictation (Whisper) ──────────────────────────────────────────────
   whisperMicrophoneAccess: () => ipcRenderer.invoke('whisper:microphone-access'),
+  skydive: (op: 'check' | 'open' | 'partial' | 'cancel', id: string, speech?: string, text?: string, sequence?: number, model?: string) => ipcRenderer.invoke('orchestrator:skydive', op, id, speech, text, sequence, model),
   whisperTranscribeRecording: (wav: Uint8Array) => ipcRenderer.invoke('whisper:transcribe-recording', wav),
   whisperTranscribe: (audioPath: string) => ipcRenderer.invoke('whisper:transcribe', audioPath),
   whisperStatus:               ()                                      => ipcRenderer.invoke('whisper:status'),
