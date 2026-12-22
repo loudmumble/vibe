@@ -13,7 +13,7 @@ let live: LocalPrefill;
 afterEach(() => live?.close());
 
 describe('llama.cpp local prefill protocol', () => {
-  function setup(changes: Record<string, unknown> = {}, config = turn) {
+  function setup(changes: Record<string, unknown> = {}, config = turn, multi = false) {
     const calls: Array<{ model: string; id_slot: number; prompt: number[]; n_predict: number }> = [];
     let cached: number[] = [];
     live = new LocalPrefill(config, async (input, init) => {
@@ -23,12 +23,15 @@ describe('llama.cpp local prefill protocol', () => {
       const body = JSON.parse(String(init?.body ?? '{}'));
       switch (url.pathname) {
         case '/v1/models': return Response.json({ data: [{ id: 'local-model' }] });
-        case '/slots': return Response.json([{ id: 0, is_processing: false, n_ctx: 4096 }]);
+        case '/slots': return Response.json(multi
+          ? [{ id: 0, is_processing: calls.length === 0, n_ctx: 4096 }, { id: 1, is_processing: false, n_ctx: 4096 }]
+          : [{ id: 0, is_processing: false, n_ctx: 4096 }]);
         case '/apply-template': return Response.json({ prompt: body.messages.map((m: { content: string }) => m.content).join('|') + '|assistant' });
         case '/tokenize': return Response.json({ tokens: Array.from(body.content as string, ch => ch.charCodeAt(0)) });
         case '/completion': {
           calls.push(body);
           expect(body.cache_prompt).toBe(true);
+          expect(body.grammar).toBe(body.n_predict === 0 ? 'root ::= ""' : undefined);
           let cache_n = 0;
           while (cache_n < cached.length && cached[cache_n] === body.prompt[cache_n]) cache_n++;
           cached = body.prompt;
@@ -52,13 +55,33 @@ describe('llama.cpp local prefill protocol', () => {
     await live.partial('Draft first', 'first');
     await live.partial('Draft first revision', 'first revision');
     expect(calls.map(c => c.n_predict)).toEqual([0, 0]);
+    expect(String.fromCharCode(...calls[0].prompt)).toBe('Answer directly.|Draft first');
     const reply = await live.finish('Draft first revised', 'first revised', signal);
     expect(reply.reused).toBeGreaterThan('Answer directly.|Draft '.length);
     expect(reply.text).toBe('Final answer');
+    expect(String.fromCharCode(...calls[2].prompt)).toBe('Answer directly.|Draft first revised|assistant');
     expect(calls.map(c => c.id_slot)).toEqual([0, 0, 0]);
     expect(calls.filter(c => c.n_predict > 0)).toHaveLength(1);
     expect(reservedServer('http://localhost:11435')).toBe(false);
     await expect(live.finish('again', 'again', signal)).rejects.toThrow();
+  });
+
+  it('pins a free slot even when another slot becomes available later', async () => {
+    const calls = setup({}, turn, true);
+    await live.open();
+    await live.partial('hello', 'hello');
+    await live.finish('hello world', 'hello world', signal);
+    expect(calls.map(c => c.id_slot)).toEqual([1, 1]);
+  });
+
+  it('accepts an empty, forced end marker but never an answer during prefill', async () => {
+    setup({ tokens_predicted: 1, stop_type: 'eos' });
+    await live.open();
+    await live.partial('hello', 'hello');
+    live.close();
+    setup({ tokens_predicted: 1, stop_type: 'eos', content: 'answer' });
+    await live.open();
+    await expect(live.partial('hello', 'hello')).rejects.toThrow(/prefill/);
   });
 
   it.each([{ timings: {} }, { timings: { cache_n: 2 } }])('withholds output without speech reuse %j', async changes => {

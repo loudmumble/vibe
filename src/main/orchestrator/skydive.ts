@@ -48,6 +48,7 @@ export class LocalPrefill implements LiveSession {
   private readonly abort = new AbortController();
   private previous?: { tokens: number[]; beforeSpeech: number; text: string };
   private phase: 'opening' | 'ready' | 'prefilling' | 'final' | 'closed' = 'opening';
+  private slot?: number;
   private capacity = 0;
   private expiry?: ReturnType<typeof setTimeout>;
 
@@ -79,12 +80,15 @@ export class LocalPrefill implements LiveSession {
   private async verifyServer() {
     const models = await this.request<{ data: { id: string }[] }>('/v1/models');
     const slots = await this.request('/slots');
+    const slot = Array.isArray(slots) && slots.find(s =>
+      Number.isSafeInteger(s?.id) && s.id >= 0 && s.is_processing === false &&
+      (this.slot === undefined || s.id === this.slot));
     if (models.data?.length !== 1 || models.data[0].id !== this.turn.model ||
-        !Array.isArray(slots) || slots.length !== 1 || slots[0].id !== 0 ||
-        slots[0].is_processing !== false || !Number.isInteger(slots[0].n_ctx) || slots[0].n_ctx < 128) {
-      throw new Error('Skydive needs the assigned model on a dedicated, idle, single-slot llama.cpp server.');
+        !slot || !Number.isInteger(slot.n_ctx) || slot.n_ctx < 128) {
+      throw new Error('Skydive needs the assigned local model and an idle llama.cpp slot.');
     }
-    this.capacity = slots[0].n_ctx;
+    this.slot = slot.id;
+    this.capacity = slot.n_ctx;
   }
 
   async open() {
@@ -106,7 +110,7 @@ export class LocalPrefill implements LiveSession {
     return tokens;
   }
 
-  private async prepare(text: string, speech: string) {
+  private async prepare(text: string, speech: string, final: boolean) {
     if (!speech.trim() || !text.endsWith(speech) || text.length > 100_000) throw new Error('Invalid dictated prompt.');
     await this.verifyServer();
     const { prompt } = await this.request<{ prompt: string }>('/apply-template', {
@@ -115,7 +119,9 @@ export class LocalPrefill implements LiveSession {
     });
     const at = typeof prompt === 'string' ? prompt.lastIndexOf(text) : -1;
     if (at < 0) throw new Error('The model template changed the dictated text.');
-    const tokens = await this.tokenize(prompt);
+    // Keep the user turn open until finalization. Appending assistant markers to
+    // partials forces recurrent models to rewind past their usable cache.
+    const tokens = await this.tokenize(final ? prompt : prompt.slice(0, at + text.length));
     const beforeSpeech = (await this.tokenize(prompt.slice(0, at + text.length - speech.length))).length;
     if (tokens.length + 64 > this.capacity) throw new Error('Not enough local model context for Skydive.');
     return { tokens, beforeSpeech, text };
@@ -124,13 +130,16 @@ export class LocalPrefill implements LiveSession {
   private async evaluate(tokens: number[], count: number) {
     const result = await this.request<{
       id_slot: number; model?: string; tokens_evaluated: number; truncated: boolean;
-      content: string; tokens_predicted: number; tokens_cached: number; timings: { cache_n: number };
+      content: string; stop_type?: string; tokens_predicted: number; tokens_cached: number; timings: { cache_n: number };
     }>('/completion', {
-      model: this.turn.model, id_slot: 0, cache_prompt: true, stream: false,
+      model: this.turn.model, id_slot: this.slot, cache_prompt: true, stream: false,
       prompt: tokens, n_predict: count,
+      // Some llama-server builds sample once before checking a zero budget.
+      // Permit only an end marker, never a response token, on a prefill.
+      ...(count === 0 ? { grammar: 'root ::= ""' } : {}),
     });
     this.check();
-    if (result.id_slot !== 0 || result.truncated || result.tokens_evaluated !== tokens.length ||
+    if (result.id_slot !== this.slot || result.truncated || result.tokens_evaluated !== tokens.length ||
         (result.model && result.model !== this.turn.model)) throw new Error('Local model or slot changed.');
     return result;
   }
@@ -141,9 +150,10 @@ export class LocalPrefill implements LiveSession {
     if (this.previous?.text === text) return;
     this.phase = 'prefilling';
     try {
-      const next = await this.prepare(text, speech);
+      const next = await this.prepare(text, speech, false);
       const result = await this.evaluate(next.tokens, 0);
-      if (result.tokens_predicted !== 0 || result.content !== '' ||
+      const onlyEndMarker = result.tokens_predicted === 1 && result.stop_type === 'eos';
+      if ((result.tokens_predicted !== 0 && !onlyEndMarker) || result.content !== '' ||
           !Number.isInteger(result.tokens_cached) || result.tokens_cached <= next.beforeSpeech) {
         throw new Error('Server did not confirm a generation-free speech prefill.');
       }
@@ -163,7 +173,7 @@ export class LocalPrefill implements LiveSession {
     signal.addEventListener('abort', cancel, { once: true });
     try {
       if (signal.aborted) throw new Error('Cancelled.');
-      const next = await this.prepare(text, speech);
+      const next = await this.prepare(text, speech, true);
       let common = 0;
       while (common < next.tokens.length && next.tokens[common] === this.previous.tokens[common]) common++;
       const boundary = Math.max(next.beforeSpeech, this.previous.beforeSpeech);
