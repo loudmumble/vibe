@@ -52,10 +52,16 @@ export const MarkdownMessage: React.FC<{ content: string; mode?: 'prompt' | 'com
   <div className="prose prose-invert prose-sm max-w-none select-text [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6">
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
-      disallowedElements={mode === 'prompt' ? ['a', 'img'] : undefined}
-      unwrapDisallowed={mode === 'prompt'}
       rehypePlugins={mode === 'completion' ? [rehypeRaw, [rehypeSanitize, summarySchema]] : []}
       components={{
+        ...(mode === 'prompt' ? {
+          a: ({ children, href }: React.ComponentProps<'a'>) => (
+            <span>{children}{href && href !== children ? ` (${href})` : ''}</span>
+          ),
+          img: ({ alt, src }: React.ComponentProps<'img'>) => (
+            <span>{alt}{src ? ` (${src})` : ''}</span>
+          ),
+        } : {}),
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || '');
           const codeStr = String(children).replace(/\n$/, '');

@@ -120,7 +120,8 @@ it('keeps prompt list markers and suppresses navigation and image requests', () 
   const { container } = render(<UserPrompt content={content} />);
   expect(container.querySelectorAll('ol > li')).toHaveLength(2);
   expect(container.querySelector('ol')?.parentElement?.className).toContain('[&_ol]:list-decimal');
-  expect(container.textContent).toContain('First');
+  expect(container.textContent).toContain('First (/one)');
+  expect(container.textContent).toContain('image (/two)');
   expect(container.querySelector('a, img')).toBeNull();
 });
 
