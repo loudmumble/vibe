@@ -53,6 +53,9 @@ export const MarkdownMessage: React.FC<{ content: string; mode?: 'prompt' | 'com
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       rehypePlugins={mode === 'completion' ? [rehypeRaw, [rehypeSanitize, summarySchema]] : []}
+      // Prompt links and images below emit only text. Preserve local file paths
+      // there while retaining the default URL filtering for other modes.
+      urlTransform={mode === 'prompt' ? (url) => url : undefined}
       components={{
         ...(mode === 'prompt' ? {
           a: ({ children, href }: React.ComponentProps<'a'>) => (

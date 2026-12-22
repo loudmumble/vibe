@@ -140,3 +140,13 @@ it('keeps raw preformatted whitespace and provides inert summary sources', () =>
   expect(container.querySelector('details')?.textContent).toContain('[Docs](/docs)');
   expect(container.querySelector('a')).toBeNull();
 });
+
+it('displays local prompt destinations as text without changing assistant URL filtering', () => {
+  const content = '[source](file:///tmp/example.ts) ![preview](file:///tmp/preview.png)';
+  const { container, rerender } = render(<UserPrompt content={content} />);
+  expect(container.textContent).toContain('source (file:///tmp/example.ts)');
+  expect(container.textContent).toContain('preview (file:///tmp/preview.png)');
+  expect(container.querySelector('a, img, [src], [href]')).toBeNull();
+  rerender(<AssistantContent content={content} />);
+  expect(container.querySelector('[href^="file:"], [src^="file:"]')).toBeNull();
+});
