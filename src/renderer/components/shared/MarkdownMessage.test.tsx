@@ -106,7 +106,7 @@ it('removes active content, attributes and navigation from rich summaries', () =
   const { container } = render(<StructuredToolCallBlock toolName="task_complete" args={{ summary }} />);
   expect(container.querySelector('strong')?.textContent).toBe('Keep');
   expect(container.querySelector('script, img, a, [style], [onclick], [href], [src]')).toBeNull();
-  expect(container.textContent).not.toContain('discard');
+  expect(container.querySelector('.prose')?.textContent).not.toContain('discard');
 });
 
 it('decodes only the outer summary envelope', () => {
@@ -122,4 +122,20 @@ it('keeps prompt list markers and suppresses navigation and image requests', () 
   expect(container.querySelector('ol')?.parentElement?.className).toContain('[&_ol]:list-decimal');
   expect(container.textContent).toContain('First');
   expect(container.querySelector('a, img')).toBeNull();
+});
+
+it('keeps assistant citations independent of inline execution blocks', () => {
+  const { container, rerender } = render(<AssistantContent content="[Docs](/docs)" />);
+  expect(container.querySelector('a')?.getAttribute('href')).toBe('/docs');
+  rerender(<AssistantContent content="[Docs](/docs) <bash>pwd</bash>" />);
+  expect(container.querySelector('a')?.getAttribute('href')).toBe('/docs');
+});
+
+it('keeps raw preformatted whitespace and provides inert summary sources', () => {
+  const summary = '<pre>first\n  second</pre>\n\n[Docs](/docs)\n\n```sh\npwd\n```';
+  const { container } = render(<StructuredToolCallBlock toolName="task_complete" args={{ summary }} />);
+  expect(container.querySelector('pre')?.textContent).toBe('first\n  second');
+  expect(container.querySelector('code')?.textContent).toBe('pwd');
+  expect(container.querySelector('details')?.textContent).toContain('[Docs](/docs)');
+  expect(container.querySelector('a')).toBeNull();
 });

@@ -80,7 +80,13 @@ export const MarkdownMessage: React.FC<{ content: string; mode?: 'prompt' | 'com
             </code>
           );
         },
-        pre({ children }) {
+        pre({ children, node }) {
+          const child = node?.children[0];
+          const highlighted = node?.children.length === 1 && child?.type === 'element' && child.tagName === 'code'
+            && (child.properties.className || (child.children[0]?.type === 'text' && child.children[0].value.endsWith('\n')));
+          if (mode === 'completion' && !highlighted) {
+            return <pre className="whitespace-pre overflow-x-auto">{children}</pre>;
+          }
           return <>{children}</>;
         },
         table({ children }) {
@@ -209,6 +215,10 @@ export function CompletionSummary({ value }: { value: string }) {
   return (
     <div className="px-2 py-1.5 text-green/90 break-words max-h-48 overflow-auto [&_p]:my-1 [&_th]:text-green [&_td]:text-green/90">
       <MarkdownMessage content={content} mode="completion" />
+      <details className="mt-1">
+        <summary className="cursor-pointer text-xs">View plain text</summary>
+        <div className="whitespace-pre-wrap select-text">{value}</div>
+      </details>
     </div>
   );
 }
@@ -280,7 +290,7 @@ export const AssistantContent: React.FC<{ content: string }> = React.memo(({ con
     parts.push(<MarkdownMessage key={`txt-${lastIndex}`} content={tail} />);
   }
 
-  if (parts.length === 0) return <MarkdownMessage content={content} mode="prompt" />;
+  if (parts.length === 0) return <MarkdownMessage content={content} />;
   return <>{parts}</>;
 });
 
