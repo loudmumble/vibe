@@ -1,6 +1,8 @@
 import { isCompletion, summaryText } from '../../utils/taskCompletion';
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize, { type Options } from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
 import { SyntaxHighlighter } from '../../utils/prismLight';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
@@ -34,10 +36,23 @@ const CopyButton: React.FC<{ code: string }> = ({ code }) => {
 // MarkdownMessage — shared ReactMarkdown renderer with syntax highlighting
 // ---------------------------------------------------------------------------
 
-export const MarkdownMessage: React.FC<{ content: string }> = React.memo(({ content }) => (
+// Parse only completion HTML, then restrict the combined Markdown/HTML tree
+// before React renders it. No links, resource URLs or caller-defined styles.
+const summarySchema: Options = {
+  tagNames: [
+    'p', 'br', 'strong', 'b', 'em', 'i', 'del', 's', 'blockquote', 'code', 'pre',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ol', 'ul', 'li',
+    'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+  ],
+  attributes: { ol: ['start'], code: [['className', /^language-[a-z0-9_+-]+$/i]] },
+  strip: ['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'template', 'form'],
+};
+
+export const MarkdownMessage: React.FC<{ content: string; completion?: boolean }> = React.memo(({ content, completion }) => (
   <div className="prose prose-invert prose-sm max-w-none select-text">
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
+      rehypePlugins={completion ? [rehypeRaw, [rehypeSanitize, summarySchema]] : []}
       components={{
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || '');
@@ -190,8 +205,8 @@ function extractPrimaryArg(body: string): string {
 export function CompletionSummary({ value }: { value: unknown }) {
   const content = summaryText(value).replace(/^(Task marked as complete\. Summary:)[ \t]*/, '$1\n\n');
   return (
-    <div className="px-2 py-1.5 text-green/90 break-words max-h-48 overflow-auto [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6 [&_p]:my-1">
-      <MarkdownMessage content={content} />
+    <div className="px-2 py-1.5 text-green/90 break-words max-h-48 overflow-auto [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6 [&_p]:my-1 [&_th]:text-green [&_td]:text-green/90">
+      <MarkdownMessage content={content} completion />
     </div>
   );
 }

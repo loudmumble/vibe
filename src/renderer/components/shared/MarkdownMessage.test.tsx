@@ -91,3 +91,20 @@ it('preserves numbered Markdown in serialized and XML completion summaries', () 
   expect(container.querySelectorAll('ol strong')).toHaveLength(2);
   expect(container.querySelectorAll('[class*="text-green"] ol')).toHaveLength(2);
 });
+
+it('allows formatting and tables only in completion HTML', () => {
+  const summary = '<ol><li><em>First</em></li></ol>\n\n<table><tr><td>Ready</td></tr></table>';
+  const { container, rerender } = render(<StructuredToolCallBlock toolName="task_complete" args={{ summary }} />);
+  expect(container.querySelector('ol li em')?.textContent).toBe('First');
+  expect(container.querySelector('table td')?.textContent).toBe('Ready');
+  rerender(<UserPrompt content={summary} />);
+  expect(container.querySelector('ol, table')).toBeNull();
+});
+
+it('removes active content, attributes and navigation from rich summaries', () => {
+  const summary = '<strong style="color:red" onclick="noop()">Keep</strong> <a href="/local">label</a> <img src="/image">\n\n<script>discard</script>\n\n[link](/local)';
+  const { container } = render(<StructuredToolCallBlock toolName="task_complete" args={{ summary }} />);
+  expect(container.querySelector('strong')?.textContent).toBe('Keep');
+  expect(container.querySelector('script, img, a, [style], [onclick], [href], [src]')).toBeNull();
+  expect(container.textContent).not.toContain('discard');
+});
