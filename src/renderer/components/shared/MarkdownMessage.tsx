@@ -41,13 +41,13 @@ export const MarkdownMessage: React.FC<{ content: string }> = React.memo(({ cont
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || '');
           const codeStr = String(children).replace(/\n$/, '');
-          if (match) {
+          if (match || String(children).endsWith('\n')) {
             return (
               <div className="relative">
                 <CopyButton code={codeStr} />
                 <SyntaxHighlighter
                   style={oneDark}
-                  language={match[1]}
+                  language={match?.[1] ?? 'text'}
                   PreTag="div"
                   className="rounded-md my-2"
                 >
@@ -57,7 +57,7 @@ export const MarkdownMessage: React.FC<{ content: string }> = React.memo(({ cont
             );
           }
           return (
-            <code className="bg-surface1 px-1 py-0.5 rounded text-sm font-mono text-green-400" {...props}>
+            <code className="bg-surface1 px-1 py-0.5 rounded text-sm font-mono text-green" {...props}>
               {children}
             </code>
           );
@@ -109,7 +109,7 @@ MarkdownMessage.displayName = 'MarkdownMessage';
 // ---------------------------------------------------------------------------
 
 const TOOL_NAMES = [
-  'bash', 'shell_execute',
+  'bash', 'shell_execute', 'run_command', 'execute_command',
   'read_file', 'write_file', 'edit_file',
   'list_dir', 'glob', 'search_code', 'search',
   'delegate', 'binary_analyze', 'decompile',
@@ -128,7 +128,7 @@ const TOOL_NAMES_PAT = TOOL_NAMES.join('|');
 const INLINE_XML_TOOL_RE = new RegExp(`<(${TOOL_NAMES_PAT})([^>]*)>([\\s\\S]*?)<\\/\\1>`, 'g');
 const TOOL_NAME_REGEX_CACHE = new Map<string, RegExp>();
 const ARG_TAG_REGEXES: ReadonlyArray<RegExp> = [
-  'command', 'cmd', 'path', 'task', 'content', 'query', 'pattern', 'input',
+  'summary', 'command', 'cmd', 'path', 'task', 'content', 'query', 'pattern', 'input',
 ].map((tag) => new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`));
 
 /** True when `content` already contains an inline XML `<toolName>...</toolName>` block that AssistantContent will render. */
@@ -154,7 +154,7 @@ export function formatStructuredToolArgs(args: unknown): string {
   const keys = Object.keys(rec);
   if (keys.length === 0) return '';
 
-  const primaryKeys = ['command', 'cmd', 'path', 'file_path', 'directory', 'task', 'query', 'pattern', 'url', 'input'];
+  const primaryKeys = ['summary', 'command', 'cmd', 'path', 'file_path', 'directory', 'task', 'query', 'pattern', 'url', 'input'];
   for (const pk of primaryKeys) {
     const val = rec[pk];
     if (typeof val === 'string' && val.trim()) {
@@ -186,6 +186,10 @@ function extractPrimaryArg(body: string): string {
   return body.replace(/<[^>]+>/g, '').trim();
 }
 
+export function isCompletion(toolName = ''): boolean {
+  return /^task[ _-]?complete$/i.test(toolName.trim());
+}
+
 export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknown; body?: string }> = React.memo(({
   toolName,
   args,
@@ -196,6 +200,7 @@ export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknow
     body !== undefined
       ? (extractPrimaryArg(body) || body.trim())
       : formatStructuredToolArgs(args);
+  const complete = isCompletion(toolName);
   const label = toolName.replace(/_/g, ' ');
 
   const handleCopy = () => {
@@ -207,13 +212,13 @@ export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknow
   };
 
   return (
-    <div className="my-1.5 rounded border border-yellow/25 bg-yellow/5 overflow-hidden font-mono text-xs">
-      <div className="flex items-center justify-between px-2 py-0.5 bg-yellow/10 border-b border-yellow/20">
-        <span className="text-[9px] font-bold text-yellow/80 uppercase tracking-widest">⟫ {label}</span>
+    <div className={`my-1.5 rounded border overflow-hidden font-mono text-xs ${complete ? 'border-green/25 bg-green/5' : 'border-yellow/25 bg-yellow/5'}`}>
+      <div className={`flex items-center justify-between px-2 py-0.5 border-b ${complete ? 'bg-green/10 border-green/20' : 'bg-yellow/10 border-yellow/20'}`}>
+        <span className={`text-[9px] font-bold uppercase tracking-widest ${complete ? 'text-green/80' : 'text-yellow/80'}`}>⟫ {label}</span>
         {displayArg && (
           <button
             onClick={handleCopy}
-            className="text-[9px] text-yellow/50 hover:text-yellow px-1 py-0.5 rounded transition-colors"
+            className={`text-[9px] px-1 py-0.5 rounded transition-colors ${complete ? 'text-green/50 hover:text-green' : 'text-yellow/50 hover:text-yellow'}`}
             title="Copy"
           >
             {copied ? '✓' : '⎘'}
@@ -221,7 +226,7 @@ export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknow
         )}
       </div>
       {displayArg && (
-        <pre className="px-2 py-1.5 text-yellow/90 whitespace-pre-wrap break-all leading-relaxed m-0 bg-transparent max-h-48 overflow-y-auto">
+        <pre className={`px-2 py-1.5 whitespace-pre-wrap break-all leading-relaxed m-0 bg-transparent max-h-48 overflow-y-auto ${complete ? 'text-green/90' : 'text-yellow/90'}`}>
           {displayArg}
         </pre>
       )}
@@ -256,5 +261,13 @@ export const AssistantContent: React.FC<{ content: string }> = React.memo(({ con
   if (parts.length === 0) return <MarkdownMessage content={content} />;
   return <>{parts}</>;
 });
+
+export function UserPrompt({ content, compact }: { content: string; compact?: boolean }) {
+  return (
+    <div className={`bg-mauve/20 border border-mauve/30 rounded-lg px-3 py-2 text-sm select-text whitespace-pre-wrap break-words ${compact ? 'max-w-[85%]' : 'max-w-full'}`}>
+      <MarkdownMessage content={content} />
+    </div>
+  );
+}
 
 export default MarkdownMessage;

@@ -7,7 +7,7 @@
  * the old "show only the final text" behaviour that wiped intermediate steps.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AssistantContent } from './MarkdownMessage';
+import MarkdownMessage, { AssistantContent, isCompletion } from './MarkdownMessage';
 
 const genId = (): string => crypto.randomUUID().slice(0, 8);
 
@@ -233,17 +233,18 @@ export const cleanAssistantText = (s: string): string =>
 // Tool call rendered to match the Orchestrator's inline ToolCallBlock (yellow call header
 // + arg body + green result), with live running/done/error state.
 const ToolBlock: React.FC<{ tool: ToolEntry }> = ({ tool }) => {
+  const complete = isCompletion(tool.name);
   const argStr = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args, null, 0));
   return (
-    <div className="my-1 rounded border border-yellow/25 bg-yellow/5 overflow-hidden font-mono text-[11px]">
-      <div className="flex items-center justify-between px-2 py-0.5 bg-yellow/10 border-b border-yellow/20">
-        <span className="text-[9px] font-bold text-yellow/80 uppercase tracking-widest">⟫ {tool.name.replace(/_/g, ' ')}</span>
+    <div className={`my-1 rounded border overflow-hidden font-mono text-[11px] ${complete ? 'border-green/25 bg-green/5' : 'border-yellow/25 bg-yellow/5'}`}>
+      <div className={`flex items-center justify-between px-2 py-0.5 border-b ${complete ? 'bg-green/10 border-green/20' : 'bg-yellow/10 border-yellow/20'}`}>
+        <span className={`text-[9px] font-bold uppercase tracking-widest ${complete ? 'text-green/80' : 'text-yellow/80'}`}>⟫ {tool.name.replace(/_/g, ' ')}</span>
         {tool.status === 'running' && <span className="text-[9px] text-subtext0 animate-pulse">running…</span>}
         {tool.status === 'error' && <span className="text-[9px] text-red">✗ error</span>}
         {tool.status === 'done' && <span className="text-[9px] text-green/70">✓</span>}
       </div>
-      {argStr && <pre className="px-2 py-1 text-yellow/90 whitespace-pre-wrap break-all m-0 bg-transparent">{argStr.slice(0, 1000)}</pre>}
-      {tool.result && <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-transparent border-t border-yellow/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>}
+      {argStr && <pre className={`px-2 py-1 whitespace-pre-wrap break-all m-0 bg-transparent ${complete ? 'text-green/90' : 'text-yellow/90'}`}>{argStr.slice(0, 1000)}</pre>}
+      {tool.result && <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-green/5 border-t border-green/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>}
     </div>
   );
 };
@@ -272,7 +273,7 @@ export const ChatTranscript: React.FC<{
         if (e.role === 'tool' && e.tool) return <ToolBlock key={e.id} tool={e.tool} />;
         if (e.role === 'user') return (
           <div key={e.id} className="flex justify-end">
-            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap">{e.text}</div>
+            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap"><MarkdownMessage content={e.text ?? ''} /></div>
           </div>
         );
         const clean = cleanAssistantText(e.text ?? '');

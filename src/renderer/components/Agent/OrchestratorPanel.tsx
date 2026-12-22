@@ -8,7 +8,9 @@ import { useEditorStore } from '../../stores/editorStore';
 import type { CustomPersonaConfig } from '../../types/electron';
 import ThinkingIndicator, { type ThinkingStatus } from './ThinkingIndicator';
 import { usePromptHistory } from '../../hooks/usePromptHistory';
-import MarkdownMessage, {
+import {
+  UserPrompt,
+  isCompletion,
   AssistantContent,
   StructuredToolCallBlock,
   formatStructuredToolArgs,
@@ -2466,9 +2468,7 @@ useEffect(() => {
                 {msg.role === 'user' && (
                   <div className="flex justify-end group">
                     <div className="max-w-[85%] flex flex-col items-end gap-1">
-                      <div className="bg-mauve/20 border border-mauve/30 rounded-lg px-3 py-2 text-sm select-text">
-                        {msg.content}
-                      </div>
+                      <UserPrompt content={msg.content} />
                       {/* Inline action buttons - always under the bubble */}
                       <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                         {msg.entryId && (
@@ -2608,25 +2608,27 @@ useEffect(() => {
 
             {/* Live tool call cards — consistent gold call header/body + green result across all engines */}
             {toolCalls.map(tc => {
+              const complete = isCompletion(tc.toolId);
               const formattedInput = formatStructuredToolArgs(tc.input);
               return (
               <div key={tc.id} className={`ml-7 border rounded overflow-hidden font-mono text-xs transition-colors ${
                 tc.state === 'error'
-                  ? 'border-red/35 bg-yellow/5'
-                  : 'border-yellow/25 bg-yellow/5'
+                  ? 'border-red/35 bg-red/5'
+                  : complete ? 'border-green/25 bg-green/5' : 'border-yellow/25 bg-yellow/5'
               }`}>
 
                 {/* Gold card header: ⟫ tool name + live state badge + collapse toggle */}
-                <div className="w-full flex items-center gap-2 px-2 py-1 bg-yellow/10 border-b border-yellow/20">
+                <div className={`w-full flex items-center gap-2 px-2 py-1 border-b ${complete ? 'bg-green/10 border-green/20' : 'bg-yellow/10 border-yellow/20'}`}>
                   <button
                     onClick={() => toggleToolCallCollapse(tc.id)}
                     className="flex items-center gap-2 flex-1 min-w-0 text-left hover:opacity-80 transition-opacity"
                   >
-                    <span className="text-[10px] font-bold text-yellow/90 uppercase tracking-widest truncate flex-1 flex items-center gap-1.5">
+                    <span className={`text-[10px] font-bold uppercase tracking-widest truncate flex-1 flex items-center gap-1.5 ${complete ? 'text-green/90' : 'text-yellow/90'}`}>
                       <span>⟫ {tc.toolId.replace(/_/g, ' ')}</span>
                     </span>
                     <span
                       className={`flex-shrink-0 px-1.5 py-0.5 rounded text-[9px] font-semibold ${
+                        complete && (tc.state === 'pending' || tc.state === 'running') ? 'bg-green/15 text-green' :
                         tc.state === 'pending'   ? 'bg-yellow/15 text-yellow/80' :
                         tc.state === 'running'   ? 'bg-yellow/20 text-yellow animate-pulse' :
                         tc.state === 'completed' ? 'bg-green/20 text-green'      :
@@ -2636,13 +2638,13 @@ useEffect(() => {
                     >
                       {tc.state === 'running' ? 'running…' : tc.state === 'completed' ? '✓ done' : tc.state}
                     </span>
-                    <span className="text-yellow/60 flex-shrink-0 text-[10px]">
+                    <span className={`flex-shrink-0 text-[10px] ${complete ? 'text-green/60' : 'text-yellow/60'}`}>
                       {tc.collapsed ? '▸' : '▾'}
                     </span>
                   </button>
                   <button
                     onClick={() => dismissToolCall(tc.id)}
-                    className="flex-shrink-0 text-yellow/50 hover:text-red transition-colors ml-1 text-[10px]"
+                    className={`flex-shrink-0 hover:text-red transition-colors ml-1 text-[10px] ${complete ? 'text-green/50' : 'text-yellow/50'}`}
                     title="Dismiss"
                   >
                     ✕
@@ -2653,7 +2655,7 @@ useEffect(() => {
                 {!tc.collapsed && (
                   <div>
                     {formattedInput && (
-                      <pre className="px-2 py-1.5 text-yellow/90 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent">
+                      <pre className={`px-2 py-1.5 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent ${complete ? 'text-green/90' : 'text-yellow/90'}`}>
                         {formattedInput}
                       </pre>
                     )}
