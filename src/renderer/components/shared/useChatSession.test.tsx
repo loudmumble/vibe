@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
-import { useChatSession } from './useChatSession';
+import React from 'react';
+import { UserPrompt } from './MarkdownMessage';
+import { renderHook, act, render, fireEvent, within } from '@testing-library/react';
+import { useChatSession, ChatTranscript } from './useChatSession';
 
 type ChatOnceListener = (payload: { chatId: string; event: unknown }) => void;
 
@@ -34,6 +36,41 @@ describe('useChatSession (D-42 nested toolCall payload)', () => {
       value: originalElectronAPI,
     });
     vi.restoreAllMocks();
+  });
+
+  it.each(['Orchestrator', 'Classic', 'restored Tutor'])('shows and copies exact inert source in %s', async layout => {
+    const text = '\n  **Bold**  \r\n\r\n[Guide][ref]\n\n[ref]: file:///tmp/a "Title"\n\n' +
+      '<img src="/never-load">\n\n```sh\n\techo hello\n```\n  ';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    try {
+      const { result } = renderHook(() => useChatSession('lesson', 'tutor'));
+      if (layout === 'restored Tutor') {
+        const saved = JSON.stringify([{ id: 'historic', role: 'user', text }]);
+        act(() => result.current.hydrate(JSON.parse(saved)));
+      }
+      const { container } = render(layout === 'restored Tutor'
+        ? <ChatTranscript entries={result.current.entries} />
+        : <UserPrompt content={text} compact={layout === 'Classic'} />);
+      const view = within(container);
+      expect(container.querySelector('strong')?.textContent).toBe('Bold');
+      expect(container.querySelector('code')?.textContent).toBe('\techo hello');
+      const toggle = view.getByText('View original prompt');
+      expect(toggle.closest('details')?.open).toBe(false);
+      fireEvent.click(toggle);
+      expect(toggle.closest('details')?.open).toBe(true);
+      expect(view.getByRole('region', { name: 'Original prompt' }).textContent).toBe(text);
+      expect(container.querySelector('a, img, [src], [href]')).toBeNull();
+      await act(async () => {
+        fireEvent.click(view.getByRole('button', { name: 'Copy original prompt' }));
+      });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(text);
+      expect(window.electronAPI.orchestratorChatOnce).not.toHaveBeenCalled();
+      fireEvent.click(toggle);
+      expect(toggle.closest('details')?.open).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('reads id, toolId, and input from nested ev.toolCall on tool_call_start and matches tool_call_end', () => {

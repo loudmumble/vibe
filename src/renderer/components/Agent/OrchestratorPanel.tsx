@@ -1,3 +1,4 @@
+import { isCompletion, summaryText } from '../../utils/taskCompletion';
 import { logger } from '../../utils/logger';
 const log = logger;
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';import { createPortal } from 'react-dom';
@@ -8,7 +9,9 @@ import { useEditorStore } from '../../stores/editorStore';
 import type { CustomPersonaConfig } from '../../types/electron';
 import ThinkingIndicator, { type ThinkingStatus } from './ThinkingIndicator';
 import { usePromptHistory } from '../../hooks/usePromptHistory';
-import MarkdownMessage, {
+import {
+  UserPrompt,
+  CompletionSummary,
   AssistantContent,
   StructuredToolCallBlock,
   formatStructuredToolArgs,
@@ -30,8 +33,7 @@ import SlashCommandPalette, {
   type SlashCommandItem,
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
-import { appendDictation } from './appendDictation';
-import { PromptDictation } from './PromptDictation';
+import { Skydive } from './Skydive';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = () => {
@@ -2466,9 +2468,7 @@ useEffect(() => {
                 {msg.role === 'user' && (
                   <div className="flex justify-end group">
                     <div className="max-w-[85%] flex flex-col items-end gap-1">
-                      <div className="bg-mauve/20 border border-mauve/30 rounded-lg px-3 py-2 text-sm select-text">
-                        {msg.content}
-                      </div>
+                      <UserPrompt content={msg.content} />
                       {/* Inline action buttons - always under the bubble */}
                       <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                         {msg.entryId && (
@@ -2600,7 +2600,9 @@ useEffect(() => {
                     {msg.toolName && (
                       <span className="font-bold mr-2 text-green/80">{msg.toolName}:</span>
                     )}
-                    <span className="whitespace-pre-wrap break-all select-text text-green/90">{msg.content}</span>
+                    {isCompletion(msg.toolName, msg.content)
+                      ? <CompletionSummary value={msg.content} />
+                      : <span className="whitespace-pre-wrap break-all select-text text-green/90">{msg.content}</span>}
                   </div>
                 )}
               </div>
@@ -2608,25 +2610,27 @@ useEffect(() => {
 
             {/* Live tool call cards — consistent gold call header/body + green result across all engines */}
             {toolCalls.map(tc => {
+              const complete = isCompletion(tc.toolId);
               const formattedInput = formatStructuredToolArgs(tc.input);
               return (
               <div key={tc.id} className={`ml-7 border rounded overflow-hidden font-mono text-xs transition-colors ${
                 tc.state === 'error'
-                  ? 'border-red/35 bg-yellow/5'
-                  : 'border-yellow/25 bg-yellow/5'
+                  ? 'border-red/35 bg-red/5'
+                  : complete ? 'border-green/25 bg-green/5' : 'border-yellow/25 bg-yellow/5'
               }`}>
 
                 {/* Gold card header: ⟫ tool name + live state badge + collapse toggle */}
-                <div className="w-full flex items-center gap-2 px-2 py-1 bg-yellow/10 border-b border-yellow/20">
+                <div className={`w-full flex items-center gap-2 px-2 py-1 border-b ${complete ? 'bg-green/10 border-green/20' : 'bg-yellow/10 border-yellow/20'}`}>
                   <button
                     onClick={() => toggleToolCallCollapse(tc.id)}
                     className="flex items-center gap-2 flex-1 min-w-0 text-left hover:opacity-80 transition-opacity"
                   >
-                    <span className="text-[10px] font-bold text-yellow/90 uppercase tracking-widest truncate flex-1 flex items-center gap-1.5">
+                    <span className={`text-[10px] font-bold uppercase tracking-widest truncate flex-1 flex items-center gap-1.5 ${complete ? 'text-green/90' : 'text-yellow/90'}`}>
                       <span>⟫ {tc.toolId.replace(/_/g, ' ')}</span>
                     </span>
                     <span
                       className={`flex-shrink-0 px-1.5 py-0.5 rounded text-[9px] font-semibold ${
+                        complete && (tc.state === 'pending' || tc.state === 'running') ? 'bg-green/15 text-green' :
                         tc.state === 'pending'   ? 'bg-yellow/15 text-yellow/80' :
                         tc.state === 'running'   ? 'bg-yellow/20 text-yellow animate-pulse' :
                         tc.state === 'completed' ? 'bg-green/20 text-green'      :
@@ -2636,13 +2640,13 @@ useEffect(() => {
                     >
                       {tc.state === 'running' ? 'running…' : tc.state === 'completed' ? '✓ done' : tc.state}
                     </span>
-                    <span className="text-yellow/60 flex-shrink-0 text-[10px]">
+                    <span className={`flex-shrink-0 text-[10px] ${complete ? 'text-green/60' : 'text-yellow/60'}`}>
                       {tc.collapsed ? '▸' : '▾'}
                     </span>
                   </button>
                   <button
                     onClick={() => dismissToolCall(tc.id)}
-                    className="flex-shrink-0 text-yellow/50 hover:text-red transition-colors ml-1 text-[10px]"
+                    className={`flex-shrink-0 hover:text-red transition-colors ml-1 text-[10px] ${complete ? 'text-green/50' : 'text-yellow/50'}`}
                     title="Dismiss"
                   >
                     ✕
@@ -2652,14 +2656,14 @@ useEffect(() => {
                 {/* Collapsible body: gold command/args + green output */}
                 {!tc.collapsed && (
                   <div>
-                    {formattedInput && (
-                      <pre className="px-2 py-1.5 text-yellow/90 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent">
+                    {complete ? <CompletionSummary value={summaryText(tc.input)} /> : formattedInput && (
+                      <pre className="px-2 py-1.5 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent text-yellow/90">
                         {formattedInput}
                       </pre>
                     )}
 
                     {/* Green Output */}
-                    {tc.output && (
+                    {tc.output && (complete ? <CompletionSummary value={tc.output} /> :
                       <pre className="px-2 py-1.5 text-green/90 bg-green/5 border-t border-green/20 overflow-x-auto max-h-48 overflow-y-auto whitespace-pre-wrap break-all leading-relaxed m-0">
                         {tc.output}
                       </pre>
@@ -3529,12 +3533,34 @@ useEffect(() => {
               />
               <div className="flex flex-col gap-1 self-end">
                 {(!defaultEngine || defaultEngine === 'pi') && (
-                  <PromptDictation
-                    key={activeSessionId ?? ''}
-                    onTranscript={text => {
-                      setOrchInput(draft => appendDictation(draft, text));
+                  <Skydive
+                    key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
+                    model={activeModelName}
+                    provider={activeModelProvider}
+                    draft={orchInput}
+                    blocked={orchIsRunning || activeEngine !== 'pi' || Boolean(orchImages.length || orchAttachments.length)}
+                    fill={text => {
+                      setOrchInput(text);
                       setSlashDismissed(true);
                       orchInputRef.current?.focus();
+                    }}
+                    submit={async (text, id, speech) => {
+                      const state = useOrchestratorStore.getState();
+                      if (state.activeSessionId !== activeSessionId) return false;
+                      if (state.isRunning || state.activeEngine !== 'pi') {
+                        setOrchInput(text);
+                        return false;
+                      }
+                      setSlashDismissed(true);
+                      setOrchInput('');
+                      userScrolledRef.current = false;
+                      const sent = await sendMessageToAgent(text.trim(), undefined, undefined, { id, speech })
+                        .catch(() => false);
+                      if (sent) promptHistory.addToHistory(text.trim());
+                      else if (useOrchestratorStore.getState().activeSessionId === activeSessionId) {
+                        setOrchInput(current => current ? text + '\n\n' + current : text);
+                      }
+                      return sent;
                     }}
                   />
                 )}

@@ -1,9 +1,10 @@
+import { isCompletion } from '../../utils/taskCompletion';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useGameStore } from '../../stores/gameStore';
 import { useAIStore, trimMessagesByCharBudget } from '../../stores/aiStore';
 import ThinkingIndicator from './ThinkingIndicator';
 import { usePromptHistory } from '../../hooks/usePromptHistory';
-import MarkdownMessage from '../shared/MarkdownMessage';
+import MarkdownMessage, { UserPrompt, StructuredToolCallBlock, CompletionSummary } from '../shared/MarkdownMessage';
 import {
   type ToolUseBlock,
   type ToolResultBlock,
@@ -967,9 +968,7 @@ export const ClassicAgentPanel: React.FC = () => {
           <div key={msg.id}>
             {msg.role === 'user' && (
               <div className="flex justify-end">
-                <div className="max-w-[85%] bg-mauve/20 border border-mauve/30 rounded-lg px-3 py-2 text-sm select-text">
-                  {msg.content}
-                </div>
+                <UserPrompt content={msg.content} compact />
               </div>
             )}
 
@@ -984,38 +983,44 @@ export const ClassicAgentPanel: React.FC = () => {
               </div>
             )}
 
-            {msg.role === 'tool_call' && (
+            {msg.role === 'tool_call' && isCompletion(msg.toolName) && (
+              <StructuredToolCallBlock toolName="task_complete" args={msg.content} />
+            )}
+
+            {msg.role === 'tool_call' && !isCompletion(msg.toolName) && (
               <div className="border border-yellow/30 bg-yellow/5 rounded-lg overflow-hidden ml-7">
                 <button
                   onClick={() => toggle(msg.id)}
                   className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-yellow hover:bg-yellow/10"
                 >
                   <span className="font-mono font-bold">{'\u2699'} {msg.toolName}</span>
-                  <span className="text-subtext0 flex-1 text-left truncate">{toolSummary(msg)}</span>
+                  <span className="flex-1 text-left truncate">{toolSummary(msg)}</span>
                   <span>{expanded.has(msg.id) ? '\u25BE' : '\u25B8'}</span>
                 </button>
                 {expanded.has(msg.id) && (
-                  <pre className="text-xs text-subtext1 px-3 pb-2 overflow-x-auto border-t border-yellow/20">
+                  <pre className="text-xs text-yellow/90 px-3 pb-2 overflow-x-auto border-t border-yellow/20">
                     {msg.content}
                   </pre>
                 )}
               </div>
             )}
 
-            {msg.role === 'tool_result' && msg.content && (
+            {msg.role === 'tool_result' && msg.content && (isCompletion(msg.toolName, msg.content) ? (
+              <CompletionSummary value={msg.content} />
+            ) :
               <div className="border border-green/20 bg-green/5 rounded-lg overflow-hidden ml-7">
                 <button
                   onClick={() => toggle(msg.id)}
                   className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-green hover:bg-green/10"
                 >
                   <span>{'\u2713'} result</span>
-                  <span className="flex-1 text-left truncate text-subtext0">
+                  <span className="flex-1 text-left truncate">
                     {msg.content.slice(0, 80).replace(/\n/g, ' ')}
                   </span>
                   <span>{expanded.has(msg.id) ? '\u25BE' : '\u25B8'}</span>
                 </button>
                 {expanded.has(msg.id) && (
-                  <div className="text-xs text-subtext1 px-3 pb-2 overflow-x-auto border-t border-green/20">
+                  <div className="text-xs text-green/90 px-3 pb-2 overflow-x-auto border-t border-green/20">
                     <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-all">
                       {fullyExpanded.has(msg.id) ? msg.content : msg.content.slice(0, 2000)}
                     </pre>

@@ -49,7 +49,9 @@ jobs:
             sudo apt-get install -y xvfb
           fi
           sudo install -o root -g root -m 4755 node_modules/electron/dist/chrome-sandbox /usr/local/lib/vibe-ci-chrome-sandbox
-          echo 'CHROME_DEVEL_SANDBOX=/usr/local/lib/vibe-ci-chrome-sandbox' >> "$GITHUB_ENV"
+          # Electron checks the helper next to its executable before the environment override.
+          ln -sf /usr/local/lib/vibe-ci-chrome-sandbox node_modules/electron/dist/chrome-sandbox
+          test -u node_modules/electron/dist/chrome-sandbox
 
       - name: Check out whisper.cpp and its prerecorded speech sample
         uses: actions/checkout@v4

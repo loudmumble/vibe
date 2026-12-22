@@ -562,6 +562,8 @@ export type OrchestratorEngine = 'legacy' | 'pi' | 'mythos' | 'claude_code' | 'q
 // This interface eliminates the need for `as any` casts at IPC call sites.
 
 export interface EngineRunOptions {
+  /** Main-process only. Finalize the already-prefilled local model, never route or retry it. */
+  localDictation?: (signal: AbortSignal) => Promise<{ text: string; reused: number }>;
   // ── Core (all engines) ──────────────────────────────────────────────
   requestId: string;
   agentId: AgentId;

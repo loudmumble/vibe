@@ -1,3 +1,4 @@
+import { isCompletion } from '../utils/taskCompletion';
 import { create } from 'zustand';
 import { logger } from '../utils/logger';
 import { useAIStore } from './aiStore';
@@ -485,7 +486,8 @@ export interface OrchestratorState {
     text: string,
     images?: Array<{ media_type: string; data: string }>,
     attachments?: MultimodalAttachment[],
-  ) => Promise<void>;
+    skydive?: { id: string; speech: string },
+  ) => Promise<boolean>;
   abort: () => Promise<void>;
   pendingMessages: string[];
   restoredInputDraft: string | null;
@@ -1193,9 +1195,10 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     text: string,
     images?: Array<{ media_type: string; data: string }>,
     attachments?: MultimodalAttachment[],
+    skydive?: { id: string; speech: string },
   ) => {
     const { activeAgent, isRunning } = get();
-    if (isRunning) return;
+    if (isRunning || (skydive && get().activeEngine !== 'pi')) return false;
 
     const requestId = crypto.randomUUID().slice(0, 8);
 
@@ -1239,7 +1242,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         systemPromptOverride = useAIStore.getState().systemPrompt || undefined;
       } catch (_e: unknown) { void _e; }
 
-      const extraOptions =
+      const extraOptions = skydive ? { skydive } :
         get().webSearchEnabled || get().planMode || get().autoAuditEnabled || (attachments && attachments.length > 0)
           ? {
               enableWebSearch: get().webSearchEnabled || undefined,
@@ -1279,7 +1282,9 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             },
           ],
         }));
+        return false;
       }
+      return true;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       clearStreamBuffer();
@@ -1296,6 +1301,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         timestamp: Date.now(),
       };
       set((s) => ({ messages: [...s.messages, errorMsg] }));
+      return false;
     }
   },
 
@@ -1956,11 +1962,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           });
           // When showToolSteps is enabled, add completed tool calls as inline messages
           if (s.showToolSteps && matchedTc) {
-            const outputPreview = (event.result?.output ?? '').slice(0, 500);
+            const output = event.result?.output ?? '';
             const toolMsg: OrchestratorMessage = {
               id: crypto.randomUUID().slice(0, 8),
               role: 'tool',
-              content: outputPreview + (event.result?.output && event.result.output.length > 500 ? '\n[... truncated]' : ''),
+              content: !isCompletion(matchedTc.toolId) && output.length > 500
+                ? output.slice(0, 500) + '\n[... truncated]' : output,
               toolName: matchedTc.toolId,
               timestamp: Date.now(),
             };

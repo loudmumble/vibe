@@ -27,7 +27,10 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies (no native postinstall scripts)
-        run: npm ci --ignore-scripts
+        run: |
+          npm ci --ignore-scripts
+          # Renderer tests import mobile code whose tsconfig extends Expo.
+          npm ci --prefix mobile --ignore-scripts
 
       - name: Typecheck (renderer, main, CLI)
         run: |

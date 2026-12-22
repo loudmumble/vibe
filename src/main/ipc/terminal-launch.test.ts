@@ -3,8 +3,8 @@ import { terminalLaunch } from './terminal-launch';
 
 const file = "C:\\User Files\\O'Brien\\hello world";
 it.each([
-  ['js', 'node', []], ['py', 'python.exe', []], ['go', 'go', ['run']],
-  ['ps1', 'powershell.exe', ['-NoProfile', '-File']], ['sh', 'bash', []],
+  ['js', 'node.exe', []], ['cjs', 'node.exe', []], ['mjs', 'node.exe', []], ['py', 'python.exe', []], ['go', 'go.exe', ['run']],
+  ['ps1', 'powershell.exe', ['-NoProfile', '-File']], ['sh', 'bash.exe', []], ['rb', 'ruby.exe', []],
 ] as const)('passes the selected .%s file in a single argument', (ext, executable, prefix) => {
   const filePath = file + '.' + ext;
   expect(terminalLaunch('win32', undefined, { filePath })).toEqual({ executable, args: [...prefix, filePath] });
