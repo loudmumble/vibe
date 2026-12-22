@@ -1,4 +1,4 @@
-import { isCompletion } from '../../utils/taskCompletion';
+import { isCompletion, summaryText } from '../../utils/taskCompletion';
 import { logger } from '../../utils/logger';
 const log = logger;
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';import { createPortal } from 'react-dom';
@@ -2657,7 +2657,7 @@ useEffect(() => {
                 {/* Collapsible body: gold command/args + green output */}
                 {!tc.collapsed && (
                   <div>
-                    {complete ? <CompletionSummary value={tc.input} /> : formattedInput && (
+                    {complete ? <CompletionSummary value={summaryText(tc.input)} /> : formattedInput && (
                       <pre className="px-2 py-1.5 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent text-yellow/90">
                         {formattedInput}
                       </pre>

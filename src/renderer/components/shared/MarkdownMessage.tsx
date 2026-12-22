@@ -48,11 +48,13 @@ const summarySchema: Options = {
   strip: ['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'template', 'form'],
 };
 
-export const MarkdownMessage: React.FC<{ content: string; completion?: boolean }> = React.memo(({ content, completion }) => (
-  <div className="prose prose-invert prose-sm max-w-none select-text">
+export const MarkdownMessage: React.FC<{ content: string; mode?: 'prompt' | 'completion' }> = React.memo(({ content, mode }) => (
+  <div className="prose prose-invert prose-sm max-w-none select-text [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6">
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
-      rehypePlugins={completion ? [rehypeRaw, [rehypeSanitize, summarySchema]] : []}
+      disallowedElements={mode === 'prompt' ? ['a', 'img'] : undefined}
+      unwrapDisallowed={mode === 'prompt'}
+      rehypePlugins={mode === 'completion' ? [rehypeRaw, [rehypeSanitize, summarySchema]] : []}
       components={{
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || '');
@@ -202,11 +204,11 @@ function extractPrimaryArg(body: string): string {
   return body.replace(/<[^>]+>/g, '').trim();
 }
 
-export function CompletionSummary({ value }: { value: unknown }) {
-  const content = summaryText(value).replace(/^(Task marked as complete\. Summary:)[ \t]*/, '$1\n\n');
+export function CompletionSummary({ value }: { value: string }) {
+  const content = value.replace(/^(Task marked as complete\. Summary:)[ \t]*/, '$1\n\n');
   return (
-    <div className="px-2 py-1.5 text-green/90 break-words max-h-48 overflow-auto [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6 [&_p]:my-1 [&_th]:text-green [&_td]:text-green/90">
-      <MarkdownMessage content={content} completion />
+    <div className="px-2 py-1.5 text-green/90 break-words max-h-48 overflow-auto [&_p]:my-1 [&_th]:text-green [&_td]:text-green/90">
+      <MarkdownMessage content={content} mode="completion" />
     </div>
   );
 }
@@ -278,14 +280,14 @@ export const AssistantContent: React.FC<{ content: string }> = React.memo(({ con
     parts.push(<MarkdownMessage key={`txt-${lastIndex}`} content={tail} />);
   }
 
-  if (parts.length === 0) return <MarkdownMessage content={content} />;
+  if (parts.length === 0) return <MarkdownMessage content={content} mode="prompt" />;
   return <>{parts}</>;
 });
 
 export function UserPrompt({ content, compact }: { content: string; compact?: boolean }) {
   return (
     <div className={`bg-mauve/20 border border-mauve/30 rounded-lg px-3 py-2 text-sm select-text whitespace-pre-wrap break-words ${compact ? 'max-w-[85%]' : 'max-w-full'}`}>
-      <MarkdownMessage content={content} />
+      <MarkdownMessage content={content} mode="prompt" />
     </div>
   );
 }

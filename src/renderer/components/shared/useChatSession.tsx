@@ -1,4 +1,4 @@
-import { isCompletion } from '../../utils/taskCompletion';
+import { isCompletion, summaryText } from '../../utils/taskCompletion';
 /**
  * useChatSession — shared rich transcript for the isolated dedicated-chat panels
  * (Manus / Tutor / Mentor). It consumes the STRUCTURED chat-once events (text /
@@ -244,7 +244,7 @@ const ToolBlock: React.FC<{ tool: ToolEntry }> = ({ tool }) => {
         {tool.status === 'error' && <span className="text-[9px] text-red">✗ error</span>}
         {tool.status === 'done' && <span className="text-[9px] text-green/70">✓</span>}
       </div>
-      {complete ? <CompletionSummary value={tool.args} /> : argStr && <pre className="px-2 py-1 whitespace-pre-wrap break-all m-0 bg-transparent text-yellow/90">{argStr.slice(0, 1000)}</pre>}
+      {complete ? <CompletionSummary value={summaryText(tool.args)} /> : argStr && <pre className="px-2 py-1 whitespace-pre-wrap break-all m-0 bg-transparent text-yellow/90">{argStr.slice(0, 1000)}</pre>}
       {tool.result && (complete ? <CompletionSummary value={tool.result} /> : <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-green/5 border-t border-green/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>)}
     </div>
   );
@@ -274,7 +274,7 @@ export const ChatTranscript: React.FC<{
         if (e.role === 'tool' && e.tool) return <ToolBlock key={e.id} tool={e.tool} />;
         if (e.role === 'user') return (
           <div key={e.id} className="flex justify-end">
-            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap"><MarkdownMessage content={e.text ?? ''} /></div>
+            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap"><MarkdownMessage content={e.text ?? ''} mode="prompt" /></div>
           </div>
         );
         const clean = cleanAssistantText(e.text ?? '');

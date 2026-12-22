@@ -108,3 +108,18 @@ it('removes active content, attributes and navigation from rich summaries', () =
   expect(container.querySelector('script, img, a, [style], [onclick], [href], [src]')).toBeNull();
   expect(container.textContent).not.toContain('discard');
 });
+
+it('decodes only the outer summary envelope', () => {
+  const summary = '{"summary":"Keep","details":"Keep too"}';
+  const { container } = render(<StructuredToolCallBlock toolName="task_complete" args={{ summary }} />);
+  expect(container.querySelector('p')?.textContent).toBe(summary);
+});
+
+it('keeps prompt list markers and suppresses navigation and image requests', () => {
+  const content = '1. [First](/one)\n2. Second ![image](/two)';
+  const { container } = render(<UserPrompt content={content} />);
+  expect(container.querySelectorAll('ol > li')).toHaveLength(2);
+  expect(container.querySelector('ol')?.parentElement?.className).toContain('[&_ol]:list-decimal');
+  expect(container.textContent).toContain('First');
+  expect(container.querySelector('a, img')).toBeNull();
+});
