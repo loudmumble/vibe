@@ -1,3 +1,4 @@
+import { isCompletion } from '../../utils/taskCompletion';
 import { logger } from '../../utils/logger';
 const log = logger;
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';import { createPortal } from 'react-dom';
@@ -10,7 +11,7 @@ import ThinkingIndicator, { type ThinkingStatus } from './ThinkingIndicator';
 import { usePromptHistory } from '../../hooks/usePromptHistory';
 import {
   UserPrompt,
-  isCompletion,
+  CompletionSummary,
   AssistantContent,
   StructuredToolCallBlock,
   formatStructuredToolArgs,
@@ -2600,7 +2601,9 @@ useEffect(() => {
                     {msg.toolName && (
                       <span className="font-bold mr-2 text-green/80">{msg.toolName}:</span>
                     )}
-                    <span className="whitespace-pre-wrap break-all select-text text-green/90">{msg.content}</span>
+                    {isCompletion(msg.toolName, msg.content)
+                      ? <CompletionSummary value={msg.content} />
+                      : <span className="whitespace-pre-wrap break-all select-text text-green/90">{msg.content}</span>}
                   </div>
                 )}
               </div>
@@ -2654,14 +2657,14 @@ useEffect(() => {
                 {/* Collapsible body: gold command/args + green output */}
                 {!tc.collapsed && (
                   <div>
-                    {formattedInput && (
-                      <pre className={`px-2 py-1.5 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent ${complete ? 'text-green/90' : 'text-yellow/90'}`}>
+                    {complete ? <CompletionSummary value={tc.input} /> : formattedInput && (
+                      <pre className="px-2 py-1.5 whitespace-pre-wrap break-all overflow-x-auto max-h-40 overflow-y-auto leading-relaxed m-0 bg-transparent text-yellow/90">
                         {formattedInput}
                       </pre>
                     )}
 
                     {/* Green Output */}
-                    {tc.output && (
+                    {tc.output && (complete ? <CompletionSummary value={tc.output} /> :
                       <pre className="px-2 py-1.5 text-green/90 bg-green/5 border-t border-green/20 overflow-x-auto max-h-48 overflow-y-auto whitespace-pre-wrap break-all leading-relaxed m-0">
                         {tc.output}
                       </pre>

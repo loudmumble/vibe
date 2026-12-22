@@ -1,3 +1,4 @@
+import { isCompletion } from '../utils/taskCompletion';
 import { create } from 'zustand';
 import { logger } from '../utils/logger';
 import { useAIStore } from './aiStore';
@@ -1956,11 +1957,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           });
           // When showToolSteps is enabled, add completed tool calls as inline messages
           if (s.showToolSteps && matchedTc) {
-            const outputPreview = (event.result?.output ?? '').slice(0, 500);
+            const output = event.result?.output ?? '';
             const toolMsg: OrchestratorMessage = {
               id: crypto.randomUUID().slice(0, 8),
               role: 'tool',
-              content: outputPreview + (event.result?.output && event.result.output.length > 500 ? '\n[... truncated]' : ''),
+              content: !isCompletion(matchedTc.toolId) && output.length > 500
+                ? output.slice(0, 500) + '\n[... truncated]' : output,
               toolName: matchedTc.toolId,
               timestamp: Date.now(),
             };

@@ -61,8 +61,8 @@ it('renders structured and inline completion summaries in green', () => {
     <StructuredToolCallBlock toolName="task_complete" args={{ summary: 'Saved' }} />
     <AssistantContent content="<task_complete><summary>Finished</summary></task_complete>" />
   </>);
-  expect(Array.from(container.querySelectorAll('pre'), el => el.textContent)).toEqual(['Saved', 'Finished']);
-  expect(container.querySelectorAll('pre[class*="text-green"]')).toHaveLength(2);
+  expect(Array.from(container.querySelectorAll('p'), el => el.textContent)).toEqual(['Saved', 'Finished']);
+  expect(container.querySelectorAll('div[class*="text-green"] p')).toHaveLength(2);
   expect(container.querySelector('[class*="yellow"]')).toBeNull();
 });
 
@@ -70,10 +70,24 @@ it('keeps execution gold and returned text green in restored chat entries', () =
   const { container } = render(<ChatTranscript entries={[
     { id: '1', role: 'user', text: 'Try `pwd`\n\n```sh\npwd\n```' },
     { id: '2', role: 'tool', tool: { id: '2', name: 'bash', args: 'pwd', result: '/tmp', status: 'done' } },
-    { id: '3', role: 'tool', tool: { id: '3', name: 'task_complete', args: { summary: 'Done' }, result: 'Done', status: 'done' } },
+    { id: '3', role: 'tool', tool: { id: '3', name: 'task_complete', args: { summary: '1. First\n2. Second' }, result: 'Task marked as complete. Summary: 1. First\n2. Second', status: 'done' } },
   ]} />);
   expect(container.querySelectorAll('.bg-mauve code')).toHaveLength(2);
+  expect(container.querySelectorAll('ol')).toHaveLength(2);
+  expect(container.querySelectorAll('ol > li')).toHaveLength(4);
   const blocks = container.querySelectorAll('pre');
-  expect(Array.from(blocks, el => el.className.includes('text-green'))).toEqual([false, true, true, true]);
+  expect(Array.from(blocks, el => el.className.includes('text-green'))).toEqual([false, true]);
   expect(blocks[0].className).toContain('text-yellow');
+});
+
+it('preserves numbered Markdown in serialized and XML completion summaries', () => {
+  const summary = '1. Run `pwd`\n2. **Verify**';
+  const { container } = render(<>
+    <StructuredToolCallBlock toolName="task_complete" args={JSON.stringify({ summary })} />
+    <AssistantContent content={`<task_complete><summary>${summary}</summary></task_complete>`} />
+  </>);
+  expect(container.querySelectorAll('ol > li')).toHaveLength(4);
+  expect(container.querySelectorAll('ol code')).toHaveLength(2);
+  expect(container.querySelectorAll('ol strong')).toHaveLength(2);
+  expect(container.querySelectorAll('[class*="text-green"] ol')).toHaveLength(2);
 });

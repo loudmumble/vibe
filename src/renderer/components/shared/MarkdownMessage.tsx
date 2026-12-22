@@ -1,3 +1,4 @@
+import { isCompletion, summaryText } from '../../utils/taskCompletion';
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -128,7 +129,7 @@ const TOOL_NAMES_PAT = TOOL_NAMES.join('|');
 const INLINE_XML_TOOL_RE = new RegExp(`<(${TOOL_NAMES_PAT})([^>]*)>([\\s\\S]*?)<\\/\\1>`, 'g');
 const TOOL_NAME_REGEX_CACHE = new Map<string, RegExp>();
 const ARG_TAG_REGEXES: ReadonlyArray<RegExp> = [
-  'summary', 'command', 'cmd', 'path', 'task', 'content', 'query', 'pattern', 'input',
+  'command', 'cmd', 'path', 'task', 'content', 'query', 'pattern', 'input',
 ].map((tag) => new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`));
 
 /** True when `content` already contains an inline XML `<toolName>...</toolName>` block that AssistantContent will render. */
@@ -154,7 +155,7 @@ export function formatStructuredToolArgs(args: unknown): string {
   const keys = Object.keys(rec);
   if (keys.length === 0) return '';
 
-  const primaryKeys = ['summary', 'command', 'cmd', 'path', 'file_path', 'directory', 'task', 'query', 'pattern', 'url', 'input'];
+  const primaryKeys = ['command', 'cmd', 'path', 'file_path', 'directory', 'task', 'query', 'pattern', 'url', 'input'];
   for (const pk of primaryKeys) {
     const val = rec[pk];
     if (typeof val === 'string' && val.trim()) {
@@ -186,8 +187,13 @@ function extractPrimaryArg(body: string): string {
   return body.replace(/<[^>]+>/g, '').trim();
 }
 
-export function isCompletion(toolName = ''): boolean {
-  return /^task[ _-]?complete$/i.test(toolName.trim());
+export function CompletionSummary({ value }: { value: unknown }) {
+  const content = summaryText(value).replace(/^(Task marked as complete\. Summary:)[ \t]*/, '$1\n\n');
+  return (
+    <div className="px-2 py-1.5 text-green/90 break-words max-h-48 overflow-auto [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6 [&_p]:my-1">
+      <MarkdownMessage content={content} />
+    </div>
+  );
 }
 
 export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknown; body?: string }> = React.memo(({
@@ -196,11 +202,10 @@ export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknow
   body,
 }) => {
   const [copied, setCopied] = useState(false);
-  const displayArg =
-    body !== undefined
-      ? (extractPrimaryArg(body) || body.trim())
-      : formatStructuredToolArgs(args);
   const complete = isCompletion(toolName);
+  const displayArg = complete
+    ? (body !== undefined ? (body.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] ?? body) : summaryText(args))
+    : (body !== undefined ? (extractPrimaryArg(body) || body.trim()) : formatStructuredToolArgs(args));
   const label = toolName.replace(/_/g, ' ');
 
   const handleCopy = () => {
@@ -225,8 +230,8 @@ export const StructuredToolCallBlock: React.FC<{ toolName: string; args?: unknow
           </button>
         )}
       </div>
-      {displayArg && (
-        <pre className={`px-2 py-1.5 whitespace-pre-wrap break-all leading-relaxed m-0 bg-transparent max-h-48 overflow-y-auto ${complete ? 'text-green/90' : 'text-yellow/90'}`}>
+      {complete ? <CompletionSummary value={displayArg} /> : displayArg && (
+        <pre className="px-2 py-1.5 whitespace-pre-wrap break-all leading-relaxed m-0 bg-transparent max-h-48 overflow-y-auto text-yellow/90">
           {displayArg}
         </pre>
       )}

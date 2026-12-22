@@ -1,3 +1,4 @@
+import { isCompletion } from '../../utils/taskCompletion';
 /**
  * useChatSession — shared rich transcript for the isolated dedicated-chat panels
  * (Manus / Tutor / Mentor). It consumes the STRUCTURED chat-once events (text /
@@ -7,7 +8,7 @@
  * the old "show only the final text" behaviour that wiped intermediate steps.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import MarkdownMessage, { AssistantContent, isCompletion } from './MarkdownMessage';
+import MarkdownMessage, { AssistantContent, CompletionSummary } from './MarkdownMessage';
 
 const genId = (): string => crypto.randomUUID().slice(0, 8);
 
@@ -243,8 +244,8 @@ const ToolBlock: React.FC<{ tool: ToolEntry }> = ({ tool }) => {
         {tool.status === 'error' && <span className="text-[9px] text-red">✗ error</span>}
         {tool.status === 'done' && <span className="text-[9px] text-green/70">✓</span>}
       </div>
-      {argStr && <pre className={`px-2 py-1 whitespace-pre-wrap break-all m-0 bg-transparent ${complete ? 'text-green/90' : 'text-yellow/90'}`}>{argStr.slice(0, 1000)}</pre>}
-      {tool.result && <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-green/5 border-t border-green/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>}
+      {complete ? <CompletionSummary value={tool.args} /> : argStr && <pre className="px-2 py-1 whitespace-pre-wrap break-all m-0 bg-transparent text-yellow/90">{argStr.slice(0, 1000)}</pre>}
+      {tool.result && (complete ? <CompletionSummary value={tool.result} /> : <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-green/5 border-t border-green/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>)}
     </div>
   );
 };

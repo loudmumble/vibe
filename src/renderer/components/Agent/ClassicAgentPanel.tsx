@@ -1,9 +1,10 @@
+import { isCompletion } from '../../utils/taskCompletion';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useGameStore } from '../../stores/gameStore';
 import { useAIStore, trimMessagesByCharBudget } from '../../stores/aiStore';
 import ThinkingIndicator from './ThinkingIndicator';
 import { usePromptHistory } from '../../hooks/usePromptHistory';
-import MarkdownMessage, { UserPrompt, StructuredToolCallBlock, isCompletion } from '../shared/MarkdownMessage';
+import MarkdownMessage, { UserPrompt, StructuredToolCallBlock, CompletionSummary } from '../shared/MarkdownMessage';
 import {
   type ToolUseBlock,
   type ToolResultBlock,
@@ -1004,7 +1005,9 @@ export const ClassicAgentPanel: React.FC = () => {
               </div>
             )}
 
-            {msg.role === 'tool_result' && msg.content && (
+            {msg.role === 'tool_result' && msg.content && (isCompletion(msg.toolName, msg.content) ? (
+              <CompletionSummary value={msg.content} />
+            ) :
               <div className="border border-green/20 bg-green/5 rounded-lg overflow-hidden ml-7">
                 <button
                   onClick={() => toggle(msg.id)}
