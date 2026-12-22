@@ -58,11 +58,11 @@ export const MarkdownMessage: React.FC<{ content: string; mode?: 'prompt' | 'com
       urlTransform={mode === 'prompt' ? (url) => url : undefined}
       components={{
         ...(mode === 'prompt' ? {
-          a: ({ children, href }: React.ComponentProps<'a'>) => (
-            <span>{children}{href && href !== children ? ` (${href})` : ''}</span>
+          a: ({ children, href, title }: React.ComponentProps<'a'>) => (
+            <span>{children}{href && href !== children ? ` (${href})` : ''}{title ? ` “${title}”` : ''}</span>
           ),
-          img: ({ alt, src }: React.ComponentProps<'img'>) => (
-            <span>{alt}{src ? ` (${src})` : ''}</span>
+          img: ({ alt, src, title }: React.ComponentProps<'img'>) => (
+            <span>{alt}{src ? ` (${src})` : ''}{title ? ` “${title}”` : ''}</span>
           ),
         } : {}),
         code({ className, children, ...props }) {

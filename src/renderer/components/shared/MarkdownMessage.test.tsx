@@ -150,3 +150,16 @@ it('displays local prompt destinations as text without changing assistant URL fi
   rerender(<AssistantContent content={content} />);
   expect(container.querySelector('[href^="file:"], [src^="file:"]')).toBeNull();
 });
+
+it('shows link and image titles as selectable text in both prompt layouts', () => {
+  const text = '[Read](/file "Check first") ![Preview](/pic "Review later")';
+  const { container } = render(<>
+    <UserPrompt content={text} />
+    <ChatTranscript entries={[{ id: 'saved', role: 'user', text }]} />
+  </>);
+  for (const layout of Array.from(container.children)) {
+    expect(layout.textContent).toContain('Read (/file) “Check first”');
+    expect(layout.textContent).toContain('Preview (/pic) “Review later”');
+    expect(layout.querySelector('a, img')).toBeNull();
+  }
+});
