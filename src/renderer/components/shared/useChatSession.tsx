@@ -8,7 +8,7 @@ import { isCompletion, summaryText } from '../../utils/taskCompletion';
  * the old "show only the final text" behaviour that wiped intermediate steps.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import MarkdownMessage, { AssistantContent, CompletionSummary } from './MarkdownMessage';
+import { AssistantContent, CompletionSummary, PromptContent } from './MarkdownMessage';
 
 const genId = (): string => crypto.randomUUID().slice(0, 8);
 
@@ -274,7 +274,9 @@ export const ChatTranscript: React.FC<{
         if (e.role === 'tool' && e.tool) return <ToolBlock key={e.id} tool={e.tool} />;
         if (e.role === 'user') return (
           <div key={e.id} className="flex justify-end">
-            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap"><MarkdownMessage content={e.text ?? ''} mode="prompt" /></div>
+            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap">
+              <PromptContent content={e.text ?? ''} />
+            </div>
           </div>
         );
         const clean = cleanAssistantText(e.text ?? '');

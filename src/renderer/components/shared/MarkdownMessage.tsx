@@ -11,7 +11,7 @@ import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 // CopyButton — clipboard copy with ephemeral ✓ feedback
 // ---------------------------------------------------------------------------
 
-const CopyButton: React.FC<{ code: string }> = ({ code }) => {
+const CopyButton: React.FC<{ code: string; label?: string }> = ({ code, label = 'Copy code to clipboard' }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -23,9 +23,11 @@ const CopyButton: React.FC<{ code: string }> = ({ code }) => {
 
   return (
     <button
+      type="button"
       onClick={handleCopy}
       className="absolute top-2 right-2 z-10 text-[10px] px-1.5 py-0.5 bg-surface1/80 text-subtext0 hover:text-text hover:bg-surface2 rounded transition-colors font-mono"
-      title="Copy code to clipboard"
+      title={label}
+      aria-label={label}
     >
       {copied ? '✓ Copied' : '⎘ Copy'}
     </button>
@@ -303,10 +305,27 @@ export const AssistantContent: React.FC<{ content: string }> = React.memo(({ con
   return <>{parts}</>;
 });
 
+/** Keep the stored user string separate from the lossy Markdown presentation. */
+export function PromptContent({ content }: { content: string }) {
+  return (
+    <>
+      <MarkdownMessage content={content} mode="prompt" />
+      <details className="mt-1">
+        <summary className="cursor-pointer text-xs">View original prompt</summary>
+        <div className="relative mt-1 rounded bg-base text-text">
+          <CopyButton code={content} label="Copy original prompt" />
+          <div className="max-h-64 overflow-auto whitespace-pre-wrap break-words select-text px-2 pb-2 pt-9 font-mono text-xs"
+            role="region" aria-label="Original prompt" tabIndex={0}>{content}</div>
+        </div>
+      </details>
+    </>
+  );
+}
+
 export function UserPrompt({ content, compact }: { content: string; compact?: boolean }) {
   return (
     <div className={`bg-mauve/20 border border-mauve/30 rounded-lg px-3 py-2 text-sm select-text whitespace-pre-wrap break-words ${compact ? 'max-w-[85%]' : 'max-w-full'}`}>
-      <MarkdownMessage content={content} mode="prompt" />
+      <PromptContent content={content} />
     </div>
   );
 }
