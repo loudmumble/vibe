@@ -26,9 +26,10 @@ export function terminalLaunch(platform: string, preference?: string, request?: 
   const file = request.filePath;
   if (typeof file !== 'string' || !file || file.includes('\0')) throw new Error('Invalid terminal file');
   const extension = file.split('.').pop()?.toLowerCase();
+  // ConPTY searches PATH for the literal file name without expanding PATHEXT.
   switch (extension) {
     case 'py': return { executable: windows ? 'python.exe' : 'python3', args: [file] };
-    case 'js': case 'mjs': case 'cjs': return { executable: 'node', args: [file] };
+    case 'js': case 'mjs': case 'cjs': return { executable: windows ? 'node.exe' : 'node', args: [file] };
     case 'tsx': case 'ts':
       // npx is a .cmd shim on Windows. Pass the path as data rather than quoting it into a command.
       if (windows) return {
@@ -37,9 +38,9 @@ export function terminalLaunch(platform: string, preference?: string, request?: 
         tsFile: file,
       };
       return { executable: 'npx', args: ['tsx', file] };
-    case 'sh': case 'bash': return { executable: 'bash', args: [file] };
-    case 'rb': return { executable: 'ruby', args: [file] };
-    case 'go': return { executable: 'go', args: ['run', file] };
+    case 'sh': case 'bash': return { executable: windows ? 'bash.exe' : 'bash', args: [file] };
+    case 'rb': return { executable: windows ? 'ruby.exe' : 'ruby', args: [file] };
+    case 'go': return { executable: windows ? 'go.exe' : 'go', args: ['run', file] };
     case 'ps1':
       if (windows) return { executable: kind === 'pwsh' ? shell : 'powershell.exe', args: ['-NoProfile', '-File', file] };
   }

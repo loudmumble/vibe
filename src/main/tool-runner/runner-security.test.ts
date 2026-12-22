@@ -283,7 +283,8 @@ describe('Phase R1.1 — Tool Runner & Sandbox Security/Concurrency Hardening', 
           args: ['-c', `echo ran-in-${backend}`],
           backend,
           isolated: true,
-          env: { PATH: process.env.PATH },
+          // As in the real backend, keep the user bus environment for systemd-run.
+          env: executionBackend.buildScrubbedEnv(),
         });
 
         const res = await bashTool.execute(
@@ -298,7 +299,7 @@ describe('Phase R1.1 — Tool Runner & Sandbox Security/Concurrency Hardening', 
           ['-c', 'echo hello'],
           expect.objectContaining({ backend, cwd: projectDir }),
         );
-        expect(res.success).toBe(true);
+        expect(res.success, res.output).toBe(true);
         expect(res.output).toBe(`ran-in-${backend}`);
       },
     );
