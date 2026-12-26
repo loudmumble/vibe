@@ -2047,11 +2047,20 @@ export class AgentLoop {
     const sessionId = this.sessionManager.getSessionId();
     bumpContextGeneration(sessionId);
 
+    // Streaming tasks are a preview until an attempt succeeds.
+    const restorePreview = () => {
+      if (!silent && lastTaskHash) {
+        this.emit({ type: 'task_update', requestId, agentId: agent.id, model: effectiveModel, tasks: this._getLatestTasks() ?? [] });
+        lastTaskHash = '';
+      }
+    };
+
     await providerFailover.executeWithFailover({
       primary: { provider: provider.id, model },
       primaryProvider: provider,
       registry: this.providerRegistry,
       onFallback: (notice) => {
+        restorePreview();
         if (!silent) this.emit({ type: 'provider_fallback', requestId, ...notice });
       },
       run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
@@ -2095,7 +2104,6 @@ export class AgentLoop {
                       lastTaskHash = taskHash;
                       log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
                       this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
-                      this._persistTasks(parsedTasks);
                     } else {
                       log.debug(`[TaskList:stream] Skipped - hash unchanged`);
                     }
@@ -2138,7 +2146,11 @@ export class AgentLoop {
           }
         }
       },
+    }).catch((err: unknown) => {
+      restorePreview();
+      throw err;
     });
+    if (signal?.aborted) restorePreview();
 
     if (!silent && !signal?.aborted) {
       const clock = recordCacheEvent(sessionId, {
@@ -2178,7 +2190,7 @@ export class AgentLoop {
     // Final task list check after streaming completes (catches any remaining tasks)
     const finalHasXml = accumulatedText.includes('</task_list>');
     const finalHasMd = MD_CHECKBOX_REGEX.test(accumulatedText);
-    if (!silent && (finalHasXml || finalHasMd)) {
+    if (!silent && !signal?.aborted && (lastTaskHash || finalHasXml || finalHasMd)) {
       log.debug(`[TaskList:final] Checking for tasks after stream complete - xml:${finalHasXml} md:${finalHasMd}`);
       const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
       log.debug(`[TaskList:final] Parsed ${parsedTasks.length} tasks`);
@@ -2187,9 +2199,9 @@ export class AgentLoop {
         log.debug(`[TaskList:final] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
         if (taskHash !== lastTaskHash) {
           log.debug(`[TaskList:final] Emitting task_update with ${parsedTasks.length} tasks`);
-          this.emit({ type: 'task_update', requestId, agentId: agent.id, model, tasks: parsedTasks });
-          this._persistTasks(parsedTasks);
+          this.emit({ type: 'task_update', requestId, agentId: agent.id, model: effectiveModel, tasks: parsedTasks });
         }
+        this._persistTasks(parsedTasks);
       }
     } else if (!silent) {
       log.debug(`[TaskList:final] No task patterns found in response (${accumulatedText.length} chars)`);

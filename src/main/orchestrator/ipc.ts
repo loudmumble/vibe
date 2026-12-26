@@ -101,6 +101,7 @@ import {
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } from './providers/endpoint-validation';
 import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
+import { finishProviderImport } from './settings-import';
 import { IMPORT_PROVIDER_SETTINGS, loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
 import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
@@ -3836,7 +3837,7 @@ function registerOrchestratorHandlers(): void {
         settings.passiveOptimizationEnabled = prevPassive;
         settings.llmMemoryExtractionEnabled = prevMemExtract;
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
-        const saved = saveProviderSettings(settings, action === IMPORT_PROVIDER_SETTINGS ? legacy : undefined);
+        const saved = saveProviderSettings(settings);
         if (!saved) {
           pr.updateSettings(existing);
           passiveOptimizer?.setEnabled(prevPassive);
@@ -3844,6 +3845,8 @@ function registerOrchestratorHandlers(): void {
         }
 
         pr.updateSettings(settings);
+        // Keep disk and the live registry in agreement before discovery yields.
+        const importResult = action === IMPORT_PROVIDER_SETTINGS ? finishProviderImport(legacy) : undefined;
         // Importing inference settings does not authorize redirecting an
         // active workspace indexer. Only explicit provider edits retarget it.
         passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
@@ -3867,7 +3870,7 @@ function registerOrchestratorHandlers(): void {
           log.warn('[orchestrator:provider-settings] Model refresh after save failed: ' + msg);
         }
 
-        return { success: true };
+        return importResult ?? { success: true };
       }
 
       return { success: false, error: 'Invalid action — use "get" or "save"' };

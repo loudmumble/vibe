@@ -6,7 +6,6 @@ import log from 'electron-log';
 import { setupIPCHandlers, teardownIPCHandlers } from './ipc';
 import { setActiveWindow } from './ipc/shared';
 import { lspManager } from './lsp-manager';
-import { recoverProviderImport } from './orchestrator/settings-import';
 import { initializeOrchestrator, setOrchestratorWindow } from './orchestrator/ipc';
 import { setupClaudeCodeIPC, teardownClaudeCodeIPC, setClaudeCodeWindow } from './claudecode-ipc';
 import { setupQwenCodeIPC, teardownQwenCodeIPC, setQwenCodeWindow } from './qwencode-ipc';
@@ -305,14 +304,6 @@ setInterval(() => {
 }, 250).unref();
 
 app.whenReady().then(async () => {
-  if (!gotLock) return;
-  try {
-    recoverProviderImport();
-  } catch {
-    dialog.showErrorBox('Settings recovery failed', 'Check permissions on the Vibe settings directory, then restart Vibe.');
-    app.quit();
-    return;
-  }
   // Capture every invoke handler for the network RPC bridge — MUST run before any
   // setup*IPC / initializeOrchestrator registers handlers.
   installIpcCapture();
