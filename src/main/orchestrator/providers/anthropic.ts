@@ -20,7 +20,7 @@ import type {
   ProviderToolCall,
   UnifiedToolDef,
 } from './types';
-import { ANTHROPIC_API_URL, ANTHROPIC_API_VERSION } from './types';
+import { providerEndpoint, ANTHROPIC_API_URL, ANTHROPIC_API_VERSION } from './types';
 import { ANTHROPIC_FALLBACK_MODELS, ThinkingMemory, anthropicErrorText, fetchAnthropicModels, thinkingPlan, type ThinkingBlock } from './anthropic-models';
 
 // ─── Anthropic API Types ─────────────────────────────────────────────────────
@@ -166,6 +166,7 @@ export class AnthropicProvider implements AIProvider {
   readonly displayName = 'Anthropic (Claude)';
 
   private apiKey: string = '';
+  private messagesUrl = ANTHROPIC_API_URL;
   private enabled: boolean = false;
   /** The models this key can use, as last read from the Models API. */
   private models: ProviderModelInfo[] | null = null;
@@ -178,7 +179,10 @@ export class AnthropicProvider implements AIProvider {
 
   configure(config: ProviderConfig): void {
     this.enabled = config.enabled;
-    const key = config.apiKey ?? '';
+    const key = config.apiKey?.trim() ?? '';
+    const url = providerEndpoint(config.baseUrl, ANTHROPIC_API_URL, 'messages');
+    if (url !== this.messagesUrl) this.models = null;
+    this.messagesUrl = url;
     if (key !== this.apiKey) this.models = null; // another key may see other models
     this.apiKey = key;
   }
@@ -198,7 +202,7 @@ export class AnthropicProvider implements AIProvider {
     if (this.models && Date.now() - this.modelsReadAt < 10 * 60_000) return this.models;
     if (!this.apiKey) return ANTHROPIC_FALLBACK_MODELS;
     try {
-      const models = await fetchAnthropicModels(this.apiKey, ANTHROPIC_API_VERSION);
+      const models = await fetchAnthropicModels(this.apiKey, ANTHROPIC_API_VERSION, undefined, this.messagesUrl.replace(/\/messages$/, '') + '/models');
       if (models.length > 0) {
         this.models = models;
         this.modelsReadAt = Date.now();
@@ -302,7 +306,8 @@ export class AnthropicProvider implements AIProvider {
 
     let res: Response;
     try {
-      res = await fetch(ANTHROPIC_API_URL, {
+      res = await fetch(this.messagesUrl, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'content-type': 'application/json',

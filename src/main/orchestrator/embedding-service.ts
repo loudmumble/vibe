@@ -1,3 +1,4 @@
+import { fetchSavedOllama } from './providers/ollama-fetch';
 import * as fs from 'fs';
 import * as path from 'path';
 import log from 'electron-log';
@@ -453,7 +454,7 @@ export class EmbeddingService {
 
     let tags: OllamaTagsResponse;
     try {
-      const res = await fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(EMBED_LOOKUP_TIMEOUT_MS) });
+      const res = await fetchSavedOllama(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(EMBED_LOOKUP_TIMEOUT_MS) });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       tags = (await res.json()) as OllamaTagsResponse;
     } catch (tagsErr: unknown) {
@@ -493,7 +494,7 @@ export class EmbeddingService {
     // Try Ollama first (most common default)
     const ollamaUrl = this.ollamaBaseUrl();
     try {
-      const res = await fetch(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(EMBED_LOOKUP_TIMEOUT_MS) });
+      const res = await fetchSavedOllama(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(EMBED_LOOKUP_TIMEOUT_MS) });
       if (res.ok) return 'ollama';
     } catch { /* not available */ }
 
@@ -562,7 +563,7 @@ export class EmbeddingService {
     const url = `${this.ollamaBaseUrl()}/api/embed`;
     const model = await this.resolveOllamaEmbedModel();
 
-    const response = await fetch(url, {
+    const response = await fetchSavedOllama(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, input: text }),
@@ -612,7 +613,7 @@ export class EmbeddingService {
           const url = `${this.ollamaBaseUrl()}/api/embed`;
           const model = await this.resolveOllamaEmbedModel();
 
-          const response = await fetch(url, {
+          const response = await fetchSavedOllama(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ model, input: batch }),

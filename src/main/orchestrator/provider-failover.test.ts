@@ -38,6 +38,55 @@ describe('provider-failover', () => {
     expect(classifyProviderError(abortErr)).toBe('abort');
   });
 
+  it('rotates nested Gemini keys on a rejected key and leaves OAuth outside the key pool', async () => {
+    const provider = makeMockProvider('google');
+    const config: ProviderConfig = {
+      id: 'google', enabled: true, apiKeys: ['backup'],
+      google: { useAntigravity: false, accounts: [], endpointStyle: 'antigravity', geminiApiKey: 'primary' },
+    };
+    const registry = {
+      getSettings: () => ({ providers: { google: config } }),
+      getProvider: () => provider,
+    } as unknown as ProviderRegistry;
+    const calls: string[] = [];
+    await providerFailover.executeWithFailover({
+      primary: { provider: 'google', model: 'gemini' }, registry,
+      run: async () => {
+        calls.push(provider.lastConfig!.google!.geminiApiKey!);
+        if (calls.length === 1) throw new Error('Google API HTTP 400: API key not valid.');
+      },
+    });
+    expect(calls).toEqual(['primary', 'backup']);
+    expect(config.google!.geminiApiKey).toBe('primary');
+    config.google!.useAntigravity = true;
+    expect(getProviderKeyPool(config)).toEqual([]);
+  });
+
+  it('does not resend a rejected credential for another model before a working fallback', async () => {
+    const providers = { anthropic: makeMockProvider('anthropic'), openai: makeMockProvider('openai') };
+    const registry = {
+      getSettings: () => ({
+        providers: { anthropic: { id: 'anthropic', apiKey: 'fixture' } },
+        fallbackProviders: [
+          { provider: 'anthropic', model: 'second' },
+          { provider: 'openai', model: 'third' },
+        ],
+      }),
+      getProvider: (id: keyof typeof providers) => providers[id],
+    } as unknown as ProviderRegistry;
+    const calls: string[] = [];
+    const result = await providerFailover.executeWithFailover({
+      primary: { provider: 'anthropic', model: 'first' }, registry,
+      run: async ({ providerId, model }) => {
+        calls.push(model);
+        if (providerId === 'anthropic') throw new Error('HTTP 401 Unauthorized');
+        return 'ok';
+      },
+    });
+    expect(result).toBe('ok');
+    expect(calls).toEqual(['first', 'third']);
+  });
+
   it('rotates through multiple API keys on 429 before failing over to fallbackProviders', async () => {
     const anthropic = makeMockProvider('anthropic', true);
     const openai = makeMockProvider('openai', true);
@@ -72,6 +121,15 @@ describe('provider-failover', () => {
     expect(result).toBe('anthropic:claude-sonnet-4-5:sk-ant-key-2');
     expect(notices.length).toBe(1);
     expect(notices[0].keyRotated).toBe(true);
+
+    // After cooldown the provider instance must actually switch back to the primary.
+    providerFailover.clearProviderHealth('anthropic');
+    const next = await providerFailover.executeWithFailover({
+      primary: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
+      registry,
+      run: async () => anthropic.lastConfig?.apiKey,
+    });
+    expect(next).toBe('sk-ant-key-1');
   });
 
   it('fails over to the next configured fallbackProvider when primary exhausts keys', async () => {

@@ -1,3 +1,4 @@
+import { fetchSavedOllama } from './ollama-fetch';
 import log from 'electron-log';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -187,8 +188,8 @@ export class GPUPoolRouter {
     try {
       // Poll /api/ps for loaded models + /api/tags for available models in parallel
       const [psRes, tagsRes] = await Promise.allSettled([
-        fetch(url + '/api/ps', { signal: AbortSignal.timeout(POLL_TIMEOUT_MS) }),
-        fetch(url + '/api/tags', { signal: AbortSignal.timeout(POLL_TIMEOUT_MS) }),
+        fetchSavedOllama(url + '/api/ps', { signal: AbortSignal.timeout(POLL_TIMEOUT_MS) }),
+        fetchSavedOllama(url + '/api/tags', { signal: AbortSignal.timeout(POLL_TIMEOUT_MS) }),
       ]);
 
       const latencyMs = Date.now() - start;

@@ -1,3 +1,4 @@
+import { fetchSavedOllama } from '../orchestrator/providers/ollama-fetch';
 import { ipcMain, BrowserWindow, dialog } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -139,7 +140,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       }
       const url = getOllamaUrl(ollamaUrl);
       // Timeout so an unreachable host reports "not running" instead of hanging the caller.
-      const res = await fetch(`${url}/api/tags`, { signal: AbortSignal.timeout(5000) });
+      const res = await fetchSavedOllama(`${url}/api/tags`, { signal: AbortSignal.timeout(5000) });
       if (!res.ok) return { success: true, running: false, models: [], url, error: 'HTTP ' + res.status };
       const data = (await res.json()) as { models?: Array<{ name: string }> };
       return { success: true, running: true, models: (data.models || []).map((m) => m.name), url };
@@ -154,7 +155,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
     try {
       if (provider === 'ollama' || !provider) {
         const url = getOllamaUrl(baseUrl);
-        const res = await fetch(`${url}/api/ps`, { signal: AbortSignal.timeout(5_000) });
+        const res = await fetchSavedOllama(`${url}/api/ps`, { signal: AbortSignal.timeout(5_000) });
         if (!res.ok) return { success: true, models: [] };
         const data = (await res.json()) as { models?: Array<{ name: string; size_vram: number; expires_at: string }> };
         return {

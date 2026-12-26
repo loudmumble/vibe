@@ -28,6 +28,17 @@ describe('orchestratorStore — parallel slot state & safety toggles', () => {
     });
   });
 
+  it.each([false, true])('dispatches only one concurrent submission (Skydive=%s)', async (live) => {
+    const prompt = vi.fn().mockResolvedValue({ success: true });
+    window.electronAPI.orchestratorPrompt = prompt;
+    useOrchestratorStore.setState({ activeEngine: 'pi', isRunning: false });
+    const send = () => useOrchestratorStore.getState().sendMessage('hello', undefined, undefined,
+      live ? { id: 'recording', speech: 'hello' } : undefined);
+    expect(await Promise.all([send(), send()])).toEqual([true, false]);
+    expect(prompt).toHaveBeenCalledTimes(1);
+    expect(prompt.mock.calls[0][9]?.skydive?.id).toBe(live ? 'recording' : undefined);
+  });
+
   it('initializes parallel slot and audit/approval fields with safe defaults', () => {
     const state = useOrchestratorStore.getState();
     expect(state.selectedParallelSlotId).toBeNull();

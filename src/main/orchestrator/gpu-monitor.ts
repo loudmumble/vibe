@@ -1,3 +1,4 @@
+import { fetchSavedOllama } from './providers/ollama-fetch';
 import { execFile } from 'child_process';
 import log from 'electron-log';
 
@@ -53,7 +54,7 @@ export async function getGPUStats(): Promise<GPUStats[]> {
 
 export async function getOllamaModels(baseUrl: string): Promise<OllamaModelLoad[]> {
   try {
-    const res = await fetch(baseUrl + '/api/ps', { signal: AbortSignal.timeout(3000) });
+    const res = await fetchSavedOllama(baseUrl + '/api/ps', { signal: AbortSignal.timeout(3000) });
     if (!res.ok) return [];
     const data = await res.json() as { models?: Array<{ name: string; size_vram: number; size: number }> };
     return (data.models || []).map(m => ({

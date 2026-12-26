@@ -71,6 +71,9 @@ export class LocalPrefill implements LiveSession {
       method: body ? 'POST' : 'GET', headers: this.headers, redirect: 'error',
       signal: this.abort.signal, body: body ? JSON.stringify(body) : undefined,
     });
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(`Local llama.cpp denied access to ${path} (HTTP ${response.status}). Check the API key and permissions.`);
+    }
     if (!response.ok) throw new Error('Local llama.cpp does not support Skydive: ' + path);
     const data = await response.json();
     this.check();

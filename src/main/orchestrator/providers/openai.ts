@@ -20,7 +20,7 @@ import type {
   TokenUsage,
   UnifiedToolDef,
 } from './types';
-import { OPENAI_API_URL } from './types';
+import { providerEndpoint, OPENAI_API_URL } from './types';
 
 // ─── OpenAI API Types ────────────────────────────────────────────────────────
 
@@ -143,14 +143,11 @@ export class OpenAIProvider implements AIProvider {
 
   configure(config: ProviderConfig): void {
     this.enabled = config.enabled;
-    const key = config.apiKey ?? '';
-    if (key !== this.apiKey || (config.baseUrl ?? '') !== (this.baseUrl === OPENAI_API_URL ? '' : this.baseUrl)) this.models = null;
+    const key = config.apiKey?.trim() ?? '';
+    const url = providerEndpoint(config.baseUrl, OPENAI_API_URL, 'chat/completions');
+    if (key !== this.apiKey || url !== this.baseUrl) this.models = null;
     this.apiKey = key;
-    if (config.baseUrl) {
-      this.baseUrl = config.baseUrl.replace(/\/+$/, '');
-    } else {
-      this.baseUrl = OPENAI_API_URL;
-    }
+    this.baseUrl = url;
   }
 
   dispose(): void {
@@ -183,7 +180,7 @@ export class OpenAIProvider implements AIProvider {
   // ── Streaming Chat Completion ───────────────────────────────────────────
 
   async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
-    if (isResponsesApiModel(request.model) || request.enableWebSearch) {
+    if (this.baseUrl.endsWith('/responses') || isResponsesApiModel(request.model) || request.enableWebSearch) {
       yield* this.streamViaResponsesApi(request);
       return;
     }

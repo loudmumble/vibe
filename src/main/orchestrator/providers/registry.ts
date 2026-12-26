@@ -99,6 +99,17 @@ export class ProviderRegistry {
   private settings: ProviderSettings;
   private gpuPoolRouter: GPUPoolRouter | null = null;
   private settingsReconciled: boolean = false;
+  private discovery = new Map<ProviderId, { generation: number; pending: Promise<ProviderModelInfo[]> }>();
+
+  private discover(provider: AIProvider, generation: number): Promise<ProviderModelInfo[]> {
+    const current = this.discovery.get(provider.id);
+    if (current?.generation === generation) return current.pending;
+    const pending = provider.listModels().finally(() => {
+      if (this.discovery.get(provider.id)?.pending === pending) this.discovery.delete(provider.id);
+    });
+    this.discovery.set(provider.id, { generation, pending });
+    return pending;
+  }
 
   private bumpGeneration(providerId: ProviderId): number {
     const next = (this.providerGeneration.get(providerId) ?? 0) + 1;
@@ -285,7 +296,7 @@ export class ProviderRegistry {
       if (!provider) return;
       const gen = this.getProviderGeneration(providerId);
       try {
-        const models = await provider.listModels();
+        const models = await this.discover(provider, gen);
         if (this.getProviderGeneration(providerId) !== gen) {
           log.info(`[ProviderRegistry] Discarding stale refreshAllModels result for ${providerId} (superseded)`);
           return;
@@ -315,7 +326,7 @@ export class ProviderRegistry {
     }
     const gen = this.getProviderGeneration(providerId);
     try {
-      const models = await provider.listModels();
+      const models = await this.discover(provider, gen);
       if (this.getProviderGeneration(providerId) !== gen) {
         log.info(`[ProviderRegistry] Discarding stale refreshProviderModels result for ${providerId} (superseded)`);
         return this.cachedModels.get(providerId) ?? [];

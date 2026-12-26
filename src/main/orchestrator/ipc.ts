@@ -707,17 +707,12 @@ export async function initializeOrchestrator(
       log.warn('[orchestrator] Failed to feed GPU VRAM to local providers:', gpuErr instanceof Error ? gpuErr.message : String(gpuErr));
     }
 
-    // Seed loaded model context from /api/ps (Ollama) or /slots (llama.cpp) BEFORE refresh.
-    // This ensures _loadedModelCtx is populated so the first streaming request
-    // doesn't use a mismatched num_ctx and trigger an expensive model reload.
+    // Ollama needs /api/ps to seed context. llama.cpp already seeds it in
+    // listModelsServer during mm.refresh() below, including the /props read.
     try {
       const ollamaSeed = pr.getProvider('ollama');
-      if (ollamaSeed && 'seedLoadedModelFromPs' in ollamaSeed) {
+      if (ollamaSeed?.isConfigured() && 'seedLoadedModelFromPs' in ollamaSeed) {
         await (ollamaSeed as { seedLoadedModelFromPs: () => Promise<void> }).seedLoadedModelFromPs();
-      }
-      const llamacppSeed = pr.getProvider('llamacpp');
-      if (llamacppSeed && 'seedLoadedModelFromPs' in llamacppSeed) {
-        await (llamacppSeed as { seedLoadedModelFromPs: () => Promise<void> }).seedLoadedModelFromPs();
       }
     } catch (seedErr: unknown) {
       log.debug('[orchestrator] seedLoadedModelFromPs failed (non-critical):', seedErr instanceof Error ? seedErr.message : String(seedErr));
@@ -2316,6 +2311,12 @@ function registerOrchestratorHandlers(): void {
     if (!settings.providers.llamacpp) {
       settings.providers.llamacpp = { id: 'llamacpp', enabled: false };
     }
+    if (serverUrl && prevProvider && serverUrl !== resolveLlamaCppServer(prevProvider).baseUrl) {
+      if (prevProvider.apiKey && config.apiKey === undefined) {
+        return { success: false, error: 'Enter a key for the new llama.cpp server or clear the saved key.' };
+      }
+      delete settings.providers.llamacpp.apiKeys;
+    }
     settings.providers.llamacpp.enabled = true;
     if (serverUrl) {
       // Keep the outer URL in step with the nested one: several readers only look
@@ -3484,11 +3485,9 @@ function registerOrchestratorHandlers(): void {
         enabled: config.enabled,
         isConfigured,
         modelCount,
-        hasApiKey: pid === 'ollama'
-          ? undefined
-          : pid === 'google'
-            ? (config.google?.geminiApiKey?.length ?? 0) > 0
-            : (config.apiKey?.length ?? 0) > 0,
+        hasApiKey: pid === 'google'
+          ? Boolean(config.google?.geminiApiKey ?? config.apiKey)
+          : Boolean(config.apiKey),
         baseUrl,
         googleAccountCount: pid === 'google'
           ? (config.google?.accounts.length ?? 0)
@@ -3642,6 +3641,16 @@ function registerOrchestratorHandlers(): void {
         }
       }
 
+      // An omitted password means "keep" only for the same server.
+      const previousUrl = pid === 'llamacpp' ? resolveLlamaCppServer(current).baseUrl : current.baseUrl;
+      const nextUrl = pid === 'llamacpp' ? resolveLlamaCppServer(merged).baseUrl : merged.baseUrl;
+      if (previousUrl !== nextUrl) {
+        if ((update.apiKey === undefined && current.apiKey) ||
+            (update.google?.geminiApiKey === undefined && current.google?.geminiApiKey)) {
+          return { success: false, error: 'Enter a key for the new endpoint or clear the saved key before switching servers.' };
+        }
+        if (update.apiKeys === undefined) delete merged.apiKeys;
+      }
       pr.configureProvider(pid, merged);
       const configuredGen = pr.getProviderGeneration(pid);
 
@@ -3731,6 +3740,8 @@ function registerOrchestratorHandlers(): void {
         const redacted: ProviderSettings = JSON.parse(JSON.stringify(current));
         for (const pid of Object.keys(redacted.providers) as ProviderId[]) {
           const pConf = redacted.providers[pid];
+          // Rotation keys stay in the main process across settings round trips.
+          delete pConf.apiKeys;
           if (pConf.apiKey) {
             pConf.apiKey = '(configured)';
           }
@@ -3754,8 +3765,14 @@ function registerOrchestratorHandlers(): void {
         for (const pid of Object.keys(settings.providers) as ProviderId[]) {
           const newConf = settings.providers[pid];
           const oldConf = existing.providers[pid];
-          if (newConf.apiKey === '(configured)' && oldConf?.apiKey) {
-            newConf.apiKey = oldConf.apiKey;
+          if (oldConf && (oldConf.apiKey || oldConf.apiKeys?.length || oldConf.google?.geminiApiKey)) {
+            const previous = pid === 'llamacpp' ? resolveLlamaCppServer(oldConf).baseUrl : oldConf.baseUrl;
+            const next = pid === 'llamacpp' ? resolveLlamaCppServer(newConf.llamacpp ? newConf : oldConf).baseUrl : newConf.baseUrl;
+            if (previous !== next) return { success: false, error: 'Change the endpoint and credentials together in provider settings.' };
+          }
+          if (oldConf?.apiKeys) newConf.apiKeys = oldConf.apiKeys;
+          if (newConf.apiKey === '(configured)' || newConf.apiKey === undefined) {
+            newConf.apiKey = oldConf?.apiKey;
           }
           if (newConf.google && oldConf?.google) {
             if (newConf.google.geminiApiKey === '(configured)') {

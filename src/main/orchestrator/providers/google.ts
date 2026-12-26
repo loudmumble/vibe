@@ -13,7 +13,7 @@
  */
 
 import { describeError } from './error-detail';
-import { SignatureMemory, fetchGeminiModels, googleErrorText } from './google-models';
+import { GEMINI_MODELS_URL, SignatureMemory, fetchGeminiModels, googleErrorText } from './google-models';
 import { addRuntimeSecretValues } from '../secret-redactor';
 import * as crypto from 'crypto';
 import log from 'electron-log';
@@ -108,6 +108,7 @@ export class GoogleProvider implements AIProvider {
   private liveModels: ProviderModelInfo[] | null = null;
   private liveModelsReadAt = 0;
   private liveModelsKey = '';
+  private modelsUrl = GEMINI_MODELS_URL;
   private readonly signatures = new SignatureMemory();
   private accounts: GoogleOAuthAccount[] = [];
   private endpointStyle: 'antigravity' | 'gemini-cli' = 'antigravity';
@@ -123,19 +124,21 @@ export class GoogleProvider implements AIProvider {
 
   configure(config: ProviderConfig): void {
     this.enabled = config.enabled;
-    const gCfg = config.google;
-    if (gCfg) {
-      this.useAntigravity = gCfg.useAntigravity;
-      this.geminiApiKey = gCfg.geminiApiKey ?? '';
-      this.accounts = gCfg.accounts ?? [];
-      this.endpointStyle = gCfg.endpointStyle ?? 'antigravity';
-      this.endpointOverride = gCfg.endpointOverride ?? '';
-      const secrets: Array<string | undefined> = [this.geminiApiKey];
-      for (const acct of this.accounts) {
-        secrets.push(acct.refreshToken, acct.accessToken);
-      }
-      addRuntimeSecretValues(secrets);
+    const base = config.baseUrl?.trim().replace(/\/+$/, '');
+    const modelsUrl = base ? base + (/\/v[0-9]+(?:beta)?$/.test(base) ? '/models' : '/v1beta/models') : GEMINI_MODELS_URL;
+    if (modelsUrl !== this.modelsUrl) this.liveModels = null;
+    this.modelsUrl = modelsUrl;
+    const gCfg = config.google ?? { accounts: [], useAntigravity: false, endpointStyle: 'antigravity' };
+    this.useAntigravity = gCfg.useAntigravity;
+    this.geminiApiKey = (gCfg.geminiApiKey ?? config.apiKey ?? '').trim();
+    this.accounts = gCfg.accounts ?? [];
+    this.endpointStyle = gCfg.endpointStyle ?? 'antigravity';
+    this.endpointOverride = gCfg.endpointOverride ?? '';
+    const secrets: Array<string | undefined> = [this.geminiApiKey];
+    for (const acct of this.accounts) {
+      secrets.push(acct.refreshToken, acct.accessToken);
     }
+    addRuntimeSecretValues(secrets);
   }
 
   dispose(): void {
@@ -150,7 +153,7 @@ export class GoogleProvider implements AIProvider {
     if (!this.useAntigravity && this.geminiApiKey) {
       if (this.liveModels && this.liveModelsKey === this.geminiApiKey && Date.now() - this.liveModelsReadAt < 10 * 60_000) return this.liveModels;
       try {
-        const live = await fetchGeminiModels(this.geminiApiKey);
+        const live = await fetchGeminiModels(this.geminiApiKey, undefined, this.modelsUrl);
         if (live.length > 0) {
           this.liveModels = live;
           this.liveModelsKey = this.geminiApiKey;
@@ -266,8 +269,8 @@ export class GoogleProvider implements AIProvider {
       };
     } else {
       // Standard Gemini API key mode
-      const modelPath = request.model.startsWith('models/') ? request.model : `models/${request.model}`;
-      url = `https://generativelanguage.googleapis.com/v1beta/${modelPath}:streamGenerateContent?alt=sse`;
+      const modelPath = request.model.replace(/^models\//, '');
+      url = `${this.modelsUrl}/${modelPath}:streamGenerateContent?alt=sse`;
       headers = {
         'Content-Type': 'application/json',
         'x-goog-api-key': this.geminiApiKey,
@@ -279,6 +282,7 @@ export class GoogleProvider implements AIProvider {
     let res: Response;
     try {
       res = await fetch(url, {
+        redirect: 'error',
         method: 'POST',
         headers,
         body: JSON.stringify(body),

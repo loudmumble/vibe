@@ -67,6 +67,7 @@ export function classifyProviderError(err: unknown): ProviderErrorKind {
   if (
     /\b401\b/.test(msg) ||
     /\b403\b/.test(msg) ||
+    msg.includes('api key not valid') ||
     msg.includes('invalid api key') ||
     msg.includes('invalid x-api-key') ||
     msg.includes('authentication_error') ||
@@ -121,7 +122,8 @@ export function getProviderKeyPool(config: ProviderConfig | undefined): string[]
       }
     }
   };
-  add(config.apiKey);
+  if (config.id === 'google' && config.google?.useAntigravity) return [];
+  add(config.id === 'google' ? config.google?.geminiApiKey ?? config.apiKey : config.apiKey);
   if (Array.isArray(config.apiKeys)) {
     for (const k of config.apiKeys) add(k);
   }
@@ -289,17 +291,22 @@ class ProviderFailoverManager {
     let lastErr: unknown = null;
     let prevTarget = options.primary;
 
+    // A different model on the same provider still uses the rejected credentials.
+    const denied = new Set<ProviderId>();
     for (let idx = 0; idx < healthyFirst.length; idx++) {
       const cand = healthyFirst[idx];
+      if (denied.has(cand.providerId)) continue;
       const conf = settings?.providers?.[cand.providerId];
       const keyPool = getProviderKeyPool(conf);
       const maxKeyAttempts = Math.max(1, keyPool.length);
 
       for (let attempt = 0; attempt < maxKeyAttempts; attempt++) {
         const picked = this.pickHealthyKey(cand.providerId, conf);
-        // Apply rotated API key to provider config if multiple keys exist
-        if (picked.apiKey && conf && picked.apiKey !== conf.apiKey) {
-          cand.provider.configure({ ...conf, apiKey: picked.apiKey });
+        // A shared provider may still hold a backup key when the primary recovers.
+        if (picked.apiKey && conf && (picked.poolSize > 1 || (!conf.apiKey && !conf.google?.geminiApiKey))) {
+          cand.provider.configure(conf.id === 'google' && conf.google
+            ? { ...conf, google: { ...conf.google, geminiApiKey: picked.apiKey } }
+            : { ...conf, apiKey: picked.apiKey });
         }
 
         if (idx > 0 || attempt > 0) {
@@ -352,6 +359,9 @@ class ProviderFailoverManager {
           }
 
           // All keys for this provider failed — cool down the provider slot and move to next fallback.
+          if (kind === 'auth' && /\b401\b|unauthorized|api key not valid|invalid (?:api|x-api)[ -]key/i.test(msg)) {
+            denied.add(cand.providerId);
+          }
           this.recordFailure(cand.providerId, kind, msg);
           prevTarget = { provider: cand.providerId, model: cand.model };
           break;
