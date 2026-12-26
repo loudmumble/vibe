@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { SessionManager } from './session-manager';
+import { TaskPersistence } from './task-persistence';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AgentLoop } from './agent-loop';
 import { providerFailover } from './provider-failover';
@@ -39,6 +44,56 @@ it.each([
   const count = reply === 'reply' ? 0 : 1;
   expect(append).toHaveBeenCalledTimes(count);
   expect(write).toHaveBeenCalledTimes(count);
-  const last = emit.mock.calls.map(([event]) => event).filter(e => e.type === 'task_update').at(-1);
-  expect(last.tasks.map((task: { content: string }) => task.content)).toEqual(count ? ['accepted'] : ['prior']);
+  const updates = emit.mock.calls.map(([event]) => event).filter(e => e.type === 'task_update');
+  expect(updates.filter(e => !e.preview)).toHaveLength(count);
+  expect(updates.at(-1).tasks[0].content).toBe(count ? 'accepted' : 'prior');
+  expect(updates[1]).toMatchObject({ preview: true, tasks: [{ content: 'prior' }] });
+});
+
+it.each(['abort', 'provider-abort', 'error', 'empty', 'fork-entry', 'fork-index', 'normal'])('live task preview and final ownership on %s', async scenario => {
+  const dir = mkdtempSync(join(tmpdir(), 'vibe-preview-'));
+  try {
+    const source = SessionManager.create(dir, dir);
+    const start = source.appendCustom('start');
+    const id = source.getSessionId();
+    const files = new TaskPersistence(dir);
+    const registry = new ProviderRegistry(createDefaultProviderSettings());
+    const primary = registry.getProvider('ollama')!;
+    const controller = new AbortController();
+    const emit = vi.fn();
+    const updates = () => emit.mock.calls.map(([event]) => event).filter(e => e.type === 'task_update');
+    let child: SessionManager | undefined;
+    primary.stream = async function* () {
+      yield { type: 'text', text: '- [ ] temporary' };
+      expect(updates()).toMatchObject([{ sessionId: id, preview: true, tasks: [{ content: 'temporary' }] }]);
+      expect(await files.readTaskFile(id)).toBeNull();
+      expect(source.getBranch()).toHaveLength(1);
+      if (scenario === 'abort') controller.abort();
+      if (scenario === 'error') throw new Error('fixture failure');
+      if (scenario === 'empty') yield { type: 'text', text: '\n<task_list></task_list>' };
+      if (scenario.startsWith('fork')) child = source.forkDetached(scenario === 'fork-entry' ? start.id : 1).child;
+      yield { type: 'done', doneReason: scenario === 'provider-abort' ? 'abort' : 'stop' };
+    };
+    const loop = Object.assign(Object.create(AgentLoop.prototype), {
+      providerRegistry: registry, modelManager: { getModel: () => undefined }, emit,
+      sessionManager: source, taskPersistence: files,
+    });
+    const response = loop.callProvider(primary, [], 'first', null, controller.signal, { id: 'build' }, 'turn');
+    if (scenario === 'error') await expect(response).rejects.toThrow('fixture failure');
+    else await response;
+    const accepted = scenario.startsWith('fork') || scenario === 'normal';
+    expect(updates().filter(e => !e.preview)).toHaveLength(accepted ? 1 : 0);
+    expect(updates().every(e => e.sessionId === id)).toBe(true);
+    expect(updates().at(-1).tasks).toHaveLength(accepted ? 1 : 0);
+    const history = SessionManager.loadSession(source.getSessionFile()!).getBranch();
+    expect(history.filter(e => e.type === 'custom' && e.customType === 'task_state')).toHaveLength(accepted ? 1 : 0);
+    expect(await files.readTaskFile(id)).toEqual(accepted ? [expect.objectContaining({ content: 'temporary' })] : null);
+    if (child) {
+      expect(child.getSessionId()).not.toBe(id);
+      expect(child.getBranch()).toHaveLength(1);
+      expect(await files.readTaskFile(child.getSessionId())).toBeNull();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

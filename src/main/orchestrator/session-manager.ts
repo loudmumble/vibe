@@ -394,6 +394,20 @@ export class SessionManager {
     }
   }
 
+  /** A running engine still owns this manager. Fork a separate branch view
+   * so subsequent stream writes stay on the source session. */
+  forkDetached(target?: string | number) {
+    const child = new SessionManager(this.cwd, this.sessionsDir, this.persist);
+    child.sessionId = this.sessionId;
+    child.sessionDb = this.sessionDb;
+    child.byId = new Map(this.byId);
+    child.leafId = this.leafId;
+    const result = typeof target === 'string' && target.trim()
+      ? { newSessionId: child.forkToNewSession(target) }
+      : child.forkSession(typeof target === 'number' ? target : undefined);
+    return { child, result };
+  }
+
   /**
    * Fork the active session branch into a brand-new child session linked via
    * `parentSession`. Optionally truncates at `upToMessageIndex` (1-based count

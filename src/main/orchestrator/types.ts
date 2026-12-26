@@ -828,6 +828,9 @@ export type TaskItemStatus = 'pending' | 'in_progress' | 'completed' | 'aborted'
 
 export interface StreamEventTaskUpdate {
   type: 'task_update';
+  sessionId?: string;
+  /** Display only. Never attach provisional tasks to tickets. */
+  preview?: boolean;
   requestId: string;
   /** Agent ID that created/handled these tasks */
   agentId?: string;
