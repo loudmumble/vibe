@@ -153,6 +153,7 @@ import { getEmailService } from '../email/email-service';
 import { getCalendarService } from '../calendar/calendar-service';
 import type { CaldavConfig, CalendarEventCreate } from '../calendar/calendar-types';
 import { broadcastStreamEvent, validateDesktopExportPath, validateRpcFilePath, wireOrchestrator } from '../api-server';
+import { saveConfig as saveLegacyConfig } from '../ipc/shared';
 import { isRpcInvokeEvent } from '../ipc-bridge';
 import { memoryMcpManager, resolveMemoryMcpLaunch } from '../memory-mcp-manager';
 import { mcpClientManager } from '../mcp/mcp-client-manager';
@@ -497,11 +498,11 @@ export async function initializeOrchestrator(
   const provSettings = loadProviderSettings();
 
   // Migrate legacy config keys into provider settings
-  if (config.anthropicApiKey && !provSettings.providers.anthropic.apiKey) {
+  if (config.anthropicApiKey && !provSettings.providers.anthropic.apiKey && !provSettings.providers.anthropic.baseUrl) {
     provSettings.providers.anthropic.apiKey = config.anthropicApiKey;
     provSettings.providers.anthropic.enabled = true;
   }
-  if (config.openaiApiKey && !provSettings.providers.openai.apiKey) {
+  if (config.openaiApiKey && !provSettings.providers.openai.apiKey && !provSettings.providers.openai.baseUrl) {
     provSettings.providers.openai.apiKey = config.openaiApiKey;
     provSettings.providers.openai.enabled = true;
   }
@@ -3488,7 +3489,7 @@ function registerOrchestratorHandlers(): void {
         modelCount,
         hasApiKey: pid === 'google'
           ? Boolean(config.google?.geminiApiKey ?? config.apiKey)
-          : Boolean(config.apiKey),
+          : Boolean(config.apiKey || (pid === 'ollama' && config.apiKeys?.length)),
         baseUrl,
         googleAccountCount: pid === 'google'
           ? (config.google?.accounts.length ?? 0)
@@ -3552,6 +3553,11 @@ function registerOrchestratorHandlers(): void {
         merged.apiKey = current.apiKey;
       } else if (typeof update.apiKey === 'string') {
         merged.apiKey = update.apiKey.trim();
+      }
+
+      if (pid === 'ollama' && update.apiKey === '' && update.apiKeys === undefined) {
+        // Explicitly clearing the credential must also stop backup-only authentication.
+        delete merged.apiKeys;
       }
 
       // Ollama endpoint: accept host, host:port, domain or full URL and store the
@@ -3653,7 +3659,7 @@ function registerOrchestratorHandlers(): void {
       const previousUrl = pid === 'llamacpp' ? resolveLlamaCppServer(current).baseUrl : current.baseUrl;
       const nextUrl = pid === 'llamacpp' ? resolveLlamaCppServer(merged).baseUrl : merged.baseUrl;
       if (previousUrl !== nextUrl) {
-        if ((update.apiKey === undefined && current.apiKey) ||
+        if ((update.apiKey === undefined && (current.apiKey || current.apiKeys?.length)) ||
             (update.google?.geminiApiKey === undefined && current.google?.geminiApiKey)) {
           return { success: false, error: 'Enter a key for the new endpoint or clear the saved key before switching servers.' };
         }
@@ -3737,7 +3743,7 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:provider-settings ─────────────────────────────────────
   ipcMain.handle(
     'orchestrator:provider-settings',
-    async (_event, action: 'get' | 'save' | typeof IMPORT_PROVIDER_SETTINGS, settings?: ProviderSettings) => {
+    async (_event, action: 'get' | 'save' | typeof IMPORT_PROVIDER_SETTINGS, settings?: ProviderSettings, legacy?: Record<string, string>) => {
       const pr = providerRegistry;
       if (!pr) {
         return { success: false, error: 'Orchestrator not initialized' };
@@ -3832,8 +3838,13 @@ function registerOrchestratorHandlers(): void {
         settings.passiveOptimizationEnabled = prevPassive;
         settings.llmMemoryExtractionEnabled = prevMemExtract;
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
+        // Commit both settings synchronously before model discovery can yield to
+        // another import or chat. A custom URL never inherits a legacy key.
+        const priorLegacy = action === IMPORT_PROVIDER_SETTINGS && legacy ? loadConfig() : undefined;
+        if (priorLegacy && legacy) saveLegacyConfig(legacy);
         const saved = saveProviderSettings(settings);
         if (!saved) {
+          if (priorLegacy) saveLegacyConfig(priorLegacy);
           pr.updateSettings(existing);
           passiveOptimizer?.setEnabled(prevPassive);
           return { success: false, error: 'Failed to save provider settings to disk' };

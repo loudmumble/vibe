@@ -200,6 +200,8 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       if (fs.existsSync(provSettingsPath)) {
         const provSettings = JSON.parse(fs.readFileSync(provSettingsPath, 'utf-8')) as Record<string, unknown>;
         const providers = provSettings.providers as Record<string, Record<string, unknown>> | undefined;
+        if (providers?.anthropic?.baseUrl) anthropicConfigured = false;
+        if (providers?.openai?.baseUrl) openaiConfigured = false;
         if (providers?.anthropic?.apiKey) anthropicConfigured = true;
         if (providers?.openai?.apiKey) openaiConfigured = true;
       }
@@ -224,17 +226,19 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
   // Report whether a provider API key is configured (keys stay in main process; never return raw secret)
   ipcMain.handle('ai:get-provider-key', async (_e, provider: string) => {
     let configured = false;
+    let customEndpoint = false;
     try {
       const provSettingsPath = path.join(os.homedir(), '.vibe', 'provider_settings.json');
       if (fs.existsSync(provSettingsPath)) {
         const provSettings = JSON.parse(fs.readFileSync(provSettingsPath, 'utf-8')) as Record<string, unknown>;
         const providers = provSettings.providers as Record<string, Record<string, unknown>> | undefined;
+        customEndpoint = Boolean(providers?.[provider]?.baseUrl);
         if (providers?.[provider]?.apiKey && openSecret(providers[provider].apiKey as string)) {
           configured = true;
         }
       }
     } catch (_e2: unknown) { void _e2; }
-    if (!configured) {
+    if (!configured && !customEndpoint) {
       const cfg = loadConfig();
       if (provider === 'anthropic' && cfg.anthropicApiKey) configured = true;
       else if (provider === 'openai' && cfg.openaiApiKey) configured = true;
@@ -312,9 +316,11 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           // The live handler owns both the write and adoption. Never write first
           // and silently ignore a rejected update.
           if (hasChannel('orchestrator:provider-settings')) {
-            const result = await dispatchInvoke('orchestrator:provider-settings', [IMPORT_PROVIDER_SETTINGS, imported]) as
+            const args = data.config ? [IMPORT_PROVIDER_SETTINGS, imported, data.config] : [IMPORT_PROVIDER_SETTINGS, imported];
+            const result = await dispatchInvoke('orchestrator:provider-settings', args) as
               { success: boolean; error?: string } | undefined;
             if (!result?.success) return { success: false, error: result?.error || 'Could not apply imported provider settings.' };
+            return { success: true };
           } else if (!saveProviderSettings(imported)) {
             return { success: false, error: 'Could not save imported provider settings.' };
           }
@@ -355,7 +361,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       }
     } catch (_e: unknown) { void _e; }
     // Fallback to legacy ~/.vibe_config.json for anthropic/openai
-    if (!apiKey) {
+    if (!apiKey && !providerBaseUrl) {
       if (provider === 'openai') apiKey = cfg.openaiApiKey;
       else if (provider === 'anthropic') apiKey = cfg.anthropicApiKey;
     }
@@ -550,7 +556,12 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           else body.max_tokens = maxTokens;
         }
 
+        if (provider === 'openrouter') {
+          const transportError = credentialTransportError(apiUrl);
+          if (transportError) throw new Error(transportError);
+        }
         const res = await fetch(apiUrl, {
+          ...(provider === 'openrouter' ? { redirect: 'error' as const } : {}),
           method: 'POST',
           headers: reqHeaders,
           body: JSON.stringify(body),
@@ -616,7 +627,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         if (providers?.anthropic?.baseUrl) anthropicBaseUrl = providers.anthropic.baseUrl as string;
       }
     } catch (_e: unknown) { void _e; }
-    if (!apiKey) apiKey = loadConfig().anthropicApiKey;
+    if (!apiKey && !anthropicBaseUrl) apiKey = loadConfig().anthropicApiKey;
     if (!apiKey) {
       return { success: false, error: 'No Anthropic API key configured. Set it in Settings.' };
     }

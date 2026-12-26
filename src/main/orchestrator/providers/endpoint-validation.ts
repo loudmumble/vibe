@@ -20,7 +20,7 @@ export function providerEndpointError(config: ProviderConfig): string | undefine
   if (config.id === 'ollama' && (config.apiKey || config.apiKeys?.length)) {
     return credentialTransportError(normalizeOllamaEndpoint(config.baseUrl ?? DEFAULT_OLLAMA_URL) ?? '');
   }
-  if ((config.id === 'anthropic' || config.id === 'google') && config.baseUrl?.trim()) {
+  if ((config.id === 'anthropic' || config.id === 'google' || config.id === 'openrouter') && config.baseUrl?.trim()) {
     return credentialTransportError(config.baseUrl);
   }
 }

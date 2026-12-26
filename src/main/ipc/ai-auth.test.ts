@@ -18,6 +18,7 @@ vi.mock('../orchestrator/settings-persistence', async () => ({
   saveProviderSettings: mocks.save,
 }));
 vi.mock('./shared', () => ({
+  loadConfig: () => ({ anthropicApiKey: 'legacy', openaiApiKey: 'legacy' }),
   getOllamaUrl: (url: string) => url, ollamaAbortMap: new Map(), errMsg: String,
 }));
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
@@ -72,4 +73,31 @@ it('binds an imported key without an address to the default, independent of lega
   await fetchOllama('https://legacy.test/api/ps', {}, config);
   expect(fetch.mock.calls.map(([, init]) => new Headers(init.headers).get('authorization'))).toEqual(['Bearer fixture', null]);
   expect(prepareProviderSettings(settings).providers.ollama.baseUrl).toBe(DEFAULT_OLLAMA_URL);
+});
+
+it('uses the first eligible backup for a saved Ollama server with no primary key', async () => {
+  const settings = createDefaultProviderSettings();
+  Object.assign(settings.providers.ollama, { baseUrl: 'https://saved.test', apiKey: ' ', apiKeys: [' ', ' backup '] });
+  mocks.read.mockReturnValue(JSON.stringify(settings));
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetch);
+  const { fetchSavedOllama } = await import('../orchestrator/providers/ollama-fetch');
+  await fetchSavedOllama('https://saved.test/api/tags', {});
+  await fetchSavedOllama('https://other.test/api/tags', {});
+  expect(fetch.mock.calls.map(([, init]) => new Headers(init.headers).get('authorization'))).toEqual(['Bearer backup', null]);
+});
+
+it('never borrows a legacy key for an imported custom endpoint', async () => {
+  registerAIHandlers(null as never);
+  const settings = createDefaultProviderSettings();
+  settings.providers.anthropic.baseUrl = settings.providers.openai.baseUrl = 'https://custom.test';
+  mocks.read.mockReturnValue(JSON.stringify(settings));
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  for (const id of ['anthropic', 'openai']) {
+    expect(await mocks.handlers.get('ai:get-provider-key')!({}, id)).toEqual({ configured: false });
+    expect(await mocks.handlers.get('ai:chat-cloud-stream')!({}, id, [], 'model')).toMatchObject({ success: false });
+  }
+  expect(await mocks.handlers.get('classic:chat-stream')!({}, {})).toMatchObject({ success: false });
+  expect(fetch).not.toHaveBeenCalled();
 });

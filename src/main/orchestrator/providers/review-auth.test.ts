@@ -10,7 +10,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(['anthropic', 'google'] as const)('blocks insecure remote %s discovery and generation', async id => {
+it.each(['anthropic', 'google', 'openrouter'] as const)('blocks insecure remote %s discovery and generation', async id => {
   const settings = createDefaultProviderSettings();
   const config = settings.providers[id];
   Object.assign(config, { enabled: true, apiKey: 'fixture', baseUrl: 'http://gateway.test' });
@@ -142,4 +142,25 @@ it('finishes pending discovery with the replacement catalog without a manual ref
   await Promise.resolve();
   expect(list).toHaveBeenCalledTimes(2);
   expect(registry.getProviderModels('ollama')).toEqual(catalog);
+});
+
+it.each(['ollama', 'openai'] as const)('skips a superseded %s candidate but still runs independent fallback once', async edited => {
+  const settings = createDefaultProviderSettings();
+  for (const id of ['openai', 'anthropic'] as const) Object.assign(settings.providers[id], { enabled: true, apiKey: 'fixture' });
+  settings.fallbackProviders = [{ provider: 'openai', model: 'second' }, { provider: 'anthropic', model: 'third' }];
+  const registry = new ProviderRegistry(settings);
+  const calls: string[] = [];
+  const result = await providerFailover.executeWithFailover({
+    registry, primary: { provider: 'ollama', model: 'first' },
+    run: async ({ providerId }) => {
+      calls.push(providerId);
+      if (providerId === 'ollama') {
+        registry.configureProvider(edited, { ...settings.providers[edited], apiKey: 'replacement' });
+        throw new Error('HTTP 503');
+      }
+      return 'ok';
+    },
+  });
+  expect(result).toBe('ok');
+  expect(calls).toEqual(['ollama', edited === 'ollama' ? 'openai' : 'anthropic']);
 });
