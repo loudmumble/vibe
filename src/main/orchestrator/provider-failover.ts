@@ -293,6 +293,8 @@ class ProviderFailoverManager {
 
     // A different model on the same provider still uses the rejected credentials.
     const denied = new Set<ProviderId>();
+    const generation = (id: ProviderId) => options.registry.getProviderGeneration?.(id);
+    const revisions = new Map(candidates.map(c => [c.providerId, generation(c.providerId)]));
     for (let idx = 0; idx < healthyFirst.length; idx++) {
       const cand = healthyFirst[idx];
       if (denied.has(cand.providerId)) continue;
@@ -301,12 +303,21 @@ class ProviderFailoverManager {
       const maxKeyAttempts = Math.max(1, keyPool.length);
 
       for (let attempt = 0; attempt < maxKeyAttempts; attempt++) {
+        if (generation(cand.providerId) !== revisions.get(cand.providerId)) {
+          throw new Error('Provider settings changed during failover. Retry the request.');
+        }
         const picked = this.pickHealthyKey(cand.providerId, conf);
         // A shared provider may still hold a backup key when the primary recovers.
         if (picked.apiKey && conf && (picked.poolSize > 1 || (!conf.apiKey && !conf.google?.geminiApiKey))) {
-          cand.provider.configure(conf.id === 'google' && conf.google
+          const selected = conf.id === 'google' && conf.google
             ? { ...conf, google: { ...conf.google, geminiApiKey: picked.apiKey } }
-            : { ...conf, apiKey: picked.apiKey });
+            : { ...conf, apiKey: picked.apiKey };
+          if (options.registry.selectProviderKey) {
+            options.registry.selectProviderKey(cand.provider, picked.keyIndex, selected);
+            revisions.set(cand.providerId, generation(cand.providerId));
+          } else {
+            cand.provider.configure(selected);
+          }
         }
 
         if (idx > 0 || attempt > 0) {
@@ -333,9 +344,11 @@ class ProviderFailoverManager {
             providerId: cand.providerId,
             model: cand.model,
           });
+          if (generation(cand.providerId) !== revisions.get(cand.providerId)) return res;
           this.recordSuccess(cand.providerId, picked.keyIndex >= 0 ? picked.keyIndex : undefined);
           return res;
         } catch (err: unknown) {
+          if (generation(cand.providerId) !== revisions.get(cand.providerId)) throw err;
           lastErr = err;
           const kind = classifyProviderError(err);
           const msg = err instanceof Error ? err.message : String(err);

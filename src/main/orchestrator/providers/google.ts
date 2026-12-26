@@ -12,6 +12,7 @@
  * Model routing: Claude and Gemini models through the same Antigravity endpoint
  */
 
+import { credentialTransportError } from './endpoint-validation';
 import { describeError } from './error-detail';
 import { GEMINI_MODELS_URL, SignatureMemory, fetchGeminiModels, googleErrorText } from './google-models';
 import { addRuntimeSecretValues } from '../secret-redactor';
@@ -101,6 +102,8 @@ export class GoogleProvider implements AIProvider {
   readonly id = 'google' as const;
   readonly displayName = 'Google (Gemini / Antigravity)';
 
+  private endpointError?: string;
+  private discoveryRevision = 0;
   private enabled: boolean = false;
   private useAntigravity: boolean = false;
   private geminiApiKey: string = '';
@@ -123,14 +126,19 @@ export class GoogleProvider implements AIProvider {
   }
 
   configure(config: ProviderConfig): void {
+    this.endpointError = config.baseUrl?.trim() ? credentialTransportError(config.baseUrl) : undefined;
     this.enabled = config.enabled;
     const base = config.baseUrl?.trim().replace(/\/+$/, '');
     const modelsUrl = base ? base + (/\/v[0-9]+(?:beta)?$/.test(base) ? '/models' : '/v1beta/models') : GEMINI_MODELS_URL;
-    if (modelsUrl !== this.modelsUrl) this.liveModels = null;
-    this.modelsUrl = modelsUrl;
     const gCfg = config.google ?? { accounts: [], useAntigravity: false, endpointStyle: 'antigravity' };
+    const key = (gCfg.geminiApiKey ?? config.apiKey ?? '').trim();
+    if (modelsUrl !== this.modelsUrl || key !== this.geminiApiKey || gCfg.useAntigravity !== this.useAntigravity) {
+      this.discoveryRevision++;
+      this.liveModels = null;
+    }
+    this.modelsUrl = modelsUrl;
     this.useAntigravity = gCfg.useAntigravity;
-    this.geminiApiKey = (gCfg.geminiApiKey ?? config.apiKey ?? '').trim();
+    this.geminiApiKey = key;
     this.accounts = gCfg.accounts ?? [];
     this.endpointStyle = gCfg.endpointStyle ?? 'antigravity';
     this.endpointOverride = gCfg.endpointOverride ?? '';
@@ -148,12 +156,15 @@ export class GoogleProvider implements AIProvider {
   // ── Model Discovery ─────────────────────────────────────────────────────
 
   async listModels(): Promise<ProviderModelInfo[]> {
+    if (this.endpointError && !this.useAntigravity) throw new Error(this.endpointError);
+    const revision = this.discoveryRevision;
     // With an API key, Google itself says which models there are; the built-in list
     // below goes out of date and is only what is shown when that cannot be read.
     if (!this.useAntigravity && this.geminiApiKey) {
       if (this.liveModels && this.liveModelsKey === this.geminiApiKey && Date.now() - this.liveModelsReadAt < 10 * 60_000) return this.liveModels;
       try {
         const live = await fetchGeminiModels(this.geminiApiKey, undefined, this.modelsUrl);
+        if (revision !== this.discoveryRevision) return [];
         if (live.length > 0) {
           this.liveModels = live;
           this.liveModelsKey = this.geminiApiKey;
@@ -248,6 +259,10 @@ export class GoogleProvider implements AIProvider {
   // ── Streaming ─────────────────────────────────────────────────────────────
 
   async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
+    if (this.endpointError && !this.useAntigravity) {
+      yield { type: 'error', error: this.endpointError };
+      return;
+    }
     const modelFamily = this.getModelFamily(request.model);
     let url: string;
     let headers: Record<string, string>;

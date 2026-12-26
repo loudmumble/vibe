@@ -99,6 +99,23 @@ export class ProviderRegistry {
   private settings: ProviderSettings;
   private gpuPoolRouter: GPUPoolRouter | null = null;
   private settingsReconciled: boolean = false;
+  private activeKeyIndex = new Map<ProviderId, number>();
+
+  /** Change the live credential without changing the saved pool or clearing cooldowns. */
+  selectProviderKey(provider: AIProvider, index: number, config: ProviderConfig): void {
+    if (this.providers.get(provider.id) !== provider) {
+      provider.configure(config);
+      return;
+    }
+    const current = this.settings.providers[provider.id];
+    const primary = current.google?.geminiApiKey ?? current.apiKey;
+    if ((this.activeKeyIndex.get(provider.id) ?? (primary ? 0 : -1)) === index) return;
+    this.activeKeyIndex.set(provider.id, index);
+    this.bumpGeneration(provider.id);
+    this.cachedModels.delete(provider.id);
+    provider.configure(config);
+  }
+
   private discovery = new Map<ProviderId, { generation: number; pending: Promise<ProviderModelInfo[]> }>();
 
   private discover(provider: AIProvider, generation: number): Promise<ProviderModelInfo[]> {
@@ -177,6 +194,7 @@ export class ProviderRegistry {
   }
 
   configureProvider(providerId: ProviderId, config: ProviderConfig): void {
+    this.activeKeyIndex.delete(providerId);
     this.bumpGeneration(providerId);
     this.settings.providers[providerId] = config;
     const provider = this.providers.get(providerId);
@@ -192,6 +210,7 @@ export class ProviderRegistry {
     this.settings = settings;
     log.info(`[ProviderRegistry] Settings updated. Enabled providers: ${this.getEnabledProviderIds().join(', ') || 'none'}. Default provider: ${settings.defaultProvider}`);
     this.cachedModels.clear();
+    this.activeKeyIndex.clear();
     providerFailover.clearProviderHealth();
     for (const providerId of ALL_PROVIDER_IDS) {
       this.bumpGeneration(providerId);

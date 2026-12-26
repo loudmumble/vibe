@@ -13,7 +13,8 @@ import {
   resolveOllamaChatHints,
   type OllamaChatLine,
 } from '../ollama-client';
-import { loadProviderSettings, openSecret, sealSecret } from '../orchestrator/settings-persistence';
+import { credentialTransportError, providerEndpointError } from '../orchestrator/providers/endpoint-validation';
+import { IMPORT_PROVIDER_SETTINGS, openSecret, prepareProviderSettings, saveProviderSettings } from '../orchestrator/settings-persistence';
 import { fetchLlamaCppStatus, loadLlamaCppServer } from '../llamacpp-client';
 import { dispatchInvoke, hasChannel } from '../ipc-bridge';
 import {
@@ -108,7 +109,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       if (maxTokens !== undefined) options.num_predict = maxTokens;
       if (Object.keys(options).length > 0) payload.options = options;
       applyOllamaChatHints(payload, await resolveOllamaChatHints(url, model));
-      const res = await fetch(`${url}/api/chat`, {
+      const res = await fetchSavedOllama(`${url}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -302,33 +303,23 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         if (data.version !== 1) {
           return { success: false, error: 'Unsupported export version' };
         }
-        if (data.config) {
-          saveConfig(data.config);
-        }
-        if (data.providerSettings) {
-          const imProviders = (data.providerSettings as { providers?: Record<string, Record<string, unknown>> }).providers;
-          if (imProviders && typeof imProviders === 'object') {
-            for (const pid of Object.keys(imProviders)) {
-              const conf = imProviders[pid];
-              if (conf && typeof conf.apiKey === 'string' && conf.apiKey) {
-                conf.apiKey = sealSecret(conf.apiKey);
-              }
-            }
+        if (data.providerSettings?.providers) {
+          const imported = prepareProviderSettings(data.providerSettings);
+          for (const provider of Object.values(imported.providers)) {
+            const error = providerEndpointError(provider);
+            if (error) return { success: false, error };
           }
-          const provSettingsPath = path.join(os.homedir(), '.vibe', 'provider_settings.json');
-          const dir = path.dirname(provSettingsPath);
-          if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-          fs.writeFileSync(provSettingsPath, JSON.stringify(data.providerSettings, null, 2), { mode: 0o600 });
-          // Reload live ProviderRegistry so imported keys/settings take effect immediately without restart.
+          // The live handler owns both the write and adoption. Never write first
+          // and silently ignore a rejected update.
           if (hasChannel('orchestrator:provider-settings')) {
-            try {
-              const liveSettings = loadProviderSettings();
-              await dispatchInvoke('orchestrator:provider-settings', ['save', liveSettings]);
-            } catch (reloadErr: unknown) {
-              log.warn('[config:import] Failed to reload live ProviderRegistry:', errMsg(reloadErr));
-            }
+            const result = await dispatchInvoke('orchestrator:provider-settings', [IMPORT_PROVIDER_SETTINGS, imported]) as
+              { success: boolean; error?: string } | undefined;
+            if (!result?.success) return { success: false, error: result?.error || 'Could not apply imported provider settings.' };
+          } else if (!saveProviderSettings(imported)) {
+            return { success: false, error: 'Could not save imported provider settings.' };
           }
         }
+        if (data.config) saveConfig(data.config);
         return { success: true };
       }
       return { success: false, error: 'Import cancelled' };
@@ -410,7 +401,10 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
             ? `${base}/messages`
             : `${base}/v1/messages`;
 
+        const transportError = credentialTransportError(anthropicUrl);
+        if (transportError) throw new Error(transportError);
         const res = await fetch(anthropicUrl, {
+          redirect: 'error',
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -477,7 +471,10 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         if (maxTokens !== undefined) genConfig.maxOutputTokens = maxTokens;
         if (Object.keys(genConfig).length > 0) body.generationConfig = genConfig;
 
+        const transportError = credentialTransportError(endpoint);
+        if (transportError) throw new Error(transportError);
         const res = await fetch(endpoint, {
+          redirect: 'error',
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -642,7 +639,10 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         : `${base}/v1/messages`;
 
     try {
+      const transportError = credentialTransportError(anthropicUrl);
+      if (transportError) throw new Error(transportError);
       const res = await fetch(anthropicUrl, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -741,7 +741,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       if (maxTokens !== undefined) options.num_predict = maxTokens;
       if (Object.keys(options).length > 0) payload.options = options;
       applyOllamaChatHints(payload, await resolveOllamaChatHints(url, model));
-      const res = await fetch(`${url}/api/chat`, {
+      const res = await fetchSavedOllama(`${url}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -786,7 +786,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('ai:ollama-show', async (_e, modelName: string, ollamaUrl?: string) => {
     try {
       const url = getOllamaUrl(ollamaUrl);
-      const res = await fetch(`${url}/api/show`, {
+      const res = await fetchSavedOllama(`${url}/api/show`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelName, name: modelName }),
@@ -940,7 +940,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       }
       applyOllamaChatHints(body, await resolveOllamaChatHints(url, model));
 
-      const res = await fetch(`${url}/api/chat`, {
+      const res = await fetchSavedOllama(`${url}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

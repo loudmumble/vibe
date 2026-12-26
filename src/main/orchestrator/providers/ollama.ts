@@ -204,6 +204,7 @@ export class OllamaProvider implements AIProvider {
 
   private baseUrl: string = DEFAULT_OLLAMA_URL;
   private apiKey = '';
+  private discoveryRevision = 0;
 
   private fetchServer(url: string, init: RequestInit): Promise<Response> {
     return fetchOllama(url, init, { baseUrl: this.baseUrl, apiKey: this.apiKey });
@@ -241,6 +242,7 @@ export class OllamaProvider implements AIProvider {
   }
 
   configure(config: ProviderConfig): void {
+    this.discoveryRevision++;
     this.enabled = config.enabled;
     const requested = config.baseUrl?.trim();
     const normalized = normalizeOllamaEndpoint(requested);
@@ -452,13 +454,17 @@ export class OllamaProvider implements AIProvider {
   async listModels(): Promise<ProviderModelInfo[]> {
     // Measure the inference host before probing, so context sizes below are
     // computed against the machine that will actually hold the model.
+    const revision = this.discoveryRevision;
     await this.refreshHostVram();
+    if (revision !== this.discoveryRevision) return [];
     const tagList = await this.fetchTags();
+    if (revision !== this.discoveryRevision) return [];
 
     if (this.poolRouter) {
       const statuses = this.poolRouter.getStatuses();
       for (const status of statuses) {
-        if (!status.online) continue;
+        if (revision !== this.discoveryRevision) return [];
+        if (!status.online || normalizeOllamaEndpoint(status.endpoint.url) === this.baseUrl) continue;
         try {
           const res = await this.fetchServer(status.endpoint.url.replace(/\/+$/, '') + '/api/tags', { signal: AbortSignal.timeout(5000) });
           if (res.ok) {
@@ -480,7 +486,7 @@ export class OllamaProvider implements AIProvider {
     let nextIdx = 0;
 
     const worker = async (): Promise<void> => {
-      while (nextIdx < tagList.length) {
+      while (revision === this.discoveryRevision && nextIdx < tagList.length) {
         const idx = nextIdx++;
         const entry = tagList[idx];
         try {

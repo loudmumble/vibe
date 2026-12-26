@@ -132,6 +132,7 @@ export class OpenAIProvider implements AIProvider {
 
   private apiKey: string = '';
   private baseUrl: string = OPENAI_API_URL;
+  private discoveryRevision = 0;
   private enabled: boolean = false;
   /** The models this key can use, as last read from the API. */
   private models: ProviderModelInfo[] | null = null;
@@ -145,7 +146,10 @@ export class OpenAIProvider implements AIProvider {
     this.enabled = config.enabled;
     const key = config.apiKey?.trim() ?? '';
     const url = providerEndpoint(config.baseUrl, OPENAI_API_URL, 'chat/completions');
-    if (key !== this.apiKey || url !== this.baseUrl) this.models = null;
+    if (key !== this.apiKey || url !== this.baseUrl) {
+      this.discoveryRevision++;
+      this.models = null;
+    }
     this.apiKey = key;
     this.baseUrl = url;
   }
@@ -162,10 +166,12 @@ export class OpenAIProvider implements AIProvider {
    * the live list is always preferred.
    */
   async listModels(): Promise<ProviderModelInfo[]> {
+    const revision = this.discoveryRevision;
     if (this.models && Date.now() - this.modelsReadAt < 10 * 60_000) return this.models;
     if (!this.apiKey) return OPENAI_MODELS;
     try {
       const models = await fetchOpenAiModels(this.baseUrl, this.apiKey, OPENAI_MODELS);
+      if (revision !== this.discoveryRevision) return [];
       if (models.length > 0) {
         this.models = models;
         this.modelsReadAt = Date.now();

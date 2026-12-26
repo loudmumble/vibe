@@ -99,8 +99,9 @@ import {
   type CustomPersonaConfig,
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
+import { bestFitOllamaUrl, providerEndpointError } from './providers/endpoint-validation';
 import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
-import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
+import { IMPORT_PROVIDER_SETTINGS, loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
 import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
 import { BenchmarkRunner } from './benchmark';
@@ -3608,6 +3609,10 @@ function registerOrchestratorHandlers(): void {
           if (update.baseUrl !== undefined && update.llamacpp?.baseUrl === undefined) {
             merged.llamacpp.baseUrl = normalizeLlamaCppUrl(update.baseUrl) ?? merged.llamacpp.baseUrl;
           }
+          const rawServer = update.llamacpp?.baseUrl ?? update.baseUrl;
+          if (rawServer !== undefined && !normalizeLlamaCppUrl(rawServer)) {
+            return { success: false, error: 'Invalid llama.cpp server URL.' };
+          }
           const server = resolveLlamaCppServer(merged);
           merged.baseUrl = server.baseUrl;
           merged.llamacpp.baseUrl = server.baseUrl;
@@ -3640,6 +3645,9 @@ function registerOrchestratorHandlers(): void {
           }
         }
       }
+
+      const endpointError = providerEndpointError(merged);
+      if (endpointError) return { success: false, error: endpointError };
 
       // An omitted password means "keep" only for the same server.
       const previousUrl = pid === 'llamacpp' ? resolveLlamaCppServer(current).baseUrl : current.baseUrl;
@@ -3729,7 +3737,7 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:provider-settings ─────────────────────────────────────
   ipcMain.handle(
     'orchestrator:provider-settings',
-    async (_event, action: 'get' | 'save', settings?: ProviderSettings) => {
+    async (_event, action: 'get' | 'save' | typeof IMPORT_PROVIDER_SETTINGS, settings?: ProviderSettings) => {
       const pr = providerRegistry;
       if (!pr) {
         return { success: false, error: 'Orchestrator not initialized' };
@@ -3760,10 +3768,11 @@ function registerOrchestratorHandlers(): void {
         return { success: true, settings: redacted };
       }
 
-      if (action === 'save' && settings) {
+      if ((action === 'save' || action === IMPORT_PROVIDER_SETTINGS) && settings) {
         const existing = pr.getSettings();
         for (const pid of Object.keys(settings.providers) as ProviderId[]) {
           const newConf = settings.providers[pid];
+          if (action === IMPORT_PROVIDER_SETTINGS) continue;
           const oldConf = existing.providers[pid];
           if (oldConf && (oldConf.apiKey || oldConf.apiKeys?.length || oldConf.google?.geminiApiKey)) {
             const previous = pid === 'llamacpp' ? resolveLlamaCppServer(oldConf).baseUrl : oldConf.baseUrl;
@@ -3792,6 +3801,8 @@ function registerOrchestratorHandlers(): void {
             }
           }
 
+          const endpointError = providerEndpointError(newConf);
+          if (endpointError) return { success: false, error: endpointError };
           // Preserve nested provider-specific configuration if missing from incoming settings
           if (pid === 'llamacpp' && !newConf.llamacpp && oldConf?.llamacpp) {
             newConf.llamacpp = oldConf.llamacpp;
@@ -3837,6 +3848,11 @@ function registerOrchestratorHandlers(): void {
         }
 
         pr.updateSettings(settings);
+        if (action === IMPORT_PROVIDER_SETTINGS) {
+          const embed = resolveLlamaCppEmbeddingServer(settings.providers.llamacpp);
+          getEmbeddingService()?.setOllamaUrl(settings.providers.ollama.baseUrl);
+          getEmbeddingService()?.setLlamaCppServer(embed.baseUrl, embed.apiKey);
+        }
         passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
         if (maxContextChanged) {
           const ollamaP = pr.getProvider('ollama');
@@ -4850,13 +4866,14 @@ function registerOrchestratorHandlers(): void {
       }));
 
       const settings = pr.getSettings();
+      const nextUrl = bestFitOllamaUrl(settings.providers.ollama, config.tier1Url);
       settings.gpuPool = {
         enabled: poolEndpoints.length > 1,
         endpoints: poolEndpoints.map(e => ({ name: e.name, url: e.url, enabled: e.enabled })),
       };
 
       // 3. Update Ollama base URL to the primary endpoint
-      settings.providers.ollama.baseUrl = normalizeOllamaEndpoint(config.tier1Url) ?? config.tier1Url;
+      settings.providers.ollama.baseUrl = nextUrl;
       getEmbeddingService()?.setOllamaUrl(settings.providers.ollama.baseUrl);
 
       // 4. Set context budget based on T1 context window

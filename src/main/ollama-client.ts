@@ -10,6 +10,7 @@
  * No Electron imports, so it is safe to load from api-server.ts and from tests.
  */
 
+import { fetchSavedOllama } from './orchestrator/providers/ollama-fetch';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -131,7 +132,7 @@ async function fetchModelCapabilities(baseUrl: string, model: string): Promise<s
   const cached = capabilityCache.get(key);
   if (cached && Date.now() - cached.at < CAPABILITY_TTL_MS) return cached.capabilities;
 
-  const res = await fetch(`${baseUrl}/api/show`, {
+  const res = await fetchSavedOllama(`${baseUrl}/api/show`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     // `model` is the current field; `name` is kept for older servers.
@@ -149,7 +150,7 @@ async function fetchModelCapabilities(baseUrl: string, model: string): Promise<s
 
 /** Context length the server has this exact model loaded with, or 0 if not loaded / not reported. */
 async function fetchLoadedContext(baseUrl: string, model: string): Promise<number> {
-  const res = await fetch(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(HINT_LOOKUP_TIMEOUT_MS) });
+  const res = await fetchSavedOllama(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(HINT_LOOKUP_TIMEOUT_MS) });
   if (!res.ok) return 0;
   const data = (await res.json()) as { models?: Array<{ name?: string; model?: string; context_length?: number }> };
   const entry = (data.models ?? []).find((m) => m.name === model || m.model === model);
