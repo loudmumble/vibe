@@ -321,11 +321,10 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
               { success: boolean; error?: string } | undefined;
             if (!result?.success) return { success: false, error: result?.error || 'Could not apply imported provider settings.' };
             return { success: true };
-          } else if (!saveProviderSettings(imported)) {
+          } else if (!saveProviderSettings(imported, data.config)) {
             return { success: false, error: 'Could not save imported provider settings.' };
           }
-        }
-        if (data.config) saveConfig(data.config);
+        } else if (data.config) saveConfig(data.config);
         return { success: true };
       }
       return { success: false, error: 'Import cancelled' };

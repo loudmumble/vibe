@@ -33,3 +33,10 @@ export function bestFitOllamaUrl(current: ProviderConfig, requested: string): st
   }
   return next;
 }
+
+export function retainsEndpointCredentials(current: ProviderConfig, update: Partial<ProviderConfig>): boolean {
+  const keepsPrimary = current.apiKey?.trim() && typeof update.apiKey !== 'string';
+  const keepsPool = current.apiKeys?.length && !Array.isArray(update.apiKeys) && typeof update.apiKey !== 'string';
+  const keepsGemini = current.google?.geminiApiKey && typeof update.google?.geminiApiKey !== 'string';
+  return Boolean(keepsPrimary || keepsPool || keepsGemini);
+}

@@ -306,6 +306,10 @@ class ProviderFailoverManager {
         if (generation(cand.providerId) !== revisions.get(cand.providerId)) {
           break; // Skip only the superseded candidate. Independent fallbacks remain eligible.
         }
+        // The fallback list is editable independently of provider credentials.
+        if (cand.isFallback && !options.registry.getSettings().fallbackProviders?.some(
+          entry => entry.provider === cand.providerId && entry.model === cand.model,
+        )) break;
         const picked = this.pickHealthyKey(cand.providerId, conf);
         // A shared provider may still hold a backup key when the primary recovers.
         if (picked.apiKey && conf && (picked.poolSize > 1 || (!conf.apiKey && !conf.google?.geminiApiKey))) {

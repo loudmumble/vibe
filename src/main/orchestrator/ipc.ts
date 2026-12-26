@@ -99,7 +99,7 @@ import {
   type CustomPersonaConfig,
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
-import { bestFitOllamaUrl, providerEndpointError } from './providers/endpoint-validation';
+import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } from './providers/endpoint-validation';
 import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
 import { IMPORT_PROVIDER_SETTINGS, loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
@@ -153,7 +153,6 @@ import { getEmailService } from '../email/email-service';
 import { getCalendarService } from '../calendar/calendar-service';
 import type { CaldavConfig, CalendarEventCreate } from '../calendar/calendar-types';
 import { broadcastStreamEvent, validateDesktopExportPath, validateRpcFilePath, wireOrchestrator } from '../api-server';
-import { saveConfig as saveLegacyConfig } from '../ipc/shared';
 import { isRpcInvokeEvent } from '../ipc-bridge';
 import { memoryMcpManager, resolveMemoryMcpLaunch } from '../memory-mcp-manager';
 import { mcpClientManager } from '../mcp/mcp-client-manager';
@@ -3659,8 +3658,7 @@ function registerOrchestratorHandlers(): void {
       const previousUrl = pid === 'llamacpp' ? resolveLlamaCppServer(current).baseUrl : current.baseUrl;
       const nextUrl = pid === 'llamacpp' ? resolveLlamaCppServer(merged).baseUrl : merged.baseUrl;
       if (previousUrl !== nextUrl) {
-        if ((update.apiKey === undefined && (current.apiKey || current.apiKeys?.length)) ||
-            (update.google?.geminiApiKey === undefined && current.google?.geminiApiKey)) {
+        if (retainsEndpointCredentials(current, update)) {
           return { success: false, error: 'Enter a key for the new endpoint or clear the saved key before switching servers.' };
         }
         if (update.apiKeys === undefined) delete merged.apiKeys;
@@ -3838,13 +3836,8 @@ function registerOrchestratorHandlers(): void {
         settings.passiveOptimizationEnabled = prevPassive;
         settings.llmMemoryExtractionEnabled = prevMemExtract;
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
-        // Commit both settings synchronously before model discovery can yield to
-        // another import or chat. A custom URL never inherits a legacy key.
-        const priorLegacy = action === IMPORT_PROVIDER_SETTINGS && legacy ? loadConfig() : undefined;
-        if (priorLegacy && legacy) saveLegacyConfig(legacy);
-        const saved = saveProviderSettings(settings);
+        const saved = saveProviderSettings(settings, action === IMPORT_PROVIDER_SETTINGS ? legacy : undefined);
         if (!saved) {
-          if (priorLegacy) saveLegacyConfig(priorLegacy);
           pr.updateSettings(existing);
           passiveOptimizer?.setEnabled(prevPassive);
           return { success: false, error: 'Failed to save provider settings to disk' };

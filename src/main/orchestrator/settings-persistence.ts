@@ -20,6 +20,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { encrypt, decrypt, getMachineId } from '../crypto-utils';
+import { commitProviderImport } from './settings-import';
 import { DEFAULT_OLLAMA_URL } from './providers/types';
 import { createDefaultProviderSettings } from './providers/registry';
 import type { ProviderId, ProviderSettings, ProviderConfig } from './types';
@@ -243,7 +244,7 @@ export function loadProviderSettings(): ProviderSettingsFile {
 }
 
 /** Persist provider settings to disk (0o600), sealing secrets at rest. Returns true on success. */
-export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
+export function saveProviderSettings(settings: ProviderSettingsFile, importedLegacy?: Record<string, string>): boolean {
   try {
     const dir = dirname(PROVIDER_SETTINGS_PATH);
     if (!existsSync(dir)) {
@@ -257,7 +258,9 @@ export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
     if (sealed.goalWorkflowConfig !== undefined) {
       sealed.goalWorkflowConfig = normalizeGoalWorkflowConfig(sealed.goalWorkflowConfig);
     }
-    writeFileSync(PROVIDER_SETTINGS_PATH, JSON.stringify(sealed, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    const payload = JSON.stringify(sealed, null, 2);
+    if (importedLegacy) commitProviderImport(payload, JSON.stringify(importedLegacy, null, 2));
+    else writeFileSync(PROVIDER_SETTINGS_PATH, payload, { encoding: 'utf-8', mode: 0o600 });
     return true;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

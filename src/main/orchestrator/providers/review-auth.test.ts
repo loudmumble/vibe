@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { providerFailover } from '../provider-failover';
-import { bestFitOllamaUrl, providerEndpointError } from './endpoint-validation';
+import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } from './endpoint-validation';
 import { fetchOllama } from './ollama-fetch';
 import { createDefaultProviderSettings, ProviderRegistry } from './registry';
 import type { ProviderRequest } from './types';
@@ -163,4 +163,37 @@ it.each(['ollama', 'openai'] as const)('skips a superseded %s candidate but stil
   });
   expect(result).toBe('ok');
   expect(calls).toEqual(['ollama', edited === 'ollama' ? 'openai' : 'anthropic']);
+});
+
+it('does not dispatch to a fallback removed while the primary request is running', async () => {
+  const settings = createDefaultProviderSettings();
+  for (const id of ['openai', 'anthropic'] as const) Object.assign(settings.providers[id], { enabled: true, apiKey: 'fixture' });
+  settings.fallbackProviders = [{ provider: 'openai', model: 'removed' }, { provider: 'anthropic', model: 'allowed' }];
+  const registry = new ProviderRegistry(settings);
+  const calls: string[] = [];
+  await providerFailover.executeWithFailover({
+    registry, primary: { provider: 'ollama', model: 'first' },
+    run: async ({ providerId, model }) => {
+      calls.push(model);
+      if (providerId === 'ollama') {
+        settings.fallbackProviders = [{ provider: 'openai', model: 'different' }, { provider: 'anthropic', model: 'allowed' }];
+        registry.configureProvider('ollama', { ...settings.providers.ollama, apiKey: 'replacement' });
+        throw new Error('HTTP 503');
+      }
+      return 'ok';
+    },
+  });
+  expect(calls).toEqual(['first', 'allowed']);
+});
+
+it('permits an explicit replacement pool without carrying over an old primary or backup', () => {
+  const config = createDefaultProviderSettings().providers.ollama;
+  config.apiKeys = ['old'];
+  const update = { baseUrl: 'https://new.test', apiKeys: ['new'] };
+  expect(retainsEndpointCredentials(config, { baseUrl: update.baseUrl })).toBe(true);
+  expect(retainsEndpointCredentials(config, update)).toBe(false);
+  expect(retainsEndpointCredentials(config, { ...update, apiKeys: [] })).toBe(false);
+  config.apiKey = 'primary';
+  expect(retainsEndpointCredentials(config, update)).toBe(true);
+  expect(retainsEndpointCredentials(config, { ...update, apiKey: '' })).toBe(false);
 });
