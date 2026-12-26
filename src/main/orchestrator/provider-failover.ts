@@ -209,11 +209,17 @@ class ProviderFailoverManager {
         return { apiKey: pool[i], keyIndex: i, poolSize: pool.length };
       }
     }
-    // All keys are cooling down — return the one closest to expiring.
-    let bestIdx = 0;
+    // A transient cooldown is a preference. Never resend a rejected credential.
+    let bestIdx = -1;
     let bestUntil = Infinity;
     for (let i = 0; i < pool.length; i++) {
-      const until = this.health.get(this.keySlot(providerId, i))?.cooldownUntil ?? 0;
+      const state = this.health.get(this.keySlot(providerId, i));
+      // A model-specific permission denial can still allow a different model.
+      if (state?.lastErrorKind === 'auth') {
+        const modelDenied = /\b403\b/.test(state.lastReason) && /(?:access to|allowed to use|permission.*for) (?:this |that |the )?model/i.test(state.lastReason);
+        if (!modelDenied) continue;
+      }
+      const until = state?.cooldownUntil ?? 0;
       if (until < bestUntil) {
         bestUntil = until;
         bestIdx = i;
@@ -311,8 +317,12 @@ class ProviderFailoverManager {
           entry => entry.provider === cand.providerId && entry.model === cand.model,
         )) break;
         const picked = this.pickHealthyKey(cand.providerId, conf);
+        if (picked.poolSize && picked.keyIndex < 0) {
+          lastErr ??= new Error(`${cand.providerId} credentials are temporarily unavailable after an authentication failure. Check provider settings or retry after cooldown.`);
+          break;
+        }
         // A shared provider may still hold a backup key when the primary recovers.
-        if (picked.apiKey && conf && (picked.poolSize > 1 || (!conf.apiKey && !conf.google?.geminiApiKey))) {
+        if (picked.apiKey && conf && (picked.poolSize > 1 || (!conf.apiKey?.trim() && !conf.google?.geminiApiKey?.trim()))) {
           const selected = conf.id === 'google' && conf.google
             ? { ...conf, google: { ...conf.google, geminiApiKey: picked.apiKey } }
             : { ...conf, apiKey: picked.apiKey };

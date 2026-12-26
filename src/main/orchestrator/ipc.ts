@@ -2041,7 +2041,6 @@ function registerOrchestratorHandlers(): void {
         const settings = providerRegistry.getSettings();
         settings.fallbackProviders = clean;
         saveProviderSettings(settings);
-        providerFailover.clearProviderHealth();
         return { success: true, fallbackProviders: clean };
       } catch (err: unknown) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -2805,11 +2804,9 @@ function registerOrchestratorHandlers(): void {
         const settings = providerRegistry.getSettings();
         const prevMode = settings.compactionMode;
         settings.compactionMode = mode;
-        providerRegistry.updateSettings(settings);
         const saved = saveProviderSettings(settings);
         if (!saved) {
           settings.compactionMode = prevMode;
-          providerRegistry.updateSettings(settings);
           return { success: false, error: 'Failed to persist compaction mode to disk' };
         }
         log.info(`[orchestrator] Compaction mode set to: ${mode}`);
@@ -3590,6 +3587,11 @@ function registerOrchestratorHandlers(): void {
               ? prevGoogle.geminiApiKey
               : update.google.geminiApiKey.trim() || undefined,
         };
+        // An explicit clear must not revive a legacy key or its backups.
+        if (update.google.geminiApiKey !== undefined && !merged.google.geminiApiKey) {
+          if (update.apiKey === undefined) delete merged.apiKey;
+          if (update.apiKeys === undefined) delete merged.apiKeys;
+        }
       }
 
       if (pid === 'llamacpp') {

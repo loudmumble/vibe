@@ -6,7 +6,7 @@ import { EventEmitter } from 'events';
 import { ipcMain } from 'electron';
 import type { BrowserWindow } from 'electron';
 import type { OrchestratorStreamEvent, AgentId } from '../main/orchestrator/types';
-import type { ProviderId, ProviderSettings } from '../main/orchestrator/providers/types';
+import { normalizeLlamaCppUrl, normalizeOllamaEndpoint, type ProviderId, type ProviderSettings } from '../main/orchestrator/providers/types';
 import { ToolRegistry } from '../main/orchestrator/tool-registry';
 import { SessionManager } from '../main/orchestrator/session-manager';
 import { ModelManager } from '../main/orchestrator/model-manager';
@@ -166,6 +166,7 @@ function createMockWindow(callbacks: {
 
 export class VibeCLIAgent extends EventEmitter {
   private config: CLIConfig;
+  private explicitProvider: boolean;
   private explicitBaseUrl: boolean;
   private explicitTemperature: boolean;
   private state: CLISessionState;
@@ -207,6 +208,7 @@ export class VibeCLIAgent extends EventEmitter {
         ? (savedProviderConf?.llamacpp?.baseUrl || savedProviderConf?.baseUrl || DEFAULT_PROVIDER_URLS.llamacpp || '')
         : (savedProviderConf?.baseUrl || DEFAULT_PROVIDER_URLS[resolvedProvider] || '');
 
+    this.explicitProvider = config.provider !== undefined;
     this.explicitBaseUrl = typeof config.baseUrl === 'string' && config.baseUrl.trim().length > 0;
     this.explicitTemperature = typeof config.temperature === 'number' && Number.isFinite(config.temperature);
 
@@ -252,6 +254,15 @@ export class VibeCLIAgent extends EventEmitter {
     providerConf.enabled = true;
 
     if (this.config.baseUrl) {
+      // CLI overrides are temporary and cannot authorize moving a saved key.
+      const savedUrl = pid === 'llamacpp' ? providerConf.llamacpp?.baseUrl || providerConf.baseUrl : providerConf.baseUrl;
+      const normalize = pid === 'llamacpp' ? normalizeLlamaCppUrl : pid === 'ollama' ? normalizeOllamaEndpoint
+        : (url?: string) => url?.trim().replace(/\/+$/, '');
+      if (this.explicitBaseUrl && (!normalize(savedUrl) || normalize(savedUrl) !== normalize(this.config.baseUrl))) {
+        delete providerConf.apiKey;
+        delete providerConf.apiKeys;
+        if (providerConf.google) delete providerConf.google.geminiApiKey;
+      }
       providerConf.baseUrl = this.config.baseUrl;
       if (pid === 'llamacpp') {
         providerConf.llamacpp = {
@@ -524,6 +535,9 @@ export class VibeCLIAgent extends EventEmitter {
   }
 
   private async processMessage(prompt: string): Promise<string> {
+    if ((this.explicitProvider || this.explicitBaseUrl) && !this.providerRegistry.getProvider(this.config.provider)?.isConfigured()) {
+      throw new Error(`Configure ${this.config.provider} for the selected endpoint in Vibe before sending a prompt.`);
+    }
     let clearedThinking = false;
     const abortController = new AbortController();
     this.currentAbort = abortController;
@@ -643,6 +657,7 @@ export class VibeCLIAgent extends EventEmitter {
             console.log(COLORS.red + `Unknown provider "${args[0]}". Valid: ${[...VALID_PROVIDERS].join(', ')}` + COLORS.reset);
             break;
           }
+          this.explicitProvider = true;
           this.config.provider = nextProvider;
           if (args[1]) {
             this.config.baseUrl = /^https?:\/\//i.test(args[1]) ? args[1] : `http://localhost:${args[1]}`;

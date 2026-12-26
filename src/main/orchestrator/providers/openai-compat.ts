@@ -207,12 +207,12 @@ export function openAiModelFromApi(entry: unknown, known: ProviderModelInfo[]): 
   };
 }
 
-type FetchLike = (url: string, init: { headers: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+type FetchLike = (url: string, init: { redirect?: RequestInit['redirect']; headers: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
 
 /** The chat models a key can use. `chatUrl` is the chat-completions address the provider is set to. */
 export async function fetchOpenAiModels(chatUrl: string, apiKey: string, known: ProviderModelInfo[], fetchFn: FetchLike = fetch as unknown as FetchLike): Promise<ProviderModelInfo[]> {
   const url = chatUrl.replace(/\/(?:chat\/completions|responses)\/?$/, '') + '/models';
-  const res = await fetchFn(url, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15_000) });
+  const res = await fetchFn(url, { redirect: 'error', headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(chatErrorText('OpenAI', res.status, await res.text().catch(() => '')));
   const body = (await res.json()) as { data?: unknown[] };
   const models = (body.data ?? []).map((e) => openAiModelFromApi(e, known)).filter((m): m is ProviderModelInfo => m !== null);

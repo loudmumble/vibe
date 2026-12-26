@@ -28,6 +28,13 @@ import {
   getActiveWindow,
 } from './shared';
 
+// Gemini settings use the nested key, including an explicit empty value.
+function cloudKey(provider: string, config?: Record<string, unknown>): string | undefined {
+  const google = config?.google as { geminiApiKey?: string } | undefined;
+  const key = provider === 'google' ? google?.geminiApiKey ?? config?.apiKey : config?.apiKey;
+  return typeof key === 'string' ? openSecret(key).trim() : undefined;
+}
+
 /** Current-turn image payloads attached to a chat send (base64, no data: prefix). */
 type ChatImagePayload = { media_type: string; data: string };
 
@@ -234,9 +241,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         const provSettings = JSON.parse(fs.readFileSync(provSettingsPath, 'utf-8')) as Record<string, unknown>;
         const providers = provSettings.providers as Record<string, Record<string, unknown>> | undefined;
         customEndpoint = Boolean(providers?.[provider]?.baseUrl);
-        if (providers?.[provider]?.apiKey && openSecret(providers[provider].apiKey as string)) {
-          configured = true;
-        }
+        configured = Boolean(cloudKey(provider, providers?.[provider]));
       }
     } catch (_e2: unknown) { void _e2; }
     if (!configured && !customEndpoint) {
@@ -352,7 +357,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       if (fs.existsSync(provSettingsPath)) {
         const provSettings = JSON.parse(fs.readFileSync(provSettingsPath, 'utf-8')) as Record<string, unknown>;
         const providers = provSettings.providers as Record<string, Record<string, unknown>> | undefined;
-        if (providers?.[provider]?.apiKey) apiKey = openSecret(providers[provider].apiKey as string);
+        apiKey = cloudKey(provider, providers?.[provider]);
         if (providers?.[provider]?.baseUrl) providerBaseUrl = providers[provider].baseUrl as string;
         // llamacpp has a nested structure: providers.llamacpp.llamacpp.baseUrl
         if (!providerBaseUrl && provider === 'llamacpp') {
@@ -458,7 +463,8 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       } else if (provider === 'google') {
         // Gemini streaming via SSE
         const base = (providerBaseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
-        const endpoint = `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+        const version = /\/v[0-9]+(?:beta)?$/.test(base) ? '' : '/v1beta';
+        const endpoint = `${base}${version}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:streamGenerateContent?alt=sse`;
         const systemMsgs = messages.filter(m => m.role === 'system');
         const chatMsgs = messages.filter(m => m.role !== 'system');
         const gLastUser = chatMsgs.map(m => m.role).lastIndexOf('user');
@@ -562,7 +568,7 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
           if (transportError) throw new Error(transportError);
         }
         const res = await fetch(apiUrl, {
-          ...(provider === 'openrouter' ? { redirect: 'error' as const } : {}),
+          ...(apiKey ? { redirect: 'error' as const } : {}),
           method: 'POST',
           headers: reqHeaders,
           body: JSON.stringify(body),
