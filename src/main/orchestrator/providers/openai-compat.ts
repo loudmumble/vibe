@@ -211,7 +211,7 @@ type FetchLike = (url: string, init: { headers: Record<string, string>; signal?:
 
 /** The chat models a key can use. `chatUrl` is the chat-completions address the provider is set to. */
 export async function fetchOpenAiModels(chatUrl: string, apiKey: string, known: ProviderModelInfo[], fetchFn: FetchLike = fetch as unknown as FetchLike): Promise<ProviderModelInfo[]> {
-  const url = chatUrl.replace(/\/chat\/completions\/?$/, '') + '/models';
+  const url = chatUrl.replace(/\/(?:chat\/completions|responses)\/?$/, '') + '/models';
   const res = await fetchFn(url, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(chatErrorText('OpenAI', res.status, await res.text().catch(() => '')));
   const body = (await res.json()) as { data?: unknown[] };

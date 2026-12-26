@@ -24,7 +24,7 @@ import type {
   ProviderStreamChunk,
   UnifiedToolDef,
 } from './types';
-import { OPENROUTER_API_URL, OPENROUTER_MODELS_URL } from './types';
+import { providerEndpoint, OPENROUTER_API_URL } from './types';
 
 // ─── OpenRouter API Types ────────────────────────────────────────────────────
 
@@ -105,12 +105,8 @@ export class OpenRouterProvider implements AIProvider {
 
   configure(config: ProviderConfig): void {
     this.enabled = config.enabled;
-    this.apiKey = config.apiKey ?? '';
-    if (config.baseUrl) {
-      this.baseUrl = config.baseUrl.replace(/\/+$/, '');
-    } else {
-      this.baseUrl = OPENROUTER_API_URL;
-    }
+    this.apiKey = config.apiKey?.trim() ?? '';
+    this.baseUrl = providerEndpoint(config.baseUrl, OPENROUTER_API_URL, 'chat/completions');
   }
 
   dispose(): void {
@@ -121,7 +117,7 @@ export class OpenRouterProvider implements AIProvider {
 
   async listModels(): Promise<ProviderModelInfo[]> {
     try {
-      const response = await fetch(OPENROUTER_MODELS_URL, {
+      const response = await fetch(this.baseUrl.replace(/\/chat\/completions$/, '') + '/models', {
         headers: {
           'Authorization': `Bearer ${this.apiKey}`,
           'HTTP-Referer': 'https://vibeide.app',

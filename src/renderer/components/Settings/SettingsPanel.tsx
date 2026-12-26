@@ -378,7 +378,7 @@ const SettingsPanel: React.FC = () => {
           contextSize,
         },
       }));
-      await refreshModels();
+      await loadProviderModels();
       if (res.authError) {
         setColabStatus({ ok: false, text: `Saved endpoint, but authentication failed: ${res.authError}` });
         return;
@@ -425,6 +425,8 @@ const SettingsPanel: React.FC = () => {
 
         if (pid === 'ollama') {
           update.baseUrl = local.baseUrl;
+          if (local.apiKey.trim()) update.apiKey = local.apiKey.trim();
+          else if (local.clearApiKey) update.apiKey = '';
         } else if (pid === 'llamacpp') {
           const typedKey = local.apiKey.trim();
           const llamacppApiKey: string | undefined = typedKey
@@ -434,42 +436,23 @@ const SettingsPanel: React.FC = () => {
               : undefined;
           const effectiveMode = local.mode === 'binary' ? 'binary' : 'server';
 
+          if (llamacppApiKey !== undefined) update.apiKey = llamacppApiKey;
           if (local.enabled) {
-            if (effectiveMode === 'server' && local.baseUrl) {
-              const llamacppResult = await window.electronAPI.setLlamaCppConfig({
-                mode: 'server',
-                baseUrl: local.baseUrl,
-                apiKey: llamacppApiKey,
-                binaryPath: '',
-                contextSize: local.contextSize || 32768,
-                modelsDir: local.modelsDir,
-                flashAttention: local.flashAttention ?? true,
-              });
-              if (!llamacppResult.success && llamacppResult.error) {
-                errors.push(`llama.cpp: ${llamacppResult.error}`);
-              }
-            } else if (effectiveMode === 'binary' && local.binaryPath) {
-              const parsedArgs = parseLlamaCliArgs(local.argsText || '');
-              if (!parsedArgs.ok) {
-                errors.push(`llama.cpp: ${parsedArgs.error}`);
-              } else {
-                const llamacppResult = await window.electronAPI.setLlamaCppConfig({
-                  mode: 'binary',
-                  binaryPath: local.binaryPath,
-                  args: parsedArgs.args,
-                  contextSize: local.contextSize || 32768,
-                  modelsDir: local.modelsDir,
-                  flashAttention: local.flashAttention ?? true,
-                });
-                if (!llamacppResult.success && llamacppResult.error) {
-                  errors.push(`llama.cpp: ${llamacppResult.error}`);
-                }
-              }
+            const parsedArgs = parseLlamaCliArgs(effectiveMode === 'binary' ? local.argsText || '' : '');
+            if (!parsedArgs.ok) {
+              errors.push(`llama.cpp: ${parsedArgs.error}`);
+              continue;
             }
-          } else if (llamacppApiKey !== undefined) {
-            update.apiKey = llamacppApiKey;
+            update.llamacpp = {
+              mode: effectiveMode,
+              ...(effectiveMode === 'server'
+                ? { baseUrl: local.baseUrl }
+                : { binaryPath: local.binaryPath, args: parsedArgs.args }),
+              contextSize: local.contextSize || 32768,
+              modelsDir: local.modelsDir,
+              flashAttention: local.flashAttention ?? true,
+            };
           }
-          update.enabled = local.enabled;
         } else if (pid === 'google') {
           const typedGemini = local.geminiApiKey.trim();
           const googlePatch: Record<string, unknown> = {
@@ -493,6 +476,8 @@ const SettingsPanel: React.FC = () => {
         const res = await window.electronAPI.orchestratorConfigureProvider(pid, update);
         if (res && res.success === false && res.error) {
           errors.push(`${pid}: ${res.error}`);
+        } else if (res?.authError || res?.discoveryError) {
+          errors.push(`${pid}: ${res.authError || res.discoveryError}`);
         }
       }
 
@@ -516,7 +501,6 @@ const SettingsPanel: React.FC = () => {
       // Refresh providers and models once after all saves settle
       await loadProviders();
       await loadProviderModels();
-      await refreshModels();
 
       if (errors.length > 0) {
         setSaveError(errors.join(' · '));
@@ -711,8 +695,8 @@ const SettingsPanel: React.FC = () => {
                         </label>
                       )}
 
-                      {/* API Key providers: Anthropic, OpenAI, OpenRouter */}
-                      {(pid === 'anthropic' || pid === 'openai' || pid === 'openrouter') && (
+                      {/* API key providers */}
+                      {(pid === 'ollama' || pid === 'anthropic' || pid === 'openai' || pid === 'openrouter') && (
                         <label className="block">
                           <div className="flex items-center justify-between">
                             <span className="text-xs text-subtext0">API Key</span>
@@ -751,6 +735,7 @@ const SettingsPanel: React.FC = () => {
                             placeholder={
                               local.hasApiKey && !local.clearApiKey
                                 ? 'Configured — enter new key to replace'
+                                : pid === 'ollama' ? 'Optional bearer key'
                                 : pid === 'anthropic'
                                   ? 'sk-ant-...'
                                   : pid === 'openai'

@@ -20,6 +20,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { encrypt, decrypt, getMachineId } from '../crypto-utils';
+import { DEFAULT_OLLAMA_URL } from './providers/types';
 import { createDefaultProviderSettings } from './providers/registry';
 import type { ProviderId, ProviderSettings, ProviderConfig } from './types';
 import type { AutoAuditorConfig } from './auditor-types';
@@ -185,6 +186,39 @@ function sealProviderSecrets(settings: ProviderSettingsFile): ProviderSettingsFi
   return clone;
 }
 
+// An internal import is a complete replacement, never a redacted renderer patch.
+export const IMPORT_PROVIDER_SETTINGS = Symbol('import-provider-settings');
+
+export function prepareProviderSettings(parsed: ProviderSettingsFile): ProviderSettingsFile {
+  const defaults = createDefaultProviderSettings();
+  for (const pid of Object.keys(defaults.providers) as ProviderId[]) {
+    if (!parsed.providers[pid]) {
+      parsed.providers[pid] = defaults.providers[pid];
+    } else {
+      parsed.providers[pid].id = pid;
+    }
+  }
+  // Pin a key without a URL to the same default used during validation.
+  // Startup must not pair it with an unrelated legacy Ollama URL.
+  const ollama = parsed.providers.ollama;
+  if ((ollama.apiKey || ollama.apiKeys?.length) && !ollama.baseUrl?.trim()) ollama.baseUrl = DEFAULT_OLLAMA_URL;
+  if (!parsed.agentModelOverrides) {
+    parsed.agentModelOverrides = {};
+  }
+  if (!parsed.agentThinkingOverrides) {
+    parsed.agentThinkingOverrides = {};
+  }
+  if ((parsed.maxIterOverrideVersion ?? 1) < 2) {
+    if (parsed.maxIterOverride === 0) {
+      parsed.maxIterOverride = undefined;
+    }
+    parsed.maxIterOverrideVersion = 2;
+  }
+  parsed.autoAuditorConfig = normalizeAutoAuditorConfig(parsed.autoAuditorConfig);
+  parsed.goalWorkflowConfig = normalizeGoalWorkflowConfig(parsed.goalWorkflowConfig);
+  return openProviderSecrets(parsed);
+}
+
 /**
  * Load provider settings from disk, merging any missing providers from defaults
  * and decrypting sealed secrets. Returns defaults when the file is absent or
@@ -195,27 +229,7 @@ export function loadProviderSettings(): ProviderSettingsFile {
     if (existsSync(PROVIDER_SETTINGS_PATH)) {
       const raw = readFileSync(PROVIDER_SETTINGS_PATH, 'utf-8');
       const parsed = JSON.parse(raw) as ProviderSettingsFile;
-      const defaults = createDefaultProviderSettings();
-      for (const pid of Object.keys(defaults.providers) as ProviderId[]) {
-        if (!parsed.providers[pid]) {
-          parsed.providers[pid] = defaults.providers[pid];
-        }
-      }
-      if (!parsed.agentModelOverrides) {
-        parsed.agentModelOverrides = {};
-      }
-      if (!parsed.agentThinkingOverrides) {
-        parsed.agentThinkingOverrides = {};
-      }
-      if ((parsed.maxIterOverrideVersion ?? 1) < 2) {
-        if (parsed.maxIterOverride === 0) {
-          parsed.maxIterOverride = undefined;
-        }
-        parsed.maxIterOverrideVersion = 2;
-      }
-      parsed.autoAuditorConfig = normalizeAutoAuditorConfig(parsed.autoAuditorConfig);
-      parsed.goalWorkflowConfig = normalizeGoalWorkflowConfig(parsed.goalWorkflowConfig);
-      return openProviderSecrets(parsed);
+      return prepareProviderSettings(parsed);
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -8,6 +8,7 @@
  * Uses raw fetch + SSE parsing (no SDK dependency).
  */
 
+import { credentialTransportError } from './endpoint-validation';
 import { describeError } from './error-detail';
 import log from 'electron-log';
 import type {
@@ -20,7 +21,7 @@ import type {
   ProviderToolCall,
   UnifiedToolDef,
 } from './types';
-import { ANTHROPIC_API_URL, ANTHROPIC_API_VERSION } from './types';
+import { providerEndpoint, ANTHROPIC_API_URL, ANTHROPIC_API_VERSION } from './types';
 import { ANTHROPIC_FALLBACK_MODELS, ThinkingMemory, anthropicErrorText, fetchAnthropicModels, thinkingPlan, type ThinkingBlock } from './anthropic-models';
 
 // ─── Anthropic API Types ─────────────────────────────────────────────────────
@@ -166,6 +167,9 @@ export class AnthropicProvider implements AIProvider {
   readonly displayName = 'Anthropic (Claude)';
 
   private apiKey: string = '';
+  private messagesUrl = ANTHROPIC_API_URL;
+  private endpointError?: string;
+  private discoveryRevision = 0;
   private enabled: boolean = false;
   /** The models this key can use, as last read from the Models API. */
   private models: ProviderModelInfo[] | null = null;
@@ -177,9 +181,15 @@ export class AnthropicProvider implements AIProvider {
   }
 
   configure(config: ProviderConfig): void {
+    this.endpointError = config.baseUrl?.trim() ? credentialTransportError(config.baseUrl) : undefined;
     this.enabled = config.enabled;
-    const key = config.apiKey ?? '';
-    if (key !== this.apiKey) this.models = null; // another key may see other models
+    const key = config.apiKey?.trim() ?? '';
+    const url = providerEndpoint(config.baseUrl, ANTHROPIC_API_URL, 'messages');
+    if (url !== this.messagesUrl || key !== this.apiKey) {
+      this.discoveryRevision++;
+      this.models = null;
+    }
+    this.messagesUrl = url;
     this.apiKey = key;
   }
 
@@ -195,10 +205,13 @@ export class AnthropicProvider implements AIProvider {
    * built-in list, so there is still something to pick.
    */
   async listModels(): Promise<ProviderModelInfo[]> {
+    if (this.endpointError) throw new Error(this.endpointError);
+    const revision = this.discoveryRevision;
     if (this.models && Date.now() - this.modelsReadAt < 10 * 60_000) return this.models;
     if (!this.apiKey) return ANTHROPIC_FALLBACK_MODELS;
     try {
-      const models = await fetchAnthropicModels(this.apiKey, ANTHROPIC_API_VERSION);
+      const models = await fetchAnthropicModels(this.apiKey, ANTHROPIC_API_VERSION, undefined, this.messagesUrl.replace(/\/messages$/, '') + '/models');
+      if (revision !== this.discoveryRevision) return [];
       if (models.length > 0) {
         this.models = models;
         this.modelsReadAt = Date.now();
@@ -213,6 +226,10 @@ export class AnthropicProvider implements AIProvider {
   // ── Streaming Chat Completion ───────────────────────────────────────────
 
   async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
+    if (this.endpointError) {
+      yield { type: 'error', error: this.endpointError };
+      return;
+    }
     const { systemPrompt, messages } = this.buildMessages(request);
     const tools = request.tools ? this.formatToolsForProvider(request.tools) : undefined;
     const cachingEnabled = request.enablePromptCaching !== false;
@@ -302,7 +319,8 @@ export class AnthropicProvider implements AIProvider {
 
     let res: Response;
     try {
-      res = await fetch(ANTHROPIC_API_URL, {
+      res = await fetch(this.messagesUrl, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'content-type': 'application/json',

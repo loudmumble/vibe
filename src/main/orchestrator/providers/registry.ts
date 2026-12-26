@@ -99,6 +99,67 @@ export class ProviderRegistry {
   private settings: ProviderSettings;
   private gpuPoolRouter: GPUPoolRouter | null = null;
   private settingsReconciled: boolean = false;
+  private activeKeyIndex = new Map<ProviderId, number>();
+
+  /** Change the live credential without changing the saved pool or clearing cooldowns. */
+  selectProviderKey(provider: AIProvider, index: number, config: ProviderConfig): void {
+    if (this.providers.get(provider.id) !== provider) {
+      provider.configure(config);
+      return;
+    }
+    const current = this.settings.providers[provider.id];
+    const primary = current.google?.geminiApiKey ?? current.apiKey;
+    if ((this.activeKeyIndex.get(provider.id) ?? (primary ? 0 : -1)) === index) return;
+    this.activeKeyIndex.set(provider.id, index);
+    provider.configure(config);
+    // Rotation changes the catalog, not the saved configuration. Keep callers
+    // awaiting this catalog attached to the replacement discovery.
+    const previous = this.discovery.get(provider.id);
+    this.discovery.delete(provider.id);
+    const hadCatalog = this.cachedModels.delete(provider.id);
+    if (previous?.generation === this.getProviderGeneration(provider.id)) {
+      previous.replace(this.discover(provider, previous.generation));
+    } else if (hadCatalog) {
+      void this.refreshProviderModels(provider.id);
+    }
+  }
+
+  private discovery = new Map<ProviderId, {
+    generation: number;
+    pending: Promise<ProviderModelInfo[]>;
+    replace: (next: Promise<ProviderModelInfo[]>) => void;
+  }>();
+
+  private discover(provider: AIProvider, generation: number): Promise<ProviderModelInfo[]> {
+    const current = this.discovery.get(provider.id);
+    if (current?.generation === generation) return current.pending;
+    let replace!: (next: ProviderModelInfo[] | Promise<ProviderModelInfo[]>) => void;
+    let fail!: (error: unknown) => void;
+    const pending = new Promise<ProviderModelInfo[]>((resolve, reject) => {
+      replace = resolve;
+      fail = reject;
+    });
+    const entry = { generation, pending, replace };
+    this.discovery.set(provider.id, entry);
+    // Check identity and publish synchronously. A replaced request must never
+    // populate the cache, even if its response was already queued.
+    const run = async () => {
+      try {
+        const models = await provider.listModels();
+        if (this.discovery.get(provider.id) === entry && this.getProviderGeneration(provider.id) === generation) {
+          this.cachedModels.set(provider.id, models);
+          this.reconcileStaleLocalModels(provider.id);
+        }
+        replace(models);
+      } catch (err) {
+        fail(err);
+      } finally {
+        if (this.discovery.get(provider.id) === entry) this.discovery.delete(provider.id);
+      }
+    };
+    void run();
+    return pending;
+  }
 
   private bumpGeneration(providerId: ProviderId): number {
     const next = (this.providerGeneration.get(providerId) ?? 0) + 1;
@@ -166,6 +227,7 @@ export class ProviderRegistry {
   }
 
   configureProvider(providerId: ProviderId, config: ProviderConfig): void {
+    this.activeKeyIndex.delete(providerId);
     this.bumpGeneration(providerId);
     this.settings.providers[providerId] = config;
     const provider = this.providers.get(providerId);
@@ -181,6 +243,7 @@ export class ProviderRegistry {
     this.settings = settings;
     log.info(`[ProviderRegistry] Settings updated. Enabled providers: ${this.getEnabledProviderIds().join(', ') || 'none'}. Default provider: ${settings.defaultProvider}`);
     this.cachedModels.clear();
+    this.activeKeyIndex.clear();
     providerFailover.clearProviderHealth();
     for (const providerId of ALL_PROVIDER_IDS) {
       this.bumpGeneration(providerId);
@@ -285,13 +348,11 @@ export class ProviderRegistry {
       if (!provider) return;
       const gen = this.getProviderGeneration(providerId);
       try {
-        const models = await provider.listModels();
+        const models = await this.discover(provider, gen);
         if (this.getProviderGeneration(providerId) !== gen) {
           log.info(`[ProviderRegistry] Discarding stale refreshAllModels result for ${providerId} (superseded)`);
           return;
         }
-        this.cachedModels.set(providerId, models);
-        this.reconcileStaleLocalModels(providerId);
         allModels.push(...models);
         log.info('[ProviderRegistry] ' + providerId + ': ' + models.length + ' models');
       } catch (err: unknown) {
@@ -315,13 +376,11 @@ export class ProviderRegistry {
     }
     const gen = this.getProviderGeneration(providerId);
     try {
-      const models = await provider.listModels();
+      const models = await this.discover(provider, gen);
       if (this.getProviderGeneration(providerId) !== gen) {
         log.info(`[ProviderRegistry] Discarding stale refreshProviderModels result for ${providerId} (superseded)`);
         return this.cachedModels.get(providerId) ?? [];
       }
-      this.cachedModels.set(providerId, models);
-      this.reconcileStaleLocalModels(providerId);
       return models;
     } catch (err: unknown) {
       if (this.getProviderGeneration(providerId) !== gen) {

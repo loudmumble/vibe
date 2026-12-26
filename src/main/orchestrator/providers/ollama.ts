@@ -20,6 +20,7 @@ import type {
   JsonSchemaProperty,
   TokenUsage,
 } from './types';
+import { fetchOllama } from './ollama-fetch';
 import { DEFAULT_OLLAMA_URL, isLoopbackEndpoint, normalizeOllamaEndpoint } from './types';
 import { stripLoneSurrogates } from '../compaction';
 import type { GPUPoolRouter } from './gpu-pool-router';
@@ -202,6 +203,12 @@ export class OllamaProvider implements AIProvider {
   readonly displayName = 'Ollama (Local)';
 
   private baseUrl: string = DEFAULT_OLLAMA_URL;
+  private apiKey = '';
+  private discoveryRevision = 0;
+
+  private fetchServer(url: string, init: RequestInit): Promise<Response> {
+    return fetchOllama(url, init, { baseUrl: this.baseUrl, apiKey: this.apiKey });
+  }
   private enabled: boolean = true;
   private poolRouter: GPUPoolRouter | null = null;
   /** When true, allow multiple models to coexist on a single GPU (skip safety net rewrite). */
@@ -235,12 +242,14 @@ export class OllamaProvider implements AIProvider {
   }
 
   configure(config: ProviderConfig): void {
+    this.discoveryRevision++;
     this.enabled = config.enabled;
     const requested = config.baseUrl?.trim();
     const normalized = normalizeOllamaEndpoint(requested);
     if (requested && !normalized) {
       log.warn(`[OllamaProvider] Ignoring invalid endpoint "${requested}" — using ${DEFAULT_OLLAMA_URL}`);
     }
+    this.apiKey = normalized || !requested ? config.apiKey?.trim() ?? '' : '';
     const previousUrl = this.baseUrl;
     this.baseUrl = normalized ?? DEFAULT_OLLAMA_URL;
     if (this.baseUrl !== previousUrl) {
@@ -314,7 +323,7 @@ export class OllamaProvider implements AIProvider {
   async refreshHostVram(): Promise<void> {
     let loaded: Array<{ name?: string; model?: string; size?: number; size_vram?: number; context_length?: number }>;
     try {
-      const res = await fetch(`${this.baseUrl}/api/ps`, { signal: AbortSignal.timeout(3000) });
+      const res = await this.fetchServer(`${this.baseUrl}/api/ps`, { signal: AbortSignal.timeout(3000) });
       if (!res.ok) return;
       const data = await res.json() as { models?: Array<{ name?: string; model?: string; size?: number; size_vram?: number; context_length?: number }> };
       loaded = data.models ?? [];
@@ -376,7 +385,7 @@ export class OllamaProvider implements AIProvider {
   async seedLoadedModelFromPs(): Promise<void> {
     if (this._loadedModelCtx) return; // already seeded
     try {
-      const psRes = await fetch(`${this.baseUrl}/api/ps`, { signal: AbortSignal.timeout(5000) });
+      const psRes = await this.fetchServer(`${this.baseUrl}/api/ps`, { signal: AbortSignal.timeout(5000) });
       if (!psRes.ok) return;
       const psData = await psRes.json() as { models?: Array<{ name: string; model: string; size?: number; size_vram?: number }> };
       const loadedModels = psData.models ?? [];
@@ -396,7 +405,7 @@ export class OllamaProvider implements AIProvider {
       // num_ctx from its Modelfile, which is what Ollama uses when loading.
       let seedNumCtx = 0;
       try {
-        const showRes = await fetch(`${this.baseUrl}/api/show`, {
+        const showRes = await this.fetchServer(`${this.baseUrl}/api/show`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           // `model` is the current field; `name` is kept for pre-0.1.3x servers.
@@ -445,15 +454,19 @@ export class OllamaProvider implements AIProvider {
   async listModels(): Promise<ProviderModelInfo[]> {
     // Measure the inference host before probing, so context sizes below are
     // computed against the machine that will actually hold the model.
+    const revision = this.discoveryRevision;
     await this.refreshHostVram();
+    if (revision !== this.discoveryRevision) return [];
     const tagList = await this.fetchTags();
+    if (revision !== this.discoveryRevision) return [];
 
     if (this.poolRouter) {
       const statuses = this.poolRouter.getStatuses();
       for (const status of statuses) {
-        if (!status.online) continue;
+        if (revision !== this.discoveryRevision) return [];
+        if (!status.online || normalizeOllamaEndpoint(status.endpoint.url) === this.baseUrl) continue;
         try {
-          const res = await fetch(status.endpoint.url.replace(/\/+$/, '') + '/api/tags', { signal: AbortSignal.timeout(5000) });
+          const res = await this.fetchServer(status.endpoint.url.replace(/\/+$/, '') + '/api/tags', { signal: AbortSignal.timeout(5000) });
           if (res.ok) {
             const data = await res.json() as { models?: Array<{ name: string; size: number; details?: Record<string, unknown> }> };
             for (const m of data.models || []) {
@@ -473,7 +486,7 @@ export class OllamaProvider implements AIProvider {
     let nextIdx = 0;
 
     const worker = async (): Promise<void> => {
-      while (nextIdx < tagList.length) {
+      while (revision === this.discoveryRevision && nextIdx < tagList.length) {
         const idx = nextIdx++;
         const entry = tagList[idx];
         try {
@@ -589,7 +602,7 @@ export class OllamaProvider implements AIProvider {
       const psSignal = request.signal
         ? AbortSignal.any([request.signal, psTimeout])
         : psTimeout;
-      const psRes = await fetch(`${requestUrl}/api/ps`, { signal: psSignal });
+      const psRes = await this.fetchServer(`${requestUrl}/api/ps`, { signal: psSignal });
       if (psRes.ok) {
         const psData = await psRes.json() as { models?: Array<{ name: string; model: string; context_length?: number }> };
         const loadedModels = psData.models ?? [];
@@ -713,7 +726,7 @@ export class OllamaProvider implements AIProvider {
         const warmupSignal = request.signal
           ? AbortSignal.any([request.signal, warmupTimeout])
           : warmupTimeout;
-        const warmupRes = await fetch(`${requestUrl}/api/generate`, {
+        const warmupRes = await this.fetchServer(`${requestUrl}/api/generate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -798,7 +811,7 @@ export class OllamaProvider implements AIProvider {
 
       if (request.signal?.aborted) return;
 
-      res = await fetch(`${requestUrl}/api/chat`, {
+      res = await this.fetchServer(`${requestUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -1343,7 +1356,7 @@ export class OllamaProvider implements AIProvider {
 
   private async fetchTags(): Promise<OllamaTagEntry[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/tags`, { signal: AbortSignal.timeout(OLLAMA_DISCOVERY_TIMEOUT_MS) });
+      const response = await this.fetchServer(`${this.baseUrl}/api/tags`, { signal: AbortSignal.timeout(OLLAMA_DISCOVERY_TIMEOUT_MS) });
       if (!response.ok) {
         log.warn(`[OllamaProvider] /api/tags returned ${response.status}`);
         return [];
@@ -1358,7 +1371,7 @@ export class OllamaProvider implements AIProvider {
   }
 
   private async fetchShow(modelName: string): Promise<OllamaShowResponse> {
-    const response = await fetch(`${this.baseUrl}/api/show`, {
+    const response = await this.fetchServer(`${this.baseUrl}/api/show`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // `model` is the current field; `name` is kept for pre-0.1.3x servers.

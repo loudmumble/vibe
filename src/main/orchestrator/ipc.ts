@@ -99,8 +99,9 @@ import {
   type CustomPersonaConfig,
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
+import { bestFitOllamaUrl, providerEndpointError } from './providers/endpoint-validation';
 import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
-import { loadProviderSettings, saveProviderSettings } from './settings-persistence';
+import { IMPORT_PROVIDER_SETTINGS, loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
 import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
 import { BenchmarkRunner } from './benchmark';
@@ -707,17 +708,12 @@ export async function initializeOrchestrator(
       log.warn('[orchestrator] Failed to feed GPU VRAM to local providers:', gpuErr instanceof Error ? gpuErr.message : String(gpuErr));
     }
 
-    // Seed loaded model context from /api/ps (Ollama) or /slots (llama.cpp) BEFORE refresh.
-    // This ensures _loadedModelCtx is populated so the first streaming request
-    // doesn't use a mismatched num_ctx and trigger an expensive model reload.
+    // Ollama needs /api/ps to seed context. llama.cpp already seeds it in
+    // listModelsServer during mm.refresh() below, including the /props read.
     try {
       const ollamaSeed = pr.getProvider('ollama');
-      if (ollamaSeed && 'seedLoadedModelFromPs' in ollamaSeed) {
+      if (ollamaSeed?.isConfigured() && 'seedLoadedModelFromPs' in ollamaSeed) {
         await (ollamaSeed as { seedLoadedModelFromPs: () => Promise<void> }).seedLoadedModelFromPs();
-      }
-      const llamacppSeed = pr.getProvider('llamacpp');
-      if (llamacppSeed && 'seedLoadedModelFromPs' in llamacppSeed) {
-        await (llamacppSeed as { seedLoadedModelFromPs: () => Promise<void> }).seedLoadedModelFromPs();
       }
     } catch (seedErr: unknown) {
       log.debug('[orchestrator] seedLoadedModelFromPs failed (non-critical):', seedErr instanceof Error ? seedErr.message : String(seedErr));
@@ -2316,6 +2312,12 @@ function registerOrchestratorHandlers(): void {
     if (!settings.providers.llamacpp) {
       settings.providers.llamacpp = { id: 'llamacpp', enabled: false };
     }
+    if (serverUrl && prevProvider && serverUrl !== resolveLlamaCppServer(prevProvider).baseUrl) {
+      if (prevProvider.apiKey && config.apiKey === undefined) {
+        return { success: false, error: 'Enter a key for the new llama.cpp server or clear the saved key.' };
+      }
+      delete settings.providers.llamacpp.apiKeys;
+    }
     settings.providers.llamacpp.enabled = true;
     if (serverUrl) {
       // Keep the outer URL in step with the nested one: several readers only look
@@ -3484,11 +3486,9 @@ function registerOrchestratorHandlers(): void {
         enabled: config.enabled,
         isConfigured,
         modelCount,
-        hasApiKey: pid === 'ollama'
-          ? undefined
-          : pid === 'google'
-            ? (config.google?.geminiApiKey?.length ?? 0) > 0
-            : (config.apiKey?.length ?? 0) > 0,
+        hasApiKey: pid === 'google'
+          ? Boolean(config.google?.geminiApiKey ?? config.apiKey)
+          : Boolean(config.apiKey),
         baseUrl,
         googleAccountCount: pid === 'google'
           ? (config.google?.accounts.length ?? 0)
@@ -3609,6 +3609,10 @@ function registerOrchestratorHandlers(): void {
           if (update.baseUrl !== undefined && update.llamacpp?.baseUrl === undefined) {
             merged.llamacpp.baseUrl = normalizeLlamaCppUrl(update.baseUrl) ?? merged.llamacpp.baseUrl;
           }
+          const rawServer = update.llamacpp?.baseUrl ?? update.baseUrl;
+          if (rawServer !== undefined && !normalizeLlamaCppUrl(rawServer)) {
+            return { success: false, error: 'Invalid llama.cpp server URL.' };
+          }
           const server = resolveLlamaCppServer(merged);
           merged.baseUrl = server.baseUrl;
           merged.llamacpp.baseUrl = server.baseUrl;
@@ -3642,6 +3646,19 @@ function registerOrchestratorHandlers(): void {
         }
       }
 
+      const endpointError = providerEndpointError(merged);
+      if (endpointError) return { success: false, error: endpointError };
+
+      // An omitted password means "keep" only for the same server.
+      const previousUrl = pid === 'llamacpp' ? resolveLlamaCppServer(current).baseUrl : current.baseUrl;
+      const nextUrl = pid === 'llamacpp' ? resolveLlamaCppServer(merged).baseUrl : merged.baseUrl;
+      if (previousUrl !== nextUrl) {
+        if ((update.apiKey === undefined && current.apiKey) ||
+            (update.google?.geminiApiKey === undefined && current.google?.geminiApiKey)) {
+          return { success: false, error: 'Enter a key for the new endpoint or clear the saved key before switching servers.' };
+        }
+        if (update.apiKeys === undefined) delete merged.apiKeys;
+      }
       pr.configureProvider(pid, merged);
       const configuredGen = pr.getProviderGeneration(pid);
 
@@ -3720,7 +3737,7 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:provider-settings ─────────────────────────────────────
   ipcMain.handle(
     'orchestrator:provider-settings',
-    async (_event, action: 'get' | 'save', settings?: ProviderSettings) => {
+    async (_event, action: 'get' | 'save' | typeof IMPORT_PROVIDER_SETTINGS, settings?: ProviderSettings) => {
       const pr = providerRegistry;
       if (!pr) {
         return { success: false, error: 'Orchestrator not initialized' };
@@ -3731,6 +3748,8 @@ function registerOrchestratorHandlers(): void {
         const redacted: ProviderSettings = JSON.parse(JSON.stringify(current));
         for (const pid of Object.keys(redacted.providers) as ProviderId[]) {
           const pConf = redacted.providers[pid];
+          // Rotation keys stay in the main process across settings round trips.
+          delete pConf.apiKeys;
           if (pConf.apiKey) {
             pConf.apiKey = '(configured)';
           }
@@ -3749,13 +3768,20 @@ function registerOrchestratorHandlers(): void {
         return { success: true, settings: redacted };
       }
 
-      if (action === 'save' && settings) {
+      if ((action === 'save' || action === IMPORT_PROVIDER_SETTINGS) && settings) {
         const existing = pr.getSettings();
         for (const pid of Object.keys(settings.providers) as ProviderId[]) {
           const newConf = settings.providers[pid];
+          if (action === IMPORT_PROVIDER_SETTINGS) continue;
           const oldConf = existing.providers[pid];
-          if (newConf.apiKey === '(configured)' && oldConf?.apiKey) {
-            newConf.apiKey = oldConf.apiKey;
+          if (oldConf && (oldConf.apiKey || oldConf.apiKeys?.length || oldConf.google?.geminiApiKey)) {
+            const previous = pid === 'llamacpp' ? resolveLlamaCppServer(oldConf).baseUrl : oldConf.baseUrl;
+            const next = pid === 'llamacpp' ? resolveLlamaCppServer(newConf.llamacpp ? newConf : oldConf).baseUrl : newConf.baseUrl;
+            if (previous !== next) return { success: false, error: 'Change the endpoint and credentials together in provider settings.' };
+          }
+          if (oldConf?.apiKeys) newConf.apiKeys = oldConf.apiKeys;
+          if (newConf.apiKey === '(configured)' || newConf.apiKey === undefined) {
+            newConf.apiKey = oldConf?.apiKey;
           }
           if (newConf.google && oldConf?.google) {
             if (newConf.google.geminiApiKey === '(configured)') {
@@ -3775,22 +3801,22 @@ function registerOrchestratorHandlers(): void {
             }
           }
 
+          const endpointError = providerEndpointError(newConf);
+          if (endpointError) return { success: false, error: endpointError };
           // Preserve nested provider-specific configuration if missing from incoming settings
           if (pid === 'llamacpp' && !newConf.llamacpp && oldConf?.llamacpp) {
             newConf.llamacpp = oldConf.llamacpp;
           }
         }
 
-        // Preserve agent model overrides and thinking overrides — the renderer
-        // may send stale or empty overrides because they're managed via separate
-        // IPC calls (orchestrator:set-agent-override / set-thinking-override).
-        const existingOverrides = existing.agentModelOverrides;
-        const existingThinking = existing.agentThinkingOverrides;
-        if (!settings.agentModelOverrides || Object.keys(settings.agentModelOverrides).length === 0) {
-          settings.agentModelOverrides = existingOverrides;
-        }
-        if (!settings.agentThinkingOverrides || Object.keys(settings.agentThinkingOverrides).length === 0) {
-          settings.agentThinkingOverrides = existingThinking;
+        // Only renderer patches can have stale overrides. A full import can
+        // intentionally reset either map or replace the goal workflow.
+        if (action === 'save') {
+          if (!Object.keys(settings.agentModelOverrides ?? {}).length) settings.agentModelOverrides = existing.agentModelOverrides;
+          if (!Object.keys(settings.agentThinkingOverrides ?? {}).length) settings.agentThinkingOverrides = existing.agentThinkingOverrides;
+          const existingWithGoal = existing as import('./settings-persistence').ProviderSettingsFile;
+          const nextWithGoal = settings as import('./settings-persistence').ProviderSettingsFile;
+          nextWithGoal.goalWorkflowConfig = normalizeGoalWorkflowConfig(existingWithGoal.goalWorkflowConfig);
         }
         // Preserve live autoApprove toggle state — managed via orchestrator:set-auto-approve
         // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
@@ -3805,12 +3831,6 @@ function registerOrchestratorHandlers(): void {
         const prevMemExtract = existing.llmMemoryExtractionEnabled === true;
         settings.passiveOptimizationEnabled = prevPassive;
         settings.llmMemoryExtractionEnabled = prevMemExtract;
-        // Preserve live goalWorkflowConfig — managed exclusively via
-        // orchestrator:set-goal-workflow-config so stale snapshots cannot clobber it.
-        const existingWithGoal = existing as import('./settings-persistence').ProviderSettingsFile;
-        const nextWithGoal = settings as import('./settings-persistence').ProviderSettingsFile;
-        nextWithGoal.goalWorkflowConfig = normalizeGoalWorkflowConfig(existingWithGoal.goalWorkflowConfig);
-
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         const saved = saveProviderSettings(settings);
         if (!saved) {
@@ -3820,6 +3840,8 @@ function registerOrchestratorHandlers(): void {
         }
 
         pr.updateSettings(settings);
+        // Importing inference settings does not authorize redirecting an
+        // active workspace indexer. Only explicit provider edits retarget it.
         passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
         if (maxContextChanged) {
           const ollamaP = pr.getProvider('ollama');
@@ -4833,13 +4855,14 @@ function registerOrchestratorHandlers(): void {
       }));
 
       const settings = pr.getSettings();
+      const nextUrl = bestFitOllamaUrl(settings.providers.ollama, config.tier1Url);
       settings.gpuPool = {
         enabled: poolEndpoints.length > 1,
         endpoints: poolEndpoints.map(e => ({ name: e.name, url: e.url, enabled: e.enabled })),
       };
 
       // 3. Update Ollama base URL to the primary endpoint
-      settings.providers.ollama.baseUrl = normalizeOllamaEndpoint(config.tier1Url) ?? config.tier1Url;
+      settings.providers.ollama.baseUrl = nextUrl;
       getEmbeddingService()?.setOllamaUrl(settings.providers.ollama.baseUrl);
 
       // 4. Set context budget based on T1 context window

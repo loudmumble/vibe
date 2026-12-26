@@ -700,7 +700,6 @@ export const OrchestratorPanel: React.FC<{
   const [orchExportStatus,      setOrchExportStatus]      = useState('');
   const [showMemoryPanel,       setShowMemoryPanel]       = useState(false);
   const [showTreeView,          setShowTreeView]          = useState(false);
-  const [, setOllamaRunningModels] = useState<string[]>([]);
   const [thoughtsCollapsed,     setThoughtsCollapsed]     = useState(false);
   const [showTaskList,          setShowTaskList]          = useState(false);
   const [autoGitCommit,         setAutoGitCommit]         = useState(false);
@@ -1101,27 +1100,6 @@ useEffect(() => {
     window.addEventListener('keydown', handleCtrlL);
     return () => window.removeEventListener('keydown', handleCtrlL);
   }, []);
-
-  // ── Provider running-model health poll (every 5 s) ──────────────────────────
-  useEffect(() => {
-    let isActive = true;
-    const poll = async () => {
-      try {
-        const result = await window.electronAPI.providerPs(defaultProvider);
-        if (!isActive) return;
-        if (result.success) {
-          const names = (result.models ?? []).map((m) => m.name);
-          setOllamaRunningModels(names);
-        }
-      } catch (_err: unknown) { void _err; }
-    };
-    void poll();
-    const id = window.setInterval(() => { void poll(); }, 5000);
-    return () => {
-      isActive = false;
-      window.clearInterval(id);
-    };
-  }, [defaultProvider]);
 
   useEffect(() => {
     if (!orchIsRunning) {

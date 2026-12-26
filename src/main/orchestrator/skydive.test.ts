@@ -18,6 +18,7 @@ describe('llama.cpp local prefill protocol', () => {
     let cached: number[] = [];
     live = new LocalPrefill(config, async (input, init) => {
       expect(init?.redirect).toBe('error');
+      expect(new Headers(init?.headers).get('Authorization')).toBe(config.config.apiKey ? 'Bearer fixture' : null);
       const url = new URL(String(input));
       expect(url.origin).toBe('http://127.0.0.1:11435');
       const body = JSON.parse(String(init?.body ?? '{}'));
@@ -48,7 +49,7 @@ describe('llama.cpp local prefill protocol', () => {
   }
 
   it('replaces interim speech in one reserved slot and generates once from its shared prefix', async () => {
-    const calls = setup();
+    const calls = setup({}, { ...turn, config: { ...turn.config, apiKey: 'fixture' } });
     await live.open();
     expect(reservedServer('http://localhost:11435')).toBe(true);
     await live.partial('Draft first', 'first');
@@ -64,6 +65,13 @@ describe('llama.cpp local prefill protocol', () => {
     expect(calls.filter(c => c.n_predict > 0)).toHaveLength(1);
     expect(reservedServer('http://localhost:11435')).toBe(false);
     await expect(live.finish('again', 'again', signal)).rejects.toThrow();
+  });
+
+  it('reports an auth rejection without retrying or exposing the response body', async () => {
+    const transport = vi.fn(async () => new Response('private', { status: 401 }));
+    live = new LocalPrefill(turn, transport);
+    await expect(live.open()).rejects.toThrow(/^Local llama.cpp denied access to .+ \(HTTP 401\). Check the API key and permissions\.$/);
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 
   it('pins a free slot even when another slot becomes available later', async () => {

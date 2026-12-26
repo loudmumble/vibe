@@ -37,14 +37,15 @@ export function geminiModelFromApi(entry: unknown): ProviderModelInfo | null {
   };
 }
 
-type FetchLike = (url: string, init: { headers: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+type FetchLike = (url: string, init: { headers: Record<string, string>; redirect?: RequestInit['redirect']; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
 
 /** Every chat model the key can use. Throws with words fit to show when the list cannot be read. */
-export async function fetchGeminiModels(apiKey: string, fetchFn: FetchLike = fetch as unknown as FetchLike): Promise<ProviderModelInfo[]> {
+export async function fetchGeminiModels(apiKey: string, fetchFn: FetchLike = fetch as unknown as FetchLike, modelsUrl = GEMINI_MODELS_URL): Promise<ProviderModelInfo[]> {
   const out: ProviderModelInfo[] = [];
   let pageToken = '';
   for (let page = 0; page < 10; page++) {
-    const res = await fetchFn(`${GEMINI_MODELS_URL}?pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`, {
+    const res = await fetchFn(`${modelsUrl}?pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`, {
+      redirect: 'error',
       headers: { 'x-goog-api-key': apiKey },
       signal: AbortSignal.timeout(15_000),
     });

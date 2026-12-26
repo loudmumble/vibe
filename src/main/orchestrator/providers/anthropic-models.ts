@@ -61,14 +61,15 @@ function familyOf(id: string): string {
   return /(opus|sonnet|haiku|fable|mythos)/.exec(id)?.[1] ?? 'claude';
 }
 
-type FetchLike = (url: string, init: { headers: Record<string, string>; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+type FetchLike = (url: string, init: { headers: Record<string, string>; redirect?: RequestInit['redirect']; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
 
 /** Every model the key can use, newest first. Throws with words fit to show when it cannot be read. */
-export async function fetchAnthropicModels(apiKey: string, apiVersion: string, fetchFn: FetchLike = fetch as unknown as FetchLike): Promise<ProviderModelInfo[]> {
+export async function fetchAnthropicModels(apiKey: string, apiVersion: string, fetchFn: FetchLike = fetch as unknown as FetchLike, modelsUrl = ANTHROPIC_MODELS_URL): Promise<ProviderModelInfo[]> {
   const out: ProviderModelInfo[] = [];
   let after = '';
   for (let page = 0; page < 10; page++) {
-    const res = await fetchFn(`${ANTHROPIC_MODELS_URL}?limit=1000${after ? `&after_id=${encodeURIComponent(after)}` : ''}`, {
+    const res = await fetchFn(`${modelsUrl}?limit=1000${after ? `&after_id=${encodeURIComponent(after)}` : ''}`, {
+      redirect: 'error',
       headers: { 'x-api-key': apiKey, 'anthropic-version': apiVersion },
       signal: AbortSignal.timeout(15_000),
     });

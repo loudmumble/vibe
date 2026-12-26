@@ -60,6 +60,7 @@ import { mightRequireInteractiveApproval } from './permissions';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from './iteration-limits';
 import { redactStreamEvent } from './secret-redactor';
+import { fetchOllama } from './providers/ollama-fetch';
 import { providerFailover } from './provider-failover';
 import { bumpContextGeneration, recordCacheEvent } from './prompt-cache-clock';
 import { MemoryStore } from './memory-store';
@@ -1038,7 +1039,7 @@ export class AgentLoop {
             try {
               const configuredUrl = this.providerRegistry.getSettings().providers.ollama?.baseUrl;
               const baseUrl = normalizeOllamaEndpoint(configuredUrl) ?? DEFAULT_OLLAMA_URL;
-              const psRes = await fetch(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(3000) });
+              const psRes = await fetchOllama(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(3000) }, this.providerRegistry.getSettings().providers.ollama);
               if (psRes.ok) {
                 const psData = await psRes.json();
                 const loadedModels = (psData as { models?: Array<{ name: string; model: string }> }).models ?? [];

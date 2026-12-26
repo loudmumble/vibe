@@ -32,7 +32,7 @@ export interface ProviderConfig {
   id: ProviderId;
   enabled: boolean;
 
-  /** API key for key-based auth (Anthropic, OpenAI, OpenRouter) */
+  /** Provider API key, optional for local servers. */
   apiKey?: string;
 
   /** Optional additional API keys for automatic short-cooldown rotation on 429/auth errors */
@@ -738,6 +738,18 @@ export const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v3/userinf
 
 export const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
 export const ANTHROPIC_API_VERSION = '2023-06-01';
+
+// Accept a server root, versioned API base, or an existing full operation URL.
+export function providerEndpoint(input: string | undefined, fallback: string, operation: string): string {
+  const base = input?.trim().replace(/\/+$/, '');
+  if (!base) return fallback;
+  if (base.endsWith('/' + operation) || base.endsWith('/responses')) return base;
+  let path: string;
+  try { path = new URL(base).pathname; }
+  catch { return base; } // An invalid override must not fall back to a public service.
+  if (path === '/' || path === '/api') return base + '/v1/' + operation;
+  return /\/v[0-9]+$/.test(path) ? base + '/' + operation : base;
+}
 
 export const OPENAI_API_URL = 'https://api.openai.com/v1/chat/completions';
 

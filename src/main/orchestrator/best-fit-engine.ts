@@ -7,6 +7,7 @@
  * model metadata and compute fits against available GPU/RAM resources.
  */
 
+import { fetchSavedOllama } from './providers/ollama-fetch';
 import log from 'electron-log';
 import { getGPUStats, getOllamaModels } from './gpu-monitor';
 import type { GPUStats, OllamaModelLoad } from './gpu-monitor';
@@ -361,7 +362,7 @@ export class BestFitEngine {
 
   private async fetchTags(baseUrl: string): Promise<AvailableModel[]> {
     try {
-      const res = await fetch(baseUrl + '/api/tags', {
+      const res = await fetchSavedOllama(baseUrl + '/api/tags', {
         signal: AbortSignal.timeout(this.fetchTimeout),
       });
       if (!res.ok) return [];
@@ -404,7 +405,7 @@ export class BestFitEngine {
 
   private async fetchShow(baseUrl: string, modelName: string): Promise<{ parameterSize: string; quantizationLevel: string }> {
     try {
-      const res = await fetch(baseUrl + '/api/show', {
+      const res = await fetchSavedOllama(baseUrl + '/api/show', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelName, name: modelName }),
