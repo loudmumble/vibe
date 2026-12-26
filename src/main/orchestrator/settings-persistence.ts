@@ -20,6 +20,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { encrypt, decrypt, getMachineId } from '../crypto-utils';
+import { DEFAULT_OLLAMA_URL } from './providers/types';
 import { createDefaultProviderSettings } from './providers/registry';
 import type { ProviderId, ProviderSettings, ProviderConfig } from './types';
 import type { AutoAuditorConfig } from './auditor-types';
@@ -197,6 +198,10 @@ export function prepareProviderSettings(parsed: ProviderSettingsFile): ProviderS
       parsed.providers[pid].id = pid;
     }
   }
+  // Pin a key without a URL to the same default used during validation.
+  // Startup must not pair it with an unrelated legacy Ollama URL.
+  const ollama = parsed.providers.ollama;
+  if ((ollama.apiKey || ollama.apiKeys?.length) && !ollama.baseUrl?.trim()) ollama.baseUrl = DEFAULT_OLLAMA_URL;
   if (!parsed.agentModelOverrides) {
     parsed.agentModelOverrides = {};
   }

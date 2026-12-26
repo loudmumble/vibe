@@ -3809,16 +3809,14 @@ function registerOrchestratorHandlers(): void {
           }
         }
 
-        // Preserve agent model overrides and thinking overrides — the renderer
-        // may send stale or empty overrides because they're managed via separate
-        // IPC calls (orchestrator:set-agent-override / set-thinking-override).
-        const existingOverrides = existing.agentModelOverrides;
-        const existingThinking = existing.agentThinkingOverrides;
-        if (!settings.agentModelOverrides || Object.keys(settings.agentModelOverrides).length === 0) {
-          settings.agentModelOverrides = existingOverrides;
-        }
-        if (!settings.agentThinkingOverrides || Object.keys(settings.agentThinkingOverrides).length === 0) {
-          settings.agentThinkingOverrides = existingThinking;
+        // Only renderer patches can have stale overrides. A full import can
+        // intentionally reset either map or replace the goal workflow.
+        if (action === 'save') {
+          if (!Object.keys(settings.agentModelOverrides ?? {}).length) settings.agentModelOverrides = existing.agentModelOverrides;
+          if (!Object.keys(settings.agentThinkingOverrides ?? {}).length) settings.agentThinkingOverrides = existing.agentThinkingOverrides;
+          const existingWithGoal = existing as import('./settings-persistence').ProviderSettingsFile;
+          const nextWithGoal = settings as import('./settings-persistence').ProviderSettingsFile;
+          nextWithGoal.goalWorkflowConfig = normalizeGoalWorkflowConfig(existingWithGoal.goalWorkflowConfig);
         }
         // Preserve live autoApprove toggle state — managed via orchestrator:set-auto-approve
         // and permissions:set-mode, so saving unrelated provider settings must not clobber it.
@@ -3833,12 +3831,6 @@ function registerOrchestratorHandlers(): void {
         const prevMemExtract = existing.llmMemoryExtractionEnabled === true;
         settings.passiveOptimizationEnabled = prevPassive;
         settings.llmMemoryExtractionEnabled = prevMemExtract;
-        // Preserve live goalWorkflowConfig — managed exclusively via
-        // orchestrator:set-goal-workflow-config so stale snapshots cannot clobber it.
-        const existingWithGoal = existing as import('./settings-persistence').ProviderSettingsFile;
-        const nextWithGoal = settings as import('./settings-persistence').ProviderSettingsFile;
-        nextWithGoal.goalWorkflowConfig = normalizeGoalWorkflowConfig(existingWithGoal.goalWorkflowConfig);
-
         const maxContextChanged = settings.maxContextBudget !== existing.maxContextBudget;
         const saved = saveProviderSettings(settings);
         if (!saved) {
@@ -3848,11 +3840,8 @@ function registerOrchestratorHandlers(): void {
         }
 
         pr.updateSettings(settings);
-        if (action === IMPORT_PROVIDER_SETTINGS) {
-          const embed = resolveLlamaCppEmbeddingServer(settings.providers.llamacpp);
-          getEmbeddingService()?.setOllamaUrl(settings.providers.ollama.baseUrl);
-          getEmbeddingService()?.setLlamaCppServer(embed.baseUrl, embed.apiKey);
-        }
+        // Importing inference settings does not authorize redirecting an
+        // active workspace indexer. Only explicit provider edits retarget it.
         passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
         if (maxContextChanged) {
           const ollamaP = pr.getProvider('ollama');

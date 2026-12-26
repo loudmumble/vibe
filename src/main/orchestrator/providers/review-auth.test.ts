@@ -108,3 +108,38 @@ it.each([true, false])('keeps discovery and live credentials current during fail
     `https://${host}.test/api/ps Bearer ${key}`, `https://${host}.test/api/tags Bearer ${key}`]);
   expect(attempts).toBe(save ? 1 : 2);
 });
+
+it('keeps a concurrent request eligible for failover when another turn rotates credentials', async () => {
+  const settings = createDefaultProviderSettings();
+  Object.assign(settings.providers.ollama, { apiKey: 'primary', apiKeys: ['backup'] });
+  const registry = new ProviderRegistry(settings);
+  const primary = { provider: 'ollama' as const, model: 'test' };
+  let fail!: (error: Error) => void;
+  const first = new Promise<string>((_, reject) => { fail = reject; });
+  const slow = vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce('recovered');
+  const pending = providerFailover.executeWithFailover({ registry, primary, run: slow });
+  const fast = vi.fn().mockRejectedValueOnce(new Error('HTTP 401')).mockResolvedValueOnce('ok');
+  await expect(providerFailover.executeWithFailover({ registry, primary, run: fast })).resolves.toBe('ok');
+  fail(new Error('HTTP 503'));
+  await expect(pending).resolves.toBe('recovered');
+  expect(slow).toHaveBeenCalledTimes(2);
+});
+
+it('finishes pending discovery with the replacement catalog without a manual refresh', async () => {
+  const settings = createDefaultProviderSettings();
+  const config = settings.providers.ollama;
+  Object.assign(config, { apiKey: 'primary', apiKeys: ['backup'] });
+  const registry = new ProviderRegistry(settings);
+  const provider = registry.getProvider('ollama')!;
+  let release!: () => void;
+  const old = new Promise<[]>((resolve) => { release = () => resolve([]); });
+  const catalog = [{ id: 'fresh', provider: 'ollama' }];
+  const list = vi.spyOn(provider, 'listModels').mockReturnValueOnce(old).mockResolvedValueOnce(catalog as never);
+  const pending = registry.refreshProviderModels('ollama');
+  registry.selectProviderKey(provider, 1, { ...config, apiKey: 'backup' });
+  expect(await pending).toEqual(catalog);
+  release();
+  await Promise.resolve();
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(registry.getProviderModels('ollama')).toEqual(catalog);
+});

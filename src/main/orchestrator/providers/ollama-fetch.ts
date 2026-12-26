@@ -1,9 +1,9 @@
 import { credentialTransportError } from './endpoint-validation';
-import { normalizeOllamaEndpoint, type ProviderConfig } from './types';
+import { DEFAULT_OLLAMA_URL, normalizeOllamaEndpoint, type ProviderConfig } from './types';
 
 /** Pool nodes and URL overrides must never inherit another server's key. */
 export function fetchOllama(url: string, init: RequestInit, config: Pick<ProviderConfig, 'baseUrl' | 'apiKey'>): Promise<Response> {
-  const base = normalizeOllamaEndpoint(config.baseUrl);
+  const base = normalizeOllamaEndpoint(config.baseUrl ?? DEFAULT_OLLAMA_URL);
   const key = config.apiKey?.trim();
   const endpoint = url.lastIndexOf('/api/');
   if (!key || !base || endpoint < 0 || url.slice(0, endpoint) !== base) return fetch(url, init);

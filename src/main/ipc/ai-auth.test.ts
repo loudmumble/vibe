@@ -40,17 +40,36 @@ it('authenticates editor, stream, agent, show and metadata calls to the saved se
   const url = 'https://server.test';
   Object.assign(settings.providers.ollama, { baseUrl: url, apiKey: 'fixture' });
   mocks.read.mockReturnValue(JSON.stringify(settings));
-  const event = { sender: { send: vi.fn() } };
+  const event = { sender: { send: vi.fn(), isDestroyed: () => false } };
   const fetch = vi.fn(async (target: string, _init: RequestInit) =>
     target.endsWith('/chat') ? new Response('{"message":{"content":"ok"},"done":true}\n') : Response.json({ models: [] }));
   vi.stubGlobal('fetch', fetch);
   const call = (channel: string, ...args: unknown[]) => mocks.handlers.get('ai:' + channel)!(event, ...args);
-  await call('chat-ollama', [], 'test', url);
-  await call('chat-ollama-stream', [], 'test', url);
-  await call('chat-ollama-agent', 'request', [], 'test', null, url);
-  await call('ollama-show', 'test', url);
+  expect(await call('chat-ollama', [], 'test', url)).toMatchObject({ success: true, response: 'ok' });
+  expect(await call('chat-ollama-stream', [], 'test', url)).toMatchObject({ success: true, response: 'ok' });
+  expect(await call('chat-ollama-agent', 'request', [], 'test', null, url)).toMatchObject({ success: true, response: 'ok' });
+  expect(await call('ollama-show', 'test', url)).toMatchObject({ success: true, modelInfo: { contextLength: 32768 } });
   expect(fetch.mock.calls.filter(([target]) => target.endsWith('/chat'))).toHaveLength(3);
   expect(fetch.mock.calls.some(([target]) => target.endsWith('/ps'))).toBe(true);
   expect(fetch.mock.calls.some(([target]) => target.endsWith('/show'))).toBe(true);
   for (const [target, init] of fetch.mock.calls) expect(new Headers(init.headers).get('Authorization'), target).toBe('Bearer fixture');
+});
+
+it('binds an imported key without an address to the default, independent of legacy settings', async () => {
+  const { DEFAULT_OLLAMA_URL } = await import('../orchestrator/providers/types');
+  const { prepareProviderSettings } = await import('../orchestrator/settings-persistence');
+  const { resolveOllamaUrl } = await import('../ollama-client');
+  const { fetchOllama } = await import('../orchestrator/providers/ollama-fetch');
+  const settings = createDefaultProviderSettings();
+  const config = settings.providers.ollama;
+  delete config.baseUrl;
+  config.apiKey = 'fixture';
+  mocks.read.mockReturnValue(JSON.stringify(settings));
+  expect(resolveOllamaUrl(undefined, 'https://legacy.test')).toBe(DEFAULT_OLLAMA_URL);
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetch);
+  await fetchOllama(DEFAULT_OLLAMA_URL + '/api/ps', {}, config);
+  await fetchOllama('https://legacy.test/api/ps', {}, config);
+  expect(fetch.mock.calls.map(([, init]) => new Headers(init.headers).get('authorization'))).toEqual(['Bearer fixture', null]);
+  expect(prepareProviderSettings(settings).providers.ollama.baseUrl).toBe(DEFAULT_OLLAMA_URL);
 });

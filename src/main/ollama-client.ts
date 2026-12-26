@@ -45,6 +45,9 @@ export function resolveOllamaUrl(override?: string | null, legacyConfigUrl?: str
       const saved = providers?.ollama?.baseUrl;
       const fromSettings = normalizeOllamaEndpoint(typeof saved === 'string' ? saved : undefined);
       if (fromSettings) return fromSettings;
+      if (providers?.ollama?.apiKey || (Array.isArray(providers?.ollama?.apiKeys) && providers.ollama.apiKeys.length)) {
+        return DEFAULT_OLLAMA_URL;
+      }
     }
   } catch (settingsErr: unknown) {
     log.warn('[ollama-client] Could not read provider settings:', settingsErr instanceof Error ? settingsErr.message : String(settingsErr));

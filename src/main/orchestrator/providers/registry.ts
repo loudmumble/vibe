@@ -111,20 +111,53 @@ export class ProviderRegistry {
     const primary = current.google?.geminiApiKey ?? current.apiKey;
     if ((this.activeKeyIndex.get(provider.id) ?? (primary ? 0 : -1)) === index) return;
     this.activeKeyIndex.set(provider.id, index);
-    this.bumpGeneration(provider.id);
-    this.cachedModels.delete(provider.id);
     provider.configure(config);
+    // Rotation changes the catalog, not the saved configuration. Keep callers
+    // awaiting this catalog attached to the replacement discovery.
+    const previous = this.discovery.get(provider.id);
+    this.discovery.delete(provider.id);
+    const hadCatalog = this.cachedModels.delete(provider.id);
+    if (previous?.generation === this.getProviderGeneration(provider.id)) {
+      previous.replace(this.discover(provider, previous.generation));
+    } else if (hadCatalog) {
+      void this.refreshProviderModels(provider.id);
+    }
   }
 
-  private discovery = new Map<ProviderId, { generation: number; pending: Promise<ProviderModelInfo[]> }>();
+  private discovery = new Map<ProviderId, {
+    generation: number;
+    pending: Promise<ProviderModelInfo[]>;
+    replace: (next: Promise<ProviderModelInfo[]>) => void;
+  }>();
 
   private discover(provider: AIProvider, generation: number): Promise<ProviderModelInfo[]> {
     const current = this.discovery.get(provider.id);
     if (current?.generation === generation) return current.pending;
-    const pending = provider.listModels().finally(() => {
-      if (this.discovery.get(provider.id)?.pending === pending) this.discovery.delete(provider.id);
+    let replace!: (next: ProviderModelInfo[] | Promise<ProviderModelInfo[]>) => void;
+    let fail!: (error: unknown) => void;
+    const pending = new Promise<ProviderModelInfo[]>((resolve, reject) => {
+      replace = resolve;
+      fail = reject;
     });
-    this.discovery.set(provider.id, { generation, pending });
+    const entry = { generation, pending, replace };
+    this.discovery.set(provider.id, entry);
+    // Check identity and publish synchronously. A replaced request must never
+    // populate the cache, even if its response was already queued.
+    const run = async () => {
+      try {
+        const models = await provider.listModels();
+        if (this.discovery.get(provider.id) === entry && this.getProviderGeneration(provider.id) === generation) {
+          this.cachedModels.set(provider.id, models);
+          this.reconcileStaleLocalModels(provider.id);
+        }
+        replace(models);
+      } catch (err) {
+        fail(err);
+      } finally {
+        if (this.discovery.get(provider.id) === entry) this.discovery.delete(provider.id);
+      }
+    };
+    void run();
     return pending;
   }
 
@@ -320,8 +353,6 @@ export class ProviderRegistry {
           log.info(`[ProviderRegistry] Discarding stale refreshAllModels result for ${providerId} (superseded)`);
           return;
         }
-        this.cachedModels.set(providerId, models);
-        this.reconcileStaleLocalModels(providerId);
         allModels.push(...models);
         log.info('[ProviderRegistry] ' + providerId + ': ' + models.length + ' models');
       } catch (err: unknown) {
@@ -350,8 +381,6 @@ export class ProviderRegistry {
         log.info(`[ProviderRegistry] Discarding stale refreshProviderModels result for ${providerId} (superseded)`);
         return this.cachedModels.get(providerId) ?? [];
       }
-      this.cachedModels.set(providerId, models);
-      this.reconcileStaleLocalModels(providerId);
       return models;
     } catch (err: unknown) {
       if (this.getProviderGeneration(providerId) !== gen) {
