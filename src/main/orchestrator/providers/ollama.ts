@@ -20,6 +20,7 @@ import type {
   JsonSchemaProperty,
   TokenUsage,
 } from './types';
+import { getProviderKeyPool } from '../provider-failover';
 import { fetchOllama } from './ollama-fetch';
 import { DEFAULT_OLLAMA_URL, isLoopbackEndpoint, normalizeOllamaEndpoint } from './types';
 import { stripLoneSurrogates } from '../compaction';
@@ -249,7 +250,7 @@ export class OllamaProvider implements AIProvider {
     if (requested && !normalized) {
       log.warn(`[OllamaProvider] Ignoring invalid endpoint "${requested}" — using ${DEFAULT_OLLAMA_URL}`);
     }
-    this.apiKey = normalized || !requested ? config.apiKey?.trim() ?? '' : '';
+    this.apiKey = normalized || !requested ? getProviderKeyPool(config)[0] ?? '' : '';
     const previousUrl = this.baseUrl;
     this.baseUrl = normalized ?? DEFAULT_OLLAMA_URL;
     if (this.baseUrl !== previousUrl) {

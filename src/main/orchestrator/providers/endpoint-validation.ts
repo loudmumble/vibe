@@ -20,7 +20,7 @@ export function providerEndpointError(config: ProviderConfig): string | undefine
   if (config.id === 'ollama' && (config.apiKey || config.apiKeys?.length)) {
     return credentialTransportError(normalizeOllamaEndpoint(config.baseUrl ?? DEFAULT_OLLAMA_URL) ?? '');
   }
-  if ((config.id === 'anthropic' || config.id === 'google') && config.baseUrl?.trim()) {
+  if ((config.id === 'anthropic' || config.id === 'google' || config.id === 'openrouter') && config.baseUrl?.trim()) {
     return credentialTransportError(config.baseUrl);
   }
 }
@@ -32,4 +32,11 @@ export function bestFitOllamaUrl(current: ProviderConfig, requested: string): st
     throw new Error('Configure the new Ollama endpoint and its credentials in Settings before applying Best Fit.');
   }
   return next;
+}
+
+export function retainsEndpointCredentials(current: ProviderConfig, update: Partial<ProviderConfig>): boolean {
+  const keepsPrimary = current.apiKey?.trim() && typeof update.apiKey !== 'string';
+  const keepsPool = current.apiKeys?.length && !Array.isArray(update.apiKeys) && typeof update.apiKey !== 'string';
+  const keepsGemini = current.google?.geminiApiKey && typeof update.google?.geminiApiKey !== 'string';
+  return Boolean(keepsPrimary || keepsPool || keepsGemini);
 }

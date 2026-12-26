@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { providerFailover } from '../provider-failover';
-import { bestFitOllamaUrl, providerEndpointError } from './endpoint-validation';
+import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } from './endpoint-validation';
 import { fetchOllama } from './ollama-fetch';
 import { createDefaultProviderSettings, ProviderRegistry } from './registry';
 import type { ProviderRequest } from './types';
@@ -10,7 +10,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(['anthropic', 'google'] as const)('blocks insecure remote %s discovery and generation', async id => {
+it.each(['anthropic', 'google', 'openrouter'] as const)('blocks insecure remote %s discovery and generation', async id => {
   const settings = createDefaultProviderSettings();
   const config = settings.providers[id];
   Object.assign(config, { enabled: true, apiKey: 'fixture', baseUrl: 'http://gateway.test' });
@@ -142,4 +142,58 @@ it('finishes pending discovery with the replacement catalog without a manual ref
   await Promise.resolve();
   expect(list).toHaveBeenCalledTimes(2);
   expect(registry.getProviderModels('ollama')).toEqual(catalog);
+});
+
+it.each(['ollama', 'openai'] as const)('skips a superseded %s candidate but still runs independent fallback once', async edited => {
+  const settings = createDefaultProviderSettings();
+  for (const id of ['openai', 'anthropic'] as const) Object.assign(settings.providers[id], { enabled: true, apiKey: 'fixture' });
+  settings.fallbackProviders = [{ provider: 'openai', model: 'second' }, { provider: 'anthropic', model: 'third' }];
+  const registry = new ProviderRegistry(settings);
+  const calls: string[] = [];
+  const result = await providerFailover.executeWithFailover({
+    registry, primary: { provider: 'ollama', model: 'first' },
+    run: async ({ providerId }) => {
+      calls.push(providerId);
+      if (providerId === 'ollama') {
+        registry.configureProvider(edited, { ...settings.providers[edited], apiKey: 'replacement' });
+        throw new Error('HTTP 503');
+      }
+      return 'ok';
+    },
+  });
+  expect(result).toBe('ok');
+  expect(calls).toEqual(['ollama', edited === 'ollama' ? 'openai' : 'anthropic']);
+});
+
+it('does not dispatch to a fallback removed while the primary request is running', async () => {
+  const settings = createDefaultProviderSettings();
+  for (const id of ['openai', 'anthropic'] as const) Object.assign(settings.providers[id], { enabled: true, apiKey: 'fixture' });
+  settings.fallbackProviders = [{ provider: 'openai', model: 'removed' }, { provider: 'anthropic', model: 'allowed' }];
+  const registry = new ProviderRegistry(settings);
+  const calls: string[] = [];
+  await providerFailover.executeWithFailover({
+    registry, primary: { provider: 'ollama', model: 'first' },
+    run: async ({ providerId, model }) => {
+      calls.push(model);
+      if (providerId === 'ollama') {
+        settings.fallbackProviders = [{ provider: 'openai', model: 'different' }, { provider: 'anthropic', model: 'allowed' }];
+        registry.configureProvider('ollama', { ...settings.providers.ollama, apiKey: 'replacement' });
+        throw new Error('HTTP 503');
+      }
+      return 'ok';
+    },
+  });
+  expect(calls).toEqual(['first', 'allowed']);
+});
+
+it('permits an explicit replacement pool without carrying over an old primary or backup', () => {
+  const config = createDefaultProviderSettings().providers.ollama;
+  config.apiKeys = ['old'];
+  const update = { baseUrl: 'https://new.test', apiKeys: ['new'] };
+  expect(retainsEndpointCredentials(config, { baseUrl: update.baseUrl })).toBe(true);
+  expect(retainsEndpointCredentials(config, update)).toBe(false);
+  expect(retainsEndpointCredentials(config, { ...update, apiKeys: [] })).toBe(false);
+  config.apiKey = 'primary';
+  expect(retainsEndpointCredentials(config, update)).toBe(true);
+  expect(retainsEndpointCredentials(config, { ...update, apiKey: '' })).toBe(false);
 });

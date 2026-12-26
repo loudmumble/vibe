@@ -5,19 +5,21 @@ import { IMPORT_PROVIDER_SETTINGS } from '../orchestrator/settings-persistence';
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => Promise<unknown>>(),
-  dispatch: vi.fn(), save: vi.fn(), read: vi.fn(),
+  live: vi.fn(() => true), legacy: vi.fn(), dispatch: vi.fn(), save: vi.fn(), read: vi.fn(),
 }));
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, fn: () => Promise<unknown>) => mocks.handlers.set(name, fn) },
   dialog: { showOpenDialog: async () => ({ filePaths: ['fixture.json'] }) },
 }));
 vi.mock('fs', async () => ({ ...await vi.importActual<typeof import('fs')>('fs'), readFileSync: mocks.read, existsSync: () => true }));
-vi.mock('../ipc-bridge', () => ({ dispatchInvoke: mocks.dispatch, hasChannel: () => true }));
+vi.mock('../ipc-bridge', () => ({ dispatchInvoke: mocks.dispatch, hasChannel: mocks.live }));
 vi.mock('../orchestrator/settings-persistence', async () => ({
   ...await vi.importActual<typeof import('../orchestrator/settings-persistence')>('../orchestrator/settings-persistence'),
   saveProviderSettings: mocks.save,
 }));
 vi.mock('./shared', () => ({
+  saveConfig: mocks.legacy,
+  loadConfig: () => ({ anthropicApiKey: 'legacy', openaiApiKey: 'legacy' }),
   getOllamaUrl: (url: string) => url, ollamaAbortMap: new Map(), errMsg: String,
 }));
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
@@ -72,4 +74,46 @@ it('binds an imported key without an address to the default, independent of lega
   await fetchOllama('https://legacy.test/api/ps', {}, config);
   expect(fetch.mock.calls.map(([, init]) => new Headers(init.headers).get('authorization'))).toEqual(['Bearer fixture', null]);
   expect(prepareProviderSettings(settings).providers.ollama.baseUrl).toBe(DEFAULT_OLLAMA_URL);
+});
+
+it('uses the first eligible backup for a saved Ollama server with no primary key', async () => {
+  const settings = createDefaultProviderSettings();
+  Object.assign(settings.providers.ollama, { baseUrl: 'https://saved.test', apiKey: ' ', apiKeys: [' ', ' backup '] });
+  mocks.read.mockReturnValue(JSON.stringify(settings));
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetch);
+  const { fetchSavedOllama } = await import('../orchestrator/providers/ollama-fetch');
+  await fetchSavedOllama('https://saved.test/api/tags', {});
+  await fetchSavedOllama('https://other.test/api/tags', {});
+  expect(fetch.mock.calls.map(([, init]) => new Headers(init.headers).get('authorization'))).toEqual(['Bearer backup', null]);
+});
+
+it('never borrows a legacy key for an imported custom endpoint', async () => {
+  registerAIHandlers(null as never);
+  const settings = createDefaultProviderSettings();
+  settings.providers.anthropic.baseUrl = settings.providers.openai.baseUrl = 'https://custom.test';
+  mocks.read.mockReturnValue(JSON.stringify(settings));
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  for (const id of ['anthropic', 'openai']) {
+    expect(await mocks.handlers.get('ai:get-provider-key')!({}, id)).toEqual({ configured: false });
+    expect(await mocks.handlers.get('ai:chat-cloud-stream')!({}, id, [], 'model')).toMatchObject({ success: false });
+  }
+  expect(await mocks.handlers.get('classic:chat-stream')!({}, {})).toMatchObject({ success: false });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('keeps provider writes ahead of legacy settings and reports a partial offline import', async () => {
+  registerAIHandlers(null as never);
+  const config = { theme: 'dark' };
+  mocks.read.mockReturnValue(JSON.stringify({ version: 1, providerSettings: createDefaultProviderSettings(), config }));
+  mocks.live.mockReturnValueOnce(false).mockReturnValueOnce(false);
+  mocks.save.mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const importSettings = mocks.handlers.get('config:import')!;
+  expect(await importSettings({})).toMatchObject({ success: false });
+  expect(mocks.legacy).not.toHaveBeenCalled();
+  mocks.legacy.mockImplementationOnce(() => { throw new Error('EACCES'); });
+  expect(await importSettings({})).toEqual({ success: false, error: expect.stringContaining('Provider settings were applied') });
+  expect(mocks.save).toHaveBeenCalledTimes(2);
+  expect(mocks.legacy).toHaveBeenCalledExactlyOnceWith(config);
 });

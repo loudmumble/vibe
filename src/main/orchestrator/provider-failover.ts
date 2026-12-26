@@ -304,8 +304,12 @@ class ProviderFailoverManager {
 
       for (let attempt = 0; attempt < maxKeyAttempts; attempt++) {
         if (generation(cand.providerId) !== revisions.get(cand.providerId)) {
-          throw new Error('Provider settings changed during failover. Retry the request.');
+          break; // Skip only the superseded candidate. Independent fallbacks remain eligible.
         }
+        // The fallback list is editable independently of provider credentials.
+        if (cand.isFallback && !options.registry.getSettings().fallbackProviders?.some(
+          entry => entry.provider === cand.providerId && entry.model === cand.model,
+        )) break;
         const picked = this.pickHealthyKey(cand.providerId, conf);
         // A shared provider may still hold a backup key when the primary recovers.
         if (picked.apiKey && conf && (picked.poolSize > 1 || (!conf.apiKey && !conf.google?.geminiApiKey))) {
@@ -314,7 +318,6 @@ class ProviderFailoverManager {
             : { ...conf, apiKey: picked.apiKey };
           if (options.registry.selectProviderKey) {
             options.registry.selectProviderKey(cand.provider, picked.keyIndex, selected);
-            revisions.set(cand.providerId, generation(cand.providerId));
           } else {
             cand.provider.configure(selected);
           }
@@ -348,7 +351,6 @@ class ProviderFailoverManager {
           this.recordSuccess(cand.providerId, picked.keyIndex >= 0 ? picked.keyIndex : undefined);
           return res;
         } catch (err: unknown) {
-          if (generation(cand.providerId) !== revisions.get(cand.providerId)) throw err;
           lastErr = err;
           const kind = classifyProviderError(err);
           const msg = err instanceof Error ? err.message : String(err);
@@ -358,6 +360,11 @@ class ProviderFailoverManager {
             throw err;
           }
 
+          if (generation(cand.providerId) !== revisions.get(cand.providerId)) {
+            // Never record failures against credentials installed while this attempt ran.
+            prevTarget = { provider: cand.providerId, model: cand.model };
+            break;
+          }
           if (picked.keyIndex >= 0) {
             this.recordFailure(cand.providerId, kind, msg, picked.keyIndex);
           }

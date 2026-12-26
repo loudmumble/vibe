@@ -99,8 +99,9 @@ import {
   type CustomPersonaConfig,
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
-import { bestFitOllamaUrl, providerEndpointError } from './providers/endpoint-validation';
+import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } from './providers/endpoint-validation';
 import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
+import { finishProviderImport } from './settings-import';
 import { IMPORT_PROVIDER_SETTINGS, loadProviderSettings, saveProviderSettings } from './settings-persistence';
 import { normalizeIterationLimitInput } from './iteration-limits';
 import { isSecretRedactionEnabled, redactSecrets, setSecretRedactionEnabled } from './secret-redactor';
@@ -497,11 +498,11 @@ export async function initializeOrchestrator(
   const provSettings = loadProviderSettings();
 
   // Migrate legacy config keys into provider settings
-  if (config.anthropicApiKey && !provSettings.providers.anthropic.apiKey) {
+  if (config.anthropicApiKey && !provSettings.providers.anthropic.apiKey && !provSettings.providers.anthropic.baseUrl) {
     provSettings.providers.anthropic.apiKey = config.anthropicApiKey;
     provSettings.providers.anthropic.enabled = true;
   }
-  if (config.openaiApiKey && !provSettings.providers.openai.apiKey) {
+  if (config.openaiApiKey && !provSettings.providers.openai.apiKey && !provSettings.providers.openai.baseUrl) {
     provSettings.providers.openai.apiKey = config.openaiApiKey;
     provSettings.providers.openai.enabled = true;
   }
@@ -3488,7 +3489,7 @@ function registerOrchestratorHandlers(): void {
         modelCount,
         hasApiKey: pid === 'google'
           ? Boolean(config.google?.geminiApiKey ?? config.apiKey)
-          : Boolean(config.apiKey),
+          : Boolean(config.apiKey || (pid === 'ollama' && config.apiKeys?.length)),
         baseUrl,
         googleAccountCount: pid === 'google'
           ? (config.google?.accounts.length ?? 0)
@@ -3552,6 +3553,11 @@ function registerOrchestratorHandlers(): void {
         merged.apiKey = current.apiKey;
       } else if (typeof update.apiKey === 'string') {
         merged.apiKey = update.apiKey.trim();
+      }
+
+      if (pid === 'ollama' && typeof update.apiKey === 'string' && merged.apiKey === '' && update.apiKeys === undefined) {
+        // Explicitly clearing the credential must also stop backup-only authentication.
+        delete merged.apiKeys;
       }
 
       // Ollama endpoint: accept host, host:port, domain or full URL and store the
@@ -3653,8 +3659,7 @@ function registerOrchestratorHandlers(): void {
       const previousUrl = pid === 'llamacpp' ? resolveLlamaCppServer(current).baseUrl : current.baseUrl;
       const nextUrl = pid === 'llamacpp' ? resolveLlamaCppServer(merged).baseUrl : merged.baseUrl;
       if (previousUrl !== nextUrl) {
-        if ((update.apiKey === undefined && current.apiKey) ||
-            (update.google?.geminiApiKey === undefined && current.google?.geminiApiKey)) {
+        if (retainsEndpointCredentials(current, update)) {
           return { success: false, error: 'Enter a key for the new endpoint or clear the saved key before switching servers.' };
         }
         if (update.apiKeys === undefined) delete merged.apiKeys;
@@ -3737,7 +3742,7 @@ function registerOrchestratorHandlers(): void {
   // ── orchestrator:provider-settings ─────────────────────────────────────
   ipcMain.handle(
     'orchestrator:provider-settings',
-    async (_event, action: 'get' | 'save' | typeof IMPORT_PROVIDER_SETTINGS, settings?: ProviderSettings) => {
+    async (_event, action: 'get' | 'save' | typeof IMPORT_PROVIDER_SETTINGS, settings?: ProviderSettings, legacy?: Record<string, string>) => {
       const pr = providerRegistry;
       if (!pr) {
         return { success: false, error: 'Orchestrator not initialized' };
@@ -3840,6 +3845,8 @@ function registerOrchestratorHandlers(): void {
         }
 
         pr.updateSettings(settings);
+        // Keep disk and the live registry in agreement before discovery yields.
+        const importResult = action === IMPORT_PROVIDER_SETTINGS ? finishProviderImport(legacy) : undefined;
         // Importing inference settings does not authorize redirecting an
         // active workspace indexer. Only explicit provider edits retarget it.
         passiveOptimizer?.setEnabled(settings.passiveOptimizationEnabled === true);
@@ -3863,7 +3870,7 @@ function registerOrchestratorHandlers(): void {
           log.warn('[orchestrator:provider-settings] Model refresh after save failed: ' + msg);
         }
 
-        return { success: true };
+        return importResult ?? { success: true };
       }
 
       return { success: false, error: 'Invalid action — use "get" or "save"' };
