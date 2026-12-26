@@ -574,6 +574,9 @@ export class LlamaCppProvider implements AIProvider {
   private async *streamServer(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
     const baseUrl = this.getServerBaseUrl();
 
+    // Keep every retry bound to the endpoint and key selected before the first await.
+    const requestKey = this.apiKey;
+
     // Honest-scoping (Part 4): a single llama-server instance serves only its one
     // loaded model and ignores the request's `model` field — there is no hot-swap.
     // If tier routing (sub-agent / Legacy) asked for a model that is NOT the loaded
@@ -664,7 +667,8 @@ export class LlamaCppProvider implements AIProvider {
 
       const send = (body: Record<string, unknown>): Promise<Response> => fetch(url, {
         method: 'POST',
-        headers: this.serverHeaders({
+        redirect: requestKey ? 'error' : 'follow',
+        headers: llamaCppAuthHeaders(requestKey, {
           'Content-Type': 'application/json',
           'Accept': 'text/event-stream',
           'User-Agent': 'Vibe/1.0.0',
@@ -1059,7 +1063,7 @@ export class LlamaCppProvider implements AIProvider {
   private async probeVision(baseUrl: string): Promise<boolean | null> {
     if (this.vision !== null) return this.vision;
     try {
-      const res = await fetch(`${baseUrl}/props`, { headers: this.serverHeaders(), signal: AbortSignal.timeout(3000) });
+      const res = await fetch(`${baseUrl}/props`, { headers: this.serverHeaders(), redirect: this.apiKey ? 'error' : 'follow', signal: AbortSignal.timeout(3000) });
       if (res.ok) {
         const props = await res.json() as { modalities?: { vision?: boolean } };
         if (typeof props.modalities?.vision === 'boolean') this.vision = props.modalities.vision;
@@ -1074,10 +1078,12 @@ export class LlamaCppProvider implements AIProvider {
     const models: ProviderModelInfo[] = [];
     const baseUrl = this.getServerBaseUrl();
     const modelsUrl = `${baseUrl}/v1/models`;
+    const headers = this.serverHeaders();
+    const redirect = headers.Authorization ? 'error' : 'follow';
 
     try {
       const response = await fetch(modelsUrl, {
-        headers: this.serverHeaders(),
+        headers, redirect,
         signal: AbortSignal.timeout(5000),
       });
       if (response.status === 401 || response.status === 403) {
@@ -1131,7 +1137,7 @@ export class LlamaCppProvider implements AIProvider {
       let serverToolSupport: boolean | null = null;
       try {
         const propsRes = await fetch(`${baseUrl}/props`, {
-          headers: this.serverHeaders(),
+          headers, redirect,
           signal: AbortSignal.timeout(3000),
         });
         if (propsRes.ok) {
@@ -1168,7 +1174,7 @@ export class LlamaCppProvider implements AIProvider {
         if (modelList.length > 1 || modelServerCtx === 0 || (modelServerCtx <= 4096 && configuredCtx > 4096)) {
           try {
             const perModelRes = await fetch(`${baseUrl}/props?model=${encodeURIComponent(modelName)}`, {
-              headers: this.serverHeaders(),
+              headers, redirect,
               signal: AbortSignal.timeout(2000),
             });
             if (perModelRes.ok) {

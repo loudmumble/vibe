@@ -1,4 +1,4 @@
-import { getProviderKeyPool } from '../provider-failover';
+import { getProviderKeyPool, providerFailover } from '../provider-failover';
 import { credentialTransportError } from './endpoint-validation';
 import { DEFAULT_OLLAMA_URL, normalizeOllamaEndpoint, type ProviderConfig } from './types';
 
@@ -18,5 +18,10 @@ export function fetchOllama(url: string, init: RequestInit, config: Pick<Provide
 /** Auxiliary probes outside the provider instance read the current saved key. */
 export async function fetchSavedOllama(url: string, init: RequestInit): Promise<Response> {
   const { loadProviderSettings } = await import('../settings-persistence');
-  return fetchOllama(url, init, loadProviderSettings().providers.ollama);
+  const config = loadProviderSettings().providers.ollama;
+  const base = normalizeOllamaEndpoint(config.baseUrl ?? DEFAULT_OLLAMA_URL);
+  if (!base || !url.startsWith(base + '/api/')) return fetch(url, init);
+  const picked = providerFailover.pickHealthyKey('ollama', config);
+  if (picked.poolSize && !picked.apiKey) throw new Error('Check Ollama credentials before retrying.');
+  return fetchOllama(url, init, { baseUrl: base, apiKey: picked.apiKey });
 }

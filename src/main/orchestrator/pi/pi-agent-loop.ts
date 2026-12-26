@@ -761,7 +761,7 @@ export class PiAgentLoop {
         streamingExecutor: StreamingToolExecutor;
       }> => {
         while (true) {
-          const executor = createStreamingExecutor();
+          let executor = createStreamingExecutor();
           try {
             const result = await this.callProvider(
               iterProvider,
@@ -773,6 +773,7 @@ export class PiAgentLoop {
               enableWebSearch,
               activeTools,
               executor,
+              () => (executor = createStreamingExecutor()),
             );
             consecutiveErrors = 0;
             return { ...result, streamingExecutor: executor };
@@ -1668,6 +1669,7 @@ export class PiAgentLoop {
     enableWebSearch?: boolean,
     activeTools?: ToolDefinition[],
     streamingExecutor?: StreamingToolExecutor,
+    replaceExecutor?: () => StreamingToolExecutor,
   ): Promise<{ text: string; toolCalls: ToolCallRef[]; usage?: TokenUsage; thoughts?: string; doneReason?: string }> {
     const toolParamsToSchema = (params: ToolParameter[]): JsonSchemaObject => {
       const props: Record<string, JsonSchemaProperty> = {};
@@ -1784,6 +1786,7 @@ export class PiAgentLoop {
         return { text: '', toolCalls: [], usage: undefined, thoughts: '', doneReason: 'aborted' };
       }
 
+      let firstAttempt = true;
       await providerFailover.executeWithFailover({
         primary: { provider: provider.id, model },
         primaryProvider: provider,
@@ -1796,6 +1799,15 @@ export class PiAgentLoop {
           });
         },
         run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
+          // A failed stream may have queued tool calls or aborted its executor.
+          // Drain only started reads and discard queued writes before fallback.
+          if (!firstAttempt && streamingExecutor && replaceExecutor) {
+            streamingExecutor.abort();
+            await streamingExecutor.finish().catch(() => {});
+            signal?.throwIfAborted();
+            streamingExecutor = replaceExecutor();
+          }
+          firstAttempt = false;
           textRedactor = new StreamDeltaRedactor();
           thoughtRedactor = new StreamDeltaRedactor();
           responseText = '';

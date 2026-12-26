@@ -108,7 +108,7 @@ export class ProviderRegistry {
       return;
     }
     const current = this.settings.providers[provider.id];
-    const primary = current.google?.geminiApiKey ?? current.apiKey;
+    const primary = (current.google?.geminiApiKey ?? current.apiKey)?.trim();
     if ((this.activeKeyIndex.get(provider.id) ?? (primary ? 0 : -1)) === index) return;
     this.activeKeyIndex.set(provider.id, index);
     provider.configure(config);

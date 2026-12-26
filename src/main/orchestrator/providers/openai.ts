@@ -226,6 +226,7 @@ export class OpenAIProvider implements AIProvider {
     try {
       res = await fetch(this.baseUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Authorization': `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
@@ -374,6 +375,7 @@ export class OpenAIProvider implements AIProvider {
     try {
       res = await fetch(responsesUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Authorization': `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
