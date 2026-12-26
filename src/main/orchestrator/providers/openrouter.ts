@@ -12,6 +12,7 @@
  * - Free models identified by pricing.prompt === "0"
  */
 
+import { credentialTransportError } from './endpoint-validation';
 import { describeError } from './error-detail';
 import { ChatStreamReader, SseLines, chatErrorText } from './openai-compat';
 import * as crypto from 'crypto';
@@ -116,8 +117,11 @@ export class OpenRouterProvider implements AIProvider {
   // ── Model Discovery ─────────────────────────────────────────────────────
 
   async listModels(): Promise<ProviderModelInfo[]> {
+    const error = credentialTransportError(this.baseUrl);
+    if (error) throw new Error(error);
     try {
       const response = await fetch(this.baseUrl.replace(/\/chat\/completions$/, '') + '/models', {
+        redirect: 'error',
         headers: {
           'Authorization': `Bearer ${this.apiKey}`,
           'HTTP-Referer': 'https://vibeide.app',
@@ -175,6 +179,11 @@ export class OpenRouterProvider implements AIProvider {
   // ── Streaming Chat Completion ───────────────────────────────────────────
 
   async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
+    const error = credentialTransportError(this.baseUrl);
+    if (error) {
+      yield { type: 'error', error };
+      return;
+    }
     const messages = this.buildMessages(request);
     const tools = request.tools ? this.formatToolsForProvider(request.tools) : undefined;
 
@@ -230,6 +239,7 @@ export class OpenRouterProvider implements AIProvider {
     let res: Response;
     try {
       res = await fetch(this.baseUrl, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${this.apiKey}`,
