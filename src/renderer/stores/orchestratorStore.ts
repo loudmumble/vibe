@@ -183,8 +183,6 @@ export interface StreamEvent {
   question?: string;
   summary?: string;
   tasks?: TaskItem[];
-  sessionId?: string;
-  preview?: boolean;
   contextUsage?: number;
   contextLimit?: number;
   model?: string;
@@ -2316,8 +2314,6 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       }
 
       case 'task_update': {
-        const activeSession = get().activeSessionId;
-        if (event.sessionId && activeSession && event.sessionId !== activeSession) break;
         const taskReqId = get().currentRequestId;
         get().addDebugLog('task_list', `Received task_update event`, {
           eventRequestId: event.requestId,
@@ -2326,7 +2322,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           eventAgentId: event.agentId,
         });
 
-        if (!event.tasks || (!event.preview && event.tasks.length === 0)) {
+        if (!event.tasks || event.tasks.length === 0) {
           get().addDebugLog('task_list', `Ignored - empty tasks array`);
           break;
         }
@@ -2356,7 +2352,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         }));
         set({ tasks: enrichedTasks });
 
-        if (!event.preview && enrichedTasks.length > 0) {
+        if (enrichedTasks.length > 0) {
           window.electronAPI.ticketImportTasks(enrichedTasks).then((result: { success: boolean; error?: string; count?: number }) => {
             if (!result.success) {
               get().addDebugLog('task_list', `Ticket import failed: ${result.error}`, {});

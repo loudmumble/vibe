@@ -699,6 +699,8 @@ export class AgentLoop {
     const MAX_CONSECUTIVE_ERRORS = 5; // Hard stop after 5 consecutive errors
     let disableStructuredFormat = false; // Set true after empty response — allows text fallback
     let itersSinceStructuredDisabled = 0; // Track iterations to periodically re-attempt structured format
+    /** Run-level task hash — prevents duplicate task_update emissions across iterations. */
+    let runLastTaskHash = '';
     /** Track model changes across iterations for debug logging */
     let lastEmittedModel = modelName;
     try {
@@ -797,6 +799,7 @@ export class AgentLoop {
 
       // Call provider (streaming)
       let responseText = '';
+      let responseRawText = '';
       let toolCalls: ToolCallRef[] = [];
       let doneReason = 'stop';
       let responseThoughts = '';
@@ -956,6 +959,7 @@ export class AgentLoop {
           toolCallSchema,
         );
         responseText = result.text;
+        responseRawText = result.rawText;
         toolCalls = result.toolCalls;
         doneReason = result.doneReason;
         responseThoughts = result.thoughts;
@@ -1224,6 +1228,34 @@ export class AgentLoop {
       };
       this.sessionManager.appendMessage(assistantMsg);
 
+      // Iteration-level task list parsing: check the raw (unstripped) response
+      // text for task patterns. The streaming parser inside callProvider already
+      // emits task_update events, but it operates on a per-call accumulatedText
+      // that resets each iteration. This second pass uses a run-level hash to
+      // avoid duplicates and catches edge cases (e.g. first-iteration free text
+      // for Ollama, or session-accumulated task state).
+      if (responseRawText.length > 0) {
+        const iterHasXml = responseRawText.includes('</task_list>');
+        const iterHasMd = MD_CHECKBOX_REGEX.test(responseRawText);
+        if (iterHasXml || iterHasMd) {
+          log.debug(`[TaskList:iter] Detected in raw text - xml:${iterHasXml} md:${iterHasMd} len:${responseRawText.length}`);
+          const iterTasks = AgentLoop.parseTaskList(responseRawText);
+          log.debug(`[TaskList:iter] Parsed ${iterTasks.length} tasks`);
+          if (iterTasks.length > 0) {
+            const iterHash = iterTasks.map(t => t.id + t.status).join('|');
+            log.debug(`[TaskList:iter] Iter hash: ${iterHash}, run hash: ${runLastTaskHash}`);
+            if (iterHash !== runLastTaskHash) {
+              runLastTaskHash = iterHash;
+              log.debug(`[TaskList:iter] Emitting task_update with ${iterTasks.length} tasks`);
+              this.emit({ type: 'task_update', requestId, agentId, model: modelName, tasks: iterTasks });
+              this._persistTasks(iterTasks);
+            } else {
+              log.debug(`[TaskList:iter] Skipped - run hash unchanged`);
+            }
+          }
+        }
+      }
+
       // Handle tool calls
       if (toolCalls.length > 0) {
         // Filter out read_file calls that will hit the cache — these aren't real
@@ -1480,7 +1512,7 @@ export class AgentLoop {
         if (taskCompleteResult && taskCompleteResult.result.success) {
           log.info('[AgentLoop] Definitive completion detected via task_complete tool, stopping');
           this._persistTasks([]);
-          this.emit({ type: 'task_update', requestId, sessionId: this.sessionManager.getSessionId(), agentId, tasks: [] });
+          this.emit({ type: 'task_update', requestId, agentId, tasks: [] });
           this.emit({ type: 'done', requestId, doneReason: 'stop', contextUsage: this.sessionManager.getTokenUsage(), contextLimit });
           return;
         }
@@ -1513,7 +1545,7 @@ export class AgentLoop {
             // Clear any pending tasks so the platform continuation hook won't
             // re-trigger the agent for incomplete todos after a loop breaker stop.
             this._persistTasks([]);
-            this.emit({ type: 'task_update', requestId, sessionId: this.sessionManager.getSessionId(), agentId, tasks: [] });
+            this.emit({ type: 'task_update', requestId, agentId, tasks: [] });
             this.emit({ type: 'done', requestId, doneReason: 'stop', contextUsage: this.sessionManager.getTokenUsage(), contextLimit });
             return;
           }
@@ -1605,7 +1637,7 @@ export class AgentLoop {
           if (this.consecutiveStalledIters >= STALLED_LOOP_THRESHOLD) {
             log.warn('[AgentLoop] Stalled loop detected (' + this.consecutiveStalledIters + ' consecutive trivial responses with no tool calls) — force stopping');
             this._persistTasks([]);
-            this.emit({ type: 'task_update', requestId, sessionId: this.sessionManager.getSessionId(), agentId, tasks: [] });
+            this.emit({ type: 'task_update', requestId, agentId, tasks: [] });
             this.emit({ type: 'done', requestId, doneReason: 'stop', contextUsage: this.sessionManager.getTokenUsage(), contextLimit });
             return;
           }
@@ -1999,6 +2031,7 @@ export class AgentLoop {
     const toolCalls: ToolCallRef[] = [];
     let doneReason = 'stop';
     let accumulatedThoughts = '';
+    let lastTaskHash = '';
     let usage: TokenUsage | undefined;
 
     await waitForNoPendingApprovals(signal);
@@ -2014,14 +2047,6 @@ export class AgentLoop {
     const sessionId = this.sessionManager.getSessionId();
     bumpContextGeneration(sessionId);
 
-    let previewHash = '';
-    const priorTasks = silent ? [] : this._getLatestTasks() ?? [];
-    const restorePreview = () => {
-      if (!previewHash) return;
-      this.emit({ type: 'task_update', requestId, sessionId, agentId: agent.id, model: effectiveModel, preview: true, tasks: priorTasks });
-      previewHash = '';
-    };
-
     await providerFailover.executeWithFailover({
       primary: { provider: provider.id, model },
       primaryProvider: provider,
@@ -2030,7 +2055,6 @@ export class AgentLoop {
         if (!silent) this.emit({ type: 'provider_fallback', requestId, ...notice });
       },
       run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
-        restorePreview();
         accumulatedText = '';
         accumulatedThoughts = '';
         toolCalls.length = 0;
@@ -2056,12 +2080,25 @@ export class AgentLoop {
                 if (this.activeMuxPaneId) {
                   muxManager.socketClient.request('pane.send_text', { pane_id: this.activeMuxPaneId, text: chunk.text.replace(/\n/g, '\r\n') }).catch(() => {});
                 }
-                if (accumulatedText.includes('<task_list>') || MD_CHECKBOX_REGEX.test(accumulatedText)) {
-                  const tasks = AgentLoop.parseTaskList(accumulatedText);
-                  const hash = tasks.map(t => t.id + t.status).join('|');
-                  if (hash && hash !== previewHash) {
-                    previewHash = hash;
-                    this.emit({ type: 'task_update', requestId, sessionId, agentId: agent.id, model: activeMod, preview: true, tasks });
+                // Real-time task list parsing: emit task_update as soon as a complete
+                // <task_list> block or markdown checkboxes appear in the accumulated text.
+                const hasXmlTaskList = accumulatedText.includes('<task_list>');
+                const hasMdCheckbox = MD_CHECKBOX_REGEX.test(accumulatedText);
+                if (hasXmlTaskList || hasMdCheckbox) {
+                  log.debug(`[TaskList:stream] Detected task pattern - xml:${hasXmlTaskList} md:${hasMdCheckbox}`);
+                  const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
+                  log.debug(`[TaskList:stream] Parsed ${parsedTasks.length} tasks`);
+                  if (parsedTasks.length > 0) {
+                    const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
+                    log.debug(`[TaskList:stream] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
+                    if (taskHash !== lastTaskHash) {
+                      lastTaskHash = taskHash;
+                      log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
+                      this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
+                      this._persistTasks(parsedTasks);
+                    } else {
+                      log.debug(`[TaskList:stream] Skipped - hash unchanged`);
+                    }
                   }
                 }
               }
@@ -2101,9 +2138,6 @@ export class AgentLoop {
           }
         }
       },
-    }).catch((err: unknown) => {
-      restorePreview();
-      throw err;
     });
 
     if (!silent && !signal?.aborted) {
@@ -2141,17 +2175,24 @@ export class AgentLoop {
       }
     }
 
-    // Only the accepted response may update history, disk and tickets.
-    if (previewHash) {
-      const interrupted = signal?.aborted || ['abort', 'aborted', 'error'].includes(doneReason);
-      const tasks = interrupted || this.sessionManager.getSessionId() !== sessionId
-        ? [] : AgentLoop.parseTaskList(accumulatedText);
-      if (tasks.length) {
-        this._persistTasks(tasks);
-        this.emit({ type: 'task_update', requestId, sessionId, agentId: agent.id, model: effectiveModel, tasks });
-      } else {
-        restorePreview();
+    // Final task list check after streaming completes (catches any remaining tasks)
+    const finalHasXml = accumulatedText.includes('</task_list>');
+    const finalHasMd = MD_CHECKBOX_REGEX.test(accumulatedText);
+    if (!silent && (finalHasXml || finalHasMd)) {
+      log.debug(`[TaskList:final] Checking for tasks after stream complete - xml:${finalHasXml} md:${finalHasMd}`);
+      const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
+      log.debug(`[TaskList:final] Parsed ${parsedTasks.length} tasks`);
+      if (parsedTasks.length > 0) {
+        const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
+        log.debug(`[TaskList:final] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
+        if (taskHash !== lastTaskHash) {
+          log.debug(`[TaskList:final] Emitting task_update with ${parsedTasks.length} tasks`);
+          this.emit({ type: 'task_update', requestId, agentId: agent.id, model, tasks: parsedTasks });
+          this._persistTasks(parsedTasks);
+        }
       }
+    } else if (!silent) {
+      log.debug(`[TaskList:final] No task patterns found in response (${accumulatedText.length} chars)`);
     }
 
     // Strip task list markup from display text — tasks are already emitted via

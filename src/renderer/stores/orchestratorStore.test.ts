@@ -625,31 +625,3 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
 });
 
 
-
-it('displays and restores previews without importing tickets or leaking into a fork', () => {
-  const original = window.electronAPI;
-  const ticketImportTasks = vi.fn().mockResolvedValue({ success: true });
-  Object.defineProperty(window, 'electronAPI', { configurable: true, writable: true, value: { ticketImportTasks } });
-  try {
-    useOrchestratorStore.setState({ activeSessionId: 'source', tasks: [] });
-    const send = useOrchestratorStore.getState().handleStreamEvent;
-    const event = { type: 'task_update', requestId: 'turn', sessionId: 'source', tasks: [{ id: '1', content: 'preview', status: 'pending' as const }] };
-    send({ ...event, preview: true });
-    expect(useOrchestratorStore.getState().tasks[0].content).toBe('preview');
-    send({ ...event, preview: true, tasks: [] });
-    expect(useOrchestratorStore.getState().tasks).toEqual([]);
-    send({ ...event, preview: true, tasks: [{ ...event.tasks[0], content: 'prior' }] });
-    expect(useOrchestratorStore.getState().tasks[0].content).toBe('prior');
-    expect(ticketImportTasks).not.toHaveBeenCalled();
-    send(event);
-    expect(ticketImportTasks).toHaveBeenCalledTimes(1);
-    useOrchestratorStore.setState({ activeSessionId: 'fork', tasks: [] });
-    send({ ...event, preview: true });
-    send(event);
-    expect(useOrchestratorStore.getState().tasks).toEqual([]);
-    expect(ticketImportTasks).toHaveBeenCalledTimes(1);
-  } finally {
-    useOrchestratorStore.getState().reset();
-    window.electronAPI = original;
-  }
-});

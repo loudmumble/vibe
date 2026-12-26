@@ -364,7 +364,6 @@ function handleStreamEvent(event: OrchestratorStreamEvent): void {
         }
         break;
     case 'task_update':
-      if (event.preview) break;
       if (event.requestId && orchestratorCwd) {
         const sessionInfo = activeSessions.get(event.requestId);
         if (sessionInfo) {
@@ -1200,9 +1199,6 @@ function registerOrchestratorHandlers(): void {
       if (isRunning || runLock) {
         return { success: false, error: 'Agent loop already running' };
       }
-      const runSession = sessionManager;
-      const runSessionId = runSession.getSessionId();
-      const runCwd = orchestratorCwd;
       const selectedLoop = orchestratorManager.getEngine(engine);
       if (!selectedLoop) {
         return { success: false, error: 'Engine not available: ' + engine };
@@ -1540,17 +1536,17 @@ function registerOrchestratorHandlers(): void {
 
         // On abort, move any still-in_progress tasks to the terminal 'aborted'
         // state so they don't linger as orphaned in_progress entries.
-        if (wasAborted && runCwd) {
+        if (wasAborted && orchestratorCwd) {
           try {
-            const tp = new TaskPersistence(runCwd);
-            const sid = runSessionId;
+            const tp = new TaskPersistence(orchestratorCwd);
+            const sid = sessionManager.getSessionId();
             const current = await tp.readTaskFile(sid);
-            if (runSession.getSessionId() === sid && current && current.some(t => t.status === 'in_progress')) {
+            if (current && current.some(t => t.status === 'in_progress')) {
               const updated = current.map(t => t.status === 'in_progress' ? { ...t, status: 'aborted' as const } : t);
               tp.writeTaskFile(sid, updated);
-              runSession.appendCustom('task_state', updated);
+              sessionManager.appendCustom('task_state', updated);
               if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
-                orchestratorWindow.webContents.send('orchestrator:stream', { type: 'task_update', requestId, sessionId: sid, tasks: updated });
+                orchestratorWindow.webContents.send('orchestrator:stream', { type: 'task_update', requestId, tasks: updated });
               }
             }
           } catch (e) {
@@ -2729,12 +2725,6 @@ function registerOrchestratorHandlers(): void {
       }
 
       try {
-        if (isRunning || runLock) {
-          const { child, result } = sm.forkDetached(entryIdOrIndex);
-          sessionManager = child;
-          rebuildAgentLoop();
-          return { success: true, sessionId: result.newSessionId, ...result };
-        }
         if (typeof entryIdOrIndex === 'string' && entryIdOrIndex.trim()) {
           const newSessionId = sm.forkToNewSession(entryIdOrIndex);
           return { success: true, sessionId: newSessionId, newSessionId };
@@ -3565,7 +3555,7 @@ function registerOrchestratorHandlers(): void {
         merged.apiKey = update.apiKey.trim();
       }
 
-      if (pid === 'ollama' && update.apiKey === '' && update.apiKeys === undefined) {
+      if (pid === 'ollama' && typeof update.apiKey === 'string' && merged.apiKey === '' && update.apiKeys === undefined) {
         // Explicitly clearing the credential must also stop backup-only authentication.
         delete merged.apiKeys;
       }
