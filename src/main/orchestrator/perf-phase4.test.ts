@@ -25,13 +25,13 @@ function makeTmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeToolCtx(cwd: string, signal?: AbortSignal): ToolContext {
+function makeToolCtx(cwd: string, abort?: AbortSignal): ToolContext {
   return {
     cwd,
     sessionId: 'perf-phase4-sess',
     messageId: 'perf-phase4-msg',
     agentId: 'build',
-    signal,
+    abort: abort ?? new AbortController().signal,
   };
 }
 

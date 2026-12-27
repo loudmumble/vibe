@@ -902,7 +902,7 @@ export class AgentLoop {
         if (this.sessionManager.getLeafId() !== beforeLeaf) {
           // Compaction succeeded — rebuild providerMessages from the compacted context
           const refreshedMsgs = this.sessionManager.buildSessionContext().messages;
-          const refreshedMasked = this.maskObservations(refreshedMsgs, this.compactor.getConfig().keepRecentTurns);
+          const refreshedMasked = this.sessionManager.maskObservations(refreshedMsgs);
           providerMessages = this.buildProviderMessages(iterSystemPrompt, refreshedMasked);
         }
       }

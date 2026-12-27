@@ -91,7 +91,7 @@ export const searchCodeTool: ToolDefinition = {
     );
 
     try {
-      const result = await runGrepAsync(grepArgs, dir, ctx.signal);
+      const result = await runGrepAsync(grepArgs, dir, ctx.abort);
 
       const trimmed = result.trim();
       if (!trimmed) {
@@ -125,7 +125,7 @@ export const searchCodeTool: ToolDefinition = {
           stderr?: string | Buffer;
         };
 
-        if (ctx.signal?.aborted || execErr.name === 'AbortError' || execErr.code === 'ABORT_ERR') {
+        if (ctx.abort?.aborted || execErr.name === 'AbortError' || execErr.code === 'ABORT_ERR') {
           return {
             success: false,
             output: 'Search aborted.',
