@@ -917,37 +917,51 @@ export class MythosAgentLoop {
       await waitForNoPendingApprovals(signal);
       if (signal?.aborted) return '';
 
-      streamStartMs = Date.now();
-      const textRedactor = new StreamDeltaRedactor();
-      const flushTextRedactor = () => {
-        const rem = textRedactor.flush();
-        if (rem) {
-          this.emit({ type: 'text', requestId, delta: rem }, true);
-        }
-      };
-      try {
-        for await (const chunk of provider.stream(request)) {
-          if (signal?.aborted) break;
-          if (chunk.type === 'text') {
-            if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-            responseText += chunk.text;
-            const safeDelta = textRedactor.push(chunk.text);
-            if (safeDelta) {
-              this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+      await providerFailover.executeWithFailover({
+        primary: { provider: provider.id, model },
+        primaryProvider: provider,
+        registry: this.providerRegistry,
+        onFallback: (notice) => {
+          this.emit({ type: 'provider_fallback', requestId, ...notice });
+        },
+        run: async ({ provider: activeProv, model: activeMod }) => {
+          responseText = '';
+          reasoningUsage = undefined;
+          firstOutputMs = null;
+          streamStartMs = Date.now();
+          const textRedactor = new StreamDeltaRedactor();
+          const flushTextRedactor = () => {
+            const rem = textRedactor.flush();
+            if (rem) {
+              this.emit({ type: 'text', requestId, delta: rem }, true);
             }
-          } else if (chunk.type === 'done') {
-            flushTextRedactor();
-            if (chunk.usage) {
-              reasoningUsage = { ...chunk.usage };
+          };
+          const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
+          try {
+            for await (const chunk of activeProv.stream(attemptReq)) {
+              if (signal?.aborted) break;
+              if (chunk.type === 'text') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                responseText += chunk.text;
+                const safeDelta = textRedactor.push(chunk.text);
+                if (safeDelta) {
+                  this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+                }
+              } else if (chunk.type === 'done') {
+                flushTextRedactor();
+                if (chunk.usage) {
+                  reasoningUsage = { ...chunk.usage };
+                }
+              } else if (chunk.type === 'error') {
+                flushTextRedactor();
+                throw new Error(chunk.error || 'Provider stream returned an unknown error');
+              }
             }
-          } else if (chunk.type === 'error') {
+          } finally {
             flushTextRedactor();
-            throw new Error(chunk.error || 'Provider stream returned an unknown error');
           }
-        }
-      } finally {
-        flushTextRedactor();
-      }
+        },
+      });
     } finally {
       reasoningPermit?.release();
     }

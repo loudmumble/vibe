@@ -40,7 +40,7 @@ export interface SandboxExecOptions {
   env?: Record<string, string>;
 }
 
-const DETECTION_CACHE_TTL_MS = 30_000;
+const DETECTION_CACHE_TTL_MS = 120_000;
 const PROBE_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_VIBE_AGENT_SOCKET = '/run/vibe-agent/runner.sock';
@@ -304,12 +304,28 @@ export function detectSandboxBackends(forceRefresh = false): SandboxDetectionRes
 }
 
 export function resolveSandboxBackend(configured: SandboxBackendKind): ResolvedSandboxBackend {
+  // Fast path: host mode never needs to spawn bwrap/podman/docker probes.
+  if (configured === 'host') {
+    return 'host';
+  }
+  const now = Date.now();
+  if (cachedDetection && now < cachedDetection.expiresAt) {
+    if (configured === 'auto') {
+      return cachedDetection.result.preferred;
+    }
+    return cachedDetection.result.details[configured]?.available ? configured : 'host';
+  }
+  // When cache is cold, avoid spawning slow podman/docker info probes if bwrap
+  // (highest priority in 'auto') or the specifically requested backend resolves directly.
+  if (configured === 'vibe-agent') {
+    return probeVibeAgentSocket().available ? 'vibe-agent' : 'host';
+  }
+  if (configured === 'bwrap') {
+    return probeBwrap().available ? 'bwrap' : 'host';
+  }
   const detection = detectSandboxBackends();
   if (configured === 'auto') {
     return detection.preferred;
-  }
-  if (configured === 'host') {
-    return 'host';
   }
   if (detection.details[configured]?.available) {
     return configured;

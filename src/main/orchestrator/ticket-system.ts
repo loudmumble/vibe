@@ -152,7 +152,30 @@ export class TicketSystem {
     };
   }
 
+  private batchDepth = 0;
+  private batchDirty = false;
+
+  /**
+   * Coalesce multiple TicketSystem mutations into a single atomic disk write.
+   */
+  runBatch<T>(fn: () => T): T {
+    this.batchDepth++;
+    try {
+      return fn();
+    } finally {
+      this.batchDepth--;
+      if (this.batchDepth === 0 && this.batchDirty) {
+        this.batchDirty = false;
+        this.save();
+      }
+    }
+  }
+
   private save(): void {
+    if (this.batchDepth > 0) {
+      this.batchDirty = true;
+      return;
+    }
     try {
       this.store.savedAt = new Date().toISOString();
       const tmpPath = `${this.storePath}.tmp.${process.pid}`;

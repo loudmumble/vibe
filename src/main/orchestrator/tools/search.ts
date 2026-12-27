@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import * as path from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../tool-registry';
 import { isPathAllowed, pathDeniedMessage } from './path-jail';
@@ -8,6 +8,42 @@ const DEFAULT_MAX_RESULTS = 100;
 
 /** Absolute cap on results */
 const MAX_RESULTS_CAP = 500;
+
+function runGrepAsync(
+  grepArgs: string[],
+  dir: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'grep',
+      grepArgs,
+      {
+        encoding: 'utf-8',
+        maxBuffer: 2 * 1024 * 1024,
+        cwd: dir,
+        timeout: 15000,
+        signal,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const enriched = err as Error & {
+            code?: number | string | null;
+            status?: number | null;
+            killed?: boolean;
+            stdout?: string;
+            stderr?: string;
+          };
+          enriched.stdout = stdout;
+          enriched.stderr = stderr;
+          reject(enriched);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
 
 export const searchCodeTool: ToolDefinition = {
   id: 'search_code',
@@ -55,12 +91,7 @@ export const searchCodeTool: ToolDefinition = {
     );
 
     try {
-      const result = execFileSync('grep', grepArgs, {
-        encoding: 'utf-8',
-        maxBuffer: 2 * 1024 * 1024,
-        cwd: dir,
-        timeout: 15000,
-      });
+      const result = await runGrepAsync(grepArgs, dir, ctx.signal);
 
       const trimmed = result.trim();
       if (!trimmed) {
@@ -86,10 +117,24 @@ export const searchCodeTool: ToolDefinition = {
       };
     } catch (err: unknown) {
       if (err instanceof Error) {
-        const execErr = err as Error & { status?: number | null; stdout?: string | Buffer; stderr?: string | Buffer };
+        const execErr = err as Error & {
+          code?: number | string | null;
+          status?: number | null;
+          killed?: boolean;
+          stdout?: string | Buffer;
+          stderr?: string | Buffer;
+        };
+
+        if (ctx.signal?.aborted || execErr.name === 'AbortError' || execErr.code === 'ABORT_ERR') {
+          return {
+            success: false,
+            output: 'Search aborted.',
+            metadata: { aborted: true },
+          };
+        }
 
         // grep returns exit code 1 when no matches found — that's not an error
-        if (execErr.status === 1) {
+        if (execErr.code === 1 || execErr.status === 1) {
           return {
             success: true,
             output: `No matches found for "${query}" in ${dir}`,
@@ -98,7 +143,12 @@ export const searchCodeTool: ToolDefinition = {
         }
 
         // Timeout — usually means the directory tree is too large for grep to scan
-        if (execErr.message?.includes('ETIMEDOUT') || execErr.message?.includes('timed out')) {
+        if (
+          execErr.killed ||
+          execErr.code === 'ETIMEDOUT' ||
+          execErr.message?.includes('ETIMEDOUT') ||
+          execErr.message?.includes('timed out')
+        ) {
           return {
             success: false,
             output: `Search timed out — the directory "${dir}" is too large to scan. ` +
@@ -107,7 +157,7 @@ export const searchCodeTool: ToolDefinition = {
         }
 
         // grep binary not found on the system
-        if (execErr.message?.includes('ENOENT')) {
+        if (execErr.code === 'ENOENT' || execErr.message?.includes('ENOENT')) {
           return {
             success: false,
             output: 'grep is not installed on this system. Install it with your package manager (e.g. apt install grep).',

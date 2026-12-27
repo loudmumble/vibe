@@ -34,15 +34,27 @@ function canonicalPath(filePath: string): string {
   }
 }
 
+const MAX_TRACKED_SESSIONS = 64;
+
 export class FileStateTracker {
   private readonly sessions = new Map<string, Map<string, TrackedFileState>>();
 
   private getSessionMap(sessionId: string): Map<string, TrackedFileState> {
     let map = this.sessions.get(sessionId);
-    if (!map) {
-      map = new Map();
+    if (map) {
+      // Refresh LRU order
+      this.sessions.delete(sessionId);
       this.sessions.set(sessionId, map);
+      return map;
     }
+    if (this.sessions.size >= MAX_TRACKED_SESSIONS) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessions.delete(oldestKey);
+      }
+    }
+    map = new Map();
+    this.sessions.set(sessionId, map);
     return map;
   }
 

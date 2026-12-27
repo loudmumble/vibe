@@ -25,14 +25,37 @@ export interface SystemResources {
   timestamp: number;
 }
 
+const GPU_STATS_TTL_MS = 2_000;
+const NVIDIA_SMI_MISSING_TTL_MS = 5 * 60_000;
+
+let gpuStatsCache: { stats: GPUStats[]; expiresAt: number } | null = null;
+let gpuStatsInFlight: Promise<GPUStats[]> | null = null;
+
+export function clearGpuMonitorCache(): void {
+  gpuStatsCache = null;
+  gpuStatsInFlight = null;
+}
+
 export async function getGPUStats(): Promise<GPUStats[]> {
-  return new Promise((resolve) => {
+  const now = Date.now();
+  if (gpuStatsCache && now < gpuStatsCache.expiresAt) {
+    return gpuStatsCache.stats.map((g) => ({ ...g }));
+  }
+  if (gpuStatsInFlight) {
+    const shared = await gpuStatsInFlight;
+    return shared.map((g) => ({ ...g }));
+  }
+
+  const probe = new Promise<GPUStats[]>((resolve) => {
     execFile('nvidia-smi', [
       '--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu',
-      '--format=csv,noheader,nounits'
+      '--format=csv,noheader,nounits',
     ], { timeout: 5000 }, (err, stdout) => {
       if (err) {
         log.debug('[GPUMonitor] nvidia-smi unavailable: ' + (err.message || ''));
+        const code = (err as NodeJS.ErrnoException).code;
+        const ttl = code === 'ENOENT' ? NVIDIA_SMI_MISSING_TTL_MS : GPU_STATS_TTL_MS;
+        gpuStatsCache = { stats: [], expiresAt: Date.now() + ttl };
         resolve([]);
         return;
       }
@@ -47,9 +70,20 @@ export async function getGPUStats(): Promise<GPUStats[]> {
           tempC: parseInt(parts[5]) || 0,
         };
       });
+      gpuStatsCache = { stats, expiresAt: Date.now() + GPU_STATS_TTL_MS };
       resolve(stats);
     });
   });
+
+  gpuStatsInFlight = probe;
+  try {
+    const result = await probe;
+    return result.map((g) => ({ ...g }));
+  } finally {
+    if (gpuStatsInFlight === probe) {
+      gpuStatsInFlight = null;
+    }
+  }
 }
 
 export async function getOllamaModels(baseUrl: string): Promise<OllamaModelLoad[]> {

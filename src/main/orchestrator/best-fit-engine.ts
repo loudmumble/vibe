@@ -370,29 +370,33 @@ export class BestFitEngine {
       const data = await res.json() as OllamaTagsResponse;
       if (!data.models) return [];
 
-      // Get detailed info for each model to extract params and quantization
+      // Get detailed info for each model to extract params and quantization (bounded concurrency)
       const models: AvailableModel[] = [];
-      for (const m of data.models) {
-        const parameterSize = m.details?.parameter_size ?? '';
-        const quantizationLevel = m.details?.quantization_level ?? '';
-
-        // If /api/tags doesn't include details, try /api/show
-        if (!parameterSize || !quantizationLevel) {
-          const showInfo = await this.fetchShow(baseUrl, m.name);
-          models.push({
-            name: m.name,
-            size: m.size,
-            parameterSize: showInfo.parameterSize || parameterSize,
-            quantizationLevel: showInfo.quantizationLevel || quantizationLevel,
-          });
-        } else {
-          models.push({
-            name: m.name,
-            size: m.size,
-            parameterSize,
-            quantizationLevel,
-          });
-        }
+      const SHOW_CONCURRENCY = 4;
+      for (let i = 0; i < data.models.length; i += SHOW_CONCURRENCY) {
+        const batch = data.models.slice(i, i + SHOW_CONCURRENCY);
+        const resolved = await Promise.all(
+          batch.map(async (m) => {
+            const parameterSize = m.details?.parameter_size ?? '';
+            const quantizationLevel = m.details?.quantization_level ?? '';
+            if (!parameterSize || !quantizationLevel) {
+              const showInfo = await this.fetchShow(baseUrl, m.name);
+              return {
+                name: m.name,
+                size: m.size,
+                parameterSize: showInfo.parameterSize || parameterSize,
+                quantizationLevel: showInfo.quantizationLevel || quantizationLevel,
+              };
+            }
+            return {
+              name: m.name,
+              size: m.size,
+              parameterSize,
+              quantizationLevel,
+            };
+          }),
+        );
+        models.push(...resolved);
       }
 
       return models;

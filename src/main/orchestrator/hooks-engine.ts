@@ -326,21 +326,57 @@ export class HooksEngine {
 
   // ── Loading & Quarantine Inspection ────────────────────────────────────────
 
+  private userHooksCache: {
+    dirSig: string;
+    fileSig: string;
+    result: { trusted: boolean; reason?: string; rules: HookRule[] };
+  } | null = null;
+
+  private workspaceHooksCache = new Map<
+    string,
+    { fileSig: string; present: boolean; sha256?: string; rules: HookRule[] }
+  >();
+
+  private statSig(filePath: string): string {
+    try {
+      const st = fs.lstatSync(filePath);
+      return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
   private loadUserHooks(): { trusted: boolean; reason?: string; rules: HookRule[] } {
+    const dirSig = this.statSig(path.dirname(this.userHooksPath));
+    const fileSig = this.statSig(this.userHooksPath);
+    if (
+      this.userHooksCache &&
+      this.userHooksCache.dirSig === dirSig &&
+      this.userHooksCache.fileSig === fileSig
+    ) {
+      return this.userHooksCache.result;
+    }
+
     const trust = assertUserOwnedConfig(this.userHooksPath, {
       baseDir: path.dirname(this.userHooksPath),
       allowMissing: true,
     });
     if (!trust.trusted) {
       log.warn(`[HooksEngine] Refusing to load untrusted user hooks ${this.userHooksPath}: ${trust.reason}`);
-      return { trusted: false, reason: trust.reason, rules: [] };
+      const res = { trusted: false, reason: trust.reason, rules: [] as HookRule[] };
+      this.userHooksCache = { dirSig, fileSig, result: res };
+      return res;
     }
-    if (!fs.existsSync(this.userHooksPath)) {
-      return { trusted: true, rules: [] };
+    if (fileSig === 'missing') {
+      const res = { trusted: true, rules: [] as HookRule[] };
+      this.userHooksCache = { dirSig, fileSig, result: res };
+      return res;
     }
     try {
       const raw = fs.readFileSync(this.userHooksPath, 'utf-8');
-      return { trusted: true, rules: parseHooksJson(raw, this.userHooksPath) };
+      const res = { trusted: true, rules: parseHooksJson(raw, this.userHooksPath) };
+      this.userHooksCache = { dirSig, fileSig, result: res };
+      return res;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.warn(`[HooksEngine] Could not read user hooks ${this.userHooksPath}: ${msg}`);
@@ -357,20 +393,42 @@ export class HooksEngine {
   } {
     const resolvedCwd = path.resolve(cwd);
     const workspaceHooksPath = path.join(resolvedCwd, '.vibe', 'hooks.json');
-    if (!fs.existsSync(workspaceHooksPath)) {
+    const fileSig = this.statSig(workspaceHooksPath);
+
+    let cached = this.workspaceHooksCache.get(resolvedCwd);
+    if (!cached || cached.fileSig !== fileSig) {
+      if (fileSig === 'missing') {
+        cached = { fileSig, present: false, rules: [] };
+      } else {
+        try {
+          const rawBytes = fs.readFileSync(workspaceHooksPath);
+          const sha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
+          const rules = parseHooksJson(rawBytes.toString('utf-8'), workspaceHooksPath);
+          cached = { fileSig, present: true, sha256, rules };
+        } catch (err: unknown) {
+          log.warn(`[HooksEngine] Could not read workspace hooks ${workspaceHooksPath}: ${err instanceof Error ? err.message : String(err)}`);
+          return { workspaceHooksPath, present: false, approved: false, rules: [] };
+        }
+      }
+      if (this.workspaceHooksCache.size >= 32) {
+        const oldestKey = this.workspaceHooksCache.keys().next().value;
+        if (oldestKey !== undefined) this.workspaceHooksCache.delete(oldestKey);
+      }
+      this.workspaceHooksCache.set(resolvedCwd, cached);
+    }
+
+    if (!cached.present) {
       return { workspaceHooksPath, present: false, approved: false, rules: [] };
     }
-    try {
-      const rawBytes = fs.readFileSync(workspaceHooksPath);
-      const sha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
-      const approvedHash = this.store.getApprovedWorkspaceHookHash(resolvedCwd);
-      const approved = typeof approvedHash === 'string' && approvedHash === sha256;
-      const rules = parseHooksJson(rawBytes.toString('utf-8'), workspaceHooksPath);
-      return { workspaceHooksPath, present: true, sha256, approved, rules };
-    } catch (err: unknown) {
-      log.warn(`[HooksEngine] Could not read workspace hooks ${workspaceHooksPath}: ${err instanceof Error ? err.message : String(err)}`);
-      return { workspaceHooksPath, present: false, approved: false, rules: [] };
-    }
+    const approvedHash = this.store.getApprovedWorkspaceHookHash(resolvedCwd);
+    const approved = typeof approvedHash === 'string' && approvedHash === cached.sha256;
+    return {
+      workspaceHooksPath,
+      present: true,
+      sha256: cached.sha256,
+      approved,
+      rules: cached.rules,
+    };
   }
 
   inspectHooks(cwd: string): HooksStatusSnapshot {

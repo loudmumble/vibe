@@ -560,8 +560,21 @@ export class ContextCompactor {
     if (signal.aborted) return { compacted: false, layer: null };
 
     // ── Layer 1: Cache-aware microcompaction + observation masking ──────────
+    const estimateMsgChars = (m: {
+      role?: string;
+      content?: string;
+      toolCalls?: unknown;
+      toolCallId?: string;
+      toolName?: string;
+    }): number => {
+      let chars = 24 + (m.role?.length ?? 0) + (m.content?.length ?? 0) + (m.toolCallId?.length ?? 0) + (m.toolName?.length ?? 0);
+      if (m.toolCalls && Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+        chars += JSON.stringify(m.toolCalls).length;
+      }
+      return chars;
+    };
     const ctx = this.opts.sessionManager.buildSessionContext();
-    const originalChars = ctx.messages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+    const originalChars = ctx.messages.reduce((sum, m) => sum + estimateMsgChars(m), 0);
     const currentTokens = Math.ceil(originalChars / CHARS_PER_TOKEN);
 
     if (compactionMode === 'model') {
@@ -606,7 +619,7 @@ export class ContextCompactor {
     // savings here, otherwise Layer 1 falsely reports "sufficient" and prevents Layer 2
     // from ever compacting the session when raw usage reaches 100%.
     const maskedMessages = this.opts.sessionManager.maskObservations(ctx.messages);
-    const maskedChars = maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+    const maskedChars = maskedMessages.reduce((sum, m) => sum + estimateMsgChars(m), 0);
     const maskedTokens = maskedChars / CHARS_PER_TOKEN;
     const savedPct = originalChars > 0 ? Math.round((1 - maskedChars / originalChars) * 100) : 0;
     log.info(

@@ -779,10 +779,31 @@ export class SessionManager {
    * - branch_summary → injected as system message
    * - tool_call, model_change, agent_change, thinking_level, custom, label → tracked or skipped
    */
+  private contextCache: {
+    leafId: string | null;
+    entryCount: number;
+    context: SessionContext;
+    tokenUsage: number | null;
+  } | null = null;
+
   buildSessionContext(): SessionContext {
+    if (
+      this.contextCache &&
+      this.contextCache.leafId === this.leafId &&
+      this.contextCache.entryCount === this.fileEntries.length
+    ) {
+      return {
+        messages: [...this.contextCache.context.messages],
+        agentId: this.contextCache.context.agentId,
+        model: this.contextCache.context.model ? { ...this.contextCache.context.model } : null,
+      };
+    }
+
     const branch = this.getBranch();
 
     if (branch.length === 0) {
+      const empty: SessionContext = { messages: [], agentId: 'build', model: null };
+      this.contextCache = { leafId: this.leafId, entryCount: this.fileEntries.length, context: empty, tokenUsage: 0 };
       return { messages: [], agentId: 'build', model: null };
     }
 
@@ -893,7 +914,18 @@ export class SessionManager {
       }
     }
 
-    return { messages, agentId, model };
+    const built: SessionContext = { messages, agentId, model };
+    this.contextCache = {
+      leafId: this.leafId,
+      entryCount: this.fileEntries.length,
+      context: built,
+      tokenUsage: null,
+    };
+    return {
+      messages: [...messages],
+      agentId,
+      model: model ? { ...model } : null,
+    };
   }
 
   /**
@@ -1084,13 +1116,29 @@ export class SessionManager {
    * Get the current estimated token usage for the active branch.
    */
   getTokenUsage(): number {
+    if (
+      this.contextCache &&
+      this.contextCache.leafId === this.leafId &&
+      this.contextCache.entryCount === this.fileEntries.length &&
+      this.contextCache.tokenUsage !== null
+    ) {
+      return this.contextCache.tokenUsage;
+    }
     const ctx = this.buildSessionContext();
     let totalChars = 0;
     for (const m of ctx.messages) {
       // An image's base64 data is not text the model reads; count it at a fixed cost.
       totalChars += messageCharSize(m);
     }
-    return Math.ceil(totalChars / CHARS_PER_TOKEN);
+    const tokens = Math.ceil(totalChars / CHARS_PER_TOKEN);
+    if (
+      this.contextCache &&
+      this.contextCache.leafId === this.leafId &&
+      this.contextCache.entryCount === this.fileEntries.length
+    ) {
+      this.contextCache.tokenUsage = tokens;
+    }
+    return tokens;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════

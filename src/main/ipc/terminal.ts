@@ -28,6 +28,8 @@ import {
   TMUX_CONF_PATH,
 } from './shared';
 
+let cachedTmuxAvailable: boolean | null = null;
+
 /** Dispose active PTY processes and debugger session cleanly on app quit. */
 export function teardownTerminalHandlers(): void {
   ptyMap.forEach((p) => { try { p.kill(); } catch { /* best-effort cleanup */ } });
@@ -213,16 +215,20 @@ export function registerTerminalHandlers(mainWindow: BrowserWindow): void {
       // Resolve cwd: prefer the provided path, fall back to app working directory, then home
       const resolvedCwd = cwd || process.cwd() || os.homedir();
 
-      // Use TMUX for built-in terminal persistence
+      // Use TMUX for built-in terminal persistence (availability cached once per process)
       const sessionName = customSessionName || `vibe-term-${id.slice(0, 8)}`;
       let useTmux = false;
       if (!windows && typeof command !== 'object') {
-        try {
-          execFileSync('tmux', ['-V'], { stdio: 'ignore' });
-          useTmux = true;
-        } catch {
-          log.warn('[pty:create] tmux not found, falling back to raw shell');
+        if (cachedTmuxAvailable === null) {
+          try {
+            execFileSync('tmux', ['-V'], { stdio: 'ignore', timeout: 2000 });
+            cachedTmuxAvailable = true;
+          } catch {
+            cachedTmuxAvailable = false;
+            log.warn('[pty:create] tmux not found, falling back to raw shell');
+          }
         }
+        useTmux = cachedTmuxAvailable;
       }
 
       let { executable, args: ptyArgs } = launch;

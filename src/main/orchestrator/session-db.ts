@@ -72,6 +72,20 @@ const DEFAULT_DB_PATH = join(homedir(), '.vibe', 'sessions.db');
 
 export class SessionDB {
   private db: Database.Database;
+  private stmtInsertMessage!: Database.Statement;
+  private stmtTouchSession!: Database.Statement;
+  private stmtInsertFts: Database.Statement | null = null;
+  private stmtGetMessages!: Database.Statement;
+  private addMessageTx!: (
+    sessionId: string,
+    role: string,
+    content: string,
+    thinking: string | null,
+    timestamp: number,
+    toolCallsJson: string | null,
+    toolCallId: string | null,
+    toolName: string | null,
+  ) => number;
 
   constructor(dbPath?: string) {
     const resolvedPath = dbPath ?? DEFAULT_DB_PATH;
@@ -84,13 +98,65 @@ export class SessionDB {
 
     this.db = new Database(resolvedPath);
 
-    // Enable WAL mode for better concurrent read performance
+    // Enable WAL mode with NORMAL sync (safe in WAL, avoids 3x fsync per message)
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
 
     this._createTables();
     this._migrateSchema();
+    this._prepareHotStatements();
     log.info(`[SessionDB] Opened database at ${resolvedPath}`);
+  }
+
+  private _prepareHotStatements(): void {
+    this.stmtInsertMessage = this.db.prepare(`
+      INSERT INTO messages (session_id, role, content, thinking, timestamp, tool_calls, tool_call_id, tool_name)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.stmtTouchSession = this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?');
+    this.stmtGetMessages = this.db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp ASC');
+    try {
+      this.stmtInsertFts = this.db.prepare(`
+        INSERT INTO messages_fts(rowid, content, tool_name, tool_result)
+        VALUES (?, ?, ?, ?)
+      `);
+    } catch {
+      this.stmtInsertFts = null;
+    }
+    this.addMessageTx = this.db.transaction(
+      (
+        sessionId: string,
+        role: string,
+        content: string,
+        thinking: string | null,
+        timestamp: number,
+        toolCallsJson: string | null,
+        toolCallId: string | null,
+        toolName: string | null,
+      ): number => {
+        const result = this.stmtInsertMessage.run(
+          sessionId,
+          role,
+          content,
+          thinking,
+          timestamp,
+          toolCallsJson,
+          toolCallId,
+          toolName,
+        );
+        const rowId = Number(result.lastInsertRowid);
+        this.stmtTouchSession.run(Date.now(), sessionId);
+        if (this.stmtInsertFts) {
+          try {
+            this.stmtInsertFts.run(rowId, content, toolName ?? '', '');
+          } catch (err) {
+            log.debug(`[SessionDB] FTS5 insert failed (may not be available): ${err}`);
+          }
+        }
+        return rowId;
+      },
+    );
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -277,12 +343,7 @@ export class SessionDB {
   addMessage(sessionId: string, msg: AddMessageParams): MessageRow {
     const timestamp = msg.timestamp ?? Date.now();
     const toolCallsJson = msg.toolCalls ? JSON.stringify(msg.toolCalls) : null;
-
-    const stmt = this.db.prepare(`
-      INSERT INTO messages (session_id, role, content, thinking, timestamp, tool_calls, tool_call_id, tool_name)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const result = stmt.run(
+    const rowId = this.addMessageTx(
       sessionId,
       msg.role,
       msg.content,
@@ -293,24 +354,8 @@ export class SessionDB {
       msg.toolName ?? null,
     );
 
-    // Touch the session's updated_at
-    this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(Date.now(), sessionId);
-
-    // Index in FTS5 for cross-session search
-    try {
-      this.db.prepare(`
-        INSERT INTO messages_fts(rowid, content, tool_name, tool_result)
-        VALUES (?, ?, ?, ?)
-      `).run(
-        Number(result.lastInsertRowid),
-        msg.content,
-        msg.toolName ?? '',
-        '',
-      );
-    } catch (err) { log.debug(`[SessionDB] FTS5 insert failed (may not be available): ${err}`); }
-
     return {
-      id: Number(result.lastInsertRowid),
+      id: rowId,
       session_id: sessionId,
       role: msg.role,
       content: msg.content,
@@ -326,10 +371,7 @@ export class SessionDB {
    * Get all messages for a session, ordered by timestamp.
    */
   getMessages(sessionId: string): MessageRow[] {
-    const stmt = this.db.prepare(
-      'SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp ASC'
-    );
-    return stmt.all(sessionId) as MessageRow[];
+    return this.stmtGetMessages.all(sessionId) as MessageRow[];
   }
 
   // ═══════════════════════════════════════════════════════════════════════════

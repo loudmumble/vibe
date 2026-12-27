@@ -71,7 +71,27 @@ export const listDirTool: ToolDefinition = {
       };
     }
 
-    // Build entry info
+    // Sort dirents first (directories before files, then alphabetically) so we
+    // only call statSync on the displayed subset rather than thousands of entries.
+    const sortedEntries = [...entries].sort((a, b) => {
+      const aDir = a.isDirectory();
+      const bDir = b.isDirectory();
+      if (aDir !== bDir) return aDir ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    let dirCount = 0;
+    for (const e of sortedEntries) {
+      if (e.isDirectory()) dirCount++;
+    }
+    const totalEntries = sortedEntries.length;
+    const fileCount = totalEntries - dirCount;
+
+    // Cap output to prevent context bloat on huge directories (e.g. user home dirs)
+    const MAX_DISPLAY = 80;
+    const visibleDirents = sortedEntries.slice(0, MAX_DISPLAY);
+    const truncated = totalEntries > MAX_DISPLAY;
+
     interface EntryInfo {
       name: string;
       isDirectory: boolean;
@@ -79,9 +99,7 @@ export const listDirTool: ToolDefinition = {
       modified: string;
     }
 
-    const entryInfos: EntryInfo[] = [];
-
-    for (const entry of entries) {
+    const displayEntries: EntryInfo[] = visibleDirents.map((entry) => {
       const fullPath = path.join(dirPath, entry.name);
       let size = 0;
       let modified = '';
@@ -95,24 +113,13 @@ export const listDirTool: ToolDefinition = {
         modified = '(unknown)';
       }
 
-      entryInfos.push({
+      return {
         name: entry.name,
         isDirectory: entry.isDirectory(),
         size,
         modified,
-      });
-    }
-
-    // Sort: directories first, then alphabetically
-    entryInfos.sort((a, b) => {
-      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      };
     });
-
-    // Cap output to prevent context bloat on huge directories (e.g. user home dirs)
-    const MAX_DISPLAY = 80;
-    const displayEntries = entryInfos.slice(0, MAX_DISPLAY);
-    const truncated = entryInfos.length > MAX_DISPLAY;
 
     // Format output
     const lines = displayEntries.map((e) => {
@@ -121,10 +128,10 @@ export const listDirTool: ToolDefinition = {
       return `${typeIndicator} ${sizeStr}  ${e.modified}  ${e.name}${e.isDirectory ? '/' : ''}`;
     });
 
-    const header = `${dirPath} (${entryInfos.length} entries)\n`;
+    const header = `${dirPath} (${totalEntries} entries)\n`;
     const divider = '─'.repeat(80) + '\n';
     const truncNote = truncated
-      ? `\n\n[Showing ${MAX_DISPLAY} of ${entryInfos.length} entries. This directory is very large — ` +
+      ? `\n\n[Showing ${MAX_DISPLAY} of ${totalEntries} entries. This directory is very large — ` +
         `navigate to a specific subdirectory instead of browsing from the root.]`
       : '';
 
@@ -132,9 +139,9 @@ export const listDirTool: ToolDefinition = {
       success: true,
       output: header + divider + lines.join('\n') + truncNote,
       metadata: {
-        entryCount: entryInfos.length,
-        dirCount: entryInfos.filter(e => e.isDirectory).length,
-        fileCount: entryInfos.filter(e => !e.isDirectory).length,
+        entryCount: totalEntries,
+        dirCount,
+        fileCount,
         path: dirPath,
       },
     };

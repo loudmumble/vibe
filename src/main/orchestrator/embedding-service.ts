@@ -82,8 +82,14 @@ const EMBED_BATCH_SIZE = 64;
 /** Timeout for the /api/tags lookups that pick a provider or an embedding model. */
 const EMBED_LOOKUP_TIMEOUT_MS = 5000;
 
+/** Timeout for individual and batch embedding HTTP requests so a hung server never stalls indexing. */
+const EMBED_REQUEST_TIMEOUT_MS = 30_000;
+
 /** How long a resolved embedding model (or the lack of one) is remembered. */
 const EMBED_MODEL_CACHE_MS = 60_000;
+
+/** How long auto-detected provider reachability is cached before re-probing. */
+const PROVIDER_DETECT_CACHE_MS = 60_000;
 
 // ─── Provider response types ─────────────────────────────────────────────────
 
@@ -214,6 +220,8 @@ export class EmbeddingService {
   private config: EmbeddingConfig;
   /** Outcome of the last embedding-model lookup: the model to use, or why there is none. */
   private resolvedModel: { baseUrl: string; model: string; error: string; at: number } | null = null;
+  /** Cached auto-detected provider reachability to avoid probing /api/tags before every chunk. */
+  private detectedProvider: { key: string; provider: 'ollama' | 'llamacpp' | null; at: number } | null = null;
   /** Model that produced the vectors currently in `entries` (vectors from different models are not comparable). */
   private indexModel: string | null = null;
   private entries: EmbeddingEntry[];
@@ -267,7 +275,13 @@ export class EmbeddingService {
       const pendingTexts: string[] = [];
       const pendingMeta: Array<{ filePath: string; chunkIndex: number; content: string; mtime: number }> = [];
 
-      for (const absPath of filePaths) {
+      for (let fileIdx = 0; fileIdx < filePaths.length; fileIdx++) {
+        // Yield periodically so large repo scans never starve Electron IPC / UI events
+        if (fileIdx > 0 && fileIdx % 25 === 0) {
+          await new Promise<void>((r) => setImmediate(r));
+        }
+
+        const absPath = filePaths[fileIdx];
         const relPath = path.relative(dir, absPath);
 
         let stat: fs.Stats;
@@ -307,19 +321,21 @@ export class EmbeddingService {
         }
       }
 
-      // Batch-embed all new/changed chunks
+      // Batch-embed all new/changed chunks with index-preserving nulls on partial failure
       const newEntries: EmbeddingEntry[] = [...keptEntries];
 
       if (pendingTexts.length > 0) {
         log.info(`[EmbeddingService] Embedding ${pendingTexts.length} new chunks (${keptEntries.length} kept)`);
-        const vectors = await this.embedBatch(pendingTexts);
+        const alignedVectors = await this.embedBatchAligned(pendingTexts);
 
-        for (let i = 0; i < vectors.length; i++) {
+        for (let i = 0; i < alignedVectors.length; i++) {
+          const vector = alignedVectors[i];
+          if (!vector) continue;
           newEntries.push({
             filePath: pendingMeta[i].filePath,
             chunkIndex: pendingMeta[i].chunkIndex,
             content: pendingMeta[i].content,
-            vector: vectors[i],
+            vector,
             mtime: pendingMeta[i].mtime,
           });
         }
@@ -403,6 +419,7 @@ export class EmbeddingService {
   setLlamaCppServer(url: string | null | undefined, apiKey: string | null | undefined): void {
     this.config.llamacppUrl = normalizeLlamaCppUrl(url) ?? DEFAULT_LLAMACPP_URL;
     this.config.llamacppApiKey = (apiKey ?? '').trim();
+    this.detectedProvider = null;
   }
 
   /** The Ollama endpoint — normalised in the constructor and in setOllamaUrl(). */
@@ -421,6 +438,7 @@ export class EmbeddingService {
     this.config.baseUrl = next;
     this.config.ollamaUrl = next;
     this.resolvedModel = null;
+    this.detectedProvider = null;
     log.info('[EmbeddingService] Ollama endpoint changed to ' + next);
   }
 
@@ -491,25 +509,39 @@ export class EmbeddingService {
     // If explicitly configured, skip detection
     if (this.config.provider) return this.config.provider;
 
-    // Try Ollama first (most common default)
     const ollamaUrl = this.ollamaBaseUrl();
+    const llamacppUrl = this.llamacppBaseUrl();
+    const cacheKey = `${ollamaUrl}|${llamacppUrl}`;
+    const cached = this.detectedProvider;
+    if (cached && cached.key === cacheKey && Date.now() - cached.at < PROVIDER_DETECT_CACHE_MS) {
+      return cached.provider;
+    }
+
+    // Try Ollama first (most common default)
     try {
       const res = await fetchSavedOllama(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(EMBED_LOOKUP_TIMEOUT_MS) });
-      if (res.ok) return 'ollama';
+      if (res.ok) {
+        this.detectedProvider = { key: cacheKey, provider: 'ollama', at: Date.now() };
+        return 'ollama';
+      }
     } catch { /* not available */ }
 
     // Try llama.cpp
     // /health exists on every llama-server (/slots is off unless started with --slots).
     try {
-      const res = await fetch(`${this.llamacppBaseUrl()}/health`, {
+      const res = await fetch(`${llamacppUrl}/health`, {
         headers: this.llamacppHeaders(),
         signal: AbortSignal.timeout(EMBED_LOOKUP_TIMEOUT_MS),
       });
-      if (res.ok) return 'llamacpp';
+      if (res.ok) {
+        this.detectedProvider = { key: cacheKey, provider: 'llamacpp', at: Date.now() };
+        return 'llamacpp';
+      }
     } catch (llamaErr: unknown) {
       log.debug('[EmbeddingService] llama.cpp not reachable: ' + (llamaErr instanceof Error ? llamaErr.message : String(llamaErr)));
     }
 
+    this.detectedProvider = { key: cacheKey, provider: null, at: Date.now() };
     return null;
   }
 
@@ -527,6 +559,7 @@ export class EmbeddingService {
         method: 'POST',
         headers: this.llamacppHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ content: text }),
+        signal: AbortSignal.timeout(EMBED_REQUEST_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -567,6 +600,7 @@ export class EmbeddingService {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, input: text }),
+      signal: AbortSignal.timeout(EMBED_REQUEST_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -583,14 +617,14 @@ export class EmbeddingService {
   }
 
   /**
-   * Batch embed multiple texts. Splits into sub-batches of EMBED_BATCH_SIZE to avoid timeouts.
-   * Falls back to individual embedding if a batch request fails.
-   * Uses the detected provider (Ollama or llama.cpp).
+   * Index-preserving batch embedding: returns an array of the exact same length as `texts`,
+   * placing `null` at any index whose chunk failed to embed so callers never misalign
+   * vectors with chunk metadata.
    */
-  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+  async embedBatchAligned(texts: string[]): Promise<Array<Float32Array | null>> {
     if (texts.length === 0) return [];
 
-    const results: Float32Array[] = [];
+    const results: Array<Float32Array | null> = [];
     const provider = await this.detectProvider();
 
     for (let offset = 0; offset < texts.length; offset += EMBED_BATCH_SIZE) {
@@ -605,6 +639,7 @@ export class EmbeddingService {
           } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
             log.warn(`[EmbeddingService] Failed to embed chunk via llama.cpp: ${msg}`);
+            results.push(null);
           }
         }
       } else {
@@ -617,6 +652,7 @@ export class EmbeddingService {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ model, input: batch }),
+            signal: AbortSignal.timeout(EMBED_REQUEST_TIMEOUT_MS),
           });
 
           if (!response.ok) {
@@ -640,10 +676,16 @@ export class EmbeddingService {
             `[EmbeddingService] Batch embed failed at offset ${offset}, falling back to individual: ${batchMsg}`,
           );
 
-          // Fall back to embedding one-by-one for this failed batch
+          // Fall back to embedding one-by-one for this failed batch without shifting indices
           for (const text of batch) {
-            const vec = await this.embed(text);
-            results.push(vec);
+            try {
+              const vec = await this.embed(text);
+              results.push(vec);
+            } catch (singleErr: unknown) {
+              const singleMsg = singleErr instanceof Error ? singleErr.message : String(singleErr);
+              log.warn(`[EmbeddingService] Failed to embed chunk via fallback: ${singleMsg}`);
+              results.push(null);
+            }
           }
         }
       }
@@ -656,6 +698,16 @@ export class EmbeddingService {
     }
 
     return results;
+  }
+
+  /**
+   * Batch embed multiple texts. Splits into sub-batches of EMBED_BATCH_SIZE to avoid timeouts.
+   * Falls back to individual embedding if a batch request fails.
+   * Uses the detected provider (Ollama or llama.cpp).
+   */
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    const aligned = await this.embedBatchAligned(texts);
+    return aligned.filter((v): v is Float32Array => v !== null);
   }
 
   /**

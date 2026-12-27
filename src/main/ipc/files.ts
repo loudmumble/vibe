@@ -197,6 +197,15 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
         await fh.close();
       }
 
+      // Cap unbounded text file reads (10 MB) so huge log/data files don't OOM main or IPC.
+      const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
+      if (stat.size > MAX_TEXT_READ_BYTES) {
+        return {
+          success: false,
+          error: `File too large to open in editor (${stat.size.toLocaleString()} bytes; max ${MAX_TEXT_READ_BYTES.toLocaleString()} bytes).`,
+        };
+      }
+
       // For text files, reuse the probe buffer only when EOF was reached during the probe;
       // files reporting stat.size === 0 (e.g. procfs/sysfs) that filled the probe buffer
       // still fall through to full readFile.
@@ -418,7 +427,13 @@ export function registerFileHandlers(mainWindow: BrowserWindow): void {
         return { success: false, error: pathDeniedMessage(rawDir, ctx, 'directory'), result: '' };
       }
       const dir = path.resolve(ctx.cwd, expandedDir);
-      const args = ['-rn'];
+      const args = [
+        '-rn',
+        '--exclude-dir=.git',
+        '--exclude-dir=node_modules',
+        '--exclude-dir=dist',
+        '--exclude-dir=build',
+      ];
       if (filePattern) args.push('--include=' + filePattern);
       args.push('--', query, dir);
       const stdout = await new Promise<string>((resolve) => {

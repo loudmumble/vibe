@@ -82,11 +82,75 @@ interface ProjectService {
   fileNames: string[];
 }
 
+interface CachedProjectService extends ProjectService {
+  configPath: string | undefined;
+  configMtimeMs: number;
+  lastUsedAt: number;
+}
+
+const MAX_CACHED_PROJECT_SERVICES = 4;
+const PROJECT_SERVICE_IDLE_TTL_MS = 5 * 60_000;
+const projectServiceCache = new Map<string, CachedProjectService>();
+
+function readMtimeMs(filePath: string | undefined): number {
+  if (!filePath) return -1;
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+export function clearProjectLanguageServiceCache(): void {
+  for (const entry of projectServiceCache.values()) {
+    try {
+      entry.service.dispose();
+    } catch {
+      // best effort
+    }
+  }
+  projectServiceCache.clear();
+}
+
 function createProjectLanguageService(cwd: string, ensureFile?: string): ProjectService | null {
   const tsMod = loadTypeScript();
   if (!tsMod) return null;
 
   const resolvedCwd = path.resolve(cwd);
+  const now = Date.now();
+  const configPath = tsMod.findConfigFile(resolvedCwd, tsMod.sys.fileExists, 'tsconfig.json');
+  const configMtimeMs = readMtimeMs(configPath);
+
+  const existing = projectServiceCache.get(resolvedCwd);
+  if (
+    existing &&
+    now - existing.lastUsedAt < PROJECT_SERVICE_IDLE_TTL_MS &&
+    existing.configPath === configPath &&
+    existing.configMtimeMs === configMtimeMs
+  ) {
+    existing.lastUsedAt = now;
+    // Refresh LRU order
+    projectServiceCache.delete(resolvedCwd);
+    projectServiceCache.set(resolvedCwd, existing);
+
+    if (ensureFile) {
+      const abs = path.resolve(resolvedCwd, ensureFile);
+      if (fs.existsSync(abs) && !existing.fileNames.includes(abs)) {
+        existing.fileNames.push(abs);
+      }
+    }
+    return existing;
+  }
+
+  if (existing) {
+    try {
+      existing.service.dispose();
+    } catch {
+      // best effort
+    }
+    projectServiceCache.delete(resolvedCwd);
+  }
+
   let compilerOptions: ts.CompilerOptions = {
     target: tsMod.ScriptTarget.ES2022,
     module: tsMod.ModuleKind.CommonJS,
@@ -100,7 +164,6 @@ function createProjectLanguageService(cwd: string, ensureFile?: string): Project
   };
   let fileNames: string[] = [];
 
-  const configPath = tsMod.findConfigFile(resolvedCwd, tsMod.sys.fileExists, 'tsconfig.json');
   if (configPath) {
     const configFile = tsMod.readConfigFile(configPath, tsMod.sys.readFile);
     if (!configFile.error && configFile.config) {
@@ -133,7 +196,8 @@ function createProjectLanguageService(cwd: string, ensureFile?: string): Project
     getScriptFileNames: () => fileNames,
     getScriptVersion: (fileName) => {
       try {
-        return String(fs.statSync(fileName).mtimeMs);
+        const st = fs.statSync(fileName);
+        return `${st.mtimeMs}:${st.size}`;
       } catch {
         return '0';
       }
@@ -157,7 +221,30 @@ function createProjectLanguageService(cwd: string, ensureFile?: string): Project
   };
 
   const service = tsMod.createLanguageService(host, tsMod.createDocumentRegistry());
-  return { tsMod, service, fileNames };
+  const cached: CachedProjectService = {
+    tsMod,
+    service,
+    fileNames,
+    configPath,
+    configMtimeMs,
+    lastUsedAt: now,
+  };
+
+  // Evict oldest entry when cache exceeds capacity
+  if (projectServiceCache.size >= MAX_CACHED_PROJECT_SERVICES) {
+    const oldestKey = projectServiceCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = projectServiceCache.get(oldestKey);
+      try {
+        oldest?.service.dispose();
+      } catch {
+        // best effort
+      }
+      projectServiceCache.delete(oldestKey);
+    }
+  }
+  projectServiceCache.set(resolvedCwd, cached);
+  return cached;
 }
 
 function lineColToOffset(content: string, line1: number, col1: number): number {
@@ -443,6 +530,18 @@ export const findReferencesTool: ToolDefinition = {
     const refGroups = proj.service.findReferences(pos.filePath, pos.offset) ?? [];
     const locations: SymbolLocationItem[] = [];
     const seen = new Set<string>();
+    const refFileCache = new Map<string, string | null>();
+    const readCachedRef = (fileName: string): string | null => {
+      if (refFileCache.has(fileName)) return refFileCache.get(fileName) ?? null;
+      try {
+        const text = fs.readFileSync(fileName, 'utf-8');
+        refFileCache.set(fileName, text);
+        return text;
+      } catch {
+        refFileCache.set(fileName, null);
+        return null;
+      }
+    };
 
     for (const group of refGroups) {
       for (const ref of group.references) {
@@ -450,19 +549,16 @@ export const findReferencesTool: ToolDefinition = {
         const key = `${ref.fileName}:${ref.textSpan.start}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        try {
-          const content = fs.readFileSync(ref.fileName, 'utf-8');
-          const { line, col, preview } = offsetToLineCol(content, ref.textSpan.start);
-          locations.push({
-            file: path.relative(ctx.cwd, ref.fileName) || ref.fileName,
-            line,
-            col,
-            isDefinition: Boolean(ref.isDefinition),
-            preview,
-          });
-        } catch {
-          // skip unreadable
-        }
+        const content = readCachedRef(ref.fileName);
+        if (content === null) continue;
+        const { line, col, preview } = offsetToLineCol(content, ref.textSpan.start);
+        locations.push({
+          file: path.relative(ctx.cwd, ref.fileName) || ref.fileName,
+          line,
+          col,
+          isDefinition: Boolean(ref.isDefinition),
+          preview,
+        });
       }
     }
 
@@ -533,22 +629,31 @@ export const goToDefinitionTool: ToolDefinition = {
 
     const defs = proj.service.getDefinitionAtPosition(pos.filePath, pos.offset) ?? [];
     const locations: SymbolLocationItem[] = [];
+    const defFileCache = new Map<string, string | null>();
+    const readCachedDef = (fileName: string): string | null => {
+      if (defFileCache.has(fileName)) return defFileCache.get(fileName) ?? null;
+      try {
+        const text = fs.readFileSync(fileName, 'utf-8');
+        defFileCache.set(fileName, text);
+        return text;
+      } catch {
+        defFileCache.set(fileName, null);
+        return null;
+      }
+    };
 
     for (const def of defs) {
       if (!isPathAllowed(def.fileName, ctx, 'read')) continue;
-      try {
-        const content = fs.readFileSync(def.fileName, 'utf-8');
-        const { line, col, preview } = offsetToLineCol(content, def.textSpan.start);
-        locations.push({
-          file: path.relative(ctx.cwd, def.fileName) || def.fileName,
-          line,
-          col,
-          isDefinition: true,
-          preview,
-        });
-      } catch {
-        // skip unreadable
-      }
+      const content = readCachedDef(def.fileName);
+      if (content === null) continue;
+      const { line, col, preview } = offsetToLineCol(content, def.textSpan.start);
+      locations.push({
+        file: path.relative(ctx.cwd, def.fileName) || def.fileName,
+        line,
+        col,
+        isDefinition: true,
+        preview,
+      });
     }
 
     if (locations.length === 0) {

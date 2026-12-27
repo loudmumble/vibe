@@ -136,53 +136,96 @@ function computeEditScript(oldLines: string[], newLines: string[]): EditEntry[] 
   const n = oldLines.length;
   const m = newLines.length;
 
-  // Build LCS length table (bottom-up DP)
-  // dp[i][j] = length of LCS of oldLines[i..] and newLines[j..]
-  // We use (n+1) x (m+1) table, stored as flat array for speed.
-  const dp = new Uint32Array((n + 1) * (m + 1));
-  const cols = m + 1;
+  // Trim unchanged leading prefix and trailing suffix lines before allocating the DP table.
+  // For typical localized edits in large files (e.g. 1-line edit in 4,500 lines),
+  // this shrinks the Uint32Array from ~80 MB to a few bytes with byte-identical output.
+  let prefix = 0;
+  const minLen = n < m ? n : m;
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
 
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      if (oldLines[i] === newLines[j]) {
-        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
-      } else {
-        const down = dp[(i + 1) * cols + j];
-        const right = dp[i * cols + (j + 1)];
-        dp[i * cols + j] = down > right ? down : right;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[n - 1 - suffix] === newLines[m - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const script: EditEntry[] = [];
+  for (let k = 0; k < prefix; k++) {
+    script.push({ op: EditOp.Equal, oldIdx: k, newIdx: k });
+  }
+
+  const midN = n - prefix - suffix;
+  const midM = m - prefix - suffix;
+
+  if (midN === 0) {
+    for (let j = 0; j < midM; j++) {
+      script.push({ op: EditOp.Insert, oldIdx: prefix, newIdx: prefix + j });
+    }
+  } else if (midM === 0) {
+    for (let i = 0; i < midN; i++) {
+      script.push({ op: EditOp.Delete, oldIdx: prefix + i, newIdx: prefix });
+    }
+  } else {
+    // Build LCS length table (bottom-up DP) on the changed middle slice only
+    const dp = new Uint32Array((midN + 1) * (midM + 1));
+    const cols = midM + 1;
+
+    for (let i = midN - 1; i >= 0; i--) {
+      const oldLine = oldLines[prefix + i];
+      const rowOffset = i * cols;
+      const nextRowOffset = (i + 1) * cols;
+      for (let j = midM - 1; j >= 0; j--) {
+        if (oldLine === newLines[prefix + j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down > right ? down : right;
+        }
       }
     }
-  }
 
-  // Backtrack to produce edit script
-  const script: EditEntry[] = [];
-  let i = 0;
-  let j = 0;
+    // Backtrack middle slice to produce edit script
+    let i = 0;
+    let j = 0;
 
-  while (i < n && j < m) {
-    if (oldLines[i] === newLines[j]) {
-      script.push({ op: EditOp.Equal, oldIdx: i, newIdx: j });
+    while (i < midN && j < midM) {
+      if (oldLines[prefix + i] === newLines[prefix + j]) {
+        script.push({ op: EditOp.Equal, oldIdx: prefix + i, newIdx: prefix + j });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        script.push({ op: EditOp.Delete, oldIdx: prefix + i, newIdx: prefix + j });
+        i++;
+      } else {
+        script.push({ op: EditOp.Insert, oldIdx: prefix + i, newIdx: prefix + j });
+        j++;
+      }
+    }
+
+    // Remaining old lines in middle slice are deletions
+    while (i < midN) {
+      script.push({ op: EditOp.Delete, oldIdx: prefix + i, newIdx: prefix + j });
       i++;
-      j++;
-    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-      script.push({ op: EditOp.Delete, oldIdx: i, newIdx: j });
-      i++;
-    } else {
-      script.push({ op: EditOp.Insert, oldIdx: i, newIdx: j });
+    }
+
+    // Remaining new lines in middle slice are insertions
+    while (j < midM) {
+      script.push({ op: EditOp.Insert, oldIdx: prefix + i, newIdx: prefix + j });
       j++;
     }
   }
 
-  // Remaining old lines are deletions
-  while (i < n) {
-    script.push({ op: EditOp.Delete, oldIdx: i, newIdx: j });
-    i++;
-  }
-
-  // Remaining new lines are insertions
-  while (j < m) {
-    script.push({ op: EditOp.Insert, oldIdx: i, newIdx: j });
-    j++;
+  for (let k = 0; k < suffix; k++) {
+    script.push({
+      op: EditOp.Equal,
+      oldIdx: n - suffix + k,
+      newIdx: m - suffix + k,
+    });
   }
 
   return script;

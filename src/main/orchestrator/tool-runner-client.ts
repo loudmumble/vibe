@@ -67,10 +67,24 @@ const TOOL_PATHS: Readonly<Record<string, { arg: string; access: PathAccess; kin
 
 interface RunnerConfigFile { socket?: string; user?: string }
 
+const configFileCache = new Map<string, { mtimeMs: number; size: number; value: RunnerConfigFile | null }>();
+
 function readConfig(configPath: string): RunnerConfigFile | null {
   try {
-    if (!fs.existsSync(configPath)) return null;
-    return JSON.parse(fs.readFileSync(configPath, 'utf-8')) as RunnerConfigFile;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(configPath);
+    } catch {
+      configFileCache.set(configPath, { mtimeMs: -1, size: -1, value: null });
+      return null;
+    }
+    const cached = configFileCache.get(configPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.value;
+    }
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as RunnerConfigFile;
+    configFileCache.set(configPath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed });
+    return parsed;
   } catch (err: unknown) {
     log.warn(`[ToolRunner] Could not read ${configPath}: ${err instanceof Error ? err.message : String(err)}`);
     return {};
@@ -100,7 +114,7 @@ function request(
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('aborted')); return; }
     const socket = net.createConnection(socketPath);
-    let buf = '';
+    const chunks: Buffer[] = [];
     let settled = false;
     let replyTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (fn: () => void): void => {
@@ -123,16 +137,19 @@ function request(
       }, replyTimeoutMs);
     }
     signal?.addEventListener('abort', onAbort, { once: true });
-    socket.setEncoding('utf8');
     socket.on('connect', () => {
       clearTimeout(connectTimer);
       socket.write(JSON.stringify(req) + '\n');
     });
-    socket.on('data', (chunk: string) => {
-      buf += chunk;
-      const nl = buf.indexOf('\n');
-      if (nl < 0) return;
-      const line = buf.slice(0, nl);
+    socket.on('data', (chunk: Buffer) => {
+      const nl = chunk.indexOf(0x0a);
+      if (nl < 0) {
+        chunks.push(chunk);
+        return;
+      }
+      if (nl > 0) chunks.push(chunk.subarray(0, nl));
+      const line = Buffer.concat(chunks).toString('utf8');
+      chunks.length = 0;
       socket.destroy();
       finish(() => {
         try { resolve(JSON.parse(line) as RunnerResponse); } catch (_e: unknown) { reject(new Error('Malformed reply from the tool runner')); }
@@ -145,6 +162,7 @@ function request(
 
 export class ToolRunnerClient {
   private cached: { at: number; status: ToolRunnerStatus } | null = null;
+  private statusInFlight: Promise<ToolRunnerStatus> | null = null;
   private warnedFallback = false;
 
   constructor(
@@ -158,12 +176,25 @@ export class ToolRunnerClient {
 
   /** Whether the setup script installed the service on this machine. */
   isInstalled(): boolean {
-    return !!process.env.VIBE_TOOL_RUNNER_SOCKET || fs.existsSync(this.configPath);
+    return !!process.env.VIBE_TOOL_RUNNER_SOCKET || readConfig(this.configPath) !== null;
   }
 
-  /** Ping the service (cached for a few seconds). */
+  /** Ping the service (cached for a few seconds, deduplicated across concurrent callers). */
   async status(force = false): Promise<ToolRunnerStatus> {
     if (!force && this.cached && Date.now() - this.cached.at < 5000) return this.cached.status;
+    if (!force && this.statusInFlight) return this.statusInFlight;
+    const promise = this._probeStatus();
+    this.statusInFlight = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.statusInFlight === promise) {
+        this.statusInFlight = null;
+      }
+    }
+  }
+
+  private async _probeStatus(): Promise<ToolRunnerStatus> {
     const socketPath = this.socketPath();
     const installed = this.isInstalled();
     let status: ToolRunnerStatus;

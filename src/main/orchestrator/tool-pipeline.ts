@@ -552,6 +552,7 @@ export async function executeSingleToolCall(
       sessionId: toolCtx.sessionId,
       callId: toolCall.id,
       toolName: normalizedId,
+      alreadyRedacted: true,
     });
     const finalMetadata = spilled.spilled
       ? { ...(rawResult.metadata ?? {}), spillPath: spilled.spillPath, originalChars: spilled.originalChars }

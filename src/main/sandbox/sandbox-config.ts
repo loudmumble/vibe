@@ -58,8 +58,39 @@ function normalizeSandboxConfig(raw: Partial<SandboxConfig> | null | undefined):
   };
 }
 
+let cachedSandboxConfig: {
+  path: string;
+  dirKey: string;
+  fileKey: string;
+  config: SandboxConfig;
+} | null = null;
+
+function statSignature(targetPath: string): string {
+  try {
+    const st = fs.lstatSync(targetPath);
+    return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+export function invalidateSandboxConfigCache(): void {
+  cachedSandboxConfig = null;
+}
+
 export function getSandboxConfig(): SandboxConfig {
   const configPath = getSandboxConfigPath();
+  const dirKey = statSignature(path.dirname(configPath));
+  const fileKey = statSignature(configPath);
+  if (
+    cachedSandboxConfig &&
+    cachedSandboxConfig.path === configPath &&
+    cachedSandboxConfig.dirKey === dirKey &&
+    cachedSandboxConfig.fileKey === fileKey
+  ) {
+    return { ...cachedSandboxConfig.config };
+  }
+
   const trust = assertUserOwnedConfig(configPath, {
     baseDir: path.dirname(configPath),
     allowMissing: true,
@@ -71,9 +102,13 @@ export function getSandboxConfig(): SandboxConfig {
   try {
     const content = fs.readFileSync(configPath, 'utf-8');
     const parsed = JSON.parse(content) as Partial<SandboxConfig>;
-    return normalizeSandboxConfig(parsed);
+    const normalized = normalizeSandboxConfig(parsed);
+    cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: normalized };
+    return { ...normalized };
   } catch {
-    return { ...DEFAULT_SANDBOX_CONFIG };
+    const fallback = { ...DEFAULT_SANDBOX_CONFIG };
+    cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: fallback };
+    return { ...fallback };
   }
 }
 
@@ -83,6 +118,12 @@ export function setSandboxConfig(partial: Partial<SandboxConfig>): SandboxConfig
   const configPath = getSandboxConfigPath();
 
   writeUserConfigAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
+  cachedSandboxConfig = {
+    path: configPath,
+    dirKey: statSignature(path.dirname(configPath)),
+    fileKey: statSignature(configPath),
+    config: next,
+  };
 
-  return next;
+  return { ...next };
 }

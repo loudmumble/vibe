@@ -731,7 +731,7 @@ export class AgentLoop {
         iterSystemPrompt += this._formatTaskListPrompt(currentTasks);
       }
 
-      const providerMessages = this.buildProviderMessages(iterSystemPrompt, maskedMessages);
+      let providerMessages = this.buildProviderMessages(iterSystemPrompt, maskedMessages);
 
       // --- Two-tier per-phase model switching (R4) ---
       let iterProviderId = providerId;
@@ -868,22 +868,48 @@ export class AgentLoop {
       const reserveTokens = Math.floor(iterContextLimit * 0.35);
       const maxPromptTokens = iterContextLimit - reserveTokens;
 
+      const estimateMessageChars = (m: {
+        role?: string;
+        content?: unknown;
+        toolCalls?: unknown;
+        tool_calls?: unknown;
+        toolCallId?: string;
+        tool_call_id?: string;
+        name?: string;
+      }): number => {
+        let chars = 24 + (m.role?.length ?? 0) + (m.name?.length ?? 0) + (m.toolCallId?.length ?? 0) + (m.tool_call_id?.length ?? 0);
+        if (typeof m.content === 'string') {
+          chars += m.content.length;
+        } else if (m.content != null) {
+          chars += JSON.stringify(m.content).length;
+        }
+        const tc = m.tool_calls ?? m.toolCalls;
+        if (tc) {
+          chars += JSON.stringify(tc).length;
+        }
+        return chars;
+      };
+
       const proactiveThreshold = Math.floor(iterContextLimit * 0.60);
-      const currentTokens = this.sessionManager.buildSessionContext().messages.reduce(
-        (sum, m) => sum + Math.ceil(JSON.stringify(m).length / CHARS_PER_TOKEN), 0,
+      const sessionBeforeCompact = this.sessionManager.buildSessionContext().messages;
+      const currentTokens = sessionBeforeCompact.reduce(
+        (sum, m) => sum + Math.ceil(estimateMessageChars(m) / CHARS_PER_TOKEN), 0,
       );
       if (currentTokens > proactiveThreshold) {
         log.info('[AgentLoop] Context at ' + Math.round(currentTokens / iterContextLimit * 100) + '% — proactive compaction before iteration');
+        const beforeLeaf = this.sessionManager.getLeafId();
         await this.maybeCompact(requestId, iterContextLimit, signal, iterModelName, 0.60);
+        if (this.sessionManager.getLeafId() !== beforeLeaf) {
+          // Compaction succeeded — rebuild providerMessages from the compacted context
+          const refreshedMsgs = this.sessionManager.buildSessionContext().messages;
+          const refreshedMasked = this.maskObservations(refreshedMsgs, this.compactor.getConfig().keepRecentTurns);
+          providerMessages = this.buildProviderMessages(iterSystemPrompt, refreshedMasked);
+        }
       }
-      // Estimate tokens from full message serialization (not just content) to
-      // account for tool calls, role tokens, and structured data.
-      // Use chars/2.5 (not chars/3) for a CONSERVATIVE estimate — underestimating
-      // causes the guard to skip truncation, leaving the model with insufficient
-      // output room. Ollama reported 35610 tokens for prompts that chars/3
-      // estimated as under 34816, causing empty responses.
+      // Estimate tokens from message content + tool metadata without full-object JSON.stringify
+      // on large histories. Keep chars/2.5 for the conservative budget guard.
       let estimatedTokens = providerMessages.reduce(
-        (sum, m) => sum + Math.ceil(JSON.stringify(m).length / CHARS_PER_TOKEN), 0,
+        (sum, m) => sum + Math.ceil(estimateMessageChars(m) / CHARS_PER_TOKEN), 0,
       );
       if (estimatedTokens > maxPromptTokens) {
         log.warn(
@@ -893,7 +919,6 @@ export class AgentLoop {
         if (providerMessages.length > 2) {
           // Trim oldest non-system messages first. Preserve system-role messages
           // (compaction summaries) as they contain the most information-dense context.
-          // Use JSON.stringify for removal delta to match the forward estimate (line above).
           let trimIdx = 1;
           while (estimatedTokens > maxPromptTokens && trimIdx < providerMessages.length - 1) {
             if (providerMessages[trimIdx].role === 'system') {
@@ -901,12 +926,12 @@ export class AgentLoop {
               continue;
             }
             const removed = providerMessages.splice(trimIdx, 1)[0];
-            estimatedTokens -= Math.ceil(JSON.stringify(removed).length / CHARS_PER_TOKEN);
+            estimatedTokens -= Math.ceil(estimateMessageChars(removed) / CHARS_PER_TOKEN);
           }
           // If still over after removing all non-system messages, trim system messages too
           while (estimatedTokens > maxPromptTokens && providerMessages.length > 2) {
             const removed = providerMessages.splice(1, 1)[0];
-            estimatedTokens -= Math.ceil(JSON.stringify(removed).length / CHARS_PER_TOKEN);
+            estimatedTokens -= Math.ceil(estimateMessageChars(removed) / CHARS_PER_TOKEN);
           }
         }
         // If STILL over limit (system prompt alone is too large), forcefully truncate the system prompt

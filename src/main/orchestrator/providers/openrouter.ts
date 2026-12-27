@@ -99,6 +99,7 @@ export class OpenRouterProvider implements AIProvider {
   private apiKey: string = '';
   private baseUrl: string = OPENROUTER_API_URL;
   private enabled: boolean = false;
+  private modelsCache: { key: string; models: ProviderModelInfo[]; expiresAt: number } | null = null;
 
   isConfigured(): boolean {
     return this.enabled && this.apiKey.length > 0;
@@ -108,10 +109,12 @@ export class OpenRouterProvider implements AIProvider {
     this.enabled = config.enabled;
     this.apiKey = config.apiKey?.trim() ?? '';
     this.baseUrl = providerEndpoint(config.baseUrl, OPENROUTER_API_URL, 'chat/completions');
+    this.modelsCache = null;
   }
 
   dispose(): void {
     this.apiKey = '';
+    this.modelsCache = null;
   }
 
   // ── Model Discovery ─────────────────────────────────────────────────────
@@ -119,6 +122,11 @@ export class OpenRouterProvider implements AIProvider {
   async listModels(): Promise<ProviderModelInfo[]> {
     const error = credentialTransportError(this.baseUrl);
     if (error) throw new Error(error);
+    const cacheKey = `${this.baseUrl}|${this.apiKey}`;
+    const now = Date.now();
+    if (this.modelsCache && this.modelsCache.key === cacheKey && now < this.modelsCache.expiresAt) {
+      return this.modelsCache.models;
+    }
     try {
       const response = await fetch(this.baseUrl.replace(/\/chat\/completions$/, '') + '/models', {
         redirect: 'error',
@@ -127,6 +135,7 @@ export class OpenRouterProvider implements AIProvider {
           'HTTP-Referer': 'https://vibeide.app',
           'X-Title': 'Vibe',
         },
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!response.ok) {
@@ -168,6 +177,7 @@ export class OpenRouterProvider implements AIProvider {
       });
 
       log.info(`[OpenRouterProvider] Fetched ${models.length} models from OpenRouter`);
+      this.modelsCache = { key: cacheKey, models, expiresAt: Date.now() + 10 * 60_000 };
       return models;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

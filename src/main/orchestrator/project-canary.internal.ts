@@ -13,7 +13,7 @@
  * published `project-canary.ts` facade no-ops when this file is absent.
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { resolve } from 'path';
 import { homedir } from 'os';
@@ -32,17 +32,41 @@ const RENAME_MAP: Record<string, string> = {
 const HOME = homedir();
 const SEEDS_PATH = resolve(HOME, 'agent-hq/projects/command-center/seeds.json');
 const PROJECTS_ROOT = resolve(HOME, 'agent-hq/projects');
+const SEEDS_MISSING_TTL_MS = 10_000;
+const GIT_REMOTE_CACHE_TTL_MS = 30_000;
+
+let seedsCache: { mtimeMs: number; size: number; data: SeedsData | null; checkedAt: number } | null = null;
+let warnedMissingSeeds = false;
+const gitRemoteCache = new Map<string, { value: string | null; expiresAt: number }>();
 
 /**
  * Load and parse seeds.json. Returns null if unavailable.
+ * Cached by (mtimeMs, size) with a short negative cache when absent so
+ * checkToolUse() does not hit the filesystem or spam warnings on every tool call.
  */
 export function loadSeeds(): SeedsData | null {
+  const now = Date.now();
   try {
-    if (!existsSync(SEEDS_PATH)) {
-      log.warn('[Canary] seeds.json not found at', SEEDS_PATH);
+    if (seedsCache && seedsCache.data === null && now - seedsCache.checkedAt < SEEDS_MISSING_TTL_MS) {
       return null;
     }
-    return JSON.parse(readFileSync(SEEDS_PATH, 'utf8'));
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(SEEDS_PATH);
+    } catch {
+      if (!warnedMissingSeeds) {
+        warnedMissingSeeds = true;
+        log.debug('[Canary] seeds.json not found at', SEEDS_PATH);
+      }
+      seedsCache = { mtimeMs: -1, size: -1, data: null, checkedAt: now };
+      return null;
+    }
+    if (seedsCache && seedsCache.data !== null && seedsCache.mtimeMs === st.mtimeMs && seedsCache.size === st.size) {
+      return seedsCache.data;
+    }
+    const parsed = JSON.parse(readFileSync(SEEDS_PATH, 'utf8')) as SeedsData;
+    seedsCache = { mtimeMs: st.mtimeMs, size: st.size, data: parsed, checkedAt: now };
+    return parsed;
   } catch (err) {
     log.error('[Canary] Failed to load seeds.json:', err);
     return null;
@@ -211,13 +235,24 @@ export function checkToolUse(
   }
 
   const remoteName = match.git_remote_name || 'origin';
-  let actualRemote: string;
-  try {
-    actualRemote = execFileSync('git', ['-C', projectDir, 'remote', 'get-url', remoteName], {
-      encoding: 'utf8',
-      timeout: 5000,
-    }).trim();
-  } catch (_e: unknown) {
+  const remoteKey = `${projectDir}\0${remoteName}`;
+  const now = Date.now();
+  const cachedRemote = gitRemoteCache.get(remoteKey);
+  let actualRemote: string | null;
+  if (cachedRemote && now < cachedRemote.expiresAt) {
+    actualRemote = cachedRemote.value;
+  } else {
+    try {
+      actualRemote = execFileSync('git', ['-C', projectDir, 'remote', 'get-url', remoteName], {
+        encoding: 'utf8',
+        timeout: 5000,
+      }).trim();
+    } catch (_e: unknown) {
+      actualRemote = null;
+    }
+    gitRemoteCache.set(remoteKey, { value: actualRemote, expiresAt: now + GIT_REMOTE_CACHE_TTL_MS });
+  }
+  if (!actualRemote) {
     return { allowed: true, projectId: match.id, projectName: match.name, projectStatus: match.status };
   }
 

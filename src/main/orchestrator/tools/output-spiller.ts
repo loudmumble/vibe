@@ -24,6 +24,8 @@ export interface SpillOptions {
   toolName?: string;
   thresholdChars?: number;
   baseDir?: string;
+  /** Skip redactSecrets() when caller already redacted the output. */
+  alreadyRedacted?: boolean;
 }
 
 export interface SpillResult {
@@ -46,7 +48,7 @@ export function getSpillBaseDir(override?: string): string {
 }
 
 export function maybeSpillToolOutput(output: string, options: SpillOptions = {}): SpillResult {
-  const sanitized = redactSecrets(output);
+  const sanitized = options.alreadyRedacted ? output : redactSecrets(output);
   const threshold = options.thresholdChars ?? DEFAULT_SPILL_THRESHOLD_CHARS;
   const originalChars = sanitized.length;
   if (originalChars <= threshold) {

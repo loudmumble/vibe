@@ -6,12 +6,13 @@ import { isPathAllowed, pathDeniedMessage } from './path-jail';
 /** Maximum files to return */
 const MAX_RESULTS = 200;
 
+/** Directories skipped while walking */
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '__pycache__', '.next', '.cache']);
+
 /**
- * Simple recursive glob matcher. Supports *, **, and ? wildcards.
- * We implement this natively to avoid external dependencies.
+ * Compile a glob pattern (*, **, ?, {a,b}) into a RegExp once per search.
  */
-function globMatch(pattern: string, str: string): boolean {
-  // Convert glob pattern to regex
+function compileGlobRegex(pattern: string): RegExp | null {
   let regexStr = '^';
   let i = 0;
   while (i < pattern.length) {
@@ -54,19 +55,18 @@ function globMatch(pattern: string, str: string): boolean {
   regexStr += '$';
 
   try {
-    const regex = new RegExp(regexStr);
-    return regex.test(str);
+    return new RegExp(regexStr);
   } catch (_regexErr: unknown) {
-    return false;
+    return null;
   }
 }
 
 /**
- * Recursively walk a directory tree, collecting files that match the pattern.
+ * Recursively walk a directory tree, collecting files that match the compiled pattern.
  */
 function walkAndMatch(
   baseDir: string,
-  pattern: string,
+  patternRegex: RegExp,
   results: string[],
   rootDir: string,
   maxDepth: number = 20,
@@ -82,20 +82,17 @@ function walkAndMatch(
     return;
   }
 
-  // Skip common junk directories
-  const skipDirs = new Set(['node_modules', '.git', 'dist', 'build', '__pycache__', '.next', '.cache']);
-
   for (const entry of entries) {
     if (results.length >= MAX_RESULTS) break;
 
     const fullPath = path.join(baseDir, entry.name);
 
     if (entry.isDirectory()) {
-      if (skipDirs.has(entry.name)) continue;
-      walkAndMatch(fullPath, pattern, results, rootDir, maxDepth, currentDepth + 1);
+      if (SKIP_DIRS.has(entry.name)) continue;
+      walkAndMatch(fullPath, patternRegex, results, rootDir, maxDepth, currentDepth + 1);
     } else if (entry.isFile() || entry.isSymbolicLink()) {
       const relativePath = path.relative(rootDir, fullPath);
-      if (globMatch(pattern, entry.name) || globMatch(pattern, relativePath)) {
+      if (patternRegex.test(entry.name) || patternRegex.test(relativePath)) {
         results.push(fullPath);
       }
     }
@@ -131,7 +128,10 @@ export const globTool: ToolDefinition = {
     }
 
     const results: string[] = [];
-    walkAndMatch(basePath, pattern, results, basePath);
+    const patternRegex = compileGlobRegex(pattern);
+    if (patternRegex) {
+      walkAndMatch(basePath, patternRegex, results, basePath);
+    }
 
     // Sort alphabetically
     results.sort();
