@@ -375,6 +375,7 @@ export class SessionManager {
     this.entryCounter = 0;
     this.sessionName = undefined;
     this.flushed = false;
+    this.contextCache = null;
 
     if (this.persist) {
       this.sessionFile = join(this.sessionsDir, `${this.sessionId}.jsonl`);
@@ -780,6 +781,7 @@ export class SessionManager {
    * - tool_call, model_change, agent_change, thinking_level, custom, label → tracked or skipped
    */
   private contextCache: {
+    sessionId: string;
     leafId: string | null;
     entryCount: number;
     context: SessionContext;
@@ -789,6 +791,7 @@ export class SessionManager {
   buildSessionContext(): SessionContext {
     if (
       this.contextCache &&
+      this.contextCache.sessionId === this.sessionId &&
       this.contextCache.leafId === this.leafId &&
       this.contextCache.entryCount === this.fileEntries.length
     ) {
@@ -803,7 +806,13 @@ export class SessionManager {
 
     if (branch.length === 0) {
       const empty: SessionContext = { messages: [], agentId: 'build', model: null };
-      this.contextCache = { leafId: this.leafId, entryCount: this.fileEntries.length, context: empty, tokenUsage: 0 };
+      this.contextCache = {
+        sessionId: this.sessionId,
+        leafId: this.leafId,
+        entryCount: this.fileEntries.length,
+        context: empty,
+        tokenUsage: 0,
+      };
       return { messages: [], agentId: 'build', model: null };
     }
 
@@ -916,6 +925,7 @@ export class SessionManager {
 
     const built: SessionContext = { messages, agentId, model };
     this.contextCache = {
+      sessionId: this.sessionId,
       leafId: this.leafId,
       entryCount: this.fileEntries.length,
       context: built,
@@ -1118,6 +1128,7 @@ export class SessionManager {
   getTokenUsage(): number {
     if (
       this.contextCache &&
+      this.contextCache.sessionId === this.sessionId &&
       this.contextCache.leafId === this.leafId &&
       this.contextCache.entryCount === this.fileEntries.length &&
       this.contextCache.tokenUsage !== null
@@ -1133,6 +1144,7 @@ export class SessionManager {
     const tokens = Math.ceil(totalChars / CHARS_PER_TOKEN);
     if (
       this.contextCache &&
+      this.contextCache.sessionId === this.sessionId &&
       this.contextCache.leafId === this.leafId &&
       this.contextCache.entryCount === this.fileEntries.length
     ) {
@@ -1733,6 +1745,7 @@ export class SessionManager {
     this.leafId = null;
     this.entryCounter = 0;
     this.sessionName = undefined;
+    this.contextCache = null;
 
     for (const entry of this.fileEntries) {
       if (entry.type === 'session') continue;

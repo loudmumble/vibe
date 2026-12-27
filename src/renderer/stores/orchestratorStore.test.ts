@@ -622,6 +622,60 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
     }
   });
+
+  it('clears completed iteration stream synchronously at iteration boundary while retaining tokens arriving for the new iteration', async () => {
+    const store = useOrchestratorStore.getState();
+    useOrchestratorStore.setState({
+      currentRequestId: 'req-iter-1',
+      isRunning: true,
+      streamingText: 'Iteration 1 visible output',
+      streamingThoughts: 'Iteration 1 thoughts',
+    });
+
+    let resolveCtx!: (val: unknown) => void;
+    const prevCtx = (window.electronAPI as any).orchestratorSessionCtx;
+    (window.electronAPI as any).orchestratorSessionCtx = vi.fn().mockImplementation(
+      () => new Promise((resolve) => { resolveCtx = resolve; }),
+    );
+
+    try {
+      // Transition to iteration 2: must synchronously clear iteration 1's stream
+      store.handleStreamEvent({
+        type: 'iteration',
+        requestId: 'req-iter-1',
+        current: 2,
+        max: 10,
+      });
+
+      expect(useOrchestratorStore.getState().streamingText).toBe('');
+      expect(useOrchestratorStore.getState().streamingThoughts).toBe('');
+
+      // Token arrives for iteration 2 BEFORE loadSessionContext resolves (buffered in rAF queue)
+      store.handleStreamEvent({
+        type: 'text',
+        requestId: 'req-iter-1',
+        delta: 'Iteration 2 token',
+      });
+
+      // Now loadSessionContext resolves with persisted iteration 1 assistant message
+      resolveCtx({
+        success: true,
+        context: {
+          messages: [
+            { id: 'iter1-a', role: 'assistant', content: 'Iteration 1 visible output', timestamp: Date.now() },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Persisted iteration 1 message is loaded AND iteration 2's live token is preserved without iteration 1 text
+      expect(useOrchestratorStore.getState().messages.some((m) => m.id === 'iter1-a')).toBe(true);
+      expect(useOrchestratorStore.getState().streamingText).toBe('Iteration 2 token');
+    } finally {
+      (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
+    }
+  });
 });
+
 
 

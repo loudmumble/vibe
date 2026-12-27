@@ -65,10 +65,39 @@ let cachedSandboxConfig: {
   config: SandboxConfig;
 } | null = null;
 
+function formatStat(st: fs.Stats): string {
+  return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
 function statSignature(targetPath: string): string {
   try {
     const st = fs.lstatSync(targetPath);
-    return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    const base = formatStat(st);
+    if (st.isSymbolicLink()) {
+      let linkTarget = '';
+      try {
+        linkTarget = fs.readlinkSync(targetPath);
+      } catch {
+        linkTarget = '?';
+      }
+      try {
+        const realPath = fs.realpathSync(targetPath);
+        const tst = fs.statSync(realPath);
+        const parentDir = path.dirname(realPath);
+        let parentSig = 'parent:missing';
+        try {
+          const pLst = fs.lstatSync(parentDir);
+          const pSt = pLst.isSymbolicLink() ? fs.statSync(parentDir) : pLst;
+          parentSig = `parent:${formatStat(pLst)}/${formatStat(pSt)}`;
+        } catch {
+          // Keep parent:missing
+        }
+        return `${base}->${linkTarget}|real:${realPath}:${formatStat(tst)}|${parentSig}`;
+      } catch {
+        return `${base}->${linkTarget}:dangling`;
+      }
+    }
+    return base;
   } catch {
     return 'missing';
   }
@@ -97,7 +126,13 @@ export function getSandboxConfig(): SandboxConfig {
   });
   if (!trust.trusted) {
     console.warn(`[SandboxConfig] Refusing to load untrusted config ${configPath}: ${trust.reason}`);
+    cachedSandboxConfig = null;
     return { ...DEFAULT_SANDBOX_CONFIG };
+  }
+  if (fileKey === 'missing') {
+    const fallback = { ...DEFAULT_SANDBOX_CONFIG };
+    cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: fallback };
+    return { ...fallback };
   }
   try {
     const content = fs.readFileSync(configPath, 'utf-8');
@@ -106,9 +141,10 @@ export function getSandboxConfig(): SandboxConfig {
     cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: normalized };
     return { ...normalized };
   } catch {
-    const fallback = { ...DEFAULT_SANDBOX_CONFIG };
-    cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: fallback };
-    return { ...fallback };
+    // Do NOT cache defaults when reading an existing config file failed, so a
+    // transient read error cannot keep returning defaults after readability recovers.
+    cachedSandboxConfig = null;
+    return { ...DEFAULT_SANDBOX_CONFIG };
   }
 }
 

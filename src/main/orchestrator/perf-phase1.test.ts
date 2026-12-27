@@ -164,9 +164,10 @@ describe('Phase 1 performance & TTFT fixes', () => {
   });
 
   describe('OllamaProvider pre-flight caching and 401/403 short-circuit', () => {
-    it('skips redundant /api/ps on consecutive requests within TTL for the same resident model', async () => {
+    it('skips redundant /api/ps on consecutive requests within TTL for the same resident model when single-GPU safety net is disabled', async () => {
       const provider = new OllamaProvider();
       provider.configure({ id: 'ollama', enabled: true, baseUrl: 'http://127.0.0.1:11434' });
+      provider.setSingleGpuParallel(true);
 
       const calls: string[] = [];
       vi.stubGlobal('fetch', async (url: string) => {

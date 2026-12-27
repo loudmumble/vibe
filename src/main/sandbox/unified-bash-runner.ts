@@ -370,23 +370,12 @@ export function recordExternalUnifiedAudit(
  * is explicitly set) so later `stop` / `rm -f` cleanup targets the exact same
  * daemon/context even if the user switches Docker contexts mid-run.
  */
-const DOCKER_CONTEXT_CACHE_TTL_MS = 60_000;
-let cachedDockerContext: { configDir: string; value: string; expiresAt: number } | null = null;
-
 export function resolveContainerCleanupEnv(
   runtime: 'docker' | 'podman',
   launchEnv: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...launchEnv };
   if (runtime === 'docker' && !out.DOCKER_CONTEXT?.trim() && !out.DOCKER_HOST?.trim()) {
-    const configDir = launchEnv.DOCKER_CONFIG ?? '';
-    const now = Date.now();
-    if (cachedDockerContext && cachedDockerContext.configDir === configDir && now < cachedDockerContext.expiresAt) {
-      if (cachedDockerContext.value) {
-        out.DOCKER_CONTEXT = cachedDockerContext.value;
-      }
-      return out;
-    }
     try {
       const res = spawnSync('docker', ['context', 'show'], {
         env: launchEnv,
@@ -395,7 +384,6 @@ export function resolveContainerCleanupEnv(
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       const ctxName = res.status === 0 && typeof res.stdout === 'string' ? res.stdout.trim() : '';
-      cachedDockerContext = { configDir, value: ctxName, expiresAt: now + DOCKER_CONTEXT_CACHE_TTL_MS };
       if (ctxName) {
         out.DOCKER_CONTEXT = ctxName;
       }
@@ -515,6 +503,14 @@ export function buildUnifiedSpawnSpec(
     containerName = built.containerName;
     if (containerName && (resolvedBackend === 'docker' || resolvedBackend === 'podman')) {
       containerCleanupEnv = resolveContainerCleanupEnv(resolvedBackend, env);
+      if (
+        resolvedBackend === 'docker' &&
+        containerCleanupEnv.DOCKER_CONTEXT &&
+        !env.DOCKER_CONTEXT?.trim() &&
+        !env.DOCKER_HOST?.trim()
+      ) {
+        env = { ...env, DOCKER_CONTEXT: containerCleanupEnv.DOCKER_CONTEXT };
+      }
     }
   } else if (!allowNetwork) {
     // Enforce both per-call `allowNetwork: false` and inherited `allowNetworkInAgent: false`

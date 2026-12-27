@@ -225,6 +225,8 @@ export class EmbeddingService {
   /** Model that produced the vectors currently in `entries` (vectors from different models are not comparable). */
   private indexModel: string | null = null;
   private entries: EmbeddingEntry[];
+  /** Relative paths of files whose last index pass had one or more failed chunk embeddings. */
+  private incompleteFiles = new Set<string>();
   private indexing: boolean;
   private indexedAt: number | null;
 
@@ -297,9 +299,9 @@ export class EmbeddingService {
 
         const mtime = stat.mtimeMs;
 
-        // Incremental: reuse entries if mtime is unchanged
+        // Incremental: reuse entries if mtime is unchanged and all chunks were indexed
         const existing = existingByFile.get(relPath);
-        if (existing && existing.mtime === mtime) {
+        if (existing && existing.mtime === mtime && !this.incompleteFiles.has(relPath)) {
           keptEntries.push(...existing.chunks);
           continue;
         }
@@ -323,14 +325,18 @@ export class EmbeddingService {
 
       // Batch-embed all new/changed chunks with index-preserving nulls on partial failure
       const newEntries: EmbeddingEntry[] = [...keptEntries];
+      const nextIncomplete = new Set<string>();
 
       if (pendingTexts.length > 0) {
         log.info(`[EmbeddingService] Embedding ${pendingTexts.length} new chunks (${keptEntries.length} kept)`);
         const alignedVectors = await this.embedBatchAligned(pendingTexts);
 
-        for (let i = 0; i < alignedVectors.length; i++) {
+        for (let i = 0; i < pendingMeta.length; i++) {
           const vector = alignedVectors[i];
-          if (!vector) continue;
+          if (!vector) {
+            nextIncomplete.add(pendingMeta[i].filePath);
+            continue;
+          }
           newEntries.push({
             filePath: pendingMeta[i].filePath,
             chunkIndex: pendingMeta[i].chunkIndex,
@@ -342,6 +348,7 @@ export class EmbeddingService {
       }
 
       this.entries = newEntries;
+      this.incompleteFiles = nextIncomplete;
       this.indexedAt = Date.now();
 
       const uniqueFiles = new Set(newEntries.map((e) => e.filePath));
@@ -759,6 +766,7 @@ export class EmbeddingService {
    */
   clear(): void {
     this.entries = [];
+    this.incompleteFiles.clear();
     this.indexedAt = null;
     log.info('[EmbeddingService] Index cleared');
   }

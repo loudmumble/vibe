@@ -340,7 +340,22 @@ export class HooksEngine {
   private statSig(filePath: string): string {
     try {
       const st = fs.lstatSync(filePath);
-      return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      const base = `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      if (st.isSymbolicLink()) {
+        let linkTarget = '';
+        try {
+          linkTarget = fs.readlinkSync(filePath);
+        } catch {
+          linkTarget = '?';
+        }
+        try {
+          const tst = fs.statSync(filePath);
+          return `${base}->${linkTarget}:${tst.dev}:${tst.ino}:${tst.mode}:${tst.uid}:${tst.size}:${tst.mtimeMs}:${tst.ctimeMs}`;
+        } catch {
+          return `${base}->${linkTarget}:dangling`;
+        }
+      }
+      return base;
     } catch {
       return 'missing';
     }

@@ -1408,6 +1408,7 @@ export class PiAgentLoop {
         authorModel: lastEmittedModel,
         signal,
         runAuthorTurn: async (remediationPrompt) => {
+          await ensurePreEditCheckpoint();
           const res = await this.runAuditRemediationTurn({
             requestId,
             agentId,

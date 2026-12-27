@@ -303,21 +303,9 @@ export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
       sealed.goalWorkflowConfig = normalizeGoalWorkflowConfig(sealed.goalWorkflowConfig);
     }
     writeFileSync(PROVIDER_SETTINGS_PATH, JSON.stringify(sealed, null, 2), { encoding: 'utf-8', mode: 0o600 });
-    // Refresh in-memory cache with the prepared plaintext settings so the next
-    // loadProviderSettings() avoids re-reading and re-decrypting what we just saved.
-    try {
-      const st = statSync(PROVIDER_SETTINGS_PATH);
-      const prepared = prepareProviderSettings(cloneSettings(settings));
-      prepared.maxIterOverrideVersion = 2;
-      cachedSettings = {
-        mtimeMs: st.mtimeMs,
-        ctimeMs: st.ctimeMs,
-        size: st.size,
-        settings: prepared,
-      };
-    } catch {
-      cachedSettings = null;
-    }
+    // Invalidate in-memory cache so the next loadProviderSettings() reads the exact
+    // persisted file from disk (including versioned migrations and sealed secret round-trip).
+    cachedSettings = null;
     return true;
   } catch (err: unknown) {
     cachedSettings = null;

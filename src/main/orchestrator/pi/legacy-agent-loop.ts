@@ -468,9 +468,9 @@ export class LegacyAgentLoop {
           const tasks = AgentLoop.parseTaskList(responseText);
           if (tasks.length > 0) {
             const hash = tasks.map(t => t.id + t.status).join('|');
+            pendingPersistTasks = tasks;
             if (hash !== lastTaskHash) {
               lastTaskHash = hash;
-              pendingPersistTasks = tasks;
               this.emit({ type: 'task_update', requestId, agentId, model: modelName, tasks });
             }
           }
@@ -554,8 +554,8 @@ export class LegacyAgentLoop {
           if (hash !== lastTaskHash) {
             lastTaskHash = hash;
             this.emit({ type: 'task_update', requestId, agentId, model: modelName, tasks });
-            this._persistTasks(tasks, lastTaskHash);
           }
+          this._persistTasks(tasks, hash);
         }
       }
 

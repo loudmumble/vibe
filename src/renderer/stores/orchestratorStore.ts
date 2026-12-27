@@ -1909,18 +1909,27 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       }
 
       case 'iteration': {
-        flushStreamBuffer();
         // Sub-agents (metis, junior, librarian, etc.) share the window and emit their
         // own iteration events with their smaller maxIterations (e.g. 25). Without a
         // requestId filter these events clobber the parent run's displayed max.
         // Filter: ignore events whose requestId doesn't match the current run.
         if (isForeignRequest()) break;
+        const isNextIteration = (event.current ?? 0) > 1;
+        if (isNextIteration) {
+          // Clear the completed iteration's visible stream and pending buffers synchronously
+          // at the iteration boundary so loadSessionContext() won't preserve stale text,
+          // while tokens arriving after this boundary are retained as the new iteration's stream.
+          clearStreamBuffer();
+        } else {
+          flushStreamBuffer();
+        }
         // event.max from agent-loop already resolves maxIterOverride vs agent.maxIterations,
         // so it reflects the actual enforced limit. Always trust it for display.
         // Also track context usage in real-time for visibility.
         const updates: Partial<OrchestratorState> = {
           currentIteration: event.current ?? get().currentIteration,
           maxIterations: event.max ?? get().maxIterations,
+          ...(isNextIteration ? { streamingText: '', streamingThoughts: '' } : {}),
         };
         if (event.contextUsage !== undefined) updates.contextUsage = event.contextUsage;
         if (event.contextLimit !== undefined) updates.contextLimit = event.contextLimit;
@@ -1928,7 +1937,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         
         // Sync context on iteration > 1 to pick up persisted tool/assistant turns
         // from the prior iteration without adding an extra IPC round-trip on Turn 1.
-        if ((event.current ?? 0) > 1) {
+        if (isNextIteration) {
           void get().loadSessionContext();
         }
         break;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
 
 type ParallelEngine = 'pi' | 'mythos' | 'legacy';
@@ -83,22 +83,30 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
     }
   };
 
+  const replaceSlotsWithFlushRef = useRef<((incoming: ParallelSlotView[]) => void) | null>(null);
+
+  const replaceSlotsSafely = useCallback((incoming: ParallelSlotView[]) => {
+    if (replaceSlotsWithFlushRef.current) {
+      replaceSlotsWithFlushRef.current(incoming);
+    } else {
+      setSlots(incoming);
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     if (typeof window.electronAPI?.sessionsListSlots !== 'function') return;
     try {
       const res = await window.electronAPI.sessionsListSlots();
       if (res.success) {
-        setSlots((res.slots as unknown as ParallelSlotView[]) ?? []);
+        replaceSlotsSafely((res.slots as unknown as ParallelSlotView[]) ?? []);
         if (res.gpu) setGpu(res.gpu);
       }
     } catch {
       // Non-fatal
     }
-  }, []);
+  }, [replaceSlotsSafely]);
 
   useEffect(() => {
-    void refresh();
-    if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') return;
     let rafId: number | null = null;
     const pendingPreviews = new Map<string, { accumulated?: string; delta: string }>();
 
@@ -118,6 +126,45 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
         }),
       );
     };
+
+    replaceSlotsWithFlushRef.current = (incoming: ParallelSlotView[]) => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingPreviews.size === 0) {
+        setSlots(incoming);
+        return;
+      }
+      const batch = new Map(pendingPreviews);
+      pendingPreviews.clear();
+      setSlots((prev) => {
+        const prevById = new Map(prev.map((s) => [s.slotId, s]));
+        return incoming.map((s) => {
+          const update = batch.get(s.slotId);
+          if (!update || s.status !== 'running') return s;
+          const base = prevById.get(s.slotId)?.outputPreview ?? s.outputPreview;
+          const flushed = (
+            update.accumulated !== undefined
+              ? update.accumulated + update.delta
+              : base + update.delta
+          ).slice(-4000);
+          // Keep flushed preview if it incorporates deltas newer than the snapshot;
+          // otherwise the snapshot already includes them (avoid double-appending).
+          if (flushed.length > s.outputPreview.length) {
+            return { ...s, outputPreview: flushed };
+          }
+          return s;
+        });
+      });
+    };
+
+    void refresh();
+    if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') {
+      return () => {
+        replaceSlotsWithFlushRef.current = null;
+      };
+    }
 
     const onFrame = () => {
       rafId = null;
@@ -163,6 +210,7 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
     });
     return () => {
       unsub();
+      replaceSlotsWithFlushRef.current = null;
       if (rafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
       }
@@ -186,7 +234,7 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
       });
       if (res.success && res.slot) {
         const created = res.slot as unknown as ParallelSlotView;
-        setSlots((res.slots as unknown as ParallelSlotView[]) ?? [created]);
+        replaceSlotsSafely((res.slots as unknown as ParallelSlotView[]) ?? [created]);
         setSelectedSlotId(created.slotId);
         setLabelInput('');
         setDiffText(null);
@@ -295,7 +343,7 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
       if (res.success === false) {
         setError(res.error || 'Could not close parallel session');
       } else if (res.success) {
-        setSlots((res.slots as unknown as ParallelSlotView[]) ?? []);
+        replaceSlotsSafely((res.slots as unknown as ParallelSlotView[]) ?? []);
         if (selectedSlotId === slotId) {
           setSelectedSlotId(null);
           setDiffText(null);

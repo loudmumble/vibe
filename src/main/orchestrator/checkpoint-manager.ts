@@ -45,8 +45,7 @@ async function execGit(
   return stdout;
 }
 
-function resolveRepoRootSync(cwd: string): string {
-  const normalized = path.resolve(cwd);
+function tryResolveGitRepoRootSync(normalized: string): string | null {
   try {
     const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd: normalized,
@@ -56,9 +55,14 @@ function resolveRepoRootSync(cwd: string): string {
     }).trim();
     if (top) return path.resolve(top);
   } catch {
-    // Not a git repo or git unavailable; fall back to normalized cwd
+    // Not a git repo or git unavailable
   }
-  return normalized;
+  return null;
+}
+
+function resolveRepoRootSync(cwd: string): string {
+  const normalized = path.resolve(cwd);
+  return tryResolveGitRepoRootSync(normalized) ?? normalized;
 }
 
 function treeObjectExistsSync(repoRoot: string, treeHash: string): boolean {
@@ -139,13 +143,40 @@ export class CheckpointManager {
     );
   }
 
+  private isCachedRepoRootValid(normalizedCwd: string, cachedRoot: string): boolean {
+    if (!existsSync(path.join(cachedRoot, '.git'))) {
+      return false;
+    }
+    // Check that no closer ancestor between normalizedCwd and cachedRoot now defines its own .git
+    let cur = normalizedCwd;
+    while (cur !== cachedRoot) {
+      if (existsSync(path.join(cur, '.git'))) {
+        return false;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return false;
+      }
+      cur = parent;
+    }
+    return true;
+  }
+
   private resolveRepoRootCached(cwd: string): string {
     const normalized = path.resolve(cwd);
     const cached = this.cwdToRepoRoot.get(normalized);
-    if (cached) return cached;
-    const resolved = resolveRepoRootSync(normalized);
-    this.cwdToRepoRoot.set(normalized, resolved);
-    return resolved;
+    if (cached) {
+      if (this.isCachedRepoRootValid(normalized, cached)) {
+        return cached;
+      }
+      this.cwdToRepoRoot.delete(normalized);
+    }
+    const resolved = tryResolveGitRepoRootSync(normalized);
+    if (resolved) {
+      this.cwdToRepoRoot.set(normalized, resolved);
+      return resolved;
+    }
+    return normalized;
   }
 
   private getPersistenceFilePath(repoRoot: string): string {

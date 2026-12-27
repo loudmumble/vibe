@@ -921,6 +921,7 @@ export class MythosAgentLoop {
         primaryProvider: provider,
         registry: this.providerRegistry,
         onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         },
         run: async ({ provider: activeProv, model: activeMod }) => {
@@ -1171,6 +1172,7 @@ export class MythosAgentLoop {
         primaryProvider: provider,
         registry: this.providerRegistry,
         onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         },
         run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {

@@ -354,7 +354,7 @@ export function redactStreamEvent<T extends { type: string; delta?: string; accu
  * whitespace-terminated prefix (e.g. `Authorization: `, `Authorization: Bearer `).
  */
 const OPEN_AUTH_HEADER_RE =
-  /(?:^|[\s{,([;?&"'])(?:proxy-)?authorization["']?\s*(?:[:=]\s*(?:["']?(?:(?:Bearer|Basic|Token)\s+)?)?)?$/i;
+  /(?:^|[\s{,([;?&"'])(?:[A-Za-z0-9_-]*-)?authorization["']?\s*(?:[:=]\s*(?:["']?(?:(?:Bearer|Basic|Token)\s+)?)?)?$/i;
 
 /**
  * Matches an open secret key/value assignment at the end of a whitespace-terminated
@@ -449,22 +449,26 @@ export class StreamDeltaRedactor {
         }
         return '';
       }
+      const retainedPrefix = this.buffer.slice(0, splitIdx);
       const windowStart = Math.max(0, splitIdx - 512);
       const tailWindow = this.buffer.slice(windowStart, splitIdx);
 
       const authMatch = OPEN_AUTH_HEADER_RE.exec(tailWindow);
-      const assignMatch = OPEN_SECRET_ASSIGNMENT_RE.exec(tailWindow);
+      const assignMatch = OPEN_SECRET_ASSIGNMENT_RE.exec(retainedPrefix);
       let openStart = splitIdx;
       if (authMatch && windowStart + authMatch.index < openStart) {
         openStart = windowStart + authMatch.index;
       }
-      if (assignMatch && windowStart + assignMatch.index < openStart) {
-        openStart = windowStart + assignMatch.index;
+      if (assignMatch && assignMatch.index < openStart) {
+        openStart = assignMatch.index;
       }
       splitIdx = openStart;
 
       if (splitIdx === 0) {
-        if (this.buffer.length > hold + 512) {
+        // Allow open quoted secret assignments up to 8 KiB (matching PEM hold)
+        // so long multi-word quoted values stay intact until the closing quote arrives.
+        const maxHoldLimit = assignMatch ? 8192 : hold + 512;
+        if (this.buffer.length > maxHoldLimit) {
           return this.redactForcedCut(hold);
         }
         return '';

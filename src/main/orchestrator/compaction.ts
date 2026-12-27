@@ -27,6 +27,7 @@ import type { ModelManager } from './model-manager';
 import type { ProviderRegistry } from './providers/registry';
 import type { AgentId, OrchestratorStreamEvent } from './types';
 import type { ContentPart, ProviderMessage, ProviderId } from './providers/types';
+import { countImageParts, IMAGE_ESTIMATE_CHARS } from './image-parts';
 import { formatPinnedGoalBlock, stripPinnedGoalBlocks, type GoalWorkflowConfig } from './goal-contract';
 
 /** Token estimation rate — matches agent-loop.ts and session-manager.ts. */
@@ -563,11 +564,16 @@ export class ContextCompactor {
     const estimateMsgChars = (m: {
       role?: string;
       content?: string;
+      contentParts?: unknown;
       toolCalls?: unknown;
       toolCallId?: string;
       toolName?: string;
     }): number => {
       let chars = 24 + (m.role?.length ?? 0) + (m.content?.length ?? 0) + (m.toolCallId?.length ?? 0) + (m.toolName?.length ?? 0);
+      const imageCount = countImageParts(m);
+      if (imageCount > 0) {
+        chars += imageCount * IMAGE_ESTIMATE_CHARS;
+      }
       if (m.toolCalls && Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
         chars += JSON.stringify(m.toolCalls).length;
       }

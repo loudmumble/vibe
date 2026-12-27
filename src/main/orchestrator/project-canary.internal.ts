@@ -13,7 +13,7 @@
  * published `project-canary.ts` facade no-ops when this file is absent.
  */
 
-import { existsSync, readFileSync, statSync } from 'fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { resolve } from 'path';
 import { homedir } from 'os';
@@ -37,7 +37,71 @@ const GIT_REMOTE_CACHE_TTL_MS = 30_000;
 
 let seedsCache: { mtimeMs: number; size: number; data: SeedsData | null; checkedAt: number } | null = null;
 let warnedMissingSeeds = false;
-const gitRemoteCache = new Map<string, { value: string | null; expiresAt: number }>();
+const gitRemoteCache = new Map<string, { value: string; configSig: string; expiresAt: number }>();
+
+function statFileSig(filePath: string): string | null {
+  try {
+    const st = statSync(filePath);
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compute a lightweight signature over the repository's Git config files
+ * (including `.git` worktree/submodule pointer and global `.gitconfig`) so
+ * cached remote URLs are immediately invalidated if Git config changes.
+ * Returns null when the repo config cannot be verified.
+ */
+function readGitConfigSig(projectDir: string): string | null {
+  const dotGit = resolve(projectDir, '.git');
+  let gitDir = dotGit;
+  let dotGitSig = '';
+  try {
+    const lst = lstatSync(dotGit);
+    dotGitSig = `${lst.dev}:${lst.ino}:${lst.size}:${lst.mtimeMs}:${lst.ctimeMs}`;
+    if (lst.isFile()) {
+      const content = readFileSync(dotGit, 'utf8');
+      const m = /^gitdir:\s*(.+)$/m.exec(content);
+      if (!m) return null;
+      gitDir = resolve(projectDir, m[1].trim());
+    } else if (!lst.isDirectory() && !lst.isSymbolicLink()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const parts: string[] = [dotGitSig];
+  const localCfg = statFileSig(resolve(gitDir, 'config'));
+  let foundConfig = false;
+  if (localCfg) {
+    parts.push(`cfg=${localCfg}`);
+    foundConfig = true;
+  }
+
+  // Worktrees share `<commondir>/config`
+  try {
+    const commonDirRaw = readFileSync(resolve(gitDir, 'commondir'), 'utf8').trim();
+    if (commonDirRaw) {
+      const commonDir = resolve(gitDir, commonDirRaw);
+      const commonCfg = statFileSig(resolve(commonDir, 'config'));
+      if (commonCfg) {
+        parts.push(`common=${commonCfg}`);
+        foundConfig = true;
+      }
+    }
+  } catch {
+    // Not a linked worktree
+  }
+
+  if (!foundConfig) return null;
+
+  const globalCfgPath = process.env.GIT_CONFIG_GLOBAL || resolve(HOME, '.gitconfig');
+  parts.push(`global=${statFileSig(globalCfgPath) ?? 'none'}`);
+  return parts.join('|');
+}
 
 /**
  * Load and parse seeds.json. Returns null if unavailable.
@@ -237,9 +301,10 @@ export function checkToolUse(
   const remoteName = match.git_remote_name || 'origin';
   const remoteKey = `${projectDir}\0${remoteName}`;
   const now = Date.now();
+  const configSig = readGitConfigSig(projectDir);
   const cachedRemote = gitRemoteCache.get(remoteKey);
   let actualRemote: string | null;
-  if (cachedRemote && now < cachedRemote.expiresAt) {
+  if (configSig !== null && cachedRemote && cachedRemote.configSig === configSig && now < cachedRemote.expiresAt) {
     actualRemote = cachedRemote.value;
   } else {
     try {
@@ -250,7 +315,15 @@ export function checkToolUse(
     } catch (_e: unknown) {
       actualRemote = null;
     }
-    gitRemoteCache.set(remoteKey, { value: actualRemote, expiresAt: now + GIT_REMOTE_CACHE_TTL_MS });
+    if (configSig !== null && actualRemote) {
+      gitRemoteCache.set(remoteKey, {
+        value: actualRemote,
+        configSig,
+        expiresAt: now + GIT_REMOTE_CACHE_TTL_MS,
+      });
+    } else {
+      gitRemoteCache.delete(remoteKey);
+    }
   }
   if (!actualRemote) {
     return { allowed: true, projectId: match.id, projectName: match.name, projectStatus: match.status };

@@ -123,8 +123,9 @@ export class ProviderRegistry {
       this.cachedModels.delete(provider.id);
       previous.replace(this.discover(provider, previous.generation));
     } else if (this.cachedModels.has(provider.id)) {
+      const cached = this.cachedModels.get(provider.id);
       const lastRefresh = this.lastCatalogRefreshAt.get(provider.id) ?? 0;
-      if (Date.now() - lastRefresh >= 60_000) {
+      if (!cached || cached.length === 0 || Date.now() - lastRefresh >= 60_000) {
         void this.refreshProviderModels(provider.id);
       }
     }

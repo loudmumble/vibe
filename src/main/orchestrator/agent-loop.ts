@@ -46,6 +46,7 @@ import { extractFunctionTagToolCalls } from './tool-call-text';
 import { ToolRegistry } from './tool-registry';
 import type { ToolResult, ToolContext } from './tool-registry';
 import { SessionManager } from './session-manager';
+import { countImageParts, IMAGE_ESTIMATE_CHARS } from './image-parts';
 import { ModelManager } from './model-manager';
 import { ProviderRegistry } from './providers/registry';
 import { getAgent, getAgentSystemPrompt, cleanResponseText } from './agents';
@@ -871,6 +872,7 @@ export class AgentLoop {
       const estimateMessageChars = (m: {
         role?: string;
         content?: unknown;
+        contentParts?: unknown;
         toolCalls?: unknown;
         tool_calls?: unknown;
         toolCallId?: string;
@@ -882,6 +884,10 @@ export class AgentLoop {
           chars += m.content.length;
         } else if (m.content != null) {
           chars += JSON.stringify(m.content).length;
+        }
+        const imageCount = countImageParts(m);
+        if (imageCount > 0) {
+          chars += imageCount * IMAGE_ESTIMATE_CHARS;
         }
         const tc = m.tool_calls ?? m.toolCalls;
         if (tc) {

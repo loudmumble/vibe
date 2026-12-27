@@ -612,6 +612,7 @@ export class OllamaProvider implements AIProvider {
     let loadedCtxFromPs = 0;
     const requestedNumCtx = request.contextLength || 32768;
     const cachedResident =
+      this._singleGpuParallelEnabled &&
       this._psResidentCache &&
       this._psResidentCache.baseUrl === requestUrl &&
       this._psResidentCache.model === request.model &&

@@ -85,6 +85,7 @@ interface ProjectService {
 interface CachedProjectService extends ProjectService {
   configPath: string | undefined;
   configMtimeMs: number;
+  configDeps: Map<string, string>;
   lastUsedAt: number;
 }
 
@@ -99,6 +100,120 @@ function readMtimeMs(filePath: string | undefined): number {
   } catch {
     return -1;
   }
+}
+
+function readConfigSig(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function resolveExtendedConfigPath(baseDir: string, spec: string): string | null {
+  const tryCandidates = (p: string): string | null => {
+    const candidates = [p, `${p}.json`, path.join(p, 'tsconfig.json')];
+    for (const c of candidates) {
+      try {
+        if (fs.statSync(c).isFile()) return path.resolve(c);
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  };
+
+  if (spec.startsWith('.') || path.isAbsolute(spec)) {
+    return tryCandidates(path.resolve(baseDir, spec));
+  }
+
+  // Package specifier (e.g. "@tsconfig/node20/tsconfig.json" or "my-pkg/tsconfig.base")
+  let cur = path.resolve(baseDir);
+  for (let depth = 0; depth < 16; depth++) {
+    const found = tryCandidates(path.join(cur, 'node_modules', spec));
+    if (found) return found;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function collectConfigDeps(tsMod: typeof ts, configPath: string | undefined): Map<string, string> {
+  const deps = new Map<string, string>();
+  if (!configPath) return deps;
+
+  const visit = (cfgPath: string): void => {
+    const abs = path.resolve(cfgPath);
+    if (deps.has(abs)) return;
+    deps.set(abs, readConfigSig(abs));
+
+    const read = tsMod.readConfigFile(abs, tsMod.sys.readFile);
+    if (read.error || !read.config || typeof read.config !== 'object') return;
+    const ext = (read.config as { extends?: unknown }).extends;
+    const list = typeof ext === 'string' ? [ext] : Array.isArray(ext) ? ext : [];
+    const baseDir = path.dirname(abs);
+    for (const item of list) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      const next = resolveExtendedConfigPath(baseDir, item.trim());
+      if (next) {
+        visit(next);
+      } else {
+        // Record unresolved relative target so creating it later invalidates the cache
+        const fallback = path.resolve(baseDir, item.trim());
+        if (!deps.has(fallback)) deps.set(fallback, 'missing');
+      }
+    }
+  };
+
+  visit(configPath);
+  return deps;
+}
+
+function areConfigDepsFresh(configDeps: Map<string, string>): boolean {
+  for (const [depPath, prevSig] of configDeps.entries()) {
+    if (readConfigSig(depPath) !== prevSig) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function discoverProjectFiles(
+  tsMod: typeof ts,
+  resolvedCwd: string,
+  configPath: string | undefined,
+  ensureFile?: string,
+): { fileNames: string[]; parsedOptions?: ts.CompilerOptions } {
+  let fileNames: string[] = [];
+  let parsedOptions: ts.CompilerOptions | undefined;
+
+  if (configPath) {
+    const configFile = tsMod.readConfigFile(configPath, tsMod.sys.readFile);
+    if (!configFile.error && configFile.config) {
+      const parsed = tsMod.parseJsonConfigFileContent(
+        configFile.config,
+        tsMod.sys,
+        path.dirname(configPath),
+      );
+      parsedOptions = parsed.options;
+      fileNames = parsed.fileNames.filter((f) => fs.existsSync(f));
+    }
+  }
+
+  if (fileNames.length === 0) {
+    fileNames = walkSourceFiles(resolvedCwd);
+  }
+
+  if (ensureFile) {
+    const abs = path.resolve(resolvedCwd, ensureFile);
+    if (fs.existsSync(abs) && !fileNames.includes(abs)) {
+      fileNames.push(abs);
+    }
+  }
+
+  return { fileNames, parsedOptions };
 }
 
 export function clearProjectLanguageServiceCache(): void {
@@ -126,19 +241,18 @@ function createProjectLanguageService(cwd: string, ensureFile?: string): Project
     existing &&
     now - existing.lastUsedAt < PROJECT_SERVICE_IDLE_TTL_MS &&
     existing.configPath === configPath &&
-    existing.configMtimeMs === configMtimeMs
+    existing.configMtimeMs === configMtimeMs &&
+    areConfigDepsFresh(existing.configDeps)
   ) {
     existing.lastUsedAt = now;
     // Refresh LRU order
     projectServiceCache.delete(resolvedCwd);
     projectServiceCache.set(resolvedCwd, existing);
 
-    if (ensureFile) {
-      const abs = path.resolve(resolvedCwd, ensureFile);
-      if (fs.existsSync(abs) && !existing.fileNames.includes(abs)) {
-        existing.fileNames.push(abs);
-      }
-    }
+    // Refresh root-file membership in place so newly added/removed project files
+    // are visible to the cached LanguageService while keeping warm AST/type caches.
+    const { fileNames: freshFileNames } = discoverProjectFiles(tsMod, resolvedCwd, configPath, ensureFile);
+    existing.fileNames.splice(0, existing.fileNames.length, ...freshFileNames);
     return existing;
   }
 
@@ -151,46 +265,26 @@ function createProjectLanguageService(cwd: string, ensureFile?: string): Project
     projectServiceCache.delete(resolvedCwd);
   }
 
-  let compilerOptions: ts.CompilerOptions = {
-    target: tsMod.ScriptTarget.ES2022,
-    module: tsMod.ModuleKind.CommonJS,
-    moduleResolution: tsMod.ModuleResolutionKind.Node10,
-    allowJs: true,
-    checkJs: false,
-    strict: false,
-    noEmit: true,
-    skipLibCheck: true,
-    esModuleInterop: true,
-  };
-  let fileNames: string[] = [];
+  const configDeps = collectConfigDeps(tsMod, configPath);
+  const { fileNames, parsedOptions } = discoverProjectFiles(tsMod, resolvedCwd, configPath, ensureFile);
 
-  if (configPath) {
-    const configFile = tsMod.readConfigFile(configPath, tsMod.sys.readFile);
-    if (!configFile.error && configFile.config) {
-      const parsed = tsMod.parseJsonConfigFileContent(
-        configFile.config,
-        tsMod.sys,
-        path.dirname(configPath),
-      );
-      compilerOptions = {
-        ...parsed.options,
+  const compilerOptions: ts.CompilerOptions = parsedOptions
+    ? {
+        ...parsedOptions,
         noEmit: true,
         skipLibCheck: true,
+      }
+    : {
+        target: tsMod.ScriptTarget.ES2022,
+        module: tsMod.ModuleKind.CommonJS,
+        moduleResolution: tsMod.ModuleResolutionKind.Node10,
+        allowJs: true,
+        checkJs: false,
+        strict: false,
+        noEmit: true,
+        skipLibCheck: true,
+        esModuleInterop: true,
       };
-      fileNames = parsed.fileNames.filter((f) => fs.existsSync(f));
-    }
-  }
-
-  if (fileNames.length === 0) {
-    fileNames = walkSourceFiles(resolvedCwd);
-  }
-
-  if (ensureFile) {
-    const abs = path.resolve(resolvedCwd, ensureFile);
-    if (fs.existsSync(abs) && !fileNames.includes(abs)) {
-      fileNames = [...fileNames, abs];
-    }
-  }
 
   const host: ts.LanguageServiceHost = {
     getScriptFileNames: () => fileNames,
@@ -227,6 +321,7 @@ function createProjectLanguageService(cwd: string, ensureFile?: string): Project
     fileNames,
     configPath,
     configMtimeMs,
+    configDeps,
     lastUsedAt: now,
   };
 
