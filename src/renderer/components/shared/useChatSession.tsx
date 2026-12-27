@@ -33,6 +33,7 @@ interface RawEvent {
   requestId?: string;
   accumulated?: string;
   delta?: string;
+  data?: { subType?: string };
   toolCallId?: string;
   toolId?: string;
   name?: string;
@@ -117,6 +118,20 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
           }
           if (!ev.requestId || !rootRequestIdRef.current || ev.requestId === rootRequestIdRef.current) {
             commitCurrent();
+          }
+          break;
+        }
+        case 'custom': {
+          if (
+            ev.data?.subType === 'attempt_reset' &&
+            (!ev.requestId || !rootRequestIdRef.current || ev.requestId === rootRequestIdRef.current)
+          ) {
+            if (rafRef.current !== null) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+            }
+            current.current = null;
+            setTick(t => t + 1);
           }
           break;
         }

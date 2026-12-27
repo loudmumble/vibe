@@ -289,9 +289,24 @@ export function detectSandboxBackends(forceRefresh = false): SandboxDetectionRes
     details,
   };
 
+  let cacheExpiresAt = now + DETECTION_CACHE_TTL_MS;
+  if (!forceRefresh) {
+    for (const [key, entry] of directProbeCache.entries()) {
+      if (now >= entry.expiresAt) {
+        directProbeCache.delete(key);
+        continue;
+      }
+      if (!entry.available && entry.expiresAt < cacheExpiresAt) {
+        // Preserve the original outage-window expiry rather than letting a later
+        // non-forced full probe extend negative availability past the first probe.
+        cacheExpiresAt = entry.expiresAt;
+      }
+    }
+  }
+
   cachedDetection = {
     result,
-    expiresAt: now + DETECTION_CACHE_TTL_MS,
+    expiresAt: cacheExpiresAt,
   };
 
   return {

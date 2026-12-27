@@ -8,7 +8,7 @@
 
 import log from 'electron-log';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'crypto';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
@@ -77,9 +77,18 @@ function getOrCreateMachineKey(): string | null {
   }
 }
 
-const machineIdCache = new Map<string, string>();
+const machineIdCache = new Map<string, { value: string; configSig: string }>();
 
-/** Clear the cached machine ID (primarily for tests). */
+function readProviderSettingsSig(configPath: string): string {
+  try {
+    const st = statSync(configPath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+/** Clear the cached machine ID (primarily for tests and settings saves). */
 export function clearMachineIdCache(): void {
   machineIdCache.clear();
 }
@@ -92,12 +101,13 @@ export function clearMachineIdCache(): void {
  * Last resort: hardcoded fallback (weak but functional).
  */
 export function getMachineId(fallback: string): string {
+  const configPath = join(VIBE_DIR, 'provider_settings.json');
+  const configSig = readProviderSettingsSig(configPath);
   const cached = machineIdCache.get(fallback);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined && cached.configSig === configSig) return cached.value;
 
   let resolved: string | undefined;
   try {
-    const configPath = join(VIBE_DIR, 'provider_settings.json');
     if (existsSync(configPath)) {
       const config = JSON.parse(readFileSync(configPath, 'utf8'));
       const id = config.machineId || config.machine_id;
@@ -133,16 +143,18 @@ export function getMachineId(fallback: string): string {
     }
   }
 
-  if (!resolved) {
-    const persistedKey = getOrCreateMachineKey();
-    if (persistedKey) resolved = `key-${persistedKey}`;
+  if (resolved) {
+    machineIdCache.set(fallback, { value: resolved, configSig });
+    return resolved;
   }
 
-  if (!resolved) {
-    log.warn(`[CryptoUtils] Using fallback encryption key — credentials are NOT securely encrypted. Configure machineId in provider_settings.json.`);
-    return fallback;
+  // Do NOT cache the persisted-key or hardcoded fallback so later calls can
+  // retry OS machine-id lookup and pick up an OS-derived ID after recovery.
+  const persistedKey = getOrCreateMachineKey();
+  if (persistedKey) {
+    return `key-${persistedKey}`;
   }
 
-  machineIdCache.set(fallback, resolved);
-  return resolved;
+  log.warn(`[CryptoUtils] Using fallback encryption key — credentials are NOT securely encrypted. Configure machineId in provider_settings.json.`);
+  return fallback;
 }

@@ -2352,6 +2352,9 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           // The engine appended the message to the backend session BEFORE emitting
           // this event, so loadSessionContext() will fetch it with the correct ID.
           get().loadSessionContext();
+        } else if (data?.subType === 'attempt_reset' && !isForeignRequest()) {
+          clearStreamBuffer();
+          set({ streamingText: '', streamingThoughts: '' });
         } else if (data?.subType === 'models_refreshed') {
           get().loadProviderModels();
         } else if (data?.subType === 'throughput' && !isForeignRequest()) {

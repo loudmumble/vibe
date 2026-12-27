@@ -1248,6 +1248,14 @@ export class MythosAgentLoop {
               } else if (chunk.type === 'citations' && chunk.citations?.length) {
                 this.emit({ type: 'citations', requestId, citations: chunk.citations });
               } else if (chunk.type === 'tool_calls') {
+                const safeProse = textRedactor.drainSafeProse();
+                if (safeProse) {
+                  this.emit({ type: 'text', requestId, delta: safeProse }, true);
+                }
+                const safeThoughtProse = thoughtRedactor.drainSafeProse();
+                if (safeThoughtProse) {
+                  this.emit({ type: 'thought_delta', requestId, delta: safeThoughtProse }, true);
+                }
                 if (firstOutputMs === null) firstOutputMs = Date.now();
                 const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
                   id: tc.id,

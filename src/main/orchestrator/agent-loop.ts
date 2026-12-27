@@ -2084,7 +2084,7 @@ export class AgentLoop {
       registry: this.providerRegistry,
       onFallback: (notice) => {
         if (!silent) {
-          this.emit({ type: 'text', requestId, accumulated: '' });
+          this.emit({ type: 'custom', requestId, data: { subType: 'attempt_reset' } });
           this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         }
@@ -2101,7 +2101,6 @@ export class AgentLoop {
         streamStartMs = Date.now();
         let chunkCount = 0;
         let lastTaskParseAt = 0;
-        let lastParsedTasks: Array<{ id: string; content: string; status: TaskItemStatus }> | null = null;
         const textRedactor = new StreamDeltaRedactor();
         const thoughtRedactor = new StreamDeltaRedactor();
         const flushRedactors = () => {
@@ -2134,7 +2133,8 @@ export class AgentLoop {
                     muxManager.socketClient.request('pane.send_text', { pane_id: this.activeMuxPaneId, text: chunk.text.replace(/\n/g, '\r\n') }).catch(() => {});
                   }
                   // Real-time task list parsing: throttled to completed lines / closing tags
-                  // (and persisted once after streaming finishes instead of every token).
+                  // and persisted immediately on hash changes so aborts/errors never lose
+                  // emitted progress and unchanged lists never overwrite user clears.
                   const now = Date.now();
                   if (
                     (chunk.text.includes('\n') || chunk.text.includes('</task_list>')) &&
@@ -2152,9 +2152,9 @@ export class AgentLoop {
                         log.debug(`[TaskList:stream] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
                         if (taskHash !== lastTaskHash) {
                           lastTaskHash = taskHash;
-                          lastParsedTasks = parsedTasks;
                           log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
                           this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
+                          this._persistTasks(parsedTasks);
                         } else {
                           log.debug(`[TaskList:stream] Skipped - hash unchanged`);
                         }
@@ -2214,13 +2214,10 @@ export class AgentLoop {
               const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
               if (taskHash !== lastTaskHash) {
                 lastTaskHash = taskHash;
-                lastParsedTasks = parsedTasks;
                 this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
+                this._persistTasks(parsedTasks);
               }
             }
-          }
-          if (lastParsedTasks && lastParsedTasks.length > 0) {
-            this._persistTasks(lastParsedTasks);
           }
         }
       },

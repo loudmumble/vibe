@@ -450,14 +450,12 @@ export class StreamDeltaRedactor {
         return '';
       }
       const retainedPrefix = this.buffer.slice(0, splitIdx);
-      const windowStart = Math.max(0, splitIdx - 512);
-      const tailWindow = this.buffer.slice(windowStart, splitIdx);
 
-      const authMatch = OPEN_AUTH_HEADER_RE.exec(tailWindow);
+      const authMatch = OPEN_AUTH_HEADER_RE.exec(retainedPrefix);
       const assignMatch = OPEN_SECRET_ASSIGNMENT_RE.exec(retainedPrefix);
       let openStart = splitIdx;
-      if (authMatch && windowStart + authMatch.index < openStart) {
-        openStart = windowStart + authMatch.index;
+      if (authMatch && authMatch.index < openStart) {
+        openStart = authMatch.index;
       }
       if (assignMatch && assignMatch.index < openStart) {
         openStart = assignMatch.index;
@@ -465,9 +463,9 @@ export class StreamDeltaRedactor {
       splitIdx = openStart;
 
       if (splitIdx === 0) {
-        // Allow open quoted secret assignments up to 8 KiB (matching PEM hold)
-        // so long multi-word quoted values stay intact until the closing quote arrives.
-        const maxHoldLimit = assignMatch ? 8192 : hold + 512;
+        // Allow open authorization headers and quoted secret assignments up to 8 KiB
+        // (matching PEM hold) so split header/value pairs stay intact until redaction.
+        const maxHoldLimit = authMatch || assignMatch ? 8192 : hold + 512;
         if (this.buffer.length > maxHoldLimit) {
           return this.redactForcedCut(hold);
         }
@@ -515,6 +513,73 @@ export class StreamDeltaRedactor {
 
     const head = this.buffer.slice(0, splitIdx);
     this.buffer = this.buffer.slice(splitIdx);
+    return redactSecrets(head);
+  }
+
+  /**
+   * Drain held ordinary prose at a nonterminal boundary (e.g. before emitting
+   * a `tool_calls` event) while retaining any open PEM block, authorization
+   * header, secret assignment, or partial secret/credential token so text
+   * arriving after the tool event still redacts cleanly.
+   */
+  drainSafeProse(): string {
+    if (!this.buffer) return '';
+    if (!globalRedactionEnabled) {
+      const tail = this.buffer;
+      this.buffer = '';
+      return tail;
+    }
+    if (hasWhitespaceRuntimeSecret) {
+      return '';
+    }
+
+    let safeEnd = this.buffer.length;
+
+    // 1. Retain any incomplete PEM block
+    const pemStart = this.buffer.lastIndexOf('-----BEGIN ');
+    if (pemStart !== -1 && !/-----END [A-Z0-9 ]*-----/.test(this.buffer.slice(pemStart))) {
+      safeEnd = Math.min(safeEnd, pemStart);
+    }
+
+    // 2. Retain any open authorization header or secret assignment in the buffer
+    const prefix = this.buffer.slice(0, safeEnd);
+    const authMatch = OPEN_AUTH_HEADER_RE.exec(prefix);
+    if (authMatch && authMatch.index < safeEnd) {
+      safeEnd = authMatch.index;
+    }
+    const assignMatch = OPEN_SECRET_ASSIGNMENT_RE.exec(prefix);
+    if (assignMatch && assignMatch.index < safeEnd) {
+      safeEnd = assignMatch.index;
+    }
+
+    // 3. Retain trailing non-whitespace token if it looks like a partial secret/credential
+    // or prefix of a registered runtime secret.
+    if (safeEnd > 0) {
+      const candidate = this.buffer.slice(0, safeEnd);
+      let wsIdx = -1;
+      for (let i = candidate.length - 1; i >= 0; i--) {
+        const ch = candidate.charCodeAt(i);
+        if (ch === 32 || ch === 10 || ch === 9 || ch === 13) {
+          wsIdx = i;
+          break;
+        }
+      }
+      const tailTokenStart = wsIdx + 1;
+      const tailToken = candidate.slice(tailTokenStart);
+      if (tailToken.length > 0) {
+        const looksLikeSecretPrefix =
+          /^(?:sk[-_]|rk[-_]|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|hf_|AKIA|AIza|eyJ|-----)|:\/\/|[:=]|^(?:Bearer|Basic|Token)$/i.test(tailToken) ||
+          /^[A-Za-z0-9._~+/=-]{16,}$/.test(tailToken) ||
+          cachedSortedRuntimeSecrets.some(([sec]) => sec.startsWith(tailToken) || tailToken.startsWith(sec.slice(0, Math.min(4, sec.length))));
+        if (looksLikeSecretPrefix) {
+          safeEnd = Math.min(safeEnd, tailTokenStart);
+        }
+      }
+    }
+
+    if (safeEnd <= 0) return '';
+    const head = this.buffer.slice(0, safeEnd);
+    this.buffer = this.buffer.slice(safeEnd);
     return redactSecrets(head);
   }
 

@@ -19,7 +19,7 @@ import log from 'electron-log';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
-import { encrypt, decrypt, getMachineId } from '../crypto-utils';
+import { encrypt, decrypt, getMachineId, clearMachineIdCache } from '../crypto-utils';
 import { DEFAULT_OLLAMA_URL } from './providers/types';
 import { createDefaultProviderSettings } from './providers/registry';
 import type { ProviderId, ProviderSettings, ProviderConfig } from './types';
@@ -303,12 +303,14 @@ export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
       sealed.goalWorkflowConfig = normalizeGoalWorkflowConfig(sealed.goalWorkflowConfig);
     }
     writeFileSync(PROVIDER_SETTINGS_PATH, JSON.stringify(sealed, null, 2), { encoding: 'utf-8', mode: 0o600 });
-    // Invalidate in-memory cache so the next loadProviderSettings() reads the exact
-    // persisted file from disk (including versioned migrations and sealed secret round-trip).
+    // Invalidate in-memory caches so the next loadProviderSettings() and getMachineId()
+    // read the exact persisted file (including any updated machineId).
     cachedSettings = null;
+    clearMachineIdCache();
     return true;
   } catch (err: unknown) {
     cachedSettings = null;
+    clearMachineIdCache();
     const msg = err instanceof Error ? err.message : String(err);
     log.error('[settings-persistence] Failed to save provider settings:', msg);
     return false;

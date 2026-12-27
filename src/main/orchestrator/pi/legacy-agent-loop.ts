@@ -799,6 +799,7 @@ export class LegacyAgentLoop {
         authorModel: modelName,
         signal,
         runAuthorTurn: async (remediationPrompt) => {
+          await ensurePreEditCheckpoint();
           const prevTextLen = this.sessionManager.buildSessionContext().messages.length;
           const remediationCap = Math.min(8, maxIterations);
           await this.run({

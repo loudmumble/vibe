@@ -176,7 +176,12 @@ function resolveExtendedConfigPath(baseDir: string, spec: string): ResolvedExten
     const candidateBase = subPath ? path.join(pkgDir, subPath) : pkgDir;
 
     if (!subPath) {
-      // 1. Package root: check package.json "tsconfig" field, then <pkgDir>/tsconfig.json
+      // 1. Bare specifier: probe direct file / .json in node_modules first
+      // (e.g. node_modules/shared-config.json), then package.json "tsconfig" / tsconfig.json.
+      const directBare = tryFileOrJson(candidateBase);
+      if (directBare) {
+        return { configPath: directBare, extraDeps };
+      }
       const fromPkg = resolvePackageJsonTsconfig(pkgDir);
       if (isFilePath(fromPkg.pkgJsonPath)) {
         extraDeps.push(fromPkg.pkgJsonPath);

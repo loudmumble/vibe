@@ -722,6 +722,7 @@ export class PiAgentLoop {
         return new StreamingToolExecutor({
           signal,
           isParallelSafe: (name, tc) => {
+            if (hooksEngine.hasActiveToolHooks(this.cwd)) return false;
             const normalized = this.toolRegistry.normalizeToolName(name);
             if (!isParallelSafeTool(normalized)) return false;
             const parsed = parseToolArguments(tc.function.arguments, name);

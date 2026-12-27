@@ -41,7 +41,8 @@ function makeToolCtx(cwd: string): ToolContext {
 
 describe('PR #42 code-review regression tests', () => {
   const tmpDirs: string[] = [];
-  const originalHome = process.env.HOME;
+  const homeEnvKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  const originalHome = process.env[homeEnvKey];
 
   beforeEach(() => {
     setSecretRedactionEnabled(true);
@@ -51,9 +52,9 @@ describe('PR #42 code-review regression tests', () => {
 
   afterEach(() => {
     if (originalHome === undefined) {
-      delete process.env.HOME;
+      delete process.env[homeEnvKey];
     } else {
-      process.env.HOME = originalHome;
+      process.env[homeEnvKey] = originalHome;
     }
     vi.restoreAllMocks();
     clearProjectLanguageServiceCache();
@@ -142,7 +143,7 @@ describe('PR #42 code-review regression tests', () => {
       tmpDirs.push(fakeHome);
       const vibeDir = path.join(fakeHome, '.vibe');
       fs.mkdirSync(vibeDir, { mode: 0o700, recursive: true });
-      process.env.HOME = fakeHome;
+      process.env[homeEnvKey] = fakeHome;
 
       const targetPath = path.join(vibeDir, 'sandbox-real.json');
       const linkPath = path.join(vibeDir, 'sandbox.json');
@@ -621,7 +622,7 @@ describe('PR #42 code-review regression tests', () => {
     it('setSandboxConfig invalidates cache so concurrent external edits are picked up on next read', () => {
       const fakeHome = makeTmpDir('vibe-sbx-inval-');
       tmpDirs.push(fakeHome);
-      process.env.HOME = fakeHome;
+      process.env[homeEnvKey] = fakeHome;
 
       setSandboxConfig({ backend: 'bwrap', allowNetworkInAgent: true });
       const cfgPath = path.join(fakeHome, '.vibe', 'sandbox.json');
@@ -637,6 +638,50 @@ describe('PR #42 code-review regression tests', () => {
         allowNetworkInAgent: false,
       });
     });
+
+    it('StreamDeltaRedactor holds long padded Authorization headers and drainSafeProse emits prose while retaining open secrets', () => {
+      // 1. Long padded Authorization header (>512 chars of spaces) stays buffered and redacted
+      const longAuthRedactor = new StreamDeltaRedactor();
+      const pad = ' '.repeat(600);
+      expect(longAuthRedactor.push(`Authorization:${pad}Bearer `)).toBe('');
+      const finalOut = longAuthRedactor.push('super_secret_token_xyz123\n') + longAuthRedactor.flush();
+      expect(finalOut).not.toContain('super_secret_token_xyz123');
+      expect(finalOut).toContain('***[REDACTED]');
+
+      // 2. drainSafeProse drains held trailing prose without losing open secret context
+      const proseRedactor = new StreamDeltaRedactor();
+      const p1 = proseRedactor.push('Checking the file now.');
+      const drained = proseRedactor.drainSafeProse();
+      expect(p1 + drained).toBe('Checking the file now.');
+
+      const secretRedactor = new StreamDeltaRedactor();
+      const beforeTool = secretRedactor.push('Header: Authorization: Bearer ');
+      expect(beforeTool).toBe('Header:');
+      expect(secretRedactor.drainSafeProse()).toBe('');
+      const afterTool = secretRedactor.push('split_across_tool_secret_999\n') + secretRedactor.flush();
+      expect(beforeTool + afterTool).not.toContain('split_across_tool_secret_999');
+      expect(beforeTool + afterTool).toContain('Header: Authorization: Bearer ***[REDACTED]');
+    });
+
+    it('code-intelligence resolves bare node_modules/<name>.json config files and invalidates on edits', () => {
+      const dir = makeTmpDir('vibe-ci-bare-nm-');
+      tmpDirs.push(dir);
+      const nmDir = path.join(dir, 'node_modules');
+      fs.mkdirSync(nmDir, { recursive: true });
+      const sharedCfg = path.join(nmDir, 'shared-config.json');
+      fs.writeFileSync(sharedCfg, JSON.stringify({ compilerOptions: { strictNullChecks: false } }));
+      fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ extends: 'shared-config' }));
+      const srcFile = path.join(dir, 'index.ts');
+      fs.writeFileSync(srcFile, 'export const v: string = null;\n');
+
+      expect(runQuickFileDiagnostics(srcFile, dir)).toBeNull();
+
+      fs.writeFileSync(sharedCfg, JSON.stringify({ compilerOptions: { strictNullChecks: true } }));
+      const diag = runQuickFileDiagnostics(srcFile, dir);
+      expect(diag).not.toBeNull();
+      expect(diag).toContain('TS2322');
+    });
   });
 });
+
 
