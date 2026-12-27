@@ -350,7 +350,6 @@ export function buildStaticHarnessPromptBlocks(params: {
   cwd: string;
   goalContract?: GoalContract | null;
   goalWorkflowConfig?: Partial<GoalWorkflowConfig>;
-  goalEnrichmentBlock?: string | null;
   icmStageContext?: IcmStageRunContext | null;
 }): string[] {
   const blocks: string[] = [];
@@ -364,13 +363,6 @@ export function buildStaticHarnessPromptBlocks(params: {
   if (params.goalContract) {
     blocks.push(formatPinnedGoalBlock(params.goalContract));
     blocks.push(buildGoalExecutionProtocol(params.goalContract, goalConfig));
-    const enrichment =
-      params.goalEnrichmentBlock !== undefined
-        ? params.goalEnrichmentBlock
-        : buildAutoEnrichmentBundle(params.cwd, params.goalContract, goalConfig);
-    if (enrichment) {
-      blocks.push(enrichment);
-    }
   }
 
   if (params.icmStageContext) {
@@ -402,9 +394,18 @@ export function buildHarnessPromptContext<
         cwd: params.cwd,
         goalContract: params.goalContract,
         goalWorkflowConfig: params.goalWorkflowConfig,
-        goalEnrichmentBlock: params.goalEnrichmentBlock,
         icmStageContext: params.icmStageContext,
       });
+
+  if (params.goalContract) {
+    const enrichment =
+      params.goalEnrichmentBlock !== undefined
+        ? params.goalEnrichmentBlock
+        : buildAutoEnrichmentBundle(params.cwd, params.goalContract, goalConfig);
+    if (enrichment) {
+      supplementaryBlocks.push(enrichment);
+    }
+  }
 
   if (params.planMode) {
     supplementaryBlocks.push(PLAN_MODE_PROMPT_BLOCK);

@@ -102,8 +102,7 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
     let rafId: number | null = null;
     const pendingPreviews = new Map<string, { accumulated?: string; delta: string }>();
 
-    const flushPreviews = () => {
-      rafId = null;
+    const applyPendingPreviews = () => {
       if (pendingPreviews.size === 0) return;
       const batch = new Map(pendingPreviews);
       pendingPreviews.clear();
@@ -120,9 +119,18 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
       );
     };
 
+    const onFrame = () => {
+      rafId = null;
+      applyPendingPreviews();
+    };
+
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       if (ev.type === 'slot_status' && ev.slot) {
-        flushPreviews();
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        applyPendingPreviews();
         const updated = ev.slot as unknown as ParallelSlotView;
         setSlots((prev) => {
           const exists = prev.some((s) => s.slotId === updated.slotId);
@@ -145,10 +153,10 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
           });
         }
         if (rafId === null) {
+          // Leading-edge flush for 0ms first-chunk latency, then coalesce bursts to 1/frame.
+          applyPendingPreviews();
           if (typeof requestAnimationFrame === 'function') {
-            rafId = requestAnimationFrame(flushPreviews);
-          } else {
-            flushPreviews();
+            rafId = requestAnimationFrame(onFrame);
           }
         }
       }

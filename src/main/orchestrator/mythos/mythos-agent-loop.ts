@@ -338,7 +338,6 @@ export class MythosAgentLoop {
       cwd: this.cwd,
       goalContract: runGoalContract,
       goalWorkflowConfig: runGoalConfig,
-      goalEnrichmentBlock: options.goalEnrichmentBlock,
       icmStageContext: this.currentIcmStageContext,
     });
     this.runMemoryBlock = this.currentIcmStageContext

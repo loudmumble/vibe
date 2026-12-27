@@ -56,7 +56,7 @@ describe('Phase 2 prompt caching & local KV-cache preservation', () => {
         { role: 'system', content: 'System prompt.' },
         { role: 'user', content: 'Read file' },
         { role: 'assistant', content: '', toolCalls: [{ id: 'tc_1', name: 'read_file', arguments: { path: 'a.ts' } }] },
-        { role: 'tool', toolCallId: 'tc_1', content: 'export const x = 42;' },
+        { role: 'tool', toolCallId: 'tc_1', content: 'export const x = 42;\n'.repeat(10) },
       ],
     };
 

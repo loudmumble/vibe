@@ -160,8 +160,7 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
     let arenaRafId: number | null = null;
     const pendingArenaPreviews = new Map<string, { accumulated?: string; delta: string }>();
 
-    const flushArenaPreviews = () => {
-      arenaRafId = null;
+    const applyArenaPreviews = () => {
       if (pendingArenaPreviews.size === 0) return;
       const batch = new Map(pendingArenaPreviews);
       pendingArenaPreviews.clear();
@@ -187,6 +186,11 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
       });
     };
 
+    const onArenaFrame = () => {
+      arenaRafId = null;
+      applyArenaPreviews();
+    };
+
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       const currentRuns = arenaRunsRef.current;
       const entry = Object.entries(currentRuns).find(([, r]) => r.slotId === ev.slotId);
@@ -194,7 +198,11 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
       const [contenderId] = entry;
 
       if (ev.type === 'slot_status' && ev.slot) {
-        flushArenaPreviews();
+        if (arenaRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(arenaRafId);
+          arenaRafId = null;
+        }
+        applyArenaPreviews();
         const slot = ev.slot as { status?: ArenaContenderRunState['status']; error?: string; outputPreview?: string };
         const nextStatus = slot.status ?? 'running';
         const nextRuns: Record<string, ArenaContenderRunState> = {
@@ -234,10 +242,9 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
           });
         }
         if (arenaRafId === null) {
+          applyArenaPreviews();
           if (typeof requestAnimationFrame === 'function') {
-            arenaRafId = requestAnimationFrame(flushArenaPreviews);
-          } else {
-            flushArenaPreviews();
+            arenaRafId = requestAnimationFrame(onArenaFrame);
           }
         }
       }

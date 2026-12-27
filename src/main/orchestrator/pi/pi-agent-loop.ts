@@ -493,7 +493,6 @@ export class PiAgentLoop {
       cwd: this.cwd,
       goalContract: runGoalContract,
       goalWorkflowConfig: options.goalWorkflowConfig,
-      goalEnrichmentBlock: options.goalEnrichmentBlock,
       icmStageContext: options.icmStageContext ?? null,
     });
     const runMemoryBlock = options.icmStageContext
@@ -642,7 +641,7 @@ export class PiAgentLoop {
         compactionMode,
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
-        goalEnrichmentBlock: options.goalEnrichmentBlock,
+        goalEnrichmentBlock: iteration === 1 ? options.goalEnrichmentBlock : null,
         icmStageContext: options.icmStageContext ?? null,
         precomputedStaticBlocks: staticBlocks,
       });

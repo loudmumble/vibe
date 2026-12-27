@@ -252,18 +252,33 @@ export class AnthropicProvider implements AIProvider {
       }
 
       // Breakpoint 4 (Anthropic allows up to 4): when the final message is a user
-      // turn carrying tool_result blocks, cache it on Turn T so Turn T+1 reads the
-      // tool outputs from cache instead of re-prefilling them one turn late.
+      // Breakpoint 4: When the final message in a multi-turn tool loop (or carrying
+      // substantial/multiple tool_result blocks) is a user tool_result turn, cache it
+      // on Turn T so Turn T+1 reads the tool outputs from cache instead of re-prefilling
+      // them one turn late (avoiding cache-write overhead on tiny single-turn results).
       const finalMsg = messages[messages.length - 1];
       if (
         finalMsg.role === 'user' &&
         Array.isArray(finalMsg.content) &&
-        finalMsg.content.length > 0 &&
-        finalMsg.content.some((b) => b.type === 'tool_result')
+        finalMsg.content.length > 0
       ) {
-        const lastBlock = finalMsg.content[finalMsg.content.length - 1];
-        if (lastBlock.type === 'text' || lastBlock.type === 'tool_result' || lastBlock.type === 'image' || lastBlock.type === 'document') {
-          lastBlock.cache_control = { type: 'ephemeral' };
+        let toolResultCount = 0;
+        let toolResultChars = 0;
+        for (const b of finalMsg.content) {
+          if (b.type === 'tool_result') {
+            toolResultCount++;
+            if (typeof b.content === 'string') {
+              toolResultChars += b.content.length;
+            } else if (Array.isArray(b.content)) {
+              toolResultChars += 256;
+            }
+          }
+        }
+        if (toolResultCount > 0 && (messages.length >= 4 || toolResultCount >= 2 || toolResultChars >= 128)) {
+          const lastBlock = finalMsg.content[finalMsg.content.length - 1];
+          if (lastBlock.type === 'text' || lastBlock.type === 'tool_result' || lastBlock.type === 'image' || lastBlock.type === 'document') {
+            lastBlock.cache_control = { type: 'ephemeral' };
+          }
         }
       }
     }
