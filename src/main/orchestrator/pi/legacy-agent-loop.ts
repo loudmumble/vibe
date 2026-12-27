@@ -56,7 +56,7 @@ import {
 } from '../tools/tool-search';
 import { checkpointManager } from '../checkpoint-manager';
 import { resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
-import { redactStreamEvent } from '../secret-redactor';
+import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
 import { bumpContextGeneration, clearCacheClock, recordCacheEvent } from '../prompt-cache-clock';
 import { subagentStore } from '../subagent-store';
@@ -416,22 +416,39 @@ export class LegacyAgentLoop {
       let responseText = '';
       let toolCalls: ToolCallRef[] = [];
       let iterDoneReason: string | undefined;
+      let lastTaskParseAt = 0;
+      let pendingPersistTasks: Array<{ id: string; content: string; status: 'pending' | 'in_progress' | 'completed' | 'aborted' }> | null = null;
       try {
         const result = await this.callProvider(
           provider, providerMessages, modelName, agent, requestId, signal,
-          (update: { type: string; accumulated?: string; toolCalls?: ToolCallRef[] }) => {
+          (update: { type: string; delta?: string; accumulated?: string; rawChunk?: string; toolCalls?: ToolCallRef[] }) => {
             if (update.type === 'text') {
-              this.emit({ type: 'text', requestId, accumulated: update.accumulated ?? '' });
-              // Real-time task list parsing
-              const txt = update.accumulated ?? '';
-              if (txt.includes('<task_list>') || MD_CHECKBOX_REGEX.test(txt)) {
-                const tasks = AgentLoop.parseTaskList(txt);
-                if (tasks.length > 0) {
-                  const hash = tasks.map(t => t.id + t.status).join('|');
-                  if (hash !== lastTaskHash) {
-                    lastTaskHash = hash;
-                    this.emit({ type: 'task_update', requestId, agentId, model: modelName, tasks });
-                    this._persistTasks(tasks, lastTaskHash);
+              if (update.delta !== undefined) {
+                if (update.delta.length > 0) {
+                  this.emit({ type: 'text', requestId, delta: update.delta }, true);
+                }
+              } else if (update.accumulated !== undefined) {
+                this.emit({ type: 'text', requestId, accumulated: update.accumulated });
+              }
+              // Real-time task list parsing (throttled to completed lines / closing tags)
+              const rawChunk = update.rawChunk ?? update.delta ?? '';
+              const now = Date.now();
+              if (
+                update.accumulated &&
+                (rawChunk.includes('\n') || rawChunk.includes('</task_list>')) &&
+                now - lastTaskParseAt >= 250
+              ) {
+                lastTaskParseAt = now;
+                const txt = update.accumulated;
+                if (txt.includes('<task_list>') || MD_CHECKBOX_REGEX.test(txt)) {
+                  const tasks = AgentLoop.parseTaskList(txt);
+                  if (tasks.length > 0) {
+                    const hash = tasks.map(t => t.id + t.status).join('|');
+                    if (hash !== lastTaskHash) {
+                      lastTaskHash = hash;
+                      pendingPersistTasks = tasks;
+                      this.emit({ type: 'task_update', requestId, agentId, model: modelName, tasks });
+                    }
                   }
                 }
               }
@@ -446,6 +463,21 @@ export class LegacyAgentLoop {
         iterDoneReason = result.doneReason;
         if (result.usage) lastResponseUsage = result.usage;
         this.consecutiveErrorCount = 0;
+
+        if (responseText && (responseText.includes('<task_list>') || MD_CHECKBOX_REGEX.test(responseText))) {
+          const tasks = AgentLoop.parseTaskList(responseText);
+          if (tasks.length > 0) {
+            const hash = tasks.map(t => t.id + t.status).join('|');
+            if (hash !== lastTaskHash) {
+              lastTaskHash = hash;
+              pendingPersistTasks = tasks;
+              this.emit({ type: 'task_update', requestId, agentId, model: modelName, tasks });
+            }
+          }
+        }
+        if (pendingPersistTasks && pendingPersistTasks.length > 0) {
+          this._persistTasks(pendingPersistTasks, lastTaskHash);
+        }
 
         if (responseText.trim().length === 0 && toolCalls.length === 0 && result.thoughts && result.thoughts.trim().length > 0) {
           log.info('[Pi] Model produced thinking but no text/tools — surfacing thoughts as response');
@@ -943,7 +975,7 @@ export class LegacyAgentLoop {
     agent: AgentDefinition,
     requestId: string,
     signal?: AbortSignal,
-    updateCallback?: (update: { type: string; accumulated?: string; toolCalls?: ToolCallRef[] }) => void,
+    updateCallback?: (update: { type: string; delta?: string; accumulated?: string; rawChunk?: string; toolCalls?: ToolCallRef[] }) => void,
     activeTools?: ToolDefinition[],
   ) {
     const toolParamsToSchema = (params: ToolParameter[]): JsonSchemaObject => {
@@ -1062,36 +1094,61 @@ export class LegacyAgentLoop {
           effectiveProviderId = activePid;
           effectiveModel = activeMod;
           streamStartMs = Date.now();
-          const attemptReq = activeMod === requestObj.model ? requestObj : { ...requestObj, model: activeMod };
-          for await (const chunk of activeProv.stream(attemptReq)) {
-            if (signal?.aborted) break;
-
-            if (chunk.type === 'text') {
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              responseText += chunk.text;
-              updateCallback?.({ type: 'text', accumulated: responseText });
-            } else if (chunk.type === 'thinking') {
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              accumulatedThoughts += chunk.text;
-              this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
-            } else if (chunk.type === 'citations' && chunk.citations?.length) {
-              this.emit({ type: 'citations', requestId, citations: chunk.citations });
-            } else if (chunk.type === 'tool_calls') {
-              if (firstOutputMs === null) firstOutputMs = Date.now();
-              const newCalls = chunk.toolCalls.map(tc => ({
-                id: tc.id,
-                function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
-              }));
-              toolCalls.push(...newCalls);
-              updateCallback?.({ type: 'tool_calls', toolCalls });
-            } else if (chunk.type === 'done') {
-              if (chunk.usage) {
-                usage = { ...chunk.usage };
-              }
-              if (chunk.doneReason) doneReason = chunk.doneReason;
-            } else if (chunk.type === 'error') {
-              throw new Error(chunk.error || 'Provider stream error');
+          const textRedactor = new StreamDeltaRedactor();
+          const thoughtRedactor = new StreamDeltaRedactor();
+          const flushRedactors = () => {
+            const remText = textRedactor.flush();
+            if (remText) {
+              updateCallback?.({ type: 'text', delta: remText, accumulated: responseText, rawChunk: '' });
             }
+            const remThought = thoughtRedactor.flush();
+            if (remThought) {
+              this.emit({ type: 'thought_delta', requestId, delta: remThought }, true);
+            }
+          };
+          const attemptReq = activeMod === requestObj.model ? requestObj : { ...requestObj, model: activeMod };
+          try {
+            for await (const chunk of activeProv.stream(attemptReq)) {
+              if (signal?.aborted) break;
+
+              if (chunk.type === 'text') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                responseText += chunk.text;
+                const safeDelta = textRedactor.push(chunk.text);
+                if (safeDelta || chunk.text.includes('\n') || chunk.text.includes('</task_list>')) {
+                  updateCallback?.({ type: 'text', delta: safeDelta, accumulated: responseText, rawChunk: chunk.text });
+                }
+              } else if (chunk.type === 'thinking') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                accumulatedThoughts += chunk.text;
+                const safeThought = thoughtRedactor.push(chunk.text);
+                if (safeThought) {
+                  this.emit({ type: 'thought_delta', requestId, delta: safeThought }, true);
+                }
+              } else if (chunk.type === 'citations' && chunk.citations?.length) {
+                this.emit({ type: 'citations', requestId, citations: chunk.citations });
+              } else if (chunk.type === 'tool_calls') {
+                flushRedactors();
+                if (firstOutputMs === null) firstOutputMs = Date.now();
+                const newCalls = chunk.toolCalls.map(tc => ({
+                  id: tc.id,
+                  function: { name: tc.name, arguments: tc.arguments as Record<string, unknown> },
+                }));
+                toolCalls.push(...newCalls);
+                updateCallback?.({ type: 'tool_calls', toolCalls });
+              } else if (chunk.type === 'done') {
+                flushRedactors();
+                if (chunk.usage) {
+                  usage = { ...chunk.usage };
+                }
+                if (chunk.doneReason) doneReason = chunk.doneReason;
+              } else if (chunk.type === 'error') {
+                flushRedactors();
+                throw new Error(chunk.error || 'Provider stream error');
+              }
+            }
+          } finally {
+            flushRedactors();
           }
         },
       });
@@ -1414,8 +1471,8 @@ export class LegacyAgentLoop {
     return crypto.randomUUID().slice(0, 8);
   }
 
-  private emit(event: OrchestratorStreamEvent): void {
-    const safeEvent = redactStreamEvent(event);
+  private emit(event: OrchestratorStreamEvent, alreadyRedacted = false): void {
+    const safeEvent = alreadyRedacted ? event : redactStreamEvent(event);
     if (this.onEvent) {
       this.onEvent(safeEvent);
       return;

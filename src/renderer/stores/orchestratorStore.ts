@@ -601,7 +601,7 @@ export interface OrchestratorState {
 
   // ── Provider Actions ───────────────────────────────────────────────────
   loadProviders: () => Promise<void>;
-  loadProviderModels: () => Promise<void>;
+  loadProviderModels: (skipStateSync?: boolean) => Promise<void>;
   configureProvider: (providerId: string, update: Partial<ProviderConfigUpdate>) => Promise<boolean>;
   setAgentOverride: (agentId: string, providerId: string, modelId: string) => Promise<boolean>;
   removeAgentOverride: (agentId: string) => Promise<boolean>;
@@ -843,281 +843,196 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     }
   };
 
+  let initPromise: Promise<void> | null = null;
+  let sessionContextSeq = 0;
+
   return {
   ...initialState,
 
   // ── Initialization ───────────────────────────────────────────────────────
 
   initialize: async () => {
-    // Idempotent: skip if already initialised
+    // Idempotent: skip if already initialised, or share the in-flight promise
+    // so concurrent mounts (OrchestratorBackground + OrchestratorPanel) never
+    // fire duplicate startup waterfalls.
     if (get().initialized) return;
-    try {
-      // Retry up to 8 times with 750ms backoff — the main process registers IPC
-      // handlers before async work but model refresh (Ollama) can be slow.
-      let stateResult: Awaited<ReturnType<typeof window.electronAPI.orchestratorState>> | null = null;
-      const MAX_RETRIES = 8;
-      const RETRY_MS = 750;
-      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        stateResult = await window.electronAPI.orchestratorState();
-        if (stateResult.success && stateResult.state) break;
-        if (attempt < MAX_RETRIES - 1) {
-          await new Promise<void>((r) => setTimeout(r, RETRY_MS));
-        }
-      }
-      if (!stateResult || !stateResult.success || !stateResult.state) {
-        set({ initialized: false, initError: stateResult?.error ?? 'Failed to get orchestrator state' });
-        return;
-      }
-
-      const s = stateResult.state;
-
-      const agentsResult = await window.electronAPI.orchestratorAgents();
-      const agents: AgentInfo[] = agentsResult.success ? (agentsResult.agents ?? []) : [];
-
-      const sessionsResult = await window.electronAPI.orchestratorSessions();
-      const sessions: SessionInfo[] = sessionsResult.success ? (sessionsResult.sessions ?? []) : [];
-
-      const skillsResult = await window.electronAPI.orchestratorSkills();
-      const skills: SkillInfo[] = skillsResult.success ? (skillsResult.skills ?? []) : [];
-
-      const templatesResult = await window.electronAPI.orchestratorTemplates();
-      const templates: PromptTemplateInfo[] = templatesResult.success ? (templatesResult.templates ?? []) : [];
-
-      const initialCwd = typeof s.cwd === 'string' ? s.cwd : get().cwd;
-      const seededProjects = Array.from(
-        new Set([
-          ...(initialCwd ? [initialCwd] : []),
-          ...sessions.map((sess) => sess.cwd).filter((p): p is string => Boolean(p && p.trim())),
-          ...get().recentProjects,
-        ]),
-      ).slice(0, 12);
-
-      set({
-        initialized: true,
-        initError: null,
-        cwd: initialCwd,
-        recentProjects: seededProjects,
-        activeEngine: s.activeEngine as OrchestratorEngine || 'pi',
-        activeAgent: (s.activeAgent as AgentId) || 'sisyphus',
-        activeSessionId: s.activeSession,
-        isRunning: s.isRunning,
-        currentIteration: s.currentIteration,
-        maxIterations: get().maxIterOverride !== null ? get().maxIterOverride! : s.maxIterations,
-        availableModels: (s.availableModels ?? []).map((m) => ({
-          ...m,
-          isAvailable: true,
-          capabilities: {
-            supportsTools: m.capabilities?.supportsTools ?? false,
-            supportsThinking: m.capabilities?.supportsThinking ?? false,
-            contextLength: m.capabilities?.contextLength ?? 32768,
-            family: m.capabilities?.family ?? '',
-            parameterSize: m.capabilities?.parameterSize ?? '',
-            quantization: m.capabilities?.quantization ?? '',
-          },
-        })),
-        modelAssignments: s.modelAssignments ?? [],
-        loadedExtensions: s.loadedExtensions?.map((name: string) => ({ name })) ?? [],
-        loadedSkills: skills,
-        availableTemplates: templates,
-        agents,
-        sessions,
-        // Provider state from orchestrator
-        enabledProviders: s.enabledProviders ?? [],
-        agentModelOverrides: s.agentModelOverrides ?? {},
-        agentThinkingOverrides: s.agentThinkingOverrides ?? {},
-        defaultProvider: s.defaultProvider ?? 'ollama',
-        defaultModel: s.defaultModel ?? '',
-        maxContextBudget: s.maxContextBudget ?? 32000,
-        compactionMode: s.compactionMode ?? 'hybrid',
-        localModelMode: s.localModelMode ?? true,
-        contextUsage: s.contextUsage || 0,
-        contextLimit: s.contextLimit || 32000,
-        ollamaParallelSlots: s.ollamaParallelSlots || 1,
-        kvCacheType: s.kvCacheType ?? 'f16',
-        // reasoningFormat, prefillKvCache, stripThinkingFromHistory loaded from localStorage below
-        // showThinkingBubble, showGenerationStats loaded from localStorage below
-        dualModelEnabled: s.dualModelEnabled ?? false,
-        tierModel1: s.tierModel1 ?? '',
-        tierProvider1: s.tierProvider1 ?? '',
-        tierModel2: s.tierModel2 ?? '',
-        tierProvider2: s.tierProvider2 ?? '',
-        singleGpuParallelEnabled: s.singleGpuParallelEnabled ?? false,
-        ollamaMaxLoadedModels: s.ollamaMaxLoadedModels ?? 1,
-        ralphLoopEnabled: s.ralphLoopEnabled ?? false,
-        ultraworkEnabled: s.ultraworkEnabled ?? false,
-        gstackEnabled: s.gstackEnabled ?? false,
-        useFullSystemPrompt: s.useFullSystemPrompt ?? false,
-        mythosLoopCount: s.mythosLoopCount ?? 5,
-        // Load autoApprove from persisted provider_settings.json
-        autoApprove: s.autoApprove ?? false,
-        pathJailOverride: s.pathJailOverride ?? false,
-        secretRedactionEnabled: s.secretRedactionEnabled ?? true,
-      });
-
-      // Load persisted disabled agents from localStorage
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
       try {
-        const raw = localStorage.getItem('vibe-disabled-agents');
-        if (raw) {
-          const parsed = JSON.parse(raw) as string[];
-          if (Array.isArray(parsed)) {
-            set({ disabledAgents: parsed });
+        // Retry up to 8 times with 750ms backoff — the main process registers IPC
+        // handlers before async work but model refresh (Ollama) can be slow.
+        let stateResult: Awaited<ReturnType<typeof window.electronAPI.orchestratorState>> | null = null;
+        const MAX_RETRIES = 8;
+        const RETRY_MS = 750;
+        for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+          stateResult = await window.electronAPI.orchestratorState();
+          if (stateResult.success && stateResult.state) break;
+          if (attempt < MAX_RETRIES - 1) {
+            await new Promise<void>((r) => setTimeout(r, RETRY_MS));
           }
         }
-      } catch (_e: unknown) {
-        void _e;
-      }
-
-      // Load browser verify preference
-      try {
-        const raw = localStorage.getItem('vibe-browser-verify');
-        if (raw) {
-          set({ browserVerify: JSON.parse(raw) === true });
+        if (!stateResult || !stateResult.success || !stateResult.state) {
+          set({ initialized: false, initError: stateResult?.error ?? 'Failed to get orchestrator state' });
+          return;
         }
-      } catch (_e: unknown) {
-        void _e;
-      }
 
-      // Load showToolSteps preference
-      try {
-        const raw = localStorage.getItem('vibe_showToolSteps');
-        if (raw) {
-          set({ showToolSteps: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
+        const s = stateResult.state;
 
-      // Load showThinkingBubble preference
-      try {
-        const raw = localStorage.getItem('vibe_showThinkingBubble');
-        if (raw) {
-          set({ showThinkingBubble: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
+        const [agentsResult, sessionsResult, skillsResult, templatesResult, psRes] = await Promise.all([
+          window.electronAPI.orchestratorAgents(),
+          window.electronAPI.orchestratorSessions(),
+          window.electronAPI.orchestratorSkills(),
+          window.electronAPI.orchestratorTemplates(),
+          window.electronAPI.orchestratorProviderSettings?.('get').catch(() => null) ?? Promise.resolve(null),
+        ]);
+        const agents: AgentInfo[] = agentsResult.success ? (agentsResult.agents ?? []) : [];
+        const sessions: SessionInfo[] = sessionsResult.success ? (sessionsResult.sessions ?? []) : [];
+        const skills: SkillInfo[] = skillsResult.success ? (skillsResult.skills ?? []) : [];
+        const templates: PromptTemplateInfo[] = templatesResult.success ? (templatesResult.templates ?? []) : [];
 
-      // Load showGenerationStats preference
-      try {
-        const raw = localStorage.getItem('vibe_showGenerationStats');
-        if (raw) {
-          set({ showGenerationStats: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
+        const initialCwd = typeof s.cwd === 'string' ? s.cwd : get().cwd;
+        const seededProjects = Array.from(
+          new Set([
+            ...(initialCwd ? [initialCwd] : []),
+            ...sessions.map((sess) => sess.cwd).filter((p): p is string => Boolean(p && p.trim())),
+            ...get().recentProjects,
+          ]),
+        ).slice(0, 12);
 
-      // Load reasoningFormat preference
-      try {
-        const raw = localStorage.getItem('vibe_reasoningFormat');
-        if (raw) {
-          const val = JSON.parse(raw);
-          if (val === 'none' || val === 'separate' || val === 'auto') {
-            set({ reasoningFormat: val });
+        const prefPatch: Partial<OrchestratorState> = {};
+        const readJsonPref = (key: string): unknown => {
+          try {
+            const raw = localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : undefined;
+          } catch {
+            return undefined;
           }
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
+        };
+        const disabledAgentsPref = readJsonPref('vibe-disabled-agents');
+        if (Array.isArray(disabledAgentsPref)) prefPatch.disabledAgents = disabledAgentsPref as string[];
+        const bv = readJsonPref('vibe-browser-verify');
+        if (bv !== undefined) prefPatch.browserVerify = bv === true;
+        const sts = readJsonPref('vibe_showToolSteps');
+        if (sts !== undefined) prefPatch.showToolSteps = sts === true;
+        const stb = readJsonPref('vibe_showThinkingBubble');
+        if (stb !== undefined) prefPatch.showThinkingBubble = stb === true;
+        const sgs = readJsonPref('vibe_showGenerationStats');
+        if (sgs !== undefined) prefPatch.showGenerationStats = sgs === true;
+        const rf = readJsonPref('vibe_reasoningFormat');
+        if (rf === 'none' || rf === 'separate' || rf === 'auto') prefPatch.reasoningFormat = rf;
+        const pkv = readJsonPref('vibe_prefillKvCache');
+        if (pkv !== undefined) prefPatch.prefillKvCache = pkv === true;
+        const stfh = readJsonPref('vibe_stripThinkingFromHistory');
+        if (stfh !== undefined) prefPatch.stripThinkingFromHistory = stfh === true;
+        const dm = readJsonPref('vibe_debugMode');
+        if (dm !== undefined) prefPatch.debugMode = dm === true;
+        const vl = readJsonPref('vibe_verboseLogging');
+        if (vl !== undefined) prefPatch.verboseLogging = vl === true;
+        try {
+          const eng = localStorage.getItem('vibe_activeEngine');
+          if (eng) prefPatch.activeEngine = eng as OrchestratorEngine;
+        } catch { /* ignore */ }
 
-      // Load prefillKvCache preference
-      try {
-        const raw = localStorage.getItem('vibe_prefillKvCache');
-        if (raw) {
-          set({ prefillKvCache: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
-
-      // Load stripThinkingFromHistory preference
-      try {
-        const raw = localStorage.getItem('vibe_stripThinkingFromHistory');
-        if (raw) {
-          set({ stripThinkingFromHistory: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
-
-      // Load debug mode preference
-      try {
-        const raw = localStorage.getItem('vibe_debugMode');
-        if (raw) {
-          set({ debugMode: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
-
-      // Load verbose logging preference
-      try {
-        const raw = localStorage.getItem('vibe_verboseLogging');
-        if (raw) {
-          set({ verboseLogging: JSON.parse(raw) === true });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
-
-      // Load persisted engine selection from localStorage (survives page reloads).
-      // Defaults to 'pi' if nothing is stored. The orchestrator:state call above
-      // already set activeEngine from the IPC side, but localStorage takes priority
-      // so the user's explicit engine choice persists across restarts.
-      try {
-        const raw = localStorage.getItem('vibe_activeEngine');
-        if (raw) {
-          set({ activeEngine: raw as OrchestratorEngine });
-        }
-      } catch (_e: unknown) {
-        void _e;
-      }
-
-      if (s.activeSession) {
-        get().loadSessionContext();
-      }
-
-      // Load provider details
-      get().loadProviders();
-      get().loadProviderModels();
-      get().loadGoogleAccounts();
-
-      // NOTE: Stream listeners are managed by OrchestratorBackground.tsx (always
-      // mounted in App.tsx) so they persist across panel navigation.
-
-      // Load benchmark history
-
-      // Load benchmark history
-      get().loadBenchmarkHistory();
-      get().loadLatestBenchmark();
-
-      // Sync reasoningFormat / prefillKvCache / stripThinkingFromHistory from main provider_settings.json if present
-      try {
-        const psRes = await window.electronAPI.orchestratorProviderSettings?.('get');
-        const ps = psRes?.success ? (psRes.settings as Record<string, unknown> | undefined) : undefined;
+        const ps = psRes && 'success' in psRes && psRes.success
+          ? (psRes.settings as Record<string, unknown> | undefined)
+          : undefined;
         if (ps) {
-          const patch: Partial<OrchestratorState> = {};
           if (ps.reasoningFormat === 'none' || ps.reasoningFormat === 'separate' || ps.reasoningFormat === 'auto') {
-            patch.reasoningFormat = ps.reasoningFormat;
+            prefPatch.reasoningFormat = ps.reasoningFormat;
           }
           if (typeof ps.prefillKvCache === 'boolean') {
-            patch.prefillKvCache = ps.prefillKvCache;
+            prefPatch.prefillKvCache = ps.prefillKvCache;
           }
           if (typeof ps.stripThinkingFromHistory === 'boolean') {
-            patch.stripThinkingFromHistory = ps.stripThinkingFromHistory;
+            prefPatch.stripThinkingFromHistory = ps.stripThinkingFromHistory;
           }
-          if (Object.keys(patch).length > 0) set(patch);
         }
-      } catch (_e: unknown) {
-        void _e;
-      }
 
-      // Load graphify status
-      get().fetchGraphifyStatus();
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      set({ initialized: false, initError: message });
-    }
+        set({
+          initialized: true,
+          initError: null,
+          cwd: initialCwd,
+          recentProjects: seededProjects,
+          activeEngine: s.activeEngine as OrchestratorEngine || 'pi',
+          activeAgent: (s.activeAgent as AgentId) || 'sisyphus',
+          activeSessionId: s.activeSession,
+          isRunning: s.isRunning,
+          currentIteration: s.currentIteration,
+          maxIterations: get().maxIterOverride !== null ? get().maxIterOverride! : s.maxIterations,
+          availableModels: (s.availableModels ?? []).map((m) => ({
+            ...m,
+            isAvailable: true,
+            capabilities: {
+              supportsTools: m.capabilities?.supportsTools ?? false,
+              supportsThinking: m.capabilities?.supportsThinking ?? false,
+              contextLength: m.capabilities?.contextLength ?? 32768,
+              family: m.capabilities?.family ?? '',
+              parameterSize: m.capabilities?.parameterSize ?? '',
+              quantization: m.capabilities?.quantization ?? '',
+            },
+          })),
+          modelAssignments: s.modelAssignments ?? [],
+          loadedExtensions: s.loadedExtensions?.map((name: string) => ({ name })) ?? [],
+          loadedSkills: skills,
+          availableTemplates: templates,
+          agents,
+          sessions,
+          // Provider state from orchestrator
+          enabledProviders: s.enabledProviders ?? [],
+          agentModelOverrides: s.agentModelOverrides ?? {},
+          agentThinkingOverrides: s.agentThinkingOverrides ?? {},
+          defaultProvider: s.defaultProvider ?? 'ollama',
+          defaultModel: s.defaultModel ?? '',
+          maxContextBudget: s.maxContextBudget ?? 32000,
+          compactionMode: s.compactionMode ?? 'hybrid',
+          localModelMode: s.localModelMode ?? true,
+          contextUsage: s.contextUsage || 0,
+          contextLimit: s.contextLimit || 32000,
+          ollamaParallelSlots: s.ollamaParallelSlots || 1,
+          kvCacheType: s.kvCacheType ?? 'f16',
+          dualModelEnabled: s.dualModelEnabled ?? false,
+          tierModel1: s.tierModel1 ?? '',
+          tierProvider1: s.tierProvider1 ?? '',
+          tierModel2: s.tierModel2 ?? '',
+          tierProvider2: s.tierProvider2 ?? '',
+          singleGpuParallelEnabled: s.singleGpuParallelEnabled ?? false,
+          ollamaMaxLoadedModels: s.ollamaMaxLoadedModels ?? 1,
+          ralphLoopEnabled: s.ralphLoopEnabled ?? false,
+          ultraworkEnabled: s.ultraworkEnabled ?? false,
+          gstackEnabled: s.gstackEnabled ?? false,
+          useFullSystemPrompt: s.useFullSystemPrompt ?? false,
+          mythosLoopCount: s.mythosLoopCount ?? 5,
+          // Load autoApprove from persisted provider_settings.json
+          autoApprove: s.autoApprove ?? false,
+          pathJailOverride: s.pathJailOverride ?? false,
+          secretRedactionEnabled: s.secretRedactionEnabled ?? true,
+          ...prefPatch,
+        });
+
+        if (s.activeSession) {
+          void get().loadSessionContext();
+        }
+
+        // Load provider details in background (state was already fetched above)
+        void get().loadProviders();
+        void get().loadProviderModels(true);
+        void get().loadGoogleAccounts();
+
+        // NOTE: Stream listeners are managed by OrchestratorBackground.tsx (always
+        // mounted in App.tsx) so they persist across panel navigation.
+
+        // Load benchmark history & graphify status
+        void get().loadBenchmarkHistory();
+        void get().loadLatestBenchmark();
+        void get().fetchGraphifyStatus();
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        set({ initialized: false, initError: message });
+      } finally {
+        initPromise = null;
+      }
+    })();
+    return initPromise;
   },
 
   refreshAgents: async () => {
@@ -1569,10 +1484,22 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   loadSessionContext: async () => {
+    const seq = ++sessionContextSeq;
     try {
       const result = await window.electronAPI.orchestratorSessionCtx();
+      // Discard out-of-order responses from earlier requests.
+      if (seq !== sessionContextSeq) return;
       if (result.success && result.context?.messages) {
-        clearStreamBuffer();
+        const currentlyRunning = get().isRunning;
+        const hasLiveStream =
+          currentlyRunning &&
+          (Boolean(get().streamingText) ||
+            Boolean(get().streamingThoughts) ||
+            pendingStreamingText !== null ||
+            pendingStreamingThoughts !== null);
+        if (!hasLiveStream) {
+          clearStreamBuffer();
+        }
         set((s) => {
           const backendMessages = result.context!.messages!;
           const backendIds = new Set(backendMessages.map((m) => m.id));
@@ -1601,11 +1528,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           const remainingToolCalls = s.toolCalls.filter(
             (tc) => tc.state !== 'completed' || !persistedToolCallIds.has(tc.id),
           );
+          const preserveLiveStream =
+            s.isRunning && (Boolean(s.streamingText) || Boolean(s.streamingThoughts));
           const updates: Partial<OrchestratorState> = {
             messages: [...backendMessages, ...localOnlyMessages],
             ...(remainingToolCalls.length !== s.toolCalls.length ? { toolCalls: remainingToolCalls } : {}),
-            streamingText: '',
-            streamingThoughts: '',
+            ...(preserveLiveStream ? {} : { streamingText: '', streamingThoughts: '' }),
           };
           // Recover persisted tasks from session custom entries (if any).
           // Always restore if not running (e.g. after undo or fresh load),
@@ -1620,7 +1548,9 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           }
           return updates;
         });
-        void get().loadGoalContract();
+        if (!currentlyRunning) {
+          void get().loadGoalContract();
+        }
       }
     } catch (err: unknown) {
       log.error('Failed to load session context:', err);
@@ -1996,8 +1926,11 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         if (event.contextLimit !== undefined) updates.contextLimit = event.contextLimit;
         set(updates);
         
-        // Sync context to fetch any messages saved by the backend during the previous iteration
-        get().loadSessionContext();
+        // Sync context on iteration > 1 to pick up persisted tool/assistant turns
+        // from the prior iteration without adding an extra IPC round-trip on Turn 1.
+        if ((event.current ?? 0) > 1) {
+          void get().loadSessionContext();
+        }
         break;
       }
 
@@ -2351,18 +2284,6 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           model: event.model,
         }));
         set({ tasks: enrichedTasks });
-
-        if (enrichedTasks.length > 0) {
-          window.electronAPI.ticketImportTasks(enrichedTasks).then((result: { success: boolean; error?: string; count?: number }) => {
-            if (!result.success) {
-              get().addDebugLog('task_list', `Ticket import failed: ${result.error}`, {});
-            } else {
-              get().addDebugLog('task_list', `Ticket import OK: ${result.count} synced`, {});
-            }
-          }).catch((err: Error) => {
-            get().addDebugLog('task_list', `Ticket import error: ${err.message}`, {});
-          });
-        }
         break;
       }
 
@@ -2873,6 +2794,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
 
   reset: () => {
     clearStreamBuffer();
+    initPromise = null;
     set(initialState);
   },
 
@@ -2891,7 +2813,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     }
   },
 
-  loadProviderModels: async () => {
+  loadProviderModels: async (skipStateSync = false) => {
     try {
       const result = await window.electronAPI.orchestratorModels();
       if (result.success) {
@@ -2912,24 +2834,26 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
             isAvailable: true,
           })),
         };
-        try {
-          const stateResult = await window.electronAPI.orchestratorState?.();
-          if (stateResult?.success && stateResult.state) {
-            if (stateResult.state.contextLimit) {
-              updates.contextLimit = stateResult.state.contextLimit;
+        if (!skipStateSync) {
+          try {
+            const stateResult = await window.electronAPI.orchestratorState?.();
+            if (stateResult?.success && stateResult.state) {
+              if (stateResult.state.contextLimit) {
+                updates.contextLimit = stateResult.state.contextLimit;
+              }
+              if (stateResult.state.defaultProvider !== undefined) {
+                updates.defaultProvider = stateResult.state.defaultProvider;
+              }
+              if (stateResult.state.defaultModel !== undefined) {
+                updates.defaultModel = stateResult.state.defaultModel;
+              }
+              if (stateResult.state.agentModelOverrides !== undefined) {
+                updates.agentModelOverrides = stateResult.state.agentModelOverrides;
+              }
             }
-            if (stateResult.state.defaultProvider !== undefined) {
-              updates.defaultProvider = stateResult.state.defaultProvider;
-            }
-            if (stateResult.state.defaultModel !== undefined) {
-              updates.defaultModel = stateResult.state.defaultModel;
-            }
-            if (stateResult.state.agentModelOverrides !== undefined) {
-              updates.agentModelOverrides = stateResult.state.agentModelOverrides;
-            }
+          } catch (_stateErr: unknown) {
+            // Keep existing state fields if state fetch fails
           }
-        } catch (_stateErr: unknown) {
-          // Keep existing state fields if state fetch fails
         }
         set(updates);
       }

@@ -331,12 +331,32 @@ const ChallengeSection: React.FC<ChallengeSectionProps> = ({ challenge, lessonId
 
   // Live streaming from the isolated tutor run (chat-scoped — never the global stream).
   useEffect(() => {
+    let rafId: number | null = null;
+    const flush = () => {
+      rafId = null;
+      setAiStreamText(accTextRef.current);
+    };
     const off = window.electronAPI.onChatOnceEvent(({ chatId: id, event }) => {
       if (id !== chatId.current || !aiActiveRef.current) return;
-      const ev = event as { type?: string; accumulated?: string };
-      if (ev.type === 'text' && typeof ev.accumulated === 'string') { accTextRef.current = ev.accumulated; setAiStreamText(ev.accumulated); }
+      const ev = event as { type?: string; delta?: string; accumulated?: string };
+      if (ev.type === 'text') {
+        if (typeof ev.delta === 'string') {
+          accTextRef.current += ev.delta;
+        } else if (typeof ev.accumulated === 'string') {
+          accTextRef.current = ev.accumulated;
+        } else {
+          return;
+        }
+        if (rafId === null) {
+          if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(flush);
+          else flush();
+        }
+      }
     });
-    return off;
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      off();
+    };
   }, []);
 
   // Finalize an isolated tutor response: parse scaffold, or show + grade hint/submit.

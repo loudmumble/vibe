@@ -113,6 +113,8 @@ export class LocalPrefill implements LiveSession {
     return tokens;
   }
 
+  private cachedBeforeSpeech?: { prefix: string; length: number };
+
   private async prepare(text: string, speech: string, final: boolean) {
     if (!speech.trim() || !text.endsWith(speech) || text.length > 100_000) throw new Error('Invalid dictated prompt.');
     await this.verifyServer();
@@ -124,8 +126,22 @@ export class LocalPrefill implements LiveSession {
     if (at < 0) throw new Error('The model template changed the dictated text.');
     // Keep the user turn open until finalization. Appending assistant markers to
     // partials forces recurrent models to rewind past their usable cache.
-    const tokens = await this.tokenize(final ? prompt : prompt.slice(0, at + text.length));
-    const beforeSpeech = (await this.tokenize(prompt.slice(0, at + text.length - speech.length))).length;
+    const fullContent = final ? prompt : prompt.slice(0, at + text.length);
+    const beforeSpeechStr = prompt.slice(0, at + text.length - speech.length);
+    let tokens: number[];
+    let beforeSpeech: number;
+    if (this.cachedBeforeSpeech && this.cachedBeforeSpeech.prefix === beforeSpeechStr) {
+      tokens = await this.tokenize(fullContent);
+      beforeSpeech = this.cachedBeforeSpeech.length;
+    } else {
+      const [fullTokens, preTokens] = await Promise.all([
+        this.tokenize(fullContent),
+        this.tokenize(beforeSpeechStr),
+      ]);
+      tokens = fullTokens;
+      beforeSpeech = preTokens.length;
+      this.cachedBeforeSpeech = { prefix: beforeSpeechStr, length: beforeSpeech };
+    }
     if (tokens.length + 64 > this.capacity) throw new Error('Not enough local model context for Skydive.');
     return { tokens, beforeSpeech, text };
   }
@@ -200,6 +216,7 @@ export class LocalPrefill implements LiveSession {
     this.phase = 'closed';
     this.abort.abort();
     this.previous = undefined;
+    this.cachedBeforeSpeech = undefined;
     if (lease === this) lease = undefined;
   }
 }

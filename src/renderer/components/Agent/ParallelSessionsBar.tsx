@@ -99,8 +99,30 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
   useEffect(() => {
     void refresh();
     if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') return;
+    let rafId: number | null = null;
+    const pendingPreviews = new Map<string, { accumulated?: string; delta: string }>();
+
+    const flushPreviews = () => {
+      rafId = null;
+      if (pendingPreviews.size === 0) return;
+      const batch = new Map(pendingPreviews);
+      pendingPreviews.clear();
+      setSlots((prev) =>
+        prev.map((s) => {
+          const update = batch.get(s.slotId);
+          if (!update) return s;
+          const nextPreview =
+            update.accumulated !== undefined
+              ? update.accumulated + update.delta
+              : s.outputPreview + update.delta;
+          return { ...s, outputPreview: nextPreview.slice(-4000) };
+        }),
+      );
+    };
+
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       if (ev.type === 'slot_status' && ev.slot) {
+        flushPreviews();
         const updated = ev.slot as unknown as ParallelSlotView;
         setSlots((prev) => {
           const exists = prev.some((s) => s.slotId === updated.slotId);
@@ -110,19 +132,33 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
           void refresh();
         }
       } else if (ev.type === 'text' && typeof ev.slotId === 'string') {
-        const chunk = typeof ev.delta === 'string' ? ev.delta : typeof ev.accumulated === 'string' ? ev.accumulated : '';
+        const hasAccumulated = typeof ev.accumulated === 'string';
+        const chunk = typeof ev.delta === 'string' ? ev.delta : hasAccumulated ? (ev.accumulated as string) : '';
         if (!chunk) return;
-        setSlots((prev) =>
-          prev.map((s) => {
-            if (s.slotId !== ev.slotId) return s;
-            const nextPreview = typeof ev.accumulated === 'string' ? ev.accumulated : s.outputPreview + chunk;
-            return { ...s, outputPreview: nextPreview.slice(-4000) };
-          }),
-        );
+        const prev = pendingPreviews.get(ev.slotId);
+        if (hasAccumulated) {
+          pendingPreviews.set(ev.slotId, { accumulated: ev.accumulated as string, delta: '' });
+        } else {
+          pendingPreviews.set(ev.slotId, {
+            accumulated: prev?.accumulated,
+            delta: (prev?.delta ?? '') + chunk,
+          });
+        }
+        if (rafId === null) {
+          if (typeof requestAnimationFrame === 'function') {
+            rafId = requestAnimationFrame(flushPreviews);
+          } else {
+            flushPreviews();
+          }
+        }
       }
     });
     return () => {
       unsub();
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      pendingPreviews.clear();
     };
   }, [refresh]);
 

@@ -157,6 +157,36 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
   useEffect(() => {
     if (!activeArena && !arenaRunning) return;
     if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') return;
+    let arenaRafId: number | null = null;
+    const pendingArenaPreviews = new Map<string, { accumulated?: string; delta: string }>();
+
+    const flushArenaPreviews = () => {
+      arenaRafId = null;
+      if (pendingArenaPreviews.size === 0) return;
+      const batch = new Map(pendingArenaPreviews);
+      pendingArenaPreviews.clear();
+      setArenaRuns((prev) => {
+        let changed = false;
+        const updated: Record<string, ArenaContenderRunState> = { ...prev };
+        for (const [cid, patch] of batch) {
+          const existing = updated[cid];
+          if (!existing) continue;
+          const nextPreview =
+            patch.accumulated !== undefined
+              ? patch.accumulated + patch.delta
+              : (existing.outputPreview ?? '') + patch.delta;
+          updated[cid] = {
+            ...existing,
+            outputPreview: nextPreview.slice(-1200),
+          };
+          changed = true;
+        }
+        if (!changed) return prev;
+        arenaRunsRef.current = updated;
+        return updated;
+      });
+    };
+
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       const currentRuns = arenaRunsRef.current;
       const entry = Object.entries(currentRuns).find(([, r]) => r.slotId === ev.slotId);
@@ -164,6 +194,7 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
       const [contenderId] = entry;
 
       if (ev.type === 'slot_status' && ev.slot) {
+        flushArenaPreviews();
         const slot = ev.slot as { status?: ArenaContenderRunState['status']; error?: string; outputPreview?: string };
         const nextStatus = slot.status ?? 'running';
         const nextRuns: Record<string, ArenaContenderRunState> = {
@@ -190,28 +221,33 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
           }
         }
       } else if (ev.type === 'text') {
-        const chunk = typeof ev.delta === 'string' ? ev.delta : typeof ev.accumulated === 'string' ? ev.accumulated : '';
+        const hasAccumulated = typeof ev.accumulated === 'string';
+        const chunk = typeof ev.delta === 'string' ? ev.delta : hasAccumulated ? (ev.accumulated as string) : '';
         if (!chunk) return;
-        setArenaRuns((prev) => {
-          const existing = prev[contenderId];
-          if (!existing) return prev;
-          const nextPreview = typeof ev.accumulated === 'string'
-            ? ev.accumulated
-            : (existing.outputPreview ?? '') + chunk;
-          const updated = {
-            ...prev,
-            [contenderId]: {
-              ...existing,
-              outputPreview: nextPreview.slice(-1200),
-            },
-          };
-          arenaRunsRef.current = updated;
-          return updated;
-        });
+        const prev = pendingArenaPreviews.get(contenderId);
+        if (hasAccumulated) {
+          pendingArenaPreviews.set(contenderId, { accumulated: ev.accumulated as string, delta: '' });
+        } else {
+          pendingArenaPreviews.set(contenderId, {
+            accumulated: prev?.accumulated,
+            delta: (prev?.delta ?? '') + chunk,
+          });
+        }
+        if (arenaRafId === null) {
+          if (typeof requestAnimationFrame === 'function') {
+            arenaRafId = requestAnimationFrame(flushArenaPreviews);
+          } else {
+            flushArenaPreviews();
+          }
+        }
       }
     });
     return () => {
       unsub();
+      if (arenaRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(arenaRafId);
+      }
+      pendingArenaPreviews.clear();
     };
   }, [activeArena, arenaRunning, refreshArenaDiffsById]);
 

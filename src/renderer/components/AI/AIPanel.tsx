@@ -300,15 +300,37 @@ const AIPanel: React.FC = () => {
           { role: 'system' as const, content: effectivePrompt },
           ...historyMessages,
         ];
+        let pendingCloudText: string | null = null;
+        let cloudRafId: number | null = null;
+        const flushCloudText = () => {
+          cloudRafId = null;
+          if (pendingCloudText !== null && isRequestActive()) {
+            const text = pendingCloudText;
+            pendingCloudText = null;
+            useAIStore.getState().updateMessage(sid, assistantMsgId, text);
+          }
+        };
         const unsub = window.electronAPI.onCloudStreamChunk((accumulated: string) => {
           if (!isRequestActive()) return;
-          useAIStore.getState().updateMessage(sid, assistantMsgId, accumulated);
+          pendingCloudText = accumulated;
+          if (cloudRafId === null) {
+            if (typeof requestAnimationFrame === 'function') {
+              cloudRafId = requestAnimationFrame(flushCloudText);
+            } else {
+              flushCloudText();
+            }
+          }
         });
         try {
           const result = await window.electronAPI.chatCloudStream(provider, allMessages, sendModel, temperature, maxTokens, imagePayload);
+          if (cloudRafId !== null) {
+            cancelAnimationFrame(cloudRafId);
+            flushCloudText();
+          }
           if (!isRequestActive()) return;
           if (!result.success) throw new Error(result.error || `${provider} streaming failed`);
         } finally {
+          if (cloudRafId !== null) cancelAnimationFrame(cloudRafId);
           unsub();
         }
       }

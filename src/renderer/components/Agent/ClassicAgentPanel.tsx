@@ -325,6 +325,22 @@ export const ClassicAgentPanel: React.FC = () => {
         return null;
       });
 
+      // Coalesce high-frequency text_delta updates to 1 React render per animation frame
+      let textRafId: number | null = null;
+      let pendingMsgUpdate: { msgId: string; text: string } | null = null;
+      const flushTextUpdate = () => {
+        if (textRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(textRafId);
+        }
+        textRafId = null;
+        const next = pendingMsgUpdate;
+        if (!next) return;
+        pendingMsgUpdate = null;
+        setMessages(prev => prev.map(m =>
+          m.id === next.msgId ? { ...m, content: next.text } : m,
+        ));
+      };
+
       // Process events as they arrive
       const processEvent = (jsonStr: string) => {
         try {
@@ -335,6 +351,7 @@ export const ClassicAgentPanel: React.FC = () => {
               if (event.content_block && event.index !== undefined) {
                 contentBlocks.set(event.index, { ...event.content_block });
                 if (event.content_block.type === 'text') {
+                  flushTextUpdate();
                   const msgId = crypto.randomUUID();
                   currentStreamingMsgId = msgId;
                   if (!firstAssistantMsgId) firstAssistantMsgId = msgId;
@@ -358,11 +375,14 @@ export const ClassicAgentPanel: React.FC = () => {
                     block.text = (block.text ?? '') + event.delta.text;
                   }
                   if (currentStreamingMsgId) {
-                    const msgId = currentStreamingMsgId;
-                    const text = block?.text ?? '';
-                    setMessages(prev => prev.map(m =>
-                      m.id === msgId ? { ...m, content: text } : m,
-                    ));
+                    pendingMsgUpdate = { msgId: currentStreamingMsgId, text: block?.text ?? '' };
+                    if (textRafId === null) {
+                      if (typeof requestAnimationFrame === 'function') {
+                        textRafId = requestAnimationFrame(flushTextUpdate);
+                      } else {
+                        flushTextUpdate();
+                      }
+                    }
                   }
                 } else if (event.delta.type === 'input_json_delta' && event.delta.partial_json) {
                   if (block) {
@@ -386,6 +406,7 @@ export const ClassicAgentPanel: React.FC = () => {
                   delete block.partial_json;
                 }
                 if (block?.type === 'text') {
+                  flushTextUpdate();
                   currentStreamingMsgId = null;
                 }
               }
@@ -424,6 +445,7 @@ export const ClassicAgentPanel: React.FC = () => {
           }
         }
       } finally {
+        flushTextUpdate();
         signal.removeEventListener('abort', onAbort);
         cleanupListener();
       }

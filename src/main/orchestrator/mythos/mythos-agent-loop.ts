@@ -51,7 +51,7 @@ import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt } from '../agents';
 import { DEFAULT_AGENT_MAX_ITERATIONS, resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
-import { redactStreamEvent } from '../secret-redactor';
+import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
 import { bumpContextGeneration, clearCacheClock, recordCacheEvent } from '../prompt-cache-clock';
 import { subagentStore } from '../subagent-store';
@@ -918,17 +918,35 @@ export class MythosAgentLoop {
       if (signal?.aborted) return '';
 
       streamStartMs = Date.now();
-      for await (const chunk of provider.stream(request)) {
-        if (signal?.aborted) break;
-        if (chunk.type === 'text') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          responseText += chunk.text;
-          this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
-        } else if (chunk.type === 'done' && chunk.usage) {
-          reasoningUsage = { ...chunk.usage };
-        } else if (chunk.type === 'error') {
-          throw new Error(chunk.error || 'Provider stream returned an unknown error');
+      const textRedactor = new StreamDeltaRedactor();
+      const flushTextRedactor = () => {
+        const rem = textRedactor.flush();
+        if (rem) {
+          this.emit({ type: 'text', requestId, delta: rem }, true);
         }
+      };
+      try {
+        for await (const chunk of provider.stream(request)) {
+          if (signal?.aborted) break;
+          if (chunk.type === 'text') {
+            if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+            responseText += chunk.text;
+            const safeDelta = textRedactor.push(chunk.text);
+            if (safeDelta) {
+              this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+            }
+          } else if (chunk.type === 'done') {
+            flushTextRedactor();
+            if (chunk.usage) {
+              reasoningUsage = { ...chunk.usage };
+            }
+          } else if (chunk.type === 'error') {
+            flushTextRedactor();
+            throw new Error(chunk.error || 'Provider stream returned an unknown error');
+          }
+        }
+      } finally {
+        flushTextRedactor();
       }
     } finally {
       reasoningPermit?.release();
@@ -1152,36 +1170,61 @@ export class MythosAgentLoop {
           effectiveProviderId = activePid;
           effectiveModel = activeMod;
           streamStartMs = Date.now();
-          const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
-          for await (const chunk of activeProv.stream(attemptReq)) {
-            if (signal?.aborted) break;
-            if (chunk.type === 'text') {
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              responseText += chunk.text;
-              this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
-            } else if (chunk.type === 'thinking') {
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              accumulatedCodaThoughts += chunk.text;
-              this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedCodaThoughts });
-            } else if (chunk.type === 'citations' && chunk.citations?.length) {
-              this.emit({ type: 'citations', requestId, citations: chunk.citations });
-            } else if (chunk.type === 'tool_calls') {
-              if (firstOutputMs === null) firstOutputMs = Date.now();
-              const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
-                id: tc.id,
-                function: { name: tc.name, arguments: tc.arguments },
-              }));
-              toolCalls.push(...newCalls);
-              this.emit({ type: 'tool_calls', requestId, toolCalls });
-            } else if (chunk.type === 'done') {
-              // Capture usage stats and doneReason from provider
-              if (chunk.usage) {
-                usage = { ...chunk.usage };
-              }
-              if (chunk.doneReason) doneReason = chunk.doneReason;
-            } else if (chunk.type === 'error') {
-              throw new Error(chunk.error || 'Provider stream returned an unknown error');
+          const textRedactor = new StreamDeltaRedactor();
+          const thoughtRedactor = new StreamDeltaRedactor();
+          const flushRedactors = () => {
+            const remText = textRedactor.flush();
+            if (remText) {
+              this.emit({ type: 'text', requestId, delta: remText }, true);
             }
+            const remThought = thoughtRedactor.flush();
+            if (remThought) {
+              this.emit({ type: 'thought_delta', requestId, delta: remThought }, true);
+            }
+          };
+          const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
+          try {
+            for await (const chunk of activeProv.stream(attemptReq)) {
+              if (signal?.aborted) break;
+              if (chunk.type === 'text') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                responseText += chunk.text;
+                const safeDelta = textRedactor.push(chunk.text);
+                if (safeDelta) {
+                  this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+                }
+              } else if (chunk.type === 'thinking') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                accumulatedCodaThoughts += chunk.text;
+                const safeThought = thoughtRedactor.push(chunk.text);
+                if (safeThought) {
+                  this.emit({ type: 'thought_delta', requestId, delta: safeThought }, true);
+                }
+              } else if (chunk.type === 'citations' && chunk.citations?.length) {
+                this.emit({ type: 'citations', requestId, citations: chunk.citations });
+              } else if (chunk.type === 'tool_calls') {
+                flushRedactors();
+                if (firstOutputMs === null) firstOutputMs = Date.now();
+                const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
+                  id: tc.id,
+                  function: { name: tc.name, arguments: tc.arguments },
+                }));
+                toolCalls.push(...newCalls);
+                this.emit({ type: 'tool_calls', requestId, toolCalls });
+              } else if (chunk.type === 'done') {
+                flushRedactors();
+                // Capture usage stats and doneReason from provider
+                if (chunk.usage) {
+                  usage = { ...chunk.usage };
+                }
+                if (chunk.doneReason) doneReason = chunk.doneReason;
+              } else if (chunk.type === 'error') {
+                flushRedactors();
+                throw new Error(chunk.error || 'Provider stream returned an unknown error');
+              }
+            }
+          } finally {
+            flushRedactors();
           }
         },
       });
@@ -1394,8 +1437,8 @@ export class MythosAgentLoop {
   /** Whether the run in progress is unattended (blocks shipping actions). */
   private currentUnattended = false;
 
-  private emit(event: OrchestratorStreamEvent): void {
-    const safeEvent = redactStreamEvent(event);
+  private emit(event: OrchestratorStreamEvent, alreadyRedacted = false): void {
+    const safeEvent = alreadyRedacted ? event : redactStreamEvent(event);
     if (this.onEvent) {
       this.onEvent(safeEvent);
       return;

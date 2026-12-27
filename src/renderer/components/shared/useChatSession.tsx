@@ -77,8 +77,25 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
   const current = useRef<{ id: string; text: string } | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const rafRef = useRef<number | null>(null);
+
+  const scheduleTick = useCallback(() => {
+    if (rafRef.current !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        setTick(t => t + 1);
+      });
+    } else {
+      setTick(t => t + 1);
+    }
+  }, []);
 
   const commitCurrent = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     const c = current.current;
     current.current = null;
     if (c && c.text.trim()) {
@@ -89,14 +106,20 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
   useEffect(() => {
     const off = window.electronAPI.onChatOnceEvent((payload) => {
       if (payload.chatId !== chatId || !payload.event) return;
-      const ev = payload.event as RawEvent;
+      const ev = payload.event as RawEvent & { delta?: string };
       switch (ev.type) {
         case 'text': {
-          const acc = ev.accumulated ?? '';
-          if (!current.current) current.current = { id: genId(), text: acc };
-          else if (acc.length < current.current.text.length) { commitCurrent(); current.current = { id: genId(), text: acc }; }
-          else current.current.text = acc;
-          setTick(t => t + 1);
+          if (typeof ev.delta === 'string') {
+            if (!current.current) current.current = { id: genId(), text: ev.delta };
+            else current.current.text += ev.delta;
+            scheduleTick();
+          } else {
+            const acc = ev.accumulated ?? '';
+            if (!current.current) current.current = { id: genId(), text: acc };
+            else if (acc.length < current.current.text.length) { commitCurrent(); current.current = { id: genId(), text: acc }; }
+            else current.current.text = acc;
+            scheduleTick();
+          }
           break;
         }
         case 'tool_call_start': {
@@ -150,8 +173,14 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
           break;
       }
     });
-    return off;
-  }, [chatId, commitCurrent]);
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      off();
+    };
+  }, [chatId, commitCurrent, scheduleTick]);
 
   // Sends a turn and returns the final assistant text (callers like Tutor parse/grade it).
   // `pushUser=false` lets one-shot panels (scaffold/explain) skip a user bubble.
@@ -233,7 +262,7 @@ export const cleanAssistantText = (s: string): string =>
 
 // Tool call rendered to match the Orchestrator's inline ToolCallBlock (yellow call header
 // + arg body + green result), with live running/done/error state.
-const ToolBlock: React.FC<{ tool: ToolEntry }> = ({ tool }) => {
+const ToolBlock: React.FC<{ tool: ToolEntry }> = React.memo(({ tool }) => {
   const complete = isCompletion(tool.name);
   const argStr = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args, null, 0));
   return (
@@ -248,7 +277,29 @@ const ToolBlock: React.FC<{ tool: ToolEntry }> = ({ tool }) => {
       {tool.result && (complete ? <CompletionSummary value={tool.result} /> : <pre className="px-2 py-1 text-green/90 whitespace-pre-wrap break-all m-0 bg-green/5 border-t border-green/15 max-h-48 overflow-y-auto">{tool.result.slice(0, 2000)}</pre>)}
     </div>
   );
-};
+});
+ToolBlock.displayName = 'ToolBlock';
+
+const TranscriptEntryRow: React.FC<{ entry: ChatEntry }> = React.memo(({ entry }) => {
+  if (entry.role === 'tool' && entry.tool) return <ToolBlock tool={entry.tool} />;
+  if (entry.role === 'user') return (
+    <div className="flex justify-end">
+      <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap">
+        <PromptContent content={entry.text ?? ''} />
+      </div>
+    </div>
+  );
+  const clean = cleanAssistantText(entry.text ?? '');
+  if (!clean) return null; // all tool-calls / no prose → no empty bubble
+  return (
+    <div className="flex justify-start">
+      <div className="max-w-[90%] rounded-2xl rounded-tl-none bg-surface0 text-text border border-surface1 p-3 shadow">
+        <AssistantContent content={clean} />
+      </div>
+    </div>
+  );
+});
+TranscriptEntryRow.displayName = 'TranscriptEntryRow';
 
 export const ChatTranscript: React.FC<{
   entries: ChatEntry[];
@@ -270,25 +321,7 @@ export const ChatTranscript: React.FC<{
           ))}
         </div>
       )}
-      {entries.map(e => {
-        if (e.role === 'tool' && e.tool) return <ToolBlock key={e.id} tool={e.tool} />;
-        if (e.role === 'user') return (
-          <div key={e.id} className="flex justify-end">
-            <div className="max-w-[90%] rounded-2xl rounded-tr-none bg-mauve text-base p-3 text-sm whitespace-pre-wrap">
-              <PromptContent content={e.text ?? ''} />
-            </div>
-          </div>
-        );
-        const clean = cleanAssistantText(e.text ?? '');
-        if (!clean) return null; // all tool-calls / no prose → no empty bubble
-        return (
-          <div key={e.id} className="flex justify-start">
-            <div className="max-w-[90%] rounded-2xl rounded-tl-none bg-surface0 text-text border border-surface1 p-3 shadow">
-              <AssistantContent content={clean} />
-            </div>
-          </div>
-        );
-      })}
+      {entries.map(e => <TranscriptEntryRow key={e.id} entry={e} />)}
       {busy && cleanStream && (
         <div className="flex justify-start">
           <div className="max-w-[90%] rounded-2xl rounded-tl-none bg-surface0 text-text border border-surface1 p-3 shadow">

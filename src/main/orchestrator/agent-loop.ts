@@ -59,7 +59,7 @@ import { computeThroughputSample } from './throughput';
 import { mightRequireInteractiveApproval } from './permissions';
 import { enterNestedEngineSession, isNestedEngineSession, leaveNestedEngineSession } from './tools/ide-engines';
 import { resolveIterationLimit, formatIterationLimit } from './iteration-limits';
-import { redactStreamEvent } from './secret-redactor';
+import { redactStreamEvent, StreamDeltaRedactor } from './secret-redactor';
 import { fetchOllama } from './providers/ollama-fetch';
 import { providerFailover } from './provider-failover';
 import { bumpContextGeneration, recordCacheEvent } from './prompt-cache-clock';
@@ -2065,76 +2065,128 @@ export class AgentLoop {
         effectiveModel = activeMod;
         streamStartMs = Date.now();
         let chunkCount = 0;
+        let lastTaskParseAt = 0;
+        let lastParsedTasks: Array<{ id: string; content: string; status: TaskItemStatus }> | null = null;
+        const textRedactor = new StreamDeltaRedactor();
+        const thoughtRedactor = new StreamDeltaRedactor();
+        const flushRedactors = () => {
+          const remText = textRedactor.flush();
+          if (remText && !silent) {
+            this.emit({ type: 'text', requestId, delta: remText }, true);
+          }
+          const remThought = thoughtRedactor.flush();
+          if (remThought && !silent) {
+            this.emit({ type: 'thought_delta', requestId, delta: remThought }, true);
+          }
+        };
         const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
-        for await (const chunk of activeProv.stream(attemptReq)) {
-          if (signal?.aborted) break;
-          chunkCount++;
-          if (chunkCount === 1) log.debug(`[AgentLoop] Received first chunk from "${activeProv.id}"`);
+        try {
+          for await (const chunk of activeProv.stream(attemptReq)) {
+            if (signal?.aborted) break;
+            chunkCount++;
+            if (chunkCount === 1) log.debug(`[AgentLoop] Received first chunk from "${activeProv.id}"`);
 
-          switch (chunk.type) {
-            case 'text':
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              accumulatedText += chunk.text;
-              if (!silent) {
-                this.emit({ type: 'text', requestId, accumulated: accumulatedText });
-                if (this.activeMuxPaneId) {
-                  muxManager.socketClient.request('pane.send_text', { pane_id: this.activeMuxPaneId, text: chunk.text.replace(/\n/g, '\r\n') }).catch(() => {});
-                }
-                // Real-time task list parsing: emit task_update as soon as a complete
-                // <task_list> block or markdown checkboxes appear in the accumulated text.
-                const hasXmlTaskList = accumulatedText.includes('<task_list>');
-                const hasMdCheckbox = MD_CHECKBOX_REGEX.test(accumulatedText);
-                if (hasXmlTaskList || hasMdCheckbox) {
-                  log.debug(`[TaskList:stream] Detected task pattern - xml:${hasXmlTaskList} md:${hasMdCheckbox}`);
-                  const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
-                  log.debug(`[TaskList:stream] Parsed ${parsedTasks.length} tasks`);
-                  if (parsedTasks.length > 0) {
-                    const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
-                    log.debug(`[TaskList:stream] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
-                    if (taskHash !== lastTaskHash) {
-                      lastTaskHash = taskHash;
-                      log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
-                      this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
-                      this._persistTasks(parsedTasks);
-                    } else {
-                      log.debug(`[TaskList:stream] Skipped - hash unchanged`);
+            switch (chunk.type) {
+              case 'text':
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                accumulatedText += chunk.text;
+                if (!silent) {
+                  const safeDelta = textRedactor.push(chunk.text);
+                  if (safeDelta) {
+                    this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+                  }
+                  if (this.activeMuxPaneId) {
+                    muxManager.socketClient.request('pane.send_text', { pane_id: this.activeMuxPaneId, text: chunk.text.replace(/\n/g, '\r\n') }).catch(() => {});
+                  }
+                  // Real-time task list parsing: throttled to completed lines / closing tags
+                  // (and persisted once after streaming finishes instead of every token).
+                  const now = Date.now();
+                  if (
+                    (chunk.text.includes('\n') || chunk.text.includes('</task_list>')) &&
+                    now - lastTaskParseAt >= 250
+                  ) {
+                    lastTaskParseAt = now;
+                    const hasXmlTaskList = accumulatedText.includes('<task_list>');
+                    const hasMdCheckbox = !hasXmlTaskList && MD_CHECKBOX_REGEX.test(accumulatedText);
+                    if (hasXmlTaskList || hasMdCheckbox) {
+                      log.debug(`[TaskList:stream] Detected task pattern - xml:${hasXmlTaskList} md:${hasMdCheckbox}`);
+                      const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
+                      log.debug(`[TaskList:stream] Parsed ${parsedTasks.length} tasks`);
+                      if (parsedTasks.length > 0) {
+                        const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
+                        log.debug(`[TaskList:stream] Task hash: ${taskHash}, previous: ${lastTaskHash}`);
+                        if (taskHash !== lastTaskHash) {
+                          lastTaskHash = taskHash;
+                          lastParsedTasks = parsedTasks;
+                          log.debug(`[TaskList:stream] Emitting task_update with ${parsedTasks.length} tasks`);
+                          this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
+                        } else {
+                          log.debug(`[TaskList:stream] Skipped - hash unchanged`);
+                        }
+                      }
                     }
                   }
                 }
-              }
-              break;
+                break;
 
-            case 'tool_calls':
-              if (firstOutputMs === null) firstOutputMs = Date.now();
-              for (const tc of chunk.toolCalls) {
-                toolCalls.push({
-                  id: tc.id || genId(),
-                  function: {
-                    name: tc.name,
-                    arguments: tc.arguments,
-                  },
-                });
-              }
-              break;
+              case 'tool_calls':
+                flushRedactors();
+                if (firstOutputMs === null) firstOutputMs = Date.now();
+                for (const tc of chunk.toolCalls) {
+                  toolCalls.push({
+                    id: tc.id || genId(),
+                    function: {
+                      name: tc.name,
+                      arguments: tc.arguments,
+                    },
+                  });
+                }
+                break;
 
-            case 'thinking':
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              if (!silent) {
-                accumulatedThoughts += chunk.text;
-                this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedThoughts });
-              }
-              break;
+              case 'thinking':
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                if (!silent) {
+                  accumulatedThoughts += chunk.text;
+                  const safeThought = thoughtRedactor.push(chunk.text);
+                  if (safeThought) {
+                    this.emit({ type: 'thought_delta', requestId, delta: safeThought }, true);
+                  }
+                }
+                break;
 
-            case 'done':
-              doneReason = chunk.doneReason;
-              // Capture usage stats from provider (all providers emit this)
-              if (chunk.usage) {
-                usage = { ...chunk.usage };
-              }
-              break;
+              case 'done':
+                flushRedactors();
+                doneReason = chunk.doneReason;
+                // Capture usage stats from provider (all providers emit this)
+                if (chunk.usage) {
+                  usage = { ...chunk.usage };
+                }
+                break;
 
-            case 'error':
-              throw new Error(chunk.error);
+              case 'error':
+                flushRedactors();
+                throw new Error(chunk.error);
+            }
+          }
+        } finally {
+          flushRedactors();
+        }
+        if (!silent && !signal?.aborted) {
+          const hasXmlTaskList = accumulatedText.includes('<task_list>');
+          const hasMdCheckbox = !hasXmlTaskList && MD_CHECKBOX_REGEX.test(accumulatedText);
+          if (hasXmlTaskList || hasMdCheckbox) {
+            const parsedTasks = AgentLoop.parseTaskList(accumulatedText);
+            if (parsedTasks.length > 0) {
+              const taskHash = parsedTasks.map(t => t.id + t.status).join('|');
+              if (taskHash !== lastTaskHash) {
+                lastTaskHash = taskHash;
+                lastParsedTasks = parsedTasks;
+                this.emit({ type: 'task_update', requestId, agentId: agent.id, model: activeMod, tasks: parsedTasks });
+              }
+            }
+          }
+          if (lastParsedTasks && lastParsedTasks.length > 0) {
+            this._persistTasks(lastParsedTasks);
           }
         }
       },
@@ -3224,9 +3276,9 @@ export class AgentLoop {
     return parts.join('\n\n');
   }
 
-  private emit(event: OrchestratorStreamEvent): void {
+  private emit(event: OrchestratorStreamEvent, alreadyRedacted = false): void {
     try {
-      const redacted = redactStreamEvent(event);
+      const redacted = alreadyRedacted ? event : redactStreamEvent(event);
       const payload =
         this.parallelSlotId && !('slotId' in redacted)
           ? ({ ...redacted, slotId: this.parallelSlotId } as unknown as OrchestratorStreamEvent)
