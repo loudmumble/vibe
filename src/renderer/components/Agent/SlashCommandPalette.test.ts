@@ -5,6 +5,7 @@ import {
   detectActiveWorkflowPrefix,
   extractSlashQuery,
   filterSlashCommands,
+  isProtectedPlanInput,
   stripWorkflowPrefix,
 } from './SlashCommandPalette';
 
@@ -65,17 +66,28 @@ describe('SlashCommandPalette helpers', () => {
 
   it('resolves eligible workflow aliases to canonical names and strips alias tokens when replacing', () => {
     const eligibleSpecs = [
-      { name: 'plan' },
+      { name: 'plan', aliases: ['p'] },
+      { name: 'goal' },
       { name: 'vplan', aliases: ['vibeplan', 'vibe-plan'] },
       { name: 'review' },
     ];
 
     expect(detectActiveWorkflowPrefix('/vibeplan refactor auth', eligibleSpecs)).toBe('vplan');
-    expect(detectActiveWorkflowPrefix('/VIBE-PLAN\ndesign api', eligibleSpecs)).toBe('vplan');
+    expect(detectActiveWorkflowPrefix('/VIBE-PLAN design api', eligibleSpecs)).toBe('vplan');
+    // Immediate newline only matches commands whose main dispatcher supports multiline (/plan, /goal)
+    expect(detectActiveWorkflowPrefix('/p\ndesign api', eligibleSpecs)).toBe('plan');
+    expect(detectActiveWorkflowPrefix('/goal\nbuild feature', eligibleSpecs)).toBe('goal');
+    expect(detectActiveWorkflowPrefix('/vibe-plan\ndesign api', eligibleSpecs)).toBeNull();
+    expect(detectActiveWorkflowPrefix('/review\nnotes', eligibleSpecs)).toBeNull();
     expect(detectActiveWorkflowPrefix('/unlisted-alias foo', eligibleSpecs)).toBeNull();
 
     expect(stripWorkflowPrefix('/vibeplan refactor auth', eligibleSpecs)).toBe('refactor auth');
     expect(applyWorkflowPrefix('/vibeplan refactor auth', 'plan', eligibleSpecs)).toBe('/plan refactor auth');
     expect(applyWorkflowPrefix('/vibe-plan', 'review', eligibleSpecs)).toBe('/review ');
+
+    expect(isProtectedPlanInput('/plan refactor auth', eligibleSpecs)).toBe(true);
+    expect(isProtectedPlanInput('  /plan\nline 2', eligibleSpecs)).toBe(true);
+    expect(isProtectedPlanInput('/p refactor auth', eligibleSpecs)).toBe(true);
+    expect(isProtectedPlanInput('/review HEAD~1', eligibleSpecs)).toBe(false);
   });
 });

@@ -1199,7 +1199,7 @@ function registerOrchestratorHandlers(): void {
       }
       // Synchronous guard + promise lock to prevent concurrent runs from IPC + HTTP
       if (isRunning || runLock) {
-        return { success: false, error: 'Agent loop already running' };
+        return { success: false, busy: true, error: 'Agent loop already running' };
       }
       const selectedLoop = orchestratorManager.getEngine(engine);
       if (!selectedLoop) {

@@ -95,8 +95,12 @@ export class ClaudeCodeEngine {
 
     // Create bridge with config derived from options
     const agent = getAgent(agentId);
-    const permissionMode = options.approvalMode === 'autoApproveAll' ? 'bypassPermissions'
-      : 'default';
+    const planMode = Boolean(options.planMode);
+    const permissionMode = planMode
+      ? 'plan'
+      : options.approvalMode === 'autoApproveAll'
+        ? 'bypassPermissions'
+        : 'default';
 
     // The agent's tools are Vibe's own names (read_file, bash, …) and its model may belong
     // to another provider. The CLI is given its own tool names for the same abilities, and
@@ -105,7 +109,12 @@ export class ClaudeCodeEngine {
     const config: Partial<ClaudeCodeConfig> = {
       cwd: this.cwd,
       permissionMode: permissionMode as ClaudeCodeConfig['permissionMode'],
-      allowedTools: cliToolsFor(agent.tools, { read: READ_ONLY_TOOLS, write: WRITE_TOOLS, exec: EXEC_TOOLS }, cliApproval(options.approvalMode)),
+      ...(planMode ? { dangerouslySkipPermissions: false } : {}),
+      allowedTools: cliToolsFor(
+        agent.tools,
+        { read: READ_ONLY_TOOLS, write: WRITE_TOOLS, exec: EXEC_TOOLS },
+        planMode ? 'read' : cliApproval(options.approvalMode),
+      ),
       model,
     };
 

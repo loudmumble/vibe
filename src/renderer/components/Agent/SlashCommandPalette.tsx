@@ -76,6 +76,7 @@ export function extractSlashQuery(input: string): string | null {
 }
 
 const LEADING_WORKFLOW_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*)|(\r?\n[\s\S]*))?$/;
+const MULTILINE_WORKFLOW_NAMES = new Set(['plan', 'goal']);
 
 export type WorkflowCommandSpec = string | { name: string; aliases?: readonly string[] };
 
@@ -97,15 +98,24 @@ function matchWorkflowCommand(
 /**
  * Detect whether `input` starts with one of the `knownCommands` or any of their
  * aliases (case-insensitive) and return its canonical name, or `null` if not.
+ * An immediate newline after the command token is only accepted for commands
+ * whose main-process dispatcher supports newline-delimited bodies (`/plan`, `/goal`).
  */
 export function detectActiveWorkflowPrefix(
   input: string,
   knownCommands: readonly WorkflowCommandSpec[],
 ): string | null {
-  if (!input || !input.startsWith('/')) return null;
-  const match = LEADING_WORKFLOW_RE.exec(input);
+  if (!input) return null;
+  const trimmed = input.trimStart();
+  if (!trimmed.startsWith('/')) return null;
+  const match = LEADING_WORKFLOW_RE.exec(trimmed);
   if (!match) return null;
-  return matchWorkflowCommand(match[1].toLowerCase(), knownCommands);
+  const canonical = matchWorkflowCommand(match[1].toLowerCase(), knownCommands);
+  if (!canonical) return null;
+  if (match[3] !== undefined && !MULTILINE_WORKFLOW_NAMES.has(canonical.toLowerCase())) {
+    return null;
+  }
+  return canonical;
 }
 
 /**
@@ -117,7 +127,7 @@ export function stripWorkflowPrefix(
   knownCommands: readonly WorkflowCommandSpec[],
 ): string {
   if (!detectActiveWorkflowPrefix(input, knownCommands)) return input;
-  const match = LEADING_WORKFLOW_RE.exec(input);
+  const match = LEADING_WORKFLOW_RE.exec(input.trimStart());
   if (!match) return input;
   return (match[2] ?? match[3] ?? '').replace(/^[ \t]+/, '');
 }
@@ -133,6 +143,19 @@ export function applyWorkflowPrefix(
 ): string {
   const remainder = stripWorkflowPrefix(input, knownCommands).trimStart();
   return remainder ? `/${commandName} ${remainder}` : `/${commandName} `;
+}
+
+/**
+ * Returns true when `input` invokes the read-only `/plan` workflow (or an alias
+ * resolving to `plan`), which requires a fresh read-only turn rather than mid-run injection.
+ */
+export function isProtectedPlanInput(
+  input: string,
+  knownCommands: readonly WorkflowCommandSpec[] = [],
+): boolean {
+  const trimmed = input.trimStart();
+  if (/^\/plan(?:$|\s)/i.test(trimmed)) return true;
+  return detectActiveWorkflowPrefix(trimmed, knownCommands)?.toLowerCase() === 'plan';
 }
 
 /**

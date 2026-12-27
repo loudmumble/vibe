@@ -66,6 +66,14 @@ export class HermesAgentEngine {
     this._resultFailed = false;
     this._lastContextUsage = undefined;
 
+    if (options.planMode) {
+      const msg = 'Read-only Plan Mode (/plan) is not supported on the Hermes engine because Hermes CLI does not enforce read-only tool permissions. Switch to Pi, Legacy, Mythos, Claude Code, or Qwen Code for /plan.';
+      log.warn(`[HermesAgentEngine] Refusing planMode run ${requestId}: ${msg}`);
+      this.emit({ type: 'error', requestId, error: msg });
+      this.emit({ type: 'done', requestId, doneReason: 'error' });
+      return;
+    }
+
     const agent = getAgent(agentId);
     const { displayMax, isUnlimited } = resolveIterationLimit(
       options.maxIterOverride,

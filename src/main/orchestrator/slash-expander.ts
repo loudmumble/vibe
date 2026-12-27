@@ -27,7 +27,8 @@ export interface SlashExpansionResult {
  * Crucially excludes `/` so Unix filesystem paths like `/etc/hosts` or `/home/user/foo`
  * never match as slash commands.
  */
-const SLASH_COMMAND_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\s+([\s\S]*))?$/;
+const SLASH_COMMAND_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*))?$/;
+const MULTILINE_SLASH_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)\r?\n([\s\S]*)$/;
 
 /**
  * Expand a leading `/command [args...]` invocation against `templateRegistry` first,
@@ -47,7 +48,12 @@ export function expandSlashCommand(
   if (!trimmed.startsWith('/')) {
     return { expanded: input, matched: false };
   }
-  const match = SLASH_COMMAND_RE.exec(trimmed);
+  let match = SLASH_COMMAND_RE.exec(trimmed);
+  let matchedViaNewline = false;
+  if (!match) {
+    match = MULTILINE_SLASH_RE.exec(trimmed);
+    matchedViaNewline = Boolean(match);
+  }
   if (!match) {
     return { expanded: input, matched: false };
   }
@@ -59,6 +65,13 @@ export function expandSlashCommand(
   if (templateRegistry) {
     const template = templateRegistry.getByNameOrAlias(token);
     if (template) {
+      const isPlanTemplate = template.name.toLowerCase() === 'plan';
+      // Only `/plan` accepts a newline immediately after the command token (e.g. `/plan\n...`
+      // or bare `/plan` with appended active-file context); keep other commands like `/land`
+      // on the stricter single-line token grammar so multiline prose never accidentally grants `/land`.
+      if (matchedViaNewline && !isPlanTemplate) {
+        return { expanded: input, matched: false };
+      }
       const args = parseCommandArgs(rawArgs);
       const expanded = templateRegistry.expand(template.name, args);
       if (expanded !== undefined) {
@@ -68,10 +81,14 @@ export function expandSlashCommand(
           kind: 'template',
           name: template.name,
           rawArgs,
-          ...(template.name.toLowerCase() === 'plan' ? { enforcePlanMode: true } : {}),
+          ...(isPlanTemplate ? { enforcePlanMode: true } : {}),
         };
       }
     }
+  }
+
+  if (matchedViaNewline) {
+    return { expanded: input, matched: false };
   }
 
   // 2. Skills (e.g. /icm-architect, /grilling, /vplan, /domain-modeling, /wait-what, /handoff)

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PromptTemplateRegistry } from './prompt-templates';
+import { parseCommandArgs, PromptTemplateRegistry } from './prompt-templates';
 import { SkillRegistry } from './skills';
 import { expandSlashCommand } from './slash-expander';
 import { expandSlotPlanCommand } from './ipc/parallel-sessions-ipc';
@@ -127,6 +127,27 @@ describe('expandSlashCommand', () => {
       expect(res.enforcePlanMode).toBe(false);
       expect(res.expanded).toBe(raw);
     }
+  });
+
+  it('parseCommandArgs splits unquoted newline-separated args while preserving quoted multiline args', () => {
+    expect(parseCommandArgs('first\nsecond\r\nthird')).toEqual(['first', 'second', 'third']);
+    expect(parseCommandArgs('first "line one\nline two" third')).toEqual(['first', 'line one\nline two', 'third']);
+  });
+
+  it('does not match /land or other non-plan commands when followed immediately by a newline', () => {
+    templateRegistry.loadWorkflowTemplates();
+
+    const landNewline = expandSlashCommand('/land\nplease explain what this means', templateRegistry, skillRegistry);
+    expect(landNewline.matched).toBe(false);
+    expect(landNewline.expanded).toBe('/land\nplease explain what this means');
+
+    const reviewNewline = expandSlashCommand('/review\nnotes below', templateRegistry, skillRegistry);
+    expect(reviewNewline.matched).toBe(false);
+
+    // Space-separated /land continues to match as before
+    const landSpace = expandSlashCommand('/land open PR', templateRegistry, skillRegistry);
+    expect(landSpace.matched).toBe(true);
+    expect(landSpace.name).toBe('land');
   });
 });
 

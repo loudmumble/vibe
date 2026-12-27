@@ -34,6 +34,7 @@ import SlashCommandPalette, {
   detectActiveWorkflowPrefix,
   extractSlashQuery,
   filterSlashCommands,
+  isProtectedPlanInput,
   stripWorkflowPrefix,
   type SlashCommandItem,
 } from './SlashCommandPalette';
@@ -745,11 +746,17 @@ export const OrchestratorPanel: React.FC<{
   const [showTaskList,          setShowTaskList]          = useState(false);
   const [autoGitCommit,         setAutoGitCommit]         = useState(false);
   const pendingMessages            = useOrchestratorStore(s => s.pendingMessages);
+  const pendingMessagesSessionId   = useOrchestratorStore(s => s.pendingMessagesSessionId);
   const restoredInputDraft         = useOrchestratorStore(s => s.restoredInputDraft);
+  const restoredDraftQueue         = useOrchestratorStore(s => s.restoredDraftQueue);
   const enqueuePendingMessage      = useOrchestratorStore(s => s.enqueuePendingMessage);
+  const unshiftPendingMessage      = useOrchestratorStore(s => s.unshiftPendingMessage);
   const shiftPendingMessage        = useOrchestratorStore(s => s.shiftPendingMessage);
   const clearPendingMessages       = useOrchestratorStore(s => s.clearPendingMessages);
   const consumeRestoredInputDraft  = useOrchestratorStore(s => s.consumeRestoredInputDraft);
+  const pushRestoredDraft          = useOrchestratorStore(s => s.pushRestoredDraft);
+  const consumeNextRestoredDraft   = useOrchestratorStore(s => s.consumeNextRestoredDraft);
+  const clearRestoredDraftQueue    = useOrchestratorStore(s => s.clearRestoredDraftQueue);
   const pendingApprovals           = useOrchestratorStore(s => s.pendingApprovals);
   const respondApproval            = useOrchestratorStore(s => s.respondApproval);
   const activeGoalContract         = useOrchestratorStore(s => s.activeGoalContract);
@@ -1106,6 +1113,7 @@ useEffect(() => {
         e.stopPropagation();
         setSlashBrowseOpen(false);
         setSlashDismissed(true);
+        orchInputRef.current?.focus();
       }
     };
     document.addEventListener('mousedown', onMouseDown);
@@ -1231,10 +1239,18 @@ useEffect(() => {
   // Tool approval requests & queued_message_injected are handled persistently in
   // orchestratorStore (via OrchestratorBackground) so panel switches never drop approvals.
 
+  const orchInputLatestRef = useRef(orchInput);
+  orchInputLatestRef.current = orchInput;
+
   // ── Orchestrator submit ──────────────────────────────────────────────────
-  const orchSendMessage = useCallback(async (msg: string, images: PastedImage[] = [], attachments: MultimodalAttachment[] = []) => {
+  const orchSendMessage = useCallback(async (
+    msg: string,
+    images: PastedImage[] = [],
+    attachments: MultimodalAttachment[] = [],
+    options?: { quietOnBusy?: boolean },
+  ) => {
     const trimmed = msg.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
 
     let finalMsg = trimmed;
     const notes: string[] = [];
@@ -1251,10 +1267,12 @@ useEffect(() => {
       finalMsg += '\n\n[Auto-instructions:\n' + notes.map(n => `- ${n}`).join('\n') + ']';
     }
     
-    await sendMessageToAgent(
+    return sendMessageToAgent(
       finalMsg,
       images.length ? toImagePayload(images) : undefined,
       attachments.length ? attachments : undefined,
+      undefined,
+      options,
     );
   }, [autoGitCommit, browserVerify, sendMessageToAgent]);
 
@@ -1271,10 +1289,7 @@ useEffect(() => {
       // so they launch as a fresh read-only turn once the current run finishes.
       enqueuePendingMessage(trimmed);
       setOrchInput('');
-      const isProtectedPlanRequest =
-        /^\/plan(?:$|\s)/i.test(trimmed) ||
-        detectActiveWorkflowPrefix(trimmed, allSlashCommands)?.toLowerCase() === 'plan';
-      if (!isProtectedPlanRequest) {
+      if (!isProtectedPlanInput(trimmed, allSlashCommands)) {
         window.electronAPI.orchestratorQueueMessage(trimmed).catch((err: unknown) => {
           log.error('Queue mid-run message failed (will send when agent finishes):', err);
         });
@@ -1310,14 +1325,24 @@ useEffect(() => {
     orchAbort().catch((err: unknown) => log.error('Abort failed:', err));
   }, [orchAbort]);
 
-  // Restore any queued messages cleared by Stop back into the input box.
+  // Restore any queued messages cleared by Stop back into the input box without
+  // merging a protected `/plan` draft with an ordinary composer draft.
   useEffect(() => {
     if (!restoredInputDraft) return;
     const draft = consumeRestoredInputDraft();
-    if (draft) {
-      setOrchInput(prev => (prev.trim() ? draft + '\n\n' + prev : draft));
+    if (!draft) return;
+    const current = orchInputLatestRef.current;
+    if (!current.trim()) {
+      setOrchInput(draft);
+    } else if (
+      isProtectedPlanInput(draft, allSlashCommands) ||
+      isProtectedPlanInput(current, allSlashCommands)
+    ) {
+      pushRestoredDraft(draft);
+    } else {
+      setOrchInput(draft + '\n\n' + current);
     }
-  }, [restoredInputDraft, consumeRestoredInputDraft]);
+  }, [restoredInputDraft, consumeRestoredInputDraft, pushRestoredDraft, allSlashCommands]);
 
   // Escape stops the active orchestrator run when no modal/dropdown is open.
   useEffect(() => {
@@ -1495,16 +1520,120 @@ useEffect(() => {
   ]);
 
   // ── Drain pending message queue when agent finishes ──────────────────────
+  const drainingPendingRef = useRef(false);
+  const drainRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelUnmountedRef = useRef(false);
+
   useEffect(() => {
-    if (!orchIsRunning && pendingMessages.length > 0) {
-      const next = shiftPendingMessage();
-      if (next) {
-        orchSendMessage(next).catch((err: unknown) => {
-          log.error('Send queued message failed:', err);
-        });
+    panelUnmountedRef.current = false;
+    return () => {
+      panelUnmountedRef.current = true;
+      drainingPendingRef.current = false;
+      if (drainRetryTimerRef.current !== null) {
+        clearTimeout(drainRetryTimerRef.current);
+        drainRetryTimerRef.current = null;
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (orchIsRunning || pendingMessages.length === 0 || drainingPendingRef.current) return;
+    // Never dispatch a queued prompt into a different session than the one that queued it.
+    if (pendingMessagesSessionId !== activeSessionId) {
+      clearPendingMessages();
+      return;
     }
-  }, [orchIsRunning, pendingMessages.length, shiftPendingMessage, orchSendMessage]);
+
+    drainingPendingRef.current = true;
+    const MAX_BUSY_RETRIES = 40;
+
+    const attemptDrain = async (attempt: number, originSessionId: string | null) => {
+      if (panelUnmountedRef.current) {
+        drainingPendingRef.current = false;
+        return;
+      }
+      const store = useOrchestratorStore.getState();
+      if (store.isRunning || store.pendingMessages.length === 0) {
+        drainingPendingRef.current = false;
+        return;
+      }
+      if (store.activeSessionId !== originSessionId || store.pendingMessagesSessionId !== originSessionId) {
+        drainingPendingRef.current = false;
+        return;
+      }
+      const startAbortEpoch = store.abortEpoch;
+      const next = shiftPendingMessage();
+      if (!next) {
+        drainingPendingRef.current = false;
+        return;
+      }
+
+      try {
+        const started = await orchSendMessage(next, [], [], { quietOnBusy: true });
+        if (panelUnmountedRef.current) {
+          drainingPendingRef.current = false;
+          return;
+        }
+        const afterStore = useOrchestratorStore.getState();
+        if (!started && afterStore.lastSendWasBusy) {
+          if (afterStore.activeSessionId !== originSessionId) {
+            drainingPendingRef.current = false;
+            return;
+          }
+          if (afterStore.abortEpoch !== startAbortEpoch) {
+            // Stop was clicked while waiting for main's busy response; preserve as draft without retrying.
+            pushRestoredDraft(next);
+            drainingPendingRef.current = false;
+            return;
+          }
+          // Main process may still be awaiting a Stop hook while runLock releases.
+          // Restore the prompt to the front of this session's queue and retry shortly.
+          unshiftPendingMessage(next, originSessionId);
+          if (attempt < MAX_BUSY_RETRIES) {
+            drainRetryTimerRef.current = setTimeout(() => {
+              drainRetryTimerRef.current = null;
+              void attemptDrain(attempt + 1, originSessionId);
+            }, 150);
+            return;
+          }
+          log.warn('Deferred prompt stayed busy after retries; restored to composer draft');
+          const restored = shiftPendingMessage();
+          if (restored) pushRestoredDraft(restored);
+          drainingPendingRef.current = false;
+          return;
+        }
+      } catch (err: unknown) {
+        log.error('Send queued message failed:', err);
+      }
+
+      // If another prompt was queued while the drained run executed, continue draining it now
+      // rather than leaving it stranded when drainingPendingRef flips back to false.
+      const tail = useOrchestratorStore.getState();
+      if (
+        !panelUnmountedRef.current &&
+        !tail.isRunning &&
+        tail.pendingMessages.length > 0 &&
+        tail.pendingMessagesSessionId === tail.activeSessionId &&
+        tail.abortEpoch === startAbortEpoch
+      ) {
+        void attemptDrain(0, tail.activeSessionId);
+        return;
+      }
+      drainingPendingRef.current = false;
+    };
+
+    void attemptDrain(0, activeSessionId);
+  }, [
+    orchIsRunning,
+    pendingMessages.length,
+    pendingMessagesSessionId,
+    activeSessionId,
+    clearPendingMessages,
+    shiftPendingMessage,
+    unshiftPendingMessage,
+    pushRestoredDraft,
+    orchSendMessage,
+  ]);
 
   // ── Orchestrator export ──────────────────────────────────────────────────
   const handleOrchExport = async (format: 'md' | 'txt' | 'html') => {
@@ -3166,6 +3295,41 @@ useEffect(() => {
                     log.error('Clear queued messages failed:', err);
                   });
                 }} className="ml-auto text-red/60 hover:text-red text-[10px]">✕</button>
+              </div>
+            )}
+            {/* Separated cancelled drafts (preserves /plan vs ordinary boundaries after Stop) */}
+            {restoredDraftQueue.length > 0 && (
+              <div className="flex items-center gap-2 text-[11px] text-subtext1 bg-surface0 border border-surface2 rounded px-2 py-1 mb-1.5">
+                <span className="truncate">
+                  {restoredDraftQueue.length} more cancelled draft{restoredDraftQueue.length > 1 ? 's' : ''}:{' '}
+                  <span className="font-mono text-mauve">
+                    {restoredDraftQueue[0].replace(/\s+/g, ' ').slice(0, 60)}
+                    {restoredDraftQueue[0].length > 60 ? '…' : ''}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = consumeNextRestoredDraft();
+                    if (next) {
+                      const current = orchInputLatestRef.current.trim();
+                      if (current) pushRestoredDraft(current);
+                      setOrchInput(next);
+                      orchInputRef.current?.focus();
+                    }
+                  }}
+                  className="ml-auto px-1.5 py-0.5 rounded bg-mauve/15 text-mauve hover:bg-mauve/25 text-[10px] shrink-0"
+                >
+                  Load next
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearRestoredDraftQueue()}
+                  className="text-subtext0 hover:text-red text-[10px] shrink-0"
+                  title="Dismiss remaining cancelled drafts"
+                >
+                  ✕
+                </button>
               </div>
             )}
             {toolCalls.filter(tc => tc.state === 'running' || tc.state === 'pending').map(tc => {

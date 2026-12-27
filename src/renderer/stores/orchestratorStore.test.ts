@@ -675,6 +675,72 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
     }
   });
+
+  it('rolls back optimistic user message without error spam when sendMessage gets busy rejection under quietOnBusy', async () => {
+    const prevPrompt = (window.electronAPI as any).orchestratorPrompt;
+    (window.electronAPI as any).orchestratorPrompt = vi.fn().mockResolvedValue({
+      success: false,
+      busy: true,
+      error: 'Agent loop already running',
+    });
+    useOrchestratorStore.setState({ isRunning: false, messages: [], lastSendWasBusy: false });
+    try {
+      const ok = await useOrchestratorStore.getState().sendMessage('/plan check auth', undefined, undefined, undefined, { quietOnBusy: true });
+      expect(ok).toBe(false);
+      const s = useOrchestratorStore.getState();
+      expect(s.isRunning).toBe(false);
+      expect(s.lastSendWasBusy).toBe(true);
+      expect(s.messages).toHaveLength(0);
+    } finally {
+      (window.electronAPI as any).orchestratorPrompt = prevPrompt;
+    }
+  });
+
+  it('binds pendingMessages to the originating session and clears them when switching sessions', async () => {
+    const prevLoad = (window.electronAPI as any).orchestratorLoadSession;
+    const prevCtx = (window.electronAPI as any).orchestratorSessionCtx;
+    (window.electronAPI as any).orchestratorLoadSession = vi.fn().mockResolvedValue({ success: true, cwd: '/repo' });
+    (window.electronAPI as any).orchestratorSessionCtx = vi.fn().mockResolvedValue({ success: true, context: { messages: [] } });
+    try {
+      useOrchestratorStore.setState({ activeSessionId: 'sess-A', pendingMessages: [], pendingMessagesSessionId: null });
+      useOrchestratorStore.getState().enqueuePendingMessage('/plan inspect A');
+      expect(useOrchestratorStore.getState().pendingMessagesSessionId).toBe('sess-A');
+      expect(useOrchestratorStore.getState().pendingMessages).toEqual(['/plan inspect A']);
+
+      await useOrchestratorStore.getState().loadSession('sess-B');
+      expect(useOrchestratorStore.getState().activeSessionId).toBe('sess-B');
+      expect(useOrchestratorStore.getState().pendingMessages).toEqual([]);
+      expect(useOrchestratorStore.getState().pendingMessagesSessionId).toBeNull();
+    } finally {
+      (window.electronAPI as any).orchestratorLoadSession = prevLoad;
+      (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
+    }
+  });
+
+  it('keeps ordinary follow-ups and protected /plan drafts separated on abort instead of merging them', async () => {
+    const prevClear = (window.electronAPI as any).orchestratorClearQueuedMessages;
+    const prevAbort = (window.electronAPI as any).orchestratorAbort;
+    (window.electronAPI as any).orchestratorClearQueuedMessages = vi.fn().mockResolvedValue({ success: true });
+    (window.electronAPI as any).orchestratorAbort = vi.fn().mockResolvedValue({ success: true });
+    try {
+      useOrchestratorStore.setState({
+        isRunning: false,
+        activeSessionId: 'sess-1',
+        pendingMessages: ['also add logs', '/plan refactor auth'],
+        pendingMessagesSessionId: 'sess-1',
+        restoredInputDraft: null,
+        restoredDraftQueue: [],
+      });
+      await useOrchestratorStore.getState().abort();
+      const s = useOrchestratorStore.getState();
+      expect(s.pendingMessages).toEqual([]);
+      expect(s.restoredInputDraft).toBe('also add logs');
+      expect(s.restoredDraftQueue).toEqual(['/plan refactor auth']);
+    } finally {
+      (window.electronAPI as any).orchestratorClearQueuedMessages = prevClear;
+      (window.electronAPI as any).orchestratorAbort = prevAbort;
+    }
+  });
 });
 
 
