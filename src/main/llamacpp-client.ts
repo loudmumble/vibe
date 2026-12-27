@@ -15,6 +15,7 @@
 
 import log from 'electron-log';
 import { loadProviderSettings } from './orchestrator/settings-persistence';
+import { providerFailover } from './orchestrator/provider-failover';
 import {
   llamaCppAuthHeaders,
   normalizeLlamaCppUrl,
@@ -30,12 +31,17 @@ const STATUS_TIMEOUT_MS = 3000;
  * settings, so a caller can never be handed a key for a server it chose itself.
  */
 export function loadLlamaCppServer(overrideUrl?: string | null): LlamaCppServer {
-  const configured = resolveLlamaCppServer(loadProviderSettings().providers.llamacpp);
+  const config = loadProviderSettings().providers.llamacpp;
+  const configured = resolveLlamaCppServer(config);
   const override = normalizeLlamaCppUrl(overrideUrl);
   if (override && override !== configured.baseUrl) {
     return { baseUrl: override, apiKey: '' };
   }
-  return configured;
+  const picked = providerFailover.pickHealthyKey('llamacpp', config);
+  return {
+    baseUrl: configured.baseUrl,
+    apiKey: picked.apiKey || configured.apiKey,
+  };
 }
 
 export interface LlamaCppStatus {
@@ -66,18 +72,35 @@ function baseName(modelPath: string): string {
   return modelPath.split(/[\\/]/).pop() || modelPath;
 }
 
+export interface FetchLlamaCppStatusOptions {
+  /**
+   * When false, skip the secondary `/props` request if `/v1/models` already
+   * returned at least one model ID (useful for lightweight status badges that
+   * do not consume `contextLength`). Defaults to true.
+   */
+  includeProps?: boolean;
+}
+
 /**
  * Ask a llama.cpp server what state it is in. Uses /v1/models and /props, which
  * exist on every llama-server; /slots is deliberately avoided because it is
  * disabled unless the server was started with --slots. Never throws.
  */
-export async function fetchLlamaCppStatus(server: LlamaCppServer): Promise<LlamaCppStatus> {
+export async function fetchLlamaCppStatus(
+  server: LlamaCppServer,
+  options?: FetchLlamaCppStatusOptions,
+): Promise<LlamaCppStatus> {
   const status: LlamaCppStatus = { online: false, authorized: true, models: [], contextLength: 0, error: '' };
   const headers = llamaCppAuthHeaders(server.apiKey);
+  const redirect = headers.Authorization ? ('error' as const) : ('follow' as const);
 
   let modelsRes: Response;
   try {
-    modelsRes = await fetch(`${server.baseUrl}/v1/models`, { headers, signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) });
+    modelsRes = await fetch(`${server.baseUrl}/v1/models`, {
+      headers,
+      redirect,
+      signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+    });
   } catch (connErr: unknown) {
     status.error = 'llama.cpp server at ' + server.baseUrl + ' is not reachable';
     log.debug('[llamacpp-client] ' + status.error + ': ' + (connErr instanceof Error ? connErr.message : String(connErr)));
@@ -106,8 +129,23 @@ export async function fetchLlamaCppStatus(server: LlamaCppServer): Promise<Llama
     }
   }
 
+  if (options?.includeProps === false && status.models.length > 0) {
+    return status;
+  }
+
   try {
-    const propsRes = await fetch(`${server.baseUrl}/props`, { headers, signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) });
+    const propsRes = await fetch(`${server.baseUrl}/props`, {
+      headers,
+      redirect,
+      signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+    });
+    if (propsRes.status === 401 || propsRes.status === 403) {
+      status.authorized = false;
+      status.error = server.apiKey
+        ? 'llama.cpp server at ' + server.baseUrl + ' rejected the configured API key'
+        : 'llama.cpp server at ' + server.baseUrl + ' requires an API key';
+      return status;
+    }
     if (propsRes.ok) {
       const props = (await propsRes.json()) as PropsBody;
       const nCtx = props.default_generation_settings?.n_ctx;

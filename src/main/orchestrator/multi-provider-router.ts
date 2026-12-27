@@ -16,7 +16,16 @@ import log from 'electron-log';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { AgentId } from './types';
-import type { ProviderId } from './providers/types';
+import {
+  DEFAULT_OLLAMA_URL,
+  normalizeLlamaCppUrl,
+  normalizeOllamaEndpoint,
+  resolveLlamaCppServer,
+  type ProviderId,
+} from './providers/types';
+import { credentialTransportError } from './providers/endpoint-validation';
+import { loadProviderSettings } from './settings-persistence';
+import { providerFailover } from './provider-failover';
 import { getGPUStats, type GPUStats } from './gpu-monitor';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -393,14 +402,38 @@ export class MultiProviderRouter {
         'Content-Type': 'application/json',
         ...provider.health.headers,
       };
-      if (provider.apiKey) {
-        headers['Authorization'] = 'Bearer ' + provider.apiKey;
+      const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+      let apiKey = provider.apiKey?.trim() || '';
+      if (!apiKey && !hasAuthHeader) {
+        try {
+          const saved = loadProviderSettings().providers;
+          const llamaSaved = resolveLlamaCppServer(saved.llamacpp);
+          const normLlamaTarget = normalizeLlamaCppUrl(provider.baseUrl);
+          if (normLlamaTarget && normLlamaTarget === llamaSaved.baseUrl) {
+            const picked = providerFailover.pickHealthyKey('llamacpp', saved.llamacpp);
+            apiKey = picked.apiKey || llamaSaved.apiKey;
+          } else {
+            const ollamaBase = normalizeOllamaEndpoint(saved.ollama?.baseUrl ?? DEFAULT_OLLAMA_URL);
+            const normOllamaTarget = normalizeOllamaEndpoint(provider.baseUrl);
+            if (ollamaBase && normOllamaTarget === ollamaBase && !credentialTransportError(ollamaBase)) {
+              const picked = providerFailover.pickHealthyKey('ollama', saved.ollama);
+              apiKey = picked.apiKey || '';
+            }
+          }
+        } catch {
+          // Ignore settings lookup errors during passive health probe
+        }
+      }
+      if (apiKey && !hasAuthHeader) {
+        headers['Authorization'] = 'Bearer ' + apiKey;
       }
 
       const method = provider.health.method ?? 'GET';
+      const sendsAuth = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
       const res = await fetch(provider.baseUrl + provider.health.endpoint, {
         method,
         headers,
+        ...(sendsAuth ? { redirect: 'error' as const } : {}),
         signal: controller.signal,
       });
       clearTimeout(timeout);

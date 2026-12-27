@@ -101,10 +101,10 @@ export async function getOllamaModels(baseUrl: string): Promise<OllamaModelLoad[
   }
 }
 
-export async function getSystemResources(ollamaUrl: string): Promise<SystemResources> {
+export async function getSystemResources(ollamaUrl: string | null): Promise<SystemResources> {
   const [gpus, ollamaModels] = await Promise.all([
     getGPUStats(),
-    getOllamaModels(ollamaUrl),
+    ollamaUrl ? getOllamaModels(ollamaUrl) : Promise.resolve([]),
   ]);
 
   let ramTotalMB = 0;

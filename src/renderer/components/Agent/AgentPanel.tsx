@@ -1,4 +1,4 @@
-import React, { useState, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { OrchestratorPanel } from './OrchestratorPanel';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
@@ -28,18 +28,40 @@ const ModelStatusIndicator: React.FC = () => {
     })),
   );
   const [models, setModels] = useState<Array<{ name: string; loaded: boolean }>>([]);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const isRunningRef = useRef(isRunning);
+  isRunningRef.current = isRunning;
+
   const isLocalProvider = defaultProvider === 'ollama' || defaultProvider === 'llamacpp';
+  const localProvInfo = isLocalProvider ? providers.find((p) => p.id === defaultProvider) : undefined;
+  // Do not hammer a local server when its provider is disabled/unconfigured.
+  const shouldPollLocal = isLocalProvider && (localProvInfo ? localProvInfo.isConfigured : providers.length === 0);
 
   useEffect(() => {
-    if (!isLocalProvider) {
+    if (!shouldPollLocal) {
       setModels([]);
+      setAuthError(null);
       return;
     }
     let isActive = true;
+    let iv: number | null = null;
+    const stopPolling = () => {
+      if (iv !== null) {
+        window.clearInterval(iv);
+        iv = null;
+      }
+    };
     const poll = async () => {
       try {
         const ps = await window.electronAPI.providerPs(defaultProvider);
         if (!isActive) return;
+        if (ps?.authorized === false) {
+          setModels([]);
+          setAuthError(typeof ps.error === 'string' && ps.error ? ps.error : 'Unauthorized — check API key');
+          stopPolling();
+          return;
+        }
+        setAuthError(null);
         const loadedNames = (ps?.models ?? []).map((m: { name: string }) => m.name);
         setModels(loadedNames.map((name: string) => ({ name, loaded: true })));
       } catch (_err: unknown) {
@@ -48,12 +70,17 @@ const ModelStatusIndicator: React.FC = () => {
       }
     };
     void poll();
-    const iv = window.setInterval(() => { void poll(); }, 5000);
+    // Poll calmly while idle and pause during active inference so we never
+    // send status heartbeats mid-generation; re-arms automatically if providers change.
+    iv = window.setInterval(() => {
+      if (isRunningRef.current) return;
+      void poll();
+    }, 15_000);
     return () => {
       isActive = false;
-      window.clearInterval(iv);
+      stopPolling();
     };
-  }, [defaultProvider, isLocalProvider]);
+  }, [defaultProvider, shouldPollLocal, providers]);
 
   if (!isLocalProvider) {
     const provInfo = providers.find(p => p.id === defaultProvider);
@@ -70,8 +97,8 @@ const ModelStatusIndicator: React.FC = () => {
 
   if (models.length === 0) return (
     <span className="flex items-center gap-1 text-[10px] text-subtext0">
-      <span className="inline-block w-1.5 h-1.5 rounded-full bg-red" title="Disconnected" />
-      <span>No model</span>
+      <span className="inline-block w-1.5 h-1.5 rounded-full bg-red" title={authError || 'Disconnected'} />
+      <span>{authError ? 'Auth error' : 'No model'}</span>
     </span>
   );
 

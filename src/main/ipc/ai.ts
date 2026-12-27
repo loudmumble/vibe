@@ -165,10 +165,14 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       if (provider === 'ollama' || !provider) {
         const url = getOllamaUrl(baseUrl);
         const res = await fetchSavedOllama(`${url}/api/ps`, { signal: AbortSignal.timeout(5_000) });
-        if (!res.ok) return { success: true, models: [] };
+        if (res.status === 401 || res.status === 403) {
+          return { success: true, authorized: false, models: [], error: `Ollama rejected credentials (HTTP ${res.status})` };
+        }
+        if (!res.ok) return { success: true, authorized: true, models: [] };
         const data = (await res.json()) as { models?: Array<{ name: string; size_vram: number; expires_at: string }> };
         return {
           success: true,
+          authorized: true,
           models: (data.models || []).map((m) => ({
             name: m.name,
             sizeVram: m.size_vram,
@@ -179,9 +183,10 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         // No baseUrl passed (the AgentPanel status widget doesn't have one) → the
         // configured server is used. The request carries the configured API key;
         // a server started with --api-key answers 401 without it.
-        const status = await fetchLlamaCppStatus(loadLlamaCppServer(baseUrl));
+        const status = await fetchLlamaCppStatus(loadLlamaCppServer(baseUrl), { includeProps: false });
         return {
           success: true,
+          authorized: status.authorized,
           // Servers report the model as a file path unless given an alias — show the file name.
           models: status.models.map((id) => ({ name: id.split(/[\\/]/).pop() || id, sizeVram: 0, expiresAt: '' })),
           ...(status.error ? { error: status.error } : {}),
@@ -189,9 +194,9 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
       }
 
       // Other providers (Anthropic, OpenAI) are cloud-based and don't load into local VRAM
-      return { success: true, models: [] };
+      return { success: true, authorized: true, models: [] };
     } catch (_err: unknown) { void _err;
-      return { success: true, models: [] };
+      return { success: true, authorized: true, models: [] };
     }
   });
 
