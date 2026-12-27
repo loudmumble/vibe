@@ -2417,7 +2417,10 @@ function registerOrchestratorHandlers(): void {
   // ── system:gpu-stats ──────────────────────────────────────────────────
   ipcMain.handle('system:gpu-stats', async () => {
     const { getSystemResources } = await import('./gpu-monitor');
-    const ollamaUrl = normalizeOllamaEndpoint(providerRegistry?.getSettings()?.providers?.ollama?.baseUrl) ?? DEFAULT_OLLAMA_URL;
+    const ollamaConf = providerRegistry?.getSettings()?.providers?.ollama;
+    const ollamaUrl = ollamaConf?.enabled === false
+      ? null
+      : (normalizeOllamaEndpoint(ollamaConf?.baseUrl) ?? DEFAULT_OLLAMA_URL);
     return getSystemResources(ollamaUrl);
   });
 

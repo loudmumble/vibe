@@ -652,7 +652,7 @@ export interface ElectronAPI {
   chatOllamaAgent:     (requestId: string, messages: Array<{ role: string; content: string; tool_calls?: Array<{ function: { name: string; arguments: Record<string, string> } }> }>, model: string, tools: Array<{ type: string; function: { name: string; description: string; parameters: Record<string, unknown> } }> | null, url?: string, images?: Array<{ media_type: string; data: string }>) => Promise<IpcResult>;
   abortOllama:         (requestId: string)                           => Promise<IpcResult>;
   checkOllama:          (url?: string)                                => Promise<{ running: boolean; models?: string[]; error?: string; url?: string }>;
-  providerPs:           (provider: string, url?: string)              => Promise<IpcResult>;
+  providerPs:           (provider: string, url?: string)              => Promise<IpcResult & { authorized?: boolean }>;
   ollamaShow:           (modelName: string, url?: string)            => Promise<IpcResult>;
   chatCloudStream:      (provider: string, messages: Array<{ role: string; content: string }>, model: string, temperature?: number, maxTokens?: number, images?: Array<{ media_type: string; data: string }>) => Promise<IpcResult>;
   classicChatStream:    (params: { model: string; system: string; messages: Array<{ role: string; content: unknown }>; tools: Array<Record<string, unknown>>; temperature?: number; maxTokens?: number; requestId: string }) => Promise<IpcResult>;
