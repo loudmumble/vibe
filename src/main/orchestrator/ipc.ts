@@ -1653,6 +1653,12 @@ function registerOrchestratorHandlers(): void {
     if (!isRunning && !runLock) {
       return { success: false, error: 'No active run — send the message normally' };
     }
+    if (expandSlashCommand(message, templateRegistry, skillRegistry).enforcePlanMode) {
+      return {
+        success: false,
+        error: 'Read-only /plan requests cannot be injected into an active run; wait for the current turn to finish to start a protected /plan turn',
+      };
+    }
     const position = userMessageQueue.enqueue(message, 'main');
     log.info(`[orchestrator:queue-message] Queued mid-run message (position ${position})`);
     return { success: true, position };

@@ -15,7 +15,7 @@ import type { ToolRegistry } from '../tool-registry';
 import type { ModelManager } from '../model-manager';
 import type { ProviderRegistry } from '../providers/registry';
 import type { SkillRegistry } from '../skills';
-import type { PromptTemplateRegistry } from '../prompt-templates';
+import { PromptTemplateRegistry } from '../prompt-templates';
 import type { MemoryStore } from '../memory-store';
 import { SessionManager } from '../session-manager';
 import { PiAgentLoop } from '../pi/pi-agent-loop';
@@ -30,6 +30,26 @@ import {
 } from '../session-slot-manager';
 import { backgroundActivityRegistry } from '../background-activity';
 import { expandSlashCommand } from '../slash-expander';
+
+let builtinSlotWorkflowRegistry: PromptTemplateRegistry | null = null;
+
+/**
+ * Expand only workspace-independent built-in `/plan` in parallel slots.
+ * Parallel slots run in independently chosen workspaces without foreground
+ * `/land` authorization or `/icm.run` stage gating, so they must not consult
+ * the foreground workspace's template/skill registries or dispatch gated workflows.
+ */
+export function expandSlotPlanCommand(prompt: string): { expanded: string; enforcePlanMode: boolean } {
+  if (!builtinSlotWorkflowRegistry) {
+    builtinSlotWorkflowRegistry = new PromptTemplateRegistry();
+    builtinSlotWorkflowRegistry.loadWorkflowTemplates();
+  }
+  const slashResult = expandSlashCommand(prompt, builtinSlotWorkflowRegistry, null);
+  if (slashResult.matched && slashResult.enforcePlanMode) {
+    return { expanded: slashResult.expanded, enforcePlanMode: true };
+  }
+  return { expanded: prompt, enforcePlanMode: false };
+}
 
 export interface ParallelSessionsIpcDeps {
   ipcMain: IpcMain;
@@ -225,18 +245,17 @@ export function registerParallelSessionsIpc(deps: ParallelSessionsIpcDeps): void
               },
             });
             try {
-              const slashResult = expandSlashCommand(prompt, templateRegistry, skillRegistry);
-              const effectivePrompt = slashResult.matched ? slashResult.expanded : prompt;
+              const slotPlan = expandSlotPlanCommand(prompt);
               await loop.run({
                 requestId: runRequestId,
                 agentId: resolvedAgentId,
-                userMessage: effectivePrompt,
+                userMessage: slotPlan.expanded,
                 signal,
                 approvalMode: getAutoApprove()
                   ? 'autoApproveAll'
                   : 'destructiveReqConfirm',
                 approvalFollowsToggle: true,
-                planMode: (options?.planMode ?? false) || Boolean(slashResult.enforcePlanMode),
+                planMode: (options?.planMode ?? false) || slotPlan.enforcePlanMode,
                 autoAudit: options?.autoAudit ?? false,
               });
             } finally {

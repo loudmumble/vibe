@@ -62,4 +62,20 @@ describe('SlashCommandPalette helpers', () => {
     expect(stripWorkflowPrefix('plain prompt', quick)).toBe('plain prompt');
     expect(stripWorkflowPrefix('/etc/hosts', quick)).toBe('/etc/hosts');
   });
+
+  it('resolves eligible workflow aliases to canonical names and strips alias tokens when replacing', () => {
+    const eligibleSpecs = [
+      { name: 'plan' },
+      { name: 'vplan', aliases: ['vibeplan', 'vibe-plan'] },
+      { name: 'review' },
+    ];
+
+    expect(detectActiveWorkflowPrefix('/vibeplan refactor auth', eligibleSpecs)).toBe('vplan');
+    expect(detectActiveWorkflowPrefix('/VIBE-PLAN\ndesign api', eligibleSpecs)).toBe('vplan');
+    expect(detectActiveWorkflowPrefix('/unlisted-alias foo', eligibleSpecs)).toBeNull();
+
+    expect(stripWorkflowPrefix('/vibeplan refactor auth', eligibleSpecs)).toBe('refactor auth');
+    expect(applyWorkflowPrefix('/vibeplan refactor auth', 'plan', eligibleSpecs)).toBe('/plan refactor auth');
+    expect(applyWorkflowPrefix('/vibe-plan', 'review', eligibleSpecs)).toBe('/review ');
+  });
 });

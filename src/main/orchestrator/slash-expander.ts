@@ -27,7 +27,7 @@ export interface SlashExpansionResult {
  * Crucially excludes `/` so Unix filesystem paths like `/etc/hosts` or `/home/user/foo`
  * never match as slash commands.
  */
-const SLASH_COMMAND_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*))?$/;
+const SLASH_COMMAND_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\s+([\s\S]*))?$/;
 
 /**
  * Expand a leading `/command [args...]` invocation against `templateRegistry` first,
@@ -39,11 +39,14 @@ export function expandSlashCommand(
   templateRegistry: PromptTemplateRegistry | null | undefined,
   skillRegistry: SkillRegistry | null | undefined,
 ): SlashExpansionResult {
-  if (!input || !input.startsWith('/')) {
+  if (!input) {
     return { expanded: input, matched: false };
   }
 
   const trimmed = input.trimStart();
+  if (!trimmed.startsWith('/')) {
+    return { expanded: input, matched: false };
+  }
   const match = SLASH_COMMAND_RE.exec(trimmed);
   if (!match) {
     return { expanded: input, matched: false };

@@ -858,6 +858,8 @@ useEffect(() => {
   const templatesRef = useRef<HTMLDivElement>(null);
   const [showWorkflowMenu, setShowWorkflowMenu] = useState(false);
   const workflowMenuRef = useRef<HTMLDivElement>(null);
+  const workflowTriggerRef = useRef<HTMLButtonElement>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
   const QUICK_TEMPLATES = [
     { name: 'Generate Function', prompt: 'Write a [language] function that [does X]. Include error handling, input validation, and unit tests. Follow [project] coding style.' },
     { name: 'Debug Error', prompt: 'I\'m getting this error:\n```\n[paste error]\n```\n\nIn <file:line>. I\'ve tried [things you tried]. The expected behavior is [what should happen]. Help me debug this.' },
@@ -908,6 +910,7 @@ useEffect(() => {
         e.preventDefault();
         e.stopPropagation();
         setShowWorkflowMenu(false);
+        workflowTriggerRef.current?.focus();
       }
     };
     document.addEventListener('mousedown', onMouseDown);
@@ -1073,6 +1076,7 @@ useEffect(() => {
   // ── Unified Slash Command & Workflow Palette ─────────────────────────────
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashBrowseOpen, setSlashBrowseOpen] = useState(false);
 
   const allSlashCommands = useMemo(
     () => buildSlashCommandItems(availableTemplates, loadedSkills),
@@ -1086,7 +1090,31 @@ useEffect(() => {
     [allSlashCommands, slashQuery],
   );
 
-  const slashPaletteOpen = !slashDismissed && slashQuery !== null && matchingSlashCommands.length > 0;
+  const effectiveSlashItems = slashBrowseOpen ? allSlashCommands : matchingSlashCommands;
+  const slashPaletteOpen = !slashDismissed && effectiveSlashItems.length > 0 && (slashBrowseOpen || slashQuery !== null);
+
+  useEffect(() => {
+    if (!slashBrowseOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (composerBoxRef.current && !composerBoxRef.current.contains(e.target as Node)) {
+        setSlashBrowseOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSlashBrowseOpen(false);
+        setSlashDismissed(true);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [slashBrowseOpen]);
 
   const composerQuickButtons = useMemo(() => {
     const priority = ['plan', 'goal', 'review', 'simplify'];
@@ -1102,22 +1130,22 @@ useEffect(() => {
       });
   }, [allSlashCommands]);
 
-  const composerQuickNames = useMemo(
-    () => composerQuickButtons.map((item) => item.name),
-    [composerQuickButtons],
-  );
-
   const activeWorkflowPrefix = useMemo(
-    () => detectActiveWorkflowPrefix(orchInput, composerQuickNames),
-    [orchInput, composerQuickNames],
+    () => detectActiveWorkflowPrefix(orchInput, composerQuickButtons),
+    [orchInput, composerQuickButtons],
   );
 
   const handleSelectSlashCommand = useCallback((item: SlashCommandItem) => {
-    setOrchInput(`/${item.name} `);
+    setOrchInput((prev) =>
+      extractSlashQuery(prev) !== null
+        ? `/${item.name} `
+        : applyWorkflowPrefix(prev, item.name, allSlashCommands),
+    );
+    setSlashBrowseOpen(false);
     setSlashDismissed(true);
     setSlashSelectedIdx(0);
     orchInputRef.current?.focus();
-  }, []);
+  }, [allSlashCommands]);
 
   // ── Orchestrator init on mount ───────────────────────────────────────────
   // initialize() is idempotent — it checks the `initialized` flag internally.
@@ -1233,17 +1261,24 @@ useEffect(() => {
   const orchSubmit = useCallback(() => {
     const trimmed = orchInput.trim();
     if (!trimmed) return;
+    setSlashBrowseOpen(false);
 
     if (orchIsRunning) {
-      // Track in store as the fallback (drained when the run finishes), AND hand
-      // the message to the main process so the agent loop can inject it at its
-      // next iteration. On injection the engine emits queued_message_injected,
-      // which removes the message from the pending list.
+      // Track in store as the fallback (drained when the run finishes). For ordinary
+      // follow-ups, also hand the message to the main process so the agent loop can
+      // inject it at its next iteration. Protected `/plan` turns must NOT be injected
+      // mid-run under the active turn's permissions — leave them in pendingMessages
+      // so they launch as a fresh read-only turn once the current run finishes.
       enqueuePendingMessage(trimmed);
       setOrchInput('');
-      window.electronAPI.orchestratorQueueMessage(trimmed).catch((err: unknown) => {
-        log.error('Queue mid-run message failed (will send when agent finishes):', err);
-      });
+      const isProtectedPlanRequest =
+        /^\/plan(?:$|\s)/i.test(trimmed) ||
+        detectActiveWorkflowPrefix(trimmed, allSlashCommands)?.toLowerCase() === 'plan';
+      if (!isProtectedPlanRequest) {
+        window.electronAPI.orchestratorQueueMessage(trimmed).catch((err: unknown) => {
+          log.error('Queue mid-run message failed (will send when agent finishes):', err);
+        });
+      }
       return;
     }
     promptHistory.addToHistory(trimmed);
@@ -1265,7 +1300,7 @@ useEffect(() => {
     orchSendMessage(msg, imagesToSend, attachmentsToSend).catch((err: unknown) => {
       log.error('Send orchestrator message failed:', err);
     });
-  }, [orchInput, orchImages, orchAttachments, orchIsRunning, orchSendMessage, promptHistory, enqueuePendingMessage]);
+  }, [orchInput, orchImages, orchAttachments, orchIsRunning, orchSendMessage, promptHistory, enqueuePendingMessage, allSlashCommands]);
 
   // ── Stop ─────────────────────────────────────────────────────────────────
   // orchAbort() atomically clears both store & main queued messages and stores
@@ -1299,6 +1334,7 @@ useEffect(() => {
         showScope ||
         showTemplates ||
         showWorkflowMenu ||
+        slashBrowseOpen ||
         showTimeline ||
         showComparison ||
         showDiagnostic ||
@@ -1326,6 +1362,7 @@ useEffect(() => {
     showScope,
     showTemplates,
     showWorkflowMenu,
+    slashBrowseOpen,
     showTimeline,
     showComparison,
     showDiagnostic,
@@ -1373,6 +1410,7 @@ useEffect(() => {
     if (orchIsRunning) {
       if (rewindIndex !== null) setRewindIndex(null);
       if (showWorkflowMenu) setShowWorkflowMenu(false);
+      if (slashBrowseOpen) setSlashBrowseOpen(false);
       return;
     }
     const onIdleKeyDown = (e: KeyboardEvent) => {
@@ -1386,6 +1424,7 @@ useEffect(() => {
         showScope ||
         showTemplates ||
         showWorkflowMenu ||
+        slashBrowseOpen ||
         showTimeline ||
         showComparison ||
         showDiagnostic ||
@@ -1447,6 +1486,7 @@ useEffect(() => {
     showScope,
     showTemplates,
     showWorkflowMenu,
+    slashBrowseOpen,
     showTimeline,
     showComparison,
     showDiagnostic,
@@ -3497,11 +3537,11 @@ useEffect(() => {
             })()}
 
             {/* Input controls row */}
-            <div className="relative flex gap-2">
+            <div ref={composerBoxRef} className="relative flex gap-2">
               {slashPaletteOpen && (
                 <SlashCommandPalette
-                  items={matchingSlashCommands}
-                  selectedIndex={Math.min(slashSelectedIdx, Math.max(0, matchingSlashCommands.length - 1))}
+                  items={effectiveSlashItems}
+                  selectedIndex={Math.min(slashSelectedIdx, Math.max(0, effectiveSlashItems.length - 1))}
                   onHover={setSlashSelectedIdx}
                   onSelect={handleSelectSlashCommand}
                 />
@@ -3519,6 +3559,7 @@ useEffect(() => {
                   value={orchInput}
                   onChange={e => {
                     setOrchInput(e.target.value);
+                    setSlashBrowseOpen(false);
                     setSlashDismissed(false);
                     setSlashSelectedIdx(0);
                     if (showWorkflowMenu) setShowWorkflowMenu(false);
@@ -3532,20 +3573,20 @@ useEffect(() => {
                     if (slashPaletteOpen) {
                       if (e.key === 'ArrowDown') {
                         e.preventDefault();
-                        setSlashSelectedIdx((i) => (i + 1) % matchingSlashCommands.length);
+                        setSlashSelectedIdx((i) => (i + 1) % effectiveSlashItems.length);
                         return;
                       }
                       if (e.key === 'ArrowUp') {
                         e.preventDefault();
-                        setSlashSelectedIdx((i) => (i - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
+                        setSlashSelectedIdx((i) => (i - 1 + effectiveSlashItems.length) % effectiveSlashItems.length);
                         return;
                       }
                       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-                        const chosen = matchingSlashCommands[Math.min(slashSelectedIdx, matchingSlashCommands.length - 1)];
+                        const chosen = effectiveSlashItems[Math.min(slashSelectedIdx, effectiveSlashItems.length - 1)];
                         if (chosen) {
                           e.preventDefault();
-                          // If exact match on Enter, submit immediately; otherwise autocomplete with trailing space
-                          if (e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
+                          // If exact match on Enter (not browse mode), submit immediately; otherwise apply command
+                          if (!slashBrowseOpen && e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
                             setSlashDismissed(true);
                             orchSubmit();
                           } else {
@@ -3558,6 +3599,7 @@ useEffect(() => {
                         e.preventDefault();
                         e.stopPropagation();
                         e.nativeEvent.stopImmediatePropagation();
+                        setSlashBrowseOpen(false);
                         setSlashDismissed(true);
                         return;
                       }
@@ -3589,11 +3631,13 @@ useEffect(() => {
                   <div className="flex items-center justify-between gap-2 px-2 pb-1.5 pt-0.5">
                     <div ref={workflowMenuRef} className="relative flex items-center gap-1">
                       <button
+                        ref={workflowTriggerRef}
                         type="button"
                         disabled={orchIsRunning}
                         onClick={() => {
                           setShowWorkflowMenu((v) => !v);
                           setShowTemplates(false);
+                          setSlashBrowseOpen(false);
                         }}
                         aria-haspopup="menu"
                         aria-expanded={showWorkflowMenu}
@@ -3614,7 +3658,7 @@ useEffect(() => {
                         <button
                           type="button"
                           onClick={() => {
-                            setOrchInput(stripWorkflowPrefix(orchInput, composerQuickNames));
+                            setOrchInput(stripWorkflowPrefix(orchInput, composerQuickButtons));
                             orchInputRef.current?.focus();
                           }}
                           className="px-1 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
@@ -3643,8 +3687,9 @@ useEffect(() => {
                                   type="button"
                                   role="menuitem"
                                   onClick={() => {
-                                    setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickNames));
+                                    setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickButtons));
                                     setShowWorkflowMenu(false);
+                                    setSlashBrowseOpen(false);
                                     setSlashDismissed(true);
                                     orchInputRef.current?.focus();
                                   }}
@@ -3681,7 +3726,7 @@ useEffect(() => {
                             type="button"
                             onClick={() => {
                               setShowWorkflowMenu(false);
-                              setOrchInput('/');
+                              setSlashBrowseOpen(true);
                               setSlashDismissed(false);
                               setSlashSelectedIdx(0);
                               orchInputRef.current?.focus();

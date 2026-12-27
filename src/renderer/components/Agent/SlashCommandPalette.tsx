@@ -77,27 +77,44 @@ export function extractSlashQuery(input: string): string | null {
 
 const LEADING_WORKFLOW_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*)|(\r?\n[\s\S]*))?$/;
 
+export type WorkflowCommandSpec = string | { name: string; aliases?: readonly string[] };
+
+function matchWorkflowCommand(
+  tokenLower: string,
+  knownCommands: readonly WorkflowCommandSpec[],
+): string | null {
+  for (const entry of knownCommands) {
+    if (typeof entry === 'string') {
+      if (entry.toLowerCase() === tokenLower) return entry;
+    } else {
+      if (entry.name.toLowerCase() === tokenLower) return entry.name;
+      if (entry.aliases?.some((a) => a.toLowerCase() === tokenLower)) return entry.name;
+    }
+  }
+  return null;
+}
+
 /**
- * Detect whether `input` starts with one of the `knownCommands` (case-insensitive)
- * and return its canonical name from `knownCommands`, or `null` if not.
+ * Detect whether `input` starts with one of the `knownCommands` or any of their
+ * aliases (case-insensitive) and return its canonical name, or `null` if not.
  */
 export function detectActiveWorkflowPrefix(
   input: string,
-  knownCommands: readonly string[],
+  knownCommands: readonly WorkflowCommandSpec[],
 ): string | null {
   if (!input || !input.startsWith('/')) return null;
   const match = LEADING_WORKFLOW_RE.exec(input);
   if (!match) return null;
-  const tokenLower = match[1].toLowerCase();
-  return knownCommands.find((cmd) => cmd.toLowerCase() === tokenLower) ?? null;
+  return matchWorkflowCommand(match[1].toLowerCase(), knownCommands);
 }
 
 /**
- * Strip a leading known workflow prefix (`/cmd `) while preserving the rest of the user's text.
+ * Strip a leading known workflow prefix (or any of its aliases) while preserving
+ * the rest of the user's text.
  */
 export function stripWorkflowPrefix(
   input: string,
-  knownCommands: readonly string[],
+  knownCommands: readonly WorkflowCommandSpec[],
 ): string {
   if (!detectActiveWorkflowPrefix(input, knownCommands)) return input;
   const match = LEADING_WORKFLOW_RE.exec(input);
@@ -112,7 +129,7 @@ export function stripWorkflowPrefix(
 export function applyWorkflowPrefix(
   input: string,
   commandName: string,
-  knownCommands: readonly string[],
+  knownCommands: readonly WorkflowCommandSpec[],
 ): string {
   const remainder = stripWorkflowPrefix(input, knownCommands).trimStart();
   return remainder ? `/${commandName} ${remainder}` : `/${commandName} `;

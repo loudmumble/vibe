@@ -5,6 +5,7 @@ import * as path from 'path';
 import { PromptTemplateRegistry } from './prompt-templates';
 import { SkillRegistry } from './skills';
 import { expandSlashCommand } from './slash-expander';
+import { expandSlotPlanCommand } from './ipc/parallel-sessions-ipc';
 import { setBundledSkillsDir } from './bundled-skills-loader';
 import { readSkillResourceTool, setSkillResourceRegistryProvider } from './tools/skill-resources';
 
@@ -93,6 +94,39 @@ describe('expandSlashCommand', () => {
     const simplifyRes = expandSlashCommand('/simplify recent changes', templateRegistry, skillRegistry);
     expect(simplifyRes.matched).toBe(true);
     expect(simplifyRes.enforcePlanMode).toBeUndefined();
+  });
+
+  it('matches /plan followed by a newline or appended active-file context with enforcePlanMode=true', () => {
+    templateRegistry.loadWorkflowTemplates();
+
+    const multiline = expandSlashCommand('/plan\nrefactor auth middleware\nand add tests', templateRegistry, skillRegistry);
+    expect(multiline.matched).toBe(true);
+    expect(multiline.name).toBe('plan');
+    expect(multiline.enforcePlanMode).toBe(true);
+    expect(multiline.expanded).toContain('refactor auth middleware');
+
+    const bareWithActiveFile = expandSlashCommand(
+      '/plan\n\n[Active file: auth.ts] /repo/src/auth.ts',
+      templateRegistry,
+      skillRegistry,
+    );
+    expect(bareWithActiveFile.matched).toBe(true);
+    expect(bareWithActiveFile.name).toBe('plan');
+    expect(bareWithActiveFile.enforcePlanMode).toBe(true);
+    expect(bareWithActiveFile.expanded).toContain('[Active file: auth.ts]');
+  });
+
+  it('expandSlotPlanCommand expands only workspace-independent built-in /plan and declines /land, /icm.run, and other workflows', () => {
+    const planSlot = expandSlotPlanCommand('/plan\ncheck slot safety');
+    expect(planSlot.enforcePlanMode).toBe(true);
+    expect(planSlot.expanded).toContain('Read-only Plan Mode');
+    expect(planSlot.expanded).toContain('check slot safety');
+
+    for (const raw of ['/land', '/land ship PR', '/icm.run stage-1', '/goal ship feature', '/review', '/custom-fg-workflow']) {
+      const res = expandSlotPlanCommand(raw);
+      expect(res.enforcePlanMode).toBe(false);
+      expect(res.expanded).toBe(raw);
+    }
   });
 });
 
