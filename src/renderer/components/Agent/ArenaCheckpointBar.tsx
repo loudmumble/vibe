@@ -157,6 +157,45 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
   useEffect(() => {
     if (!activeArena && !arenaRunning) return;
     if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') return;
+    let arenaRafId: number | null = null;
+    const pendingArenaPreviews = new Map<string, { accumulated?: string; delta: string }>();
+
+    const applyArenaPreviews = () => {
+      if (pendingArenaPreviews.size === 0) return;
+      const batch = new Map(pendingArenaPreviews);
+      pendingArenaPreviews.clear();
+
+      const liveRuns = arenaRunsRef.current;
+      let changed = false;
+      const updatedEntries: Record<string, ArenaContenderRunState> = {};
+      const nextRefRuns: Record<string, ArenaContenderRunState> = { ...liveRuns };
+
+      for (const [cid, patch] of batch) {
+        const existing = nextRefRuns[cid];
+        if (!existing) continue;
+        const nextPreview =
+          patch.accumulated !== undefined
+            ? patch.accumulated + patch.delta
+            : (existing.outputPreview ?? '') + patch.delta;
+        const nextEntry: ArenaContenderRunState = {
+          ...existing,
+          outputPreview: nextPreview.slice(-1200),
+        };
+        nextRefRuns[cid] = nextEntry;
+        updatedEntries[cid] = nextEntry;
+        changed = true;
+      }
+
+      if (!changed) return;
+      arenaRunsRef.current = nextRefRuns;
+      setArenaRuns((prev) => ({ ...prev, ...updatedEntries }));
+    };
+
+    const onArenaFrame = () => {
+      arenaRafId = null;
+      applyArenaPreviews();
+    };
+
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       const currentRuns = arenaRunsRef.current;
       const entry = Object.entries(currentRuns).find(([, r]) => r.slotId === ev.slotId);
@@ -164,24 +203,36 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
       const [contenderId] = entry;
 
       if (ev.type === 'slot_status' && ev.slot) {
+        if (arenaRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(arenaRafId);
+          arenaRafId = null;
+        }
+        applyArenaPreviews();
+        const liveEntry = arenaRunsRef.current[contenderId];
+        if (!liveEntry || liveEntry.slotId !== ev.slotId) return;
+
         const slot = ev.slot as { status?: ArenaContenderRunState['status']; error?: string; outputPreview?: string };
         const nextStatus = slot.status ?? 'running';
-        const nextRuns: Record<string, ArenaContenderRunState> = {
-          ...currentRuns,
-          [contenderId]: {
-            ...currentRuns[contenderId],
-            status: nextStatus,
-            error: slot.error,
-            outputPreview: slot.outputPreview ?? currentRuns[contenderId].outputPreview,
-          },
+        const updatedEntry: ArenaContenderRunState = {
+          ...liveEntry,
+          status: nextStatus,
+          error: slot.error,
+          outputPreview: slot.outputPreview ?? liveEntry.outputPreview,
         };
-        arenaRunsRef.current = nextRuns;
-        setArenaRuns(nextRuns);
+        const nextRefRuns: Record<string, ArenaContenderRunState> = {
+          ...arenaRunsRef.current,
+          [contenderId]: updatedEntry,
+        };
+        arenaRunsRef.current = nextRefRuns;
+        setArenaRuns((prev) => ({
+          ...prev,
+          [contenderId]: updatedEntry,
+        }));
 
         if (nextStatus === 'completed' || nextStatus === 'error' || nextStatus === 'aborted') {
           const aid = activeArenaIdRef.current;
           if (aid) void refreshArenaDiffsById(aid);
-          const allDone = Object.values(nextRuns).every(
+          const allDone = Object.values(nextRefRuns).every(
             (r) => r.status === 'completed' || r.status === 'error' || r.status === 'aborted',
           );
           if (allDone) {
@@ -190,28 +241,32 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
           }
         }
       } else if (ev.type === 'text') {
-        const chunk = typeof ev.delta === 'string' ? ev.delta : typeof ev.accumulated === 'string' ? ev.accumulated : '';
+        const hasAccumulated = typeof ev.accumulated === 'string';
+        const chunk = typeof ev.delta === 'string' ? ev.delta : hasAccumulated ? (ev.accumulated as string) : '';
         if (!chunk) return;
-        setArenaRuns((prev) => {
-          const existing = prev[contenderId];
-          if (!existing) return prev;
-          const nextPreview = typeof ev.accumulated === 'string'
-            ? ev.accumulated
-            : (existing.outputPreview ?? '') + chunk;
-          const updated = {
-            ...prev,
-            [contenderId]: {
-              ...existing,
-              outputPreview: nextPreview.slice(-1200),
-            },
-          };
-          arenaRunsRef.current = updated;
-          return updated;
-        });
+        const prev = pendingArenaPreviews.get(contenderId);
+        if (hasAccumulated) {
+          pendingArenaPreviews.set(contenderId, { accumulated: ev.accumulated as string, delta: '' });
+        } else {
+          pendingArenaPreviews.set(contenderId, {
+            accumulated: prev?.accumulated,
+            delta: (prev?.delta ?? '') + chunk,
+          });
+        }
+        if (arenaRafId === null) {
+          applyArenaPreviews();
+          if (typeof requestAnimationFrame === 'function') {
+            arenaRafId = requestAnimationFrame(onArenaFrame);
+          }
+        }
       }
     });
     return () => {
       unsub();
+      if (arenaRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(arenaRafId);
+      }
+      pendingArenaPreviews.clear();
     };
   }, [activeArena, arenaRunning, refreshArenaDiffsById]);
 
@@ -261,6 +316,7 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
       setActiveArena(session);
       setArenaDiffs([]);
       arenaRunsRef.current = {};
+      setArenaRuns({});
 
       const launched = await Promise.all(
         session.contenders.map(async (contender) => {
@@ -288,10 +344,15 @@ export const ArenaCheckpointBar: React.FC<{ cwd: string; leadingActions?: React.
             };
           }
           // Register slotId synchronously BEFORE dispatching prompt so stream events match immediately
+          const initialEntry: ArenaContenderRunState = { slotId, status: 'running' };
           arenaRunsRef.current = {
             ...arenaRunsRef.current,
-            [contender.id]: { slotId, status: 'running' },
+            [contender.id]: initialEntry,
           };
+          setArenaRuns((prev) => ({
+            ...prev,
+            [contender.id]: prev[contender.id]?.slotId === slotId ? prev[contender.id] : initialEntry,
+          }));
           const promptRes = await window.electronAPI.sessionsPromptSlot(slotId, promptText);
           if (!promptRes.success) {
             return {

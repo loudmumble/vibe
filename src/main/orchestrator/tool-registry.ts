@@ -382,11 +382,21 @@ export class ToolRegistry {
 
   // ── Safety: bash command blocklist ────────────────────────────────────────────────
 
-  private _isBlockedCommand(cmd: string): string | null {
-    const normalized = cmd.trim().toLowerCase();
-    const homeEsc = os.homedir().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  private cachedSecurityHome: string | null = null;
+  private cachedSecurityRealHome: string | null = null;
+  private cachedCmdSensitivePatterns: RegExp[] = [];
+  private cachedPathSensitivePatterns: Array<{ pattern: RegExp; label: string }> = [];
+
+  private _ensureSecurityPatterns(): void {
+    const home = os.homedir();
+    const realHome = realpathOfTarget(home);
+    if (this.cachedSecurityHome === home && this.cachedSecurityRealHome === realHome) return;
+    this.cachedSecurityHome = home;
+    this.cachedSecurityRealHome = realHome;
+
+    const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const homePrefix = `(?:~|\\$HOME|\\$\\{HOME\\}|${homeEsc})`;
-    const sensitivePathPatterns = [
+    this.cachedCmdSensitivePatterns = [
       new RegExp(`${homePrefix}[/\\\\]\\.ssh(?:[/\\\\\\s"';&|]|$)`, 'i'),
       new RegExp(`${homePrefix}[/\\\\]\\.gnupg(?:[/\\\\\\s"';&|]|$)`, 'i'),
       new RegExp(`${homePrefix}[/\\\\]\\.aws(?:[/\\\\\\s"';&|]|$)`, 'i'),
@@ -396,6 +406,30 @@ export class ToolRegistry {
       /\/etc\/passwd/i,
     ];
 
+    const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
+    this.cachedPathSensitivePatterns = [
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.ssh(?:[/\\\\]|$)`), label: '~/.ssh' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.gnupg(?:[/\\\\]|$)`), label: '~/.gnupg' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.aws(?:[/\\\\]|$)`), label: '~/.aws' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe_config\\.json$`), label: '~/.vibe_config.json' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]provider_settings\\.json$`), label: '~/.vibe/provider_settings.json' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]permissions\\.json$`), label: '~/.vibe/permissions.json' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]mobile-server\\.json$`), label: '~/.vibe/mobile-server.json' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]library(?:[/\\\\]|$)`), label: '~/.vibe/library' },
+      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe(?:[/\\\\]|$)`), label: '~/.vibe' },
+      { pattern: /^\/etc\/shadow(?:\/|$)/, label: '/etc/shadow' },
+      { pattern: /^\/etc\/gshadow(?:\/|$)/, label: '/etc/gshadow' },
+      { pattern: /^\/etc\/passwd(?:\/|$)/, label: '/etc/passwd' },
+      { pattern: /^\/etc\/sudoers(?:\/|$)/, label: '/etc/sudoers' },
+      { pattern: /^\/etc\/ssh(?:\/|$)/, label: '/etc/ssh/' },
+    ];
+  }
+
+  private _isBlockedCommand(cmd: string): string | null {
+    const normalized = cmd.trim().toLowerCase();
+    this._ensureSecurityPatterns();
+
     // Block destructive patterns (handle command chaining with &&, ||, ;)
     if (/\brm\s+(-[a-z]*)?\s*-[a-z]*r[a-z]*\s*\/(\s|$|;|&|\|)/i.test(cmd)) return 'rm -rf /';
     if (/\bmkfs\b/i.test(normalized)) return 'mkfs';
@@ -404,7 +438,7 @@ export class ToolRegistry {
     if (/\bchmod\s+(.*\b777\b|a\+rwx)\s+\//i.test(cmd)) return 'chmod 777 /';
 
     // Block access to sensitive paths
-    for (const pattern of sensitivePathPatterns) {
+    for (const pattern of this.cachedCmdSensitivePatterns) {
       if (pattern.test(cmd)) return `access to ${pattern.source}`;
     }
 
@@ -429,31 +463,10 @@ export class ToolRegistry {
     const resolved = cwd ? path.resolve(cwd, expanded) : path.resolve(expanded);
     const real = realpathOfTarget(resolved);
     const candidates = real !== resolved ? [resolved, real] : [resolved];
-    const home = os.homedir();
-    const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const realHome = realpathOfTarget(home);
-    const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
-
-    const sensitivePatterns: Array<{ pattern: RegExp; label: string }> = [
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.ssh(?:[/\\\\]|$)`), label: '~/.ssh' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.gnupg(?:[/\\\\]|$)`), label: '~/.gnupg' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.aws(?:[/\\\\]|$)`), label: '~/.aws' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe_config\\.json$`), label: '~/.vibe_config.json' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]provider_settings\\.json$`), label: '~/.vibe/provider_settings.json' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]permissions\\.json$`), label: '~/.vibe/permissions.json' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]mobile-server\\.json$`), label: '~/.vibe/mobile-server.json' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe[/\\\\]library(?:[/\\\\]|$)`), label: '~/.vibe/library' },
-      { pattern: new RegExp(`^${homeGroup}[/\\\\]\\.vibe(?:[/\\\\]|$)`), label: '~/.vibe' },
-      { pattern: /^\/etc\/shadow(?:\/|$)/, label: '/etc/shadow' },
-      { pattern: /^\/etc\/gshadow(?:\/|$)/, label: '/etc/gshadow' },
-      { pattern: /^\/etc\/passwd(?:\/|$)/, label: '/etc/passwd' },
-      { pattern: /^\/etc\/sudoers(?:\/|$)/, label: '/etc/sudoers' },
-      { pattern: /^\/etc\/ssh(?:\/|$)/, label: '/etc/ssh/' },
-    ];
+    this._ensureSecurityPatterns();
 
     for (const candidate of candidates) {
-      for (const { pattern, label } of sensitivePatterns) {
+      for (const { pattern, label } of this.cachedPathSensitivePatterns) {
         if (pattern.test(candidate)) return label;
       }
     }

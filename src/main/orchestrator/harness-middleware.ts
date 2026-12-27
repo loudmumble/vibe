@@ -196,6 +196,12 @@ export interface HarnessPromptContextParams<
   goalEnrichmentBlock?: string | null;
   /** Optional active ICM stage context for "prevent, don't compress" scoping. */
   icmStageContext?: IcmStageRunContext | null;
+  /**
+   * Optional precomputed static blocks (from `buildStaticHarnessPromptBlocks`)
+   * snapshotted once per run to avoid per-iteration filesystem walks and keep
+   * the system prompt byte-stable for prompt / KV cache reuse.
+   */
+  precomputedStaticBlocks?: readonly string[];
 }
 
 /**
@@ -329,42 +335,70 @@ export function buildWorkspaceContextBlock(cwd: string): string | null {
  *  - Compact deferred tool catalog for on-demand `tool_search` hydration
  *  - Optional `<plan_mode>` read-only block when `planMode` is true
  */
-export function buildHarnessPromptContext<
-  T extends { id: string; description: string },
->(params: HarnessPromptContextParams<T>): HarnessPromptContextResult<T> {
-  const supplementaryBlocks: string[] = [];
+/**
+ * Compute the run-scoped static harness prompt blocks (workspace layout,
+ * pinned goal contract/enrichment, ICM stage or pinned folders + project rules)
+ * once per run so agent loops avoid per-iteration synchronous filesystem walks
+ * and preserve byte-identical system prompts for prompt / KV cache reuse.
+ */
+export function buildStaticHarnessPromptBlocks(params: {
+  cwd: string;
+  goalContract?: GoalContract | null;
+  goalWorkflowConfig?: Partial<GoalWorkflowConfig>;
+  icmStageContext?: IcmStageRunContext | null;
+}): string[] {
+  const blocks: string[] = [];
 
   const workspaceBlock = buildWorkspaceContextBlock(params.cwd);
   if (workspaceBlock) {
-    supplementaryBlocks.push(workspaceBlock);
+    blocks.push(workspaceBlock);
   }
 
   const goalConfig = normalizeGoalWorkflowConfig(params.goalWorkflowConfig);
   if (params.goalContract) {
-    supplementaryBlocks.push(formatPinnedGoalBlock(params.goalContract));
-    supplementaryBlocks.push(buildGoalExecutionProtocol(params.goalContract, goalConfig));
+    blocks.push(formatPinnedGoalBlock(params.goalContract));
+    blocks.push(buildGoalExecutionProtocol(params.goalContract, goalConfig));
+  }
+
+  if (params.icmStageContext) {
+    // ICM stage-scoped execution ("prevent, don't compress"): load ONLY the stage's
+    // L0 + L1 + L2 + declared Inputs instead of broad project rules & pinned folders.
+    blocks.push(params.icmStageContext.promptBlock);
+  } else {
+    const pinnedBlock = buildPinnedContextBlock(getPinnedContextFolders(params.cwd));
+    if (pinnedBlock) {
+      blocks.push(pinnedBlock);
+    }
+
+    const projectRules = loadProjectRules(params.cwd);
+    if (projectRules.combined) {
+      blocks.push(projectRules.combined);
+    }
+  }
+
+  return blocks;
+}
+
+export function buildHarnessPromptContext<
+  T extends { id: string; description: string },
+>(params: HarnessPromptContextParams<T>): HarnessPromptContextResult<T> {
+  const goalConfig = normalizeGoalWorkflowConfig(params.goalWorkflowConfig);
+  const supplementaryBlocks: string[] = params.precomputedStaticBlocks
+    ? [...params.precomputedStaticBlocks]
+    : buildStaticHarnessPromptBlocks({
+        cwd: params.cwd,
+        goalContract: params.goalContract,
+        goalWorkflowConfig: params.goalWorkflowConfig,
+        icmStageContext: params.icmStageContext,
+      });
+
+  if (params.goalContract) {
     const enrichment =
       params.goalEnrichmentBlock !== undefined
         ? params.goalEnrichmentBlock
         : buildAutoEnrichmentBundle(params.cwd, params.goalContract, goalConfig);
     if (enrichment) {
       supplementaryBlocks.push(enrichment);
-    }
-  }
-
-  if (params.icmStageContext) {
-    // ICM stage-scoped execution ("prevent, don't compress"): load ONLY the stage's
-    // L0 + L1 + L2 + declared Inputs instead of broad project rules & pinned folders.
-    supplementaryBlocks.push(params.icmStageContext.promptBlock);
-  } else {
-    const pinnedBlock = buildPinnedContextBlock(getPinnedContextFolders(params.cwd));
-    if (pinnedBlock) {
-      supplementaryBlocks.push(pinnedBlock);
-    }
-
-    const projectRules = loadProjectRules(params.cwd);
-    if (projectRules.combined) {
-      supplementaryBlocks.push(projectRules.combined);
     }
   }
 

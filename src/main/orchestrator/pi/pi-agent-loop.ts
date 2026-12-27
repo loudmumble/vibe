@@ -93,10 +93,12 @@ import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate
 import { computeThroughputSample } from '../throughput';
 import { mightRequireInteractiveApproval } from '../permissions';
 import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool, parseToolArguments } from '../tool-pipeline';
+import { hooksEngine } from '../hooks-engine';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   buildStageAllowedToolSet,
+  buildStaticHarnessPromptBlocks,
   runLifecycleHook,
   runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
@@ -464,7 +466,10 @@ export class PiAgentLoop {
 
     try {
     let auditBaselineTreeHash: string | undefined;
-    if (!planMode && this.cwd) {
+    let checkpointAttempted = false;
+    const ensurePreEditCheckpoint = async (): Promise<void> => {
+      if (checkpointAttempted || planMode || !this.cwd) return;
+      checkpointAttempted = true;
       try {
         const promptPreview = userMessage.replace(/\s+/g, ' ').trim().slice(0, 60);
         const cp = await checkpointManager.createCheckpoint(this.cwd, {
@@ -478,7 +483,25 @@ export class PiAgentLoop {
           cpErr instanceof Error ? cpErr.message : String(cpErr),
         );
       }
-    }
+    };
+
+    // Snapshot run-scoped static prompt components ONCE per run to eliminate
+    // per-iteration synchronous filesystem walks (workspace layout, project rules,
+    // pinned folders, wiki pages, memory scores) and keep the system prompt
+    // byte-identical across turns for cloud prompt caching and local KV-cache reuse.
+    const runGoalContract = options.goalContract ?? this.sessionManager.getGoalContract();
+    const runStaticHarnessBlocks = buildStaticHarnessPromptBlocks({
+      cwd: this.cwd,
+      goalContract: runGoalContract,
+      goalWorkflowConfig: options.goalWorkflowConfig,
+      icmStageContext: options.icmStageContext ?? null,
+    });
+    const runMemoryBlock = options.icmStageContext
+      ? undefined
+      : this.memoryStore?.buildContextBlock({ recordReference: true });
+    const runWikiBlock = options.icmStageContext
+      ? null
+      : new SyntheticWiki(this.cwd).buildReadBackBlock(userMessage);
 
     while (hasMoreToolCalls && iteration < maxIterations) {
       iteration++;
@@ -580,11 +603,10 @@ export class PiAgentLoop {
       }
 
       const ctx = this.sessionManager.buildSessionContext();
-      // Preserve cloud prompt cache prefix until the 70% cache-break threshold (D-25).
-      const isLocalIterProvider = iterProviderId === 'ollama' || iterProviderId === 'llamacpp';
-      const shouldMaskNow =
-        isLocalIterProvider ||
-        currentTokenEstimate >= Math.floor(contextLimit * 0.70);
+      // Preserve both cloud prompt cache and local KV-cache prefix reuse until
+      // context reaches the 70% cache-break threshold (D-25). Mutating earlier
+      // tool results on every local turn forces full prompt re-prefill in Ollama / llama.cpp.
+      const shouldMaskNow = currentTokenEstimate >= Math.floor(contextLimit * 0.70);
       const messages = shouldMaskNow
         ? this.sessionManager.maskObservations(ctx.messages)
         : ctx.messages;
@@ -593,9 +615,7 @@ export class PiAgentLoop {
       const effectiveThinkingBudget = thinkingOverride ?? 0;
       const systemPrompt = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], iterModelName, undefined, forceFullPrompt, effectiveThinkingBudget, contextLimit) +
         (offersTaskListTool(agent.id) && (agent.tools?.length ?? 0) > 0 ? '\n\n' + TASK_LIST_TOOL_PROMPT : '');
-      const memoryBlock = options.icmStageContext
-        ? undefined
-        : this.memoryStore?.buildContextBlock({ recordReference: iteration === 1 });
+      const memoryBlock = runMemoryBlock;
 
       setToolSearchCatalogProvider(() => this.toolRegistry.list());
       const compactionMode = iterSettings.compactionMode ?? 'hybrid';
@@ -607,8 +627,12 @@ export class PiAgentLoop {
       const allAgentTools = compactTool && !baseAgentTools.some((t) => t.id === 'compact_context')
         ? [...baseAgentTools, compactTool]
         : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
-      const contextUsagePct = contextLimit > 0 ? Math.round((currentTokenEstimate / contextLimit) * 100) : 0;
       const activeGoalContract = options.goalContract ?? this.sessionManager.getGoalContract();
+      const staticBlocks = activeGoalContract === runGoalContract
+        ? runStaticHarnessBlocks
+        : undefined;
+      // Omit volatile contextUsagePct from the system prompt so the cached prefix
+      // stays byte-identical across iterations (the >=90% overflow guard still protects).
       const harnessPrompt = buildHarnessPromptContext({
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
@@ -616,11 +640,11 @@ export class PiAgentLoop {
         agent,
         planMode,
         compactionMode,
-        contextUsagePct,
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
         goalEnrichmentBlock: iteration === 1 ? options.goalEnrichmentBlock : null,
         icmStageContext: options.icmStageContext ?? null,
+        precomputedStaticBlocks: staticBlocks,
       });
       const { activeTools } = harnessPrompt;
 
@@ -628,13 +652,9 @@ export class PiAgentLoop {
       for (const content of harnessPrompt.supplementaryBlocks) {
         supplementaryBlocks.push({ label: 'harness', content });
       }
-      // Project knowledge wiki read-back (FIX_PLAN E3) — skipped during strict ICM stage runs
-      if (!options.icmStageContext) {
-        const lastUserMsg = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
-        const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(lastUserMsg);
-        if (wikiBlock) {
-          supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
-        }
+      // Project knowledge wiki read-back (FIX_PLAN E3) — snapshotted once per run
+      if (runWikiBlock) {
+        supplementaryBlocks.push({ label: 'wiki', content: runWikiBlock });
       }
       if (ultraworkEnabled) {
         supplementaryBlocks.push({ label: 'ultrawork', content: '<ultrawork_directive>\nYou are in ULTRAWORK mode. Non-negotiable rules:\n1. MANDATORY PLANNING: Before any implementation, analyze the full scope. Use sub-agents for research.\n2. PARALLEL EXECUTION: Fire multiple tool calls simultaneously whenever possible. Never sequential when parallel is available.\n3. ZERO SHORTCUTS: No "simplified versions", no "you can extend later", no partial implementations.\n4. EVIDENCE REQUIRED: Nothing is "done" without proof — build output, test results, or verifiable behavior.\n5. NO STOPPING EARLY: If you encounter an error, fix it. If you need clarification, ask. Never silently stop.\n6. COMPLETE OR FAIL: Either deliver 100% of the requested work, or explicitly report what blocked you and why.\n</ultrawork_directive>' });
@@ -702,6 +722,7 @@ export class PiAgentLoop {
         return new StreamingToolExecutor({
           signal,
           isParallelSafe: (name, tc) => {
+            if (hooksEngine.hasActiveToolHooks(this.cwd)) return false;
             const normalized = this.toolRegistry.normalizeToolName(name);
             if (!isParallelSafeTool(normalized)) return false;
             const parsed = parseToolArguments(tc.function.arguments, name);
@@ -785,11 +806,15 @@ export class PiAgentLoop {
             if (signal?.aborted) throw err;
             const msg = describeError(err);
             const isRetryable = msg.includes('HTTP 500') || msg.includes('HTTP 503') || msg.includes('fetch failed');
+            // Skip redundant outer retries when fallbackProviders are configured —
+            // providerFailover already rotated keys and fallbacks across candidates.
+            const hasFallbacks = (iterSettings.fallbackProviders?.length ?? 0) > 0;
+            const effectiveMaxRetries = hasFallbacks ? Math.min(1, maxRetryAttempts) : maxRetryAttempts;
 
-            if (retryEnabled && isRetryable && consecutiveErrors < maxRetryAttempts) {
+            if (retryEnabled && isRetryable && consecutiveErrors < effectiveMaxRetries) {
               consecutiveErrors++;
-              log.warn(`[PiAgent] Retryable error (attempt ${consecutiveErrors}/${maxRetryAttempts}) — retrying in ${retryDelayMs}ms`);
-              this.emit({ type: 'error', requestId, error: `${msg} (retry ${consecutiveErrors}/${maxRetryAttempts})` });
+              log.warn(`[PiAgent] Retryable error (attempt ${consecutiveErrors}/${effectiveMaxRetries}) — retrying in ${retryDelayMs}ms`);
+              this.emit({ type: 'error', requestId, error: `${msg} (retry ${consecutiveErrors}/${effectiveMaxRetries})` });
               await new Promise<void>(r => {
                 const t = setTimeout(r, retryDelayMs);
                 signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
@@ -882,6 +907,13 @@ export class PiAgentLoop {
       }
 
       if (toolCalls.length > 0) {
+        if (
+          !checkpointAttempted &&
+          (toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name))) ||
+            hooksEngine.hasActiveToolHooks(this.cwd))
+        ) {
+          await ensurePreEditCheckpoint();
+        }
         const toolResults = await this.executeToolCalls(
           toolCalls, requestId, agentId, signal, approvalMode, agent, contextLimit, traceToolCalls, planMode, activeStreamingExecutor,
         );
@@ -1379,6 +1411,7 @@ export class PiAgentLoop {
         authorModel: lastEmittedModel,
         signal,
         runAuthorTurn: async (remediationPrompt) => {
+          await ensurePreEditCheckpoint();
           const res = await this.runAuditRemediationTurn({
             requestId,
             agentId,
@@ -1402,6 +1435,7 @@ export class PiAgentLoop {
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {
+      await ensurePreEditCheckpoint();
       await this.runPostTurnAutoAudit({
         requestId,
         agentId,
@@ -1479,8 +1513,8 @@ export class PiAgentLoop {
     await compactor.forceCompact(requestId, contextLimit, signal, agentId);
   }
 
-  private emit(event: OrchestratorStreamEvent): void {
-    const safeEvent = redactStreamEvent(event);
+  private emit(event: OrchestratorStreamEvent, alreadyRedacted = false): void {
+    const safeEvent = alreadyRedacted ? event : redactStreamEvent(event);
     if (this.onEvent) {
       this.onEvent(safeEvent);
       return;
@@ -1766,11 +1800,11 @@ export class PiAgentLoop {
     const flushStreamRedactors = (): void => {
       const flushedThought = thoughtRedactor.flush();
       if (flushedThought) {
-        this.emit({ type: 'thought_delta', requestId, delta: flushedThought });
+        this.emit({ type: 'thought_delta', requestId, delta: flushedThought }, true);
       }
       const flushedText = textRedactor.flush();
       if (flushedText) {
-        this.emit({ type: 'text', requestId, delta: flushedText });
+        this.emit({ type: 'text', requestId, delta: flushedText }, true);
       }
     };
     let effectiveProviderId: ProviderId = provider.id;
@@ -1792,6 +1826,8 @@ export class PiAgentLoop {
         primaryProvider: provider,
         registry: this.providerRegistry,
         onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: '' });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({
             type: 'provider_fallback',
             requestId,
@@ -1831,19 +1867,18 @@ export class PiAgentLoop {
               responseText += chunk.text;
               const safeDelta = textRedactor.push(chunk.text);
               if (safeDelta) {
-                this.emit({ type: 'text', requestId, delta: safeDelta });
+                this.emit({ type: 'text', requestId, delta: safeDelta }, true);
               }
             } else if (chunk.type === 'thinking') {
               if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
               accumulatedThoughts += chunk.text;
               const safeThought = thoughtRedactor.push(chunk.text);
               if (safeThought) {
-                this.emit({ type: 'thought_delta', requestId, delta: safeThought });
+                this.emit({ type: 'thought_delta', requestId, delta: safeThought }, true);
               }
             } else if (chunk.type === 'citations') {
               this.emit({ type: 'citations', requestId, citations: chunk.citations });
             } else if (chunk.type === 'tool_calls') {
-              flushStreamRedactors();
               if (firstOutputMs === null) firstOutputMs = Date.now();
               const newCalls = chunk.toolCalls.map(tc => ({
                 id: tc.id,

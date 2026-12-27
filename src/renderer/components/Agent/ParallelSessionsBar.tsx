@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
 
 type ParallelEngine = 'pi' | 'mythos' | 'legacy';
@@ -83,24 +83,101 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
     }
   };
 
+  const replaceSlotsWithFlushRef = useRef<((incoming: ParallelSlotView[]) => void) | null>(null);
+
+  const replaceSlotsSafely = useCallback((incoming: ParallelSlotView[]) => {
+    if (replaceSlotsWithFlushRef.current) {
+      replaceSlotsWithFlushRef.current(incoming);
+    } else {
+      setSlots(incoming);
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     if (typeof window.electronAPI?.sessionsListSlots !== 'function') return;
     try {
       const res = await window.electronAPI.sessionsListSlots();
       if (res.success) {
-        setSlots((res.slots as unknown as ParallelSlotView[]) ?? []);
+        replaceSlotsSafely((res.slots as unknown as ParallelSlotView[]) ?? []);
         if (res.gpu) setGpu(res.gpu);
       }
     } catch {
       // Non-fatal
     }
-  }, []);
+  }, [replaceSlotsSafely]);
 
   useEffect(() => {
+    let rafId: number | null = null;
+    const pendingPreviews = new Map<string, { accumulated?: string; delta: string }>();
+
+    const applyPendingPreviews = () => {
+      if (pendingPreviews.size === 0) return;
+      const batch = new Map(pendingPreviews);
+      pendingPreviews.clear();
+      setSlots((prev) =>
+        prev.map((s) => {
+          const update = batch.get(s.slotId);
+          if (!update) return s;
+          const nextPreview =
+            update.accumulated !== undefined
+              ? update.accumulated + update.delta
+              : s.outputPreview + update.delta;
+          return { ...s, outputPreview: nextPreview.slice(-4000) };
+        }),
+      );
+    };
+
+    replaceSlotsWithFlushRef.current = (incoming: ParallelSlotView[]) => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingPreviews.size === 0) {
+        setSlots(incoming);
+        return;
+      }
+      const batch = new Map(pendingPreviews);
+      pendingPreviews.clear();
+      setSlots((prev) => {
+        const prevById = new Map(prev.map((s) => [s.slotId, s]));
+        return incoming.map((s) => {
+          const update = batch.get(s.slotId);
+          if (!update || s.status !== 'running') return s;
+          const base = prevById.get(s.slotId)?.outputPreview ?? s.outputPreview;
+          const flushed = (
+            update.accumulated !== undefined
+              ? update.accumulated + update.delta
+              : base + update.delta
+          ).slice(-4000);
+          // Keep flushed preview if it incorporates deltas newer than the snapshot;
+          // otherwise the snapshot already includes them (avoid double-appending).
+          if (flushed.length > s.outputPreview.length) {
+            return { ...s, outputPreview: flushed };
+          }
+          return s;
+        });
+      });
+    };
+
     void refresh();
-    if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') return;
+    if (typeof window.electronAPI?.onOrchestratorSlotStream !== 'function') {
+      return () => {
+        replaceSlotsWithFlushRef.current = null;
+      };
+    }
+
+    const onFrame = () => {
+      rafId = null;
+      applyPendingPreviews();
+    };
+
     const unsub = window.electronAPI.onOrchestratorSlotStream((ev) => {
       if (ev.type === 'slot_status' && ev.slot) {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        applyPendingPreviews();
         const updated = ev.slot as unknown as ParallelSlotView;
         setSlots((prev) => {
           const exists = prev.some((s) => s.slotId === updated.slotId);
@@ -110,19 +187,34 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
           void refresh();
         }
       } else if (ev.type === 'text' && typeof ev.slotId === 'string') {
-        const chunk = typeof ev.delta === 'string' ? ev.delta : typeof ev.accumulated === 'string' ? ev.accumulated : '';
+        const hasAccumulated = typeof ev.accumulated === 'string';
+        const chunk = typeof ev.delta === 'string' ? ev.delta : hasAccumulated ? (ev.accumulated as string) : '';
         if (!chunk) return;
-        setSlots((prev) =>
-          prev.map((s) => {
-            if (s.slotId !== ev.slotId) return s;
-            const nextPreview = typeof ev.accumulated === 'string' ? ev.accumulated : s.outputPreview + chunk;
-            return { ...s, outputPreview: nextPreview.slice(-4000) };
-          }),
-        );
+        const prev = pendingPreviews.get(ev.slotId);
+        if (hasAccumulated) {
+          pendingPreviews.set(ev.slotId, { accumulated: ev.accumulated as string, delta: '' });
+        } else {
+          pendingPreviews.set(ev.slotId, {
+            accumulated: prev?.accumulated,
+            delta: (prev?.delta ?? '') + chunk,
+          });
+        }
+        if (rafId === null) {
+          // Leading-edge flush for 0ms first-chunk latency, then coalesce bursts to 1/frame.
+          applyPendingPreviews();
+          if (typeof requestAnimationFrame === 'function') {
+            rafId = requestAnimationFrame(onFrame);
+          }
+        }
       }
     });
     return () => {
       unsub();
+      replaceSlotsWithFlushRef.current = null;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      pendingPreviews.clear();
     };
   }, [refresh]);
 
@@ -142,7 +234,7 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
       });
       if (res.success && res.slot) {
         const created = res.slot as unknown as ParallelSlotView;
-        setSlots((res.slots as unknown as ParallelSlotView[]) ?? [created]);
+        replaceSlotsSafely((res.slots as unknown as ParallelSlotView[]) ?? [created]);
         setSelectedSlotId(created.slotId);
         setLabelInput('');
         setDiffText(null);
@@ -251,7 +343,7 @@ export const ParallelSessionsBar: React.FC<{ cwd: string }> = ({ cwd }) => {
       if (res.success === false) {
         setError(res.error || 'Could not close parallel session');
       } else if (res.success) {
-        setSlots((res.slots as unknown as ParallelSlotView[]) ?? []);
+        replaceSlotsSafely((res.slots as unknown as ParallelSlotView[]) ?? []);
         if (selectedSlotId === slotId) {
           setSelectedSlotId(null);
           setDiffText(null);

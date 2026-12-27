@@ -1,7 +1,9 @@
 import { isCompletion, summaryText } from '../../utils/taskCompletion';
 import { logger } from '../../utils/logger';
 const log = logger;
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';import { createPortal } from 'react-dom';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import NumberInput from '../common/NumberInput';
 import { useOrchestratorStore, type AgentId, type OrchestratorEngine, type MultimodalAttachment } from '../../stores/orchestratorStore';
 import { useAIStore } from '../../stores/aiStore';
@@ -36,8 +38,18 @@ import BackgroundActivityMonitor from './BackgroundActivityMonitor';
 import { Skydive } from './Skydive';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
-const KnowledgeGraphSection: React.FC = () => {
-  const { graphifyStatus, isGraphifyBuilding, graphifyRebuild, fetchGraphifyStatus, getProviderSettings, saveProviderSettings, cwd } = useOrchestratorStore();
+const KnowledgeGraphSection: React.FC = React.memo(() => {
+  const { graphifyStatus, isGraphifyBuilding, graphifyRebuild, fetchGraphifyStatus, getProviderSettings, saveProviderSettings, cwd } = useOrchestratorStore(
+    useShallow((s) => ({
+      graphifyStatus: s.graphifyStatus,
+      isGraphifyBuilding: s.isGraphifyBuilding,
+      graphifyRebuild: s.graphifyRebuild,
+      fetchGraphifyStatus: s.fetchGraphifyStatus,
+      getProviderSettings: s.getProviderSettings,
+      saveProviderSettings: s.saveProviderSettings,
+      cwd: s.cwd,
+    })),
+  );
   const [rebuilding, setRebuilding] = React.useState(false);
   const [backend, setBackend] = React.useState<'ollama' | 'openai' | 'anthropic' | 'none'>('ollama');
 
@@ -154,7 +166,7 @@ const KnowledgeGraphSection: React.FC = () => {
       </p>
     </div>
   );
-};
+});
 
 // ─── Orchestrator Scope Drawer ──────────────────────────────────────────────────
 const OrchestratorScopeDrawer: React.FC<{
@@ -219,7 +231,25 @@ const OrchestratorScopeDrawer: React.FC<{
     activeGoalContract,
     loadGoalWorkflowConfig,
     loadGoalContract,
-  } = useOrchestratorStore();
+  } = useOrchestratorStore(
+    useShallow((s) => ({
+      providerModels: s.providerModels,
+      defaultProvider: s.defaultProvider,
+      defaultModel: s.defaultModel,
+      setDefaultProvider: s.setDefaultProvider,
+      maxContextBudget: s.maxContextBudget,
+      setMaxContextBudget: s.setMaxContextBudget,
+      compactionMode: s.compactionMode,
+      setCompactionMode: s.setCompactionMode,
+      contextUsage: s.contextUsage,
+      contextLimit: s.contextLimit,
+      goalWorkflowConfig: s.goalWorkflowConfig,
+      saveGoalWorkflowConfig: s.saveGoalWorkflowConfig,
+      activeGoalContract: s.activeGoalContract,
+      loadGoalWorkflowConfig: s.loadGoalWorkflowConfig,
+      loadGoalContract: s.loadGoalContract,
+    })),
+  );
 
   React.useEffect(() => {
     void loadGoalWorkflowConfig();
@@ -231,7 +261,15 @@ const OrchestratorScopeDrawer: React.FC<{
     maxTokens: storeMaxTokens,
     setMaxTokens: storeSetMaxTokens,
     setContextBudget: storeSetContextBudgetAI,
-  } = useAIStore();
+  } = useAIStore(
+    useShallow((s) => ({
+      temperature: s.temperature,
+      setTemperature: s.setTemperature,
+      maxTokens: s.maxTokens,
+      setMaxTokens: s.setMaxTokens,
+      setContextBudget: s.setContextBudget,
+    })),
+  );
 
   const scopeModels = providerModels.filter(m => m.provider === storeDefaultProvider);
 

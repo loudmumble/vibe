@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -45,20 +46,33 @@ async function execGit(
   return stdout;
 }
 
-function resolveRepoRootSync(cwd: string): string {
-  const normalized = path.resolve(cwd);
+function canonicalizeCwd(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function tryResolveGitRepoRootSync(canonicalCwd: string): string | null {
   try {
     const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: normalized,
+      cwd: canonicalCwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000,
     }).trim();
-    if (top) return path.resolve(top);
+    if (top) return canonicalizeCwd(top);
   } catch {
-    // Not a git repo or git unavailable; fall back to normalized cwd
+    // Not a git repo or git unavailable
   }
-  return normalized;
+  return null;
+}
+
+function resolveRepoRootSync(cwd: string): string {
+  const canonical = canonicalizeCwd(cwd);
+  return tryResolveGitRepoRootSync(canonical) ?? canonical;
 }
 
 function treeObjectExistsSync(repoRoot: string, treeHash: string): boolean {
@@ -72,6 +86,37 @@ function treeObjectExistsSync(repoRoot: string, treeHash: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function filterExistingTreeHashesSync(repoRoot: string, hashes: string[]): Set<string> {
+  const valid = hashes.filter((h) => VALID_TREE_HASH_RE.test(h));
+  if (valid.length === 0) return new Set();
+  try {
+    const out = execFileSync('git', ['cat-file', '--batch-check'], {
+      cwd: repoRoot,
+      input: valid.join('\n') + '\n',
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    const existing = new Set<string>();
+    for (const line of out.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.endsWith(' missing')) continue;
+      const spaceIdx = trimmed.indexOf(' ');
+      if (spaceIdx > 0) {
+        existing.add(trimmed.slice(0, spaceIdx));
+      }
+    }
+    return existing;
+  } catch {
+    // Fallback to per-hash check if --batch-check fails on an older git
+    const existing = new Set<string>();
+    for (const h of valid) {
+      if (treeObjectExistsSync(repoRoot, h)) existing.add(h);
+    }
+    return existing;
   }
 }
 
@@ -99,6 +144,7 @@ export class CheckpointManager {
   private checkpoints: CheckpointRecord[] = [];
   private loadedRepos = new Set<string>();
   private recordRepoRoots = new Map<string, string>();
+  private cwdToRepoRoot = new Map<string, string>();
 
   constructor(options?: CheckpointManagerOptions | string) {
     const dir = typeof options === 'string' ? options : options?.persistenceDir;
@@ -107,13 +153,49 @@ export class CheckpointManager {
     );
   }
 
+  private isCachedRepoRootValid(normalizedCwd: string, cachedRoot: string): boolean {
+    if (!existsSync(path.join(cachedRoot, '.git'))) {
+      return false;
+    }
+    // Check that no closer ancestor between normalizedCwd and cachedRoot now defines its own .git
+    let cur = normalizedCwd;
+    while (cur !== cachedRoot) {
+      if (existsSync(path.join(cur, '.git'))) {
+        return false;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return false;
+      }
+      cur = parent;
+    }
+    return true;
+  }
+
+  private resolveRepoRootCached(cwd: string): string {
+    const canonical = canonicalizeCwd(cwd);
+    const cached = this.cwdToRepoRoot.get(canonical);
+    if (cached) {
+      if (this.isCachedRepoRootValid(canonical, cached)) {
+        return cached;
+      }
+      this.cwdToRepoRoot.delete(canonical);
+    }
+    const resolved = tryResolveGitRepoRootSync(canonical);
+    if (resolved) {
+      this.cwdToRepoRoot.set(canonical, resolved);
+      return resolved;
+    }
+    return canonical;
+  }
+
   private getPersistenceFilePath(repoRoot: string): string {
     const hash = createHash('sha256').update(repoRoot).digest('hex').slice(0, 16);
     return path.join(this.persistenceDir, `${hash}.json`);
   }
 
   private ensureLoaded(cwd: string): string {
-    const repoRoot = resolveRepoRootSync(cwd);
+    const repoRoot = this.resolveRepoRootCached(cwd);
     if (this.loadedRepos.has(repoRoot)) {
       return repoRoot;
     }
@@ -134,12 +216,22 @@ export class CheckpointManager {
       const existingIds = new Set(this.checkpoints.map((cp) => cp.id));
       let prunedCount = 0;
 
+      const validItems: CheckpointRecord[] = [];
       for (const item of parsed) {
         if (!isValidCheckpointRecord(item)) {
           prunedCount++;
           continue;
         }
-        if (!treeObjectExistsSync(repoRoot, item.treeHash)) {
+        validItems.push(item);
+      }
+
+      const existingTrees = filterExistingTreeHashesSync(
+        repoRoot,
+        validItems.map((i) => i.treeHash),
+      );
+
+      for (const item of validItems) {
+        if (!existingTrees.has(item.treeHash)) {
           prunedCount++;
           continue;
         }

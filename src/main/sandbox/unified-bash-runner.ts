@@ -383,8 +383,8 @@ export function resolveContainerCleanupEnv(
         timeout: 1_500,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
-      const ctxName = typeof res.stdout === 'string' ? res.stdout.trim() : '';
-      if (res.status === 0 && ctxName) {
+      const ctxName = res.status === 0 && typeof res.stdout === 'string' ? res.stdout.trim() : '';
+      if (ctxName) {
         out.DOCKER_CONTEXT = ctxName;
       }
     } catch {
@@ -503,6 +503,14 @@ export function buildUnifiedSpawnSpec(
     containerName = built.containerName;
     if (containerName && (resolvedBackend === 'docker' || resolvedBackend === 'podman')) {
       containerCleanupEnv = resolveContainerCleanupEnv(resolvedBackend, env);
+      if (
+        resolvedBackend === 'docker' &&
+        containerCleanupEnv.DOCKER_CONTEXT &&
+        !env.DOCKER_CONTEXT?.trim() &&
+        !env.DOCKER_HOST?.trim()
+      ) {
+        env = { ...env, DOCKER_CONTEXT: containerCleanupEnv.DOCKER_CONTEXT };
+      }
     }
   } else if (!allowNetwork) {
     // Enforce both per-call `allowNetwork: false` and inherited `allowNetworkInAgent: false`

@@ -163,23 +163,30 @@ export function startRunner(socketPath: string = process.env.VIBE_TOOL_RUNNER_SO
 
   const server = net.createServer((socket) => {
     const abort = new AbortController();
-    let buf = '';
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let done = false;
-    socket.setEncoding('utf8');
-    socket.on('data', (chunk: string) => {
+    socket.on('data', (chunk: Buffer) => {
       if (done) return;
-      buf += chunk;
-      if (buf.length > MAX_REQUEST_BYTES) {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_REQUEST_BYTES) {
         done = true;
+        chunks.length = 0;
         send(socket, { type: 'error', error: 'Request too large' });
         return;
       }
-      const nl = buf.indexOf('\n');
-      if (nl < 0) return;
+      const nl = chunk.indexOf(0x0a);
+      if (nl < 0) {
+        chunks.push(chunk);
+        return;
+      }
+      if (nl > 0) chunks.push(chunk.subarray(0, nl));
       done = true;
+      const line = Buffer.concat(chunks).toString('utf8');
+      chunks.length = 0;
       let req: RunnerRequest;
       try {
-        req = JSON.parse(buf.slice(0, nl)) as RunnerRequest;
+        req = JSON.parse(line) as RunnerRequest;
       } catch (_e: unknown) {
         send(socket, { type: 'error', error: 'Malformed request' });
         return;

@@ -198,6 +198,7 @@ const VRAM_SAFETY_BUFFER_BYTES = 1.5 * 1024 * 1024 * 1024; // 1.5 GiB
 
 /** Timeout for /api/tags and /api/show so an unreachable endpoint fails fast instead of hanging discovery. */
 const OLLAMA_DISCOVERY_TIMEOUT_MS = 10_000;
+const OLLAMA_PS_CACHE_TTL_MS = 15_000;
 
 export class OllamaProvider implements AIProvider {
   readonly id = 'ollama' as const;
@@ -216,6 +217,8 @@ export class OllamaProvider implements AIProvider {
   private _singleGpuParallelEnabled = false;
   /** Tracks num_ctx of currently loaded model to prevent unnecessary reloads from context size mismatches. */
   private _loadedModelCtx: { model: string; numCtx: number } | null = null;
+  /** Short-TTL cache confirming a model is already resident on a given Ollama endpoint (avoids serial /api/ps every turn). */
+  private _psResidentCache: { baseUrl: string; model: string; numCtx: number; at: number } | null = null;
   /** Context lengths actually reported by /api/ps for currently loaded models. */
   private _psLoadedContext = new Map<string, number>();
   /** KV cache quantization type from user settings — affects VRAM-based context calculation. */
@@ -244,6 +247,7 @@ export class OllamaProvider implements AIProvider {
 
   configure(config: ProviderConfig): void {
     this.discoveryRevision++;
+    this._psResidentCache = null;
     this.enabled = config.enabled;
     const requested = config.baseUrl?.trim();
     const normalized = normalizeOllamaEndpoint(requested);
@@ -266,6 +270,7 @@ export class OllamaProvider implements AIProvider {
   /** Clear cached num_ctx so the next request applies an updated user context budget. */
   resetLoadedContext(): void {
     this._loadedModelCtx = null;
+    this._psResidentCache = null;
   }
 
   setPoolRouter(router: GPUPoolRouter): void {
@@ -510,7 +515,14 @@ export class OllamaProvider implements AIProvider {
   // ── Streaming Chat Completion ───────────────────────────────────────────
 
   async *stream(request: ProviderRequest): AsyncGenerator<ProviderStreamChunk> {
-    let requestUrl = this.baseUrl;
+    // Keep every pre-flight and retry request bound to the endpoint and key
+    // selected before the first await (matches LlamaCppProvider.streamServer).
+    const requestBaseUrl = this.baseUrl;
+    const requestApiKey = this.apiKey;
+    const fetchReq = (url: string, init: RequestInit): Promise<Response> =>
+      fetchOllama(url, init, { baseUrl: requestBaseUrl, apiKey: requestApiKey });
+
+    let requestUrl = requestBaseUrl;
     if (this.poolRouter) {
       const poolUrl = await this.poolRouter.resolveEndpoint(request.model);
       if (poolUrl) requestUrl = poolUrl;
@@ -588,8 +600,9 @@ export class OllamaProvider implements AIProvider {
       : timeoutSignal;
 
     // Pre-flight warmup: only needed when model is NOT already loaded.
-    // Check /api/ps first — if the model is already resident, skip the warmup
-    // entirely (saves 2-6s per iteration and avoids triggering model reloads).
+    // Reuse a short-TTL resident confirmation from the last 15s (since keep_alive=-1
+    // keeps the model resident across consecutive tool-loop iterations) to avoid
+    // paying a serial /api/ps round-trip on every single turn.
     //
     // Single-GPU safety net: if a DIFFERENT model is already loaded and only
     // one model fits in VRAM, rewrite the request to use the loaded model
@@ -598,58 +611,98 @@ export class OllamaProvider implements AIProvider {
     /** Context the server actually loaded the model with, when /api/ps reports it. */
     let loadedCtxFromPs = 0;
     const requestedNumCtx = request.contextLength || 32768;
-    try {
-      const psTimeout = AbortSignal.timeout(3000);
-      const psSignal = request.signal
-        ? AbortSignal.any([request.signal, psTimeout])
-        : psTimeout;
-      const psRes = await this.fetchServer(`${requestUrl}/api/ps`, { signal: psSignal });
-      if (psRes.ok) {
-        const psData = await psRes.json() as { models?: Array<{ name: string; model: string; context_length?: number }> };
-        const loadedModels = psData.models ?? [];
-        const reqBase = request.model.split(':')[0];
-        const loadedEntry = loadedModels.find((m) => m.name === request.model || m.model === request.model);
-        if (loadedEntry && typeof loadedEntry.context_length === 'number' && loadedEntry.context_length > 0) {
-          loadedCtxFromPs = loadedEntry.context_length;
-        }
-        // EXACT match only: different tags (qwen3.5:latest vs qwen3.5:9b) are
-        // different models that require a warmup/swap. Base-name matching previously
-        // caused the warmup to be skipped, leaving Ollama to swap mid-request.
-        modelAlreadyLoaded = loadedModels.some(
-          (m) => m.name === request.model || m.model === request.model,
-        );
+    const cachedResident =
+      this._singleGpuParallelEnabled &&
+      this._psResidentCache &&
+      this._psResidentCache.baseUrl === requestUrl &&
+      this._psResidentCache.model === request.model &&
+      Date.now() - this._psResidentCache.at < OLLAMA_PS_CACHE_TTL_MS
+        ? this._psResidentCache
+        : null;
 
-        // Single-GPU safety net: if exactly 1 model is loaded and it's NOT the
-        // requested model, rewrite to use the loaded model to avoid VRAM eviction.
-        // This catches edge cases that slip past the ModelManager consolidation
-        // (per-agent overrides, race conditions, sub-agent delegation mismatches).
-        // Skip when single-GPU parallel mode is enabled — user explicitly wants
-        // two models coexisting via KV cache quantization + OLLAMA_MAX_LOADED_MODELS.
-        // Also skip when the loaded model shares the same base name (e.g. qwen3.5:latest
-        // vs qwen3.5:9b) — these are tags of the same model family. The user's explicit
-        // tag choice should be respected; Ollama will handle the swap efficiently.
-        if (!modelAlreadyLoaded && loadedModels.length === 1 && !this._singleGpuParallelEnabled) {
-          const loadedName = loadedModels[0].name || loadedModels[0].model;
-          const loadedBase = loadedName?.split(':')[0] ?? '';
-          const sameFamily = loadedBase === reqBase;
-          if (loadedName && !sameFamily) {
-            log.warn(
-              '[OllamaProvider] Single-GPU safety net: request wants "' + request.model +
-              '" but "' + loadedName + '" is already loaded — using loaded model to avoid VRAM eviction',
-            );
-            body.model = loadedName;
-            modelAlreadyLoaded = true;
-          } else if (loadedName && sameFamily) {
-            log.debug(
-              '[OllamaProvider] Loaded model "' + loadedName + '" shares base name with requested "' +
-              request.model + '" — respecting user tag choice (will swap)',
-            );
+    if (cachedResident) {
+      modelAlreadyLoaded = true;
+      loadedCtxFromPs = cachedResident.numCtx;
+    } else {
+      try {
+        const psTimeout = AbortSignal.timeout(3000);
+        const psSignal = request.signal
+          ? AbortSignal.any([request.signal, psTimeout])
+          : psTimeout;
+        const psRes = await fetchReq(`${requestUrl}/api/ps`, { signal: psSignal });
+        if (psRes.status === 401 || psRes.status === 403) {
+          this._psResidentCache = null;
+          const errText = await psRes.text().catch(() => '');
+          yield {
+            type: 'error',
+            error: `Ollama HTTP ${psRes.status}: ${errText || 'Authentication failed'}`,
+            statusCode: psRes.status,
+          };
+          return;
+        }
+        if (psRes.ok) {
+          const psData = await psRes.json() as { models?: Array<{ name: string; model: string; context_length?: number }> };
+          const loadedModels = psData.models ?? [];
+          const reqBase = request.model.split(':')[0];
+          const loadedEntry = loadedModels.find((m) => m.name === request.model || m.model === request.model);
+          if (loadedEntry && typeof loadedEntry.context_length === 'number' && loadedEntry.context_length > 0) {
+            loadedCtxFromPs = loadedEntry.context_length;
+          }
+          // EXACT match only: different tags (qwen3.5:latest vs qwen3.5:9b) are
+          // different models that require a warmup/swap. Base-name matching previously
+          // caused the warmup to be skipped, leaving Ollama to swap mid-request.
+          modelAlreadyLoaded = loadedModels.some(
+            (m) => m.name === request.model || m.model === request.model,
+          );
+
+          // Single-GPU safety net: if exactly 1 model is loaded and it's NOT the
+          // requested model, rewrite to use the loaded model to avoid VRAM eviction.
+          // This catches edge cases that slip past the ModelManager consolidation
+          // (per-agent overrides, race conditions, sub-agent delegation mismatches).
+          // Skip when single-GPU parallel mode is enabled — user explicitly wants
+          // two models coexisting via KV cache quantization + OLLAMA_MAX_LOADED_MODELS.
+          // Also skip when the loaded model shares the same base name (e.g. qwen3.5:latest
+          // vs qwen3.5:9b) — these are tags of the same model family. The user's explicit
+          // tag choice should be respected; Ollama will handle the swap efficiently.
+          if (!modelAlreadyLoaded && loadedModels.length === 1 && !this._singleGpuParallelEnabled) {
+            const loadedName = loadedModels[0].name || loadedModels[0].model;
+            const loadedBase = loadedName?.split(':')[0] ?? '';
+            const sameFamily = loadedBase === reqBase;
+            if (loadedName && !sameFamily) {
+              log.warn(
+                '[OllamaProvider] Single-GPU safety net: request wants "' + request.model +
+                '" but "' + loadedName + '" is already loaded — using loaded model to avoid VRAM eviction',
+              );
+              body.model = loadedName;
+              modelAlreadyLoaded = true;
+            } else if (loadedName && sameFamily) {
+              log.debug(
+                '[OllamaProvider] Loaded model "' + loadedName + '" shares base name with requested "' +
+                request.model + '" — respecting user tag choice (will swap)',
+              );
+            }
+          }
+          if (modelAlreadyLoaded) {
+            this._psResidentCache = {
+              baseUrl: requestUrl,
+              model: body.model as string,
+              numCtx: loadedCtxFromPs,
+              at: Date.now(),
+            };
           }
         }
+      } catch (psErr: unknown) {
+        if (request.signal?.aborted) return;
+        const psMsg = psErr instanceof Error ? psErr.message : String(psErr);
+        // Never swallow credential-transport rejections into warmup/chat retries.
+        if (/HTTPS|credentials/i.test(psMsg)) {
+          yield { type: 'error', error: psMsg };
+          return;
+        }
+        // /api/ps failed — proceed directly to /api/chat rather than stalling on
+        // a 180s warmup ping against a potentially unreachable server.
+        modelAlreadyLoaded = true;
       }
-    } catch (_psErr: unknown) {
-      if (request.signal?.aborted) return;
-      // /api/ps failed — proceed with warmup to be safe
     }
     if (request.signal?.aborted) return;
 
@@ -727,7 +780,7 @@ export class OllamaProvider implements AIProvider {
         const warmupSignal = request.signal
           ? AbortSignal.any([request.signal, warmupTimeout])
           : warmupTimeout;
-        const warmupRes = await this.fetchServer(`${requestUrl}/api/generate`, {
+        const warmupRes = await fetchReq(`${requestUrl}/api/generate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -739,6 +792,16 @@ export class OllamaProvider implements AIProvider {
           }),
           signal: warmupSignal,
         });
+        if (warmupRes.status === 401 || warmupRes.status === 403) {
+          this._psResidentCache = null;
+          const warmupErr = await warmupRes.text().catch(() => '');
+          yield {
+            type: 'error',
+            error: `Ollama HTTP ${warmupRes.status}: ${warmupErr || 'Authentication failed'}`,
+            statusCode: warmupRes.status,
+          };
+          return;
+        }
         if (!warmupRes.ok) {
           const warmupErr = await warmupRes.text().catch(() => '');
           const isLoadFailure = warmupErr.includes('failed to load') || warmupErr.includes('resource limitation') || warmupErr.includes('out of memory');
@@ -768,8 +831,8 @@ export class OllamaProvider implements AIProvider {
         '[OllamaProvider] CONTEXT LOCKED after warmup: model="' + bodyModelName +
         '", num_ctx=' + effectiveNumCtx,
       );
-      // The model has just been loaded — the one moment the host shows how it fits.
-      if (requestUrl === this.baseUrl) await this.refreshHostVram();
+      // Refresh host VRAM observation in the background so it never delays /api/chat TTFT.
+      if (requestUrl === requestBaseUrl) void this.refreshHostVram();
     } else {
       log.debug(`[OllamaProvider] Model "${bodyModelName}" already loaded — skipping warmup`);
       // If we deferred num_ctx (sentinel case), capture Ollama's actual value now.
@@ -797,12 +860,12 @@ export class OllamaProvider implements AIProvider {
       }
     }
 
-    // Retry main request up to 3 times on HTTP 500 (transient load failures)
-    const MAX_RETRIES = 3;
+    // Retry main request once on transient HTTP 500 before surfacing to providerFailover
+    const MAX_RETRIES = 2;
     let res: Response | undefined;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       if (attempt > 0) {
-        const backoffMs = Math.min(2 ** (attempt - 1) * 2000, 8000);
+        const backoffMs = 1000;
         log.info(`[OllamaProvider] Retrying after HTTP 500 (attempt ${attempt + 1}/${MAX_RETRIES}, backoff ${backoffMs}ms)`);
         await new Promise<void>((resolve) => {
           const t = setTimeout(resolve, backoffMs);
@@ -812,7 +875,7 @@ export class OllamaProvider implements AIProvider {
 
       if (request.signal?.aborted) return;
 
-      res = await this.fetchServer(`${requestUrl}/api/chat`, {
+      res = await fetchReq(`${requestUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -823,22 +886,27 @@ export class OllamaProvider implements AIProvider {
       if (res.status !== 500) break; // non-500 errors don't benefit from retry
       const errText = await res.text().catch(() => '');
       log.warn(`[OllamaProvider] HTTP 500 on attempt ${attempt + 1}: ${errText.slice(0, 200)}`);
-      if (attempt === MAX_RETRIES - 1) {
-        if (this.poolRouter && requestUrl !== this.baseUrl) this.poolRouter.recordFailure(requestUrl);
+      const isPermanentLoadError = /failed to load|out of memory|resource limitation|not found/i.test(errText);
+      if (isPermanentLoadError || attempt === MAX_RETRIES - 1) {
+        this._psResidentCache = null;
+        if (this.poolRouter && requestUrl !== requestBaseUrl) this.poolRouter.recordFailure(requestUrl);
         yield {
           type: 'error',
-          error: `Ollama HTTP 500 after ${MAX_RETRIES} retries: ${errText}`,
+          error: isPermanentLoadError
+            ? `Ollama HTTP 500: ${errText}`
+            : `Ollama HTTP 500 after ${MAX_RETRIES} attempts: ${errText}`,
           statusCode: 500,
-          isRateLimit: true,
-          rateLimitReason: 'SERVER_ERROR' as const,
+          isRateLimit: !isPermanentLoadError,
+          ...(!isPermanentLoadError ? { rateLimitReason: 'SERVER_ERROR' as const } : {}),
         };
         return;
       }
     }
 
     if (!res || !res.ok) {
+      this._psResidentCache = null;
       const errText = await res?.text().catch(() => '') ?? '';
-      if (this.poolRouter && requestUrl !== this.baseUrl) {
+      if (this.poolRouter && requestUrl !== requestBaseUrl) {
         this.poolRouter.recordFailure(requestUrl);
       }
       const status = res?.status ?? 0;
@@ -853,8 +921,16 @@ export class OllamaProvider implements AIProvider {
       return;
     }
 
+    // Confirm residency for the next 15s (keep_alive: -1 keeps model resident)
+    this._psResidentCache = {
+      baseUrl: requestUrl,
+      model: bodyModelName,
+      numCtx: effectiveNumCtx > 0 ? effectiveNumCtx : requestedNumCtx,
+      at: Date.now(),
+    };
+
     // Pool feedback: endpoint successfully accepted the request
-    if (this.poolRouter && requestUrl !== this.baseUrl) {
+    if (this.poolRouter && requestUrl !== requestBaseUrl) {
       this.poolRouter.recordSuccess(request.model, requestUrl);
     }
 

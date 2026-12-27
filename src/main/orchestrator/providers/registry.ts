@@ -100,6 +100,7 @@ export class ProviderRegistry {
   private gpuPoolRouter: GPUPoolRouter | null = null;
   private settingsReconciled: boolean = false;
   private activeKeyIndex = new Map<ProviderId, number>();
+  private lastCatalogRefreshAt = new Map<ProviderId, number>();
 
   /** Change the live credential without changing the saved pool or clearing cooldowns. */
   selectProviderKey(provider: AIProvider, index: number, config: ProviderConfig): void {
@@ -112,15 +113,21 @@ export class ProviderRegistry {
     if ((this.activeKeyIndex.get(provider.id) ?? (primary ? 0 : -1)) === index) return;
     this.activeKeyIndex.set(provider.id, index);
     provider.configure(config);
-    // Rotation changes the catalog, not the saved configuration. Keep callers
-    // awaiting this catalog attached to the replacement discovery.
+    // Rotation changes the live credential, not the saved configuration. Keep
+    // callers awaiting an in-flight discovery attached to the replacement, but
+    // retain an already-populated catalog stale-while-revalidate so turns do
+    // not lose model metadata or block TTFT on redundant discovery storms.
     const previous = this.discovery.get(provider.id);
     this.discovery.delete(provider.id);
-    const hadCatalog = this.cachedModels.delete(provider.id);
     if (previous?.generation === this.getProviderGeneration(provider.id)) {
+      this.cachedModels.delete(provider.id);
       previous.replace(this.discover(provider, previous.generation));
-    } else if (hadCatalog) {
-      void this.refreshProviderModels(provider.id);
+    } else if (this.cachedModels.has(provider.id)) {
+      const cached = this.cachedModels.get(provider.id);
+      const lastRefresh = this.lastCatalogRefreshAt.get(provider.id) ?? 0;
+      if (!cached || cached.length === 0 || Date.now() - lastRefresh >= 60_000) {
+        void this.refreshProviderModels(provider.id);
+      }
     }
   }
 
@@ -148,6 +155,7 @@ export class ProviderRegistry {
         const models = await provider.listModels();
         if (this.discovery.get(provider.id) === entry && this.getProviderGeneration(provider.id) === generation) {
           this.cachedModels.set(provider.id, models);
+          this.lastCatalogRefreshAt.set(provider.id, Date.now());
           this.reconcileStaleLocalModels(provider.id);
         }
         replace(models);
@@ -228,6 +236,7 @@ export class ProviderRegistry {
 
   configureProvider(providerId: ProviderId, config: ProviderConfig): void {
     this.activeKeyIndex.delete(providerId);
+    this.lastCatalogRefreshAt.delete(providerId);
     this.bumpGeneration(providerId);
     this.settings.providers[providerId] = config;
     const provider = this.providers.get(providerId);
@@ -244,6 +253,7 @@ export class ProviderRegistry {
     log.info(`[ProviderRegistry] Settings updated. Enabled providers: ${this.getEnabledProviderIds().join(', ') || 'none'}. Default provider: ${settings.defaultProvider}`);
     this.cachedModels.clear();
     this.activeKeyIndex.clear();
+    this.lastCatalogRefreshAt.clear();
     providerFailover.clearProviderHealth();
     for (const providerId of ALL_PROVIDER_IDS) {
       this.bumpGeneration(providerId);

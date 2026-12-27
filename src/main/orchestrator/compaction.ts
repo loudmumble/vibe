@@ -27,6 +27,7 @@ import type { ModelManager } from './model-manager';
 import type { ProviderRegistry } from './providers/registry';
 import type { AgentId, OrchestratorStreamEvent } from './types';
 import type { ContentPart, ProviderMessage, ProviderId } from './providers/types';
+import { messageCharSize } from './image-parts';
 import { formatPinnedGoalBlock, stripPinnedGoalBlocks, type GoalWorkflowConfig } from './goal-contract';
 
 /** Token estimation rate — matches agent-loop.ts and session-manager.ts. */
@@ -561,7 +562,7 @@ export class ContextCompactor {
 
     // ── Layer 1: Cache-aware microcompaction + observation masking ──────────
     const ctx = this.opts.sessionManager.buildSessionContext();
-    const originalChars = ctx.messages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+    const originalChars = ctx.messages.reduce((sum, m) => sum + messageCharSize(m), 0);
     const currentTokens = Math.ceil(originalChars / CHARS_PER_TOKEN);
 
     if (compactionMode === 'model') {
@@ -606,7 +607,7 @@ export class ContextCompactor {
     // savings here, otherwise Layer 1 falsely reports "sufficient" and prevents Layer 2
     // from ever compacting the session when raw usage reaches 100%.
     const maskedMessages = this.opts.sessionManager.maskObservations(ctx.messages);
-    const maskedChars = maskedMessages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+    const maskedChars = maskedMessages.reduce((sum, m) => sum + messageCharSize(m), 0);
     const maskedTokens = maskedChars / CHARS_PER_TOKEN;
     const savedPct = originalChars > 0 ? Math.round((1 - maskedChars / originalChars) * 100) : 0;
     log.info(

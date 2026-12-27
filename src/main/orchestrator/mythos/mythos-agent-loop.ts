@@ -26,11 +26,13 @@ import type {
 } from '../providers/types';
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { computeThroughputSample } from '../throughput';
-import { executeToolCallBatch } from '../tool-pipeline';
+import { executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
+import { hooksEngine } from '../hooks-engine';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   buildStageAllowedToolSet,
+  buildStaticHarnessPromptBlocks,
   runLifecycleHook,
   runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
@@ -50,7 +52,7 @@ import { ModelManager } from '../model-manager';
 import { ProviderRegistry } from '../providers/registry';
 import { getAgent, getAgentSystemPrompt } from '../agents';
 import { DEFAULT_AGENT_MAX_ITERATIONS, resolveIterationLimit, formatIterationLimit } from '../iteration-limits';
-import { redactStreamEvent } from '../secret-redactor';
+import { redactStreamEvent, StreamDeltaRedactor } from '../secret-redactor';
 import { providerFailover } from '../provider-failover';
 import { bumpContextGeneration, clearCacheClock, recordCacheEvent } from '../prompt-cache-clock';
 import { subagentStore } from '../subagent-store';
@@ -110,6 +112,10 @@ export class MythosAgentLoop {
   private currentGstack = false;
   private currentEnableWebSearch = false;
   private currentIcmStageContext: import('../icm-types').IcmStageRunContext | null = null;
+  private runStaticHarnessBlocks?: string[];
+  private runStaticHarnessKey: string | null = null;
+  private runMemoryBlock?: string;
+  private runWikiBlock: string | null = null;
 
   constructor(options: {
     window: BrowserWindow;
@@ -307,7 +313,10 @@ export class MythosAgentLoop {
 
     try {
     let auditBaselineTreeHash: string | undefined;
-    if (!planMode && this.cwd) {
+    let checkpointAttempted = false;
+    const ensurePreEditCheckpoint = async (): Promise<void> => {
+      if (checkpointAttempted || planMode || !this.cwd) return;
+      checkpointAttempted = true;
       try {
         const promptPreview = userMessage.replace(/\s+/g, ' ').trim().slice(0, 60);
         const cp = await checkpointManager.createCheckpoint(this.cwd, {
@@ -321,7 +330,22 @@ export class MythosAgentLoop {
           cpErr instanceof Error ? cpErr.message : String(cpErr),
         );
       }
-    }
+    };
+
+    // Snapshot run-scoped static prompt components once per run (revalidated on
+    // goal or workflow config changes) to avoid per-turn filesystem walks while
+    // never retaining stale goal or protocol blocks.
+    this.runStaticHarnessBlocks = undefined;
+    this.runStaticHarnessKey = null;
+    const runGoalContract = this.sessionManager.getGoalContract();
+    const runGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
+    this.getStaticHarnessBlocks(runGoalContract, runGoalConfig);
+    this.runMemoryBlock = this.currentIcmStageContext
+      ? undefined
+      : this.memoryStore?.buildContextBlock({ recordReference: true });
+    this.runWikiBlock = this.currentIcmStageContext
+      ? null
+      : new SyntheticWiki(this.cwd).buildReadBackBlock(userMessage);
 
     while (currentIteration < effectiveMaxIter) {
       if (signal?.aborted) break;
@@ -493,6 +517,13 @@ export class MythosAgentLoop {
         }
 
         // Execute tools with the resolved approval mode
+        if (
+          !checkpointAttempted &&
+          (finalResult.toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name))) ||
+            hooksEngine.hasActiveToolHooks(this.cwd))
+        ) {
+          await ensurePreEditCheckpoint();
+        }
         const results = await this.executeToolCalls(finalResult.toolCalls, requestId, agentId, signal, approvalMode, agent, planMode);
         identicalTextOnlyCount = 0; // tool calls = real progress; reset the repetition guard
         lastTextOnlyResponse = '';
@@ -702,6 +733,7 @@ export class MythosAgentLoop {
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {
+      await ensurePreEditCheckpoint();
       await runSharedPostTurnAudit({
         cwd: this.cwd,
         baselineTreeHash: auditBaselineTreeHash,
@@ -781,6 +813,29 @@ export class MythosAgentLoop {
     return resolved;
   }
 
+  private getStaticHarnessBlocks(
+    goalContract: import('../goal-contract').GoalContract | null | undefined,
+    goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig>,
+  ): string[] {
+    const key = JSON.stringify({
+      cwd: this.cwd,
+      goalContract: goalContract ?? null,
+      goalWorkflowConfig: goalWorkflowConfig ?? null,
+      icmStageContext: this.currentIcmStageContext ?? null,
+    });
+    if (this.runStaticHarnessBlocks && this.runStaticHarnessKey === key) {
+      return this.runStaticHarnessBlocks;
+    }
+    this.runStaticHarnessBlocks = buildStaticHarnessPromptBlocks({
+      cwd: this.cwd,
+      goalContract,
+      goalWorkflowConfig,
+      icmStageContext: this.currentIcmStageContext,
+    });
+    this.runStaticHarnessKey = key;
+    return this.runStaticHarnessBlocks;
+  }
+
   /**
    * Performs an internal reasoning pass without persisting to the main session.
    * This mimics the Recurrent-Depth internal state.
@@ -797,22 +852,29 @@ export class MythosAgentLoop {
     planMode = false,
   ): Promise<string> {
     const sessionContext = this.sessionManager.buildSessionContext();
-    const maskedMessages = this.sessionManager.maskObservations(sessionContext.messages);
+    const shouldMaskNow = this.sessionManager.getTokenUsage() >= Math.floor(this.currentContextLimit * 0.70);
+    const maskedMessages = shouldMaskNow
+      ? this.sessionManager.maskObservations(sessionContext.messages)
+      : sessionContext.messages;
+    const currentGoal = this.sessionManager.getGoalContract();
+    const reasoningGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
     const harnessPrompt = buildHarnessPromptContext({
       cwd: this.cwd,
       sessionId: this.sessionManager.getSessionId(),
       allTools: [],
       agent,
       planMode,
-      goalContract: this.sessionManager.getGoalContract(),
+      goalContract: currentGoal,
+      goalWorkflowConfig: reasoningGoalConfig,
       goalEnrichmentBlock: null,
       icmStageContext: this.currentIcmStageContext,
+      precomputedStaticBlocks: this.getStaticHarnessBlocks(currentGoal, reasoningGoalConfig),
     });
     // CRITICAL: Strip tool calls from reasoning pass history. The model sees previous
     // tool calls and re-generates them, causing the recurrence loop to repeat the same
     // commands. Reasoning passes are text-only — they must not see or produce tool calls.
     const messages: ProviderMessage[] = [
-      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock({ recordReference: false }); const q = [...maskedMessages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, mb, wb, ...harnessPrompt.supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
+      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); return [sp, this.runMemoryBlock, this.runWikiBlock, ...harnessPrompt.supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
       ...maskedMessages.map(m => ({
         role: (m.role === 'tool' ? 'user' : m.role) as 'user' | 'assistant' | 'system',
         content: m.role === 'tool'
@@ -881,19 +943,53 @@ export class MythosAgentLoop {
       await waitForNoPendingApprovals(signal);
       if (signal?.aborted) return '';
 
-      streamStartMs = Date.now();
-      for await (const chunk of provider.stream(request)) {
-        if (signal?.aborted) break;
-        if (chunk.type === 'text') {
-          if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-          responseText += chunk.text;
-          this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
-        } else if (chunk.type === 'done' && chunk.usage) {
-          reasoningUsage = { ...chunk.usage };
-        } else if (chunk.type === 'error') {
-          throw new Error(chunk.error || 'Provider stream returned an unknown error');
-        }
-      }
+      await providerFailover.executeWithFailover({
+        primary: { provider: provider.id, model },
+        primaryProvider: provider,
+        registry: this.providerRegistry,
+        onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
+          this.emit({ type: 'provider_fallback', requestId, ...notice });
+        },
+        run: async ({ provider: activeProv, model: activeMod }) => {
+          responseText = '';
+          reasoningUsage = undefined;
+          firstOutputMs = null;
+          streamStartMs = Date.now();
+          const textRedactor = new StreamDeltaRedactor();
+          const flushTextRedactor = () => {
+            const rem = textRedactor.flush();
+            if (rem) {
+              this.emit({ type: 'text', requestId, delta: rem }, true);
+            }
+          };
+          const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
+          try {
+            for await (const chunk of activeProv.stream(attemptReq)) {
+              if (signal?.aborted) break;
+              if (chunk.type === 'text') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                responseText += chunk.text;
+                const safeDelta = textRedactor.push(chunk.text);
+                if (safeDelta) {
+                  this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+                }
+              } else if (chunk.type === 'done') {
+                flushTextRedactor();
+                if (chunk.usage) {
+                  reasoningUsage = { ...chunk.usage };
+                }
+              } else if (chunk.type === 'error') {
+                flushTextRedactor();
+                throw new Error(chunk.error || 'Provider stream returned an unknown error');
+              }
+            }
+          } finally {
+            flushTextRedactor();
+          }
+        },
+      });
     } finally {
       reasoningPermit?.release();
     }
@@ -938,7 +1034,10 @@ export class MythosAgentLoop {
     planMode = false,
   ) {
     const sessionContext = this.sessionManager.buildSessionContext();
-    const maskedMessages = this.sessionManager.maskObservations(sessionContext.messages);
+    const shouldMaskNow = this.sessionManager.getTokenUsage() >= Math.floor(this.currentContextLimit * 0.70);
+    const maskedMessages = shouldMaskNow
+      ? this.sessionManager.maskObservations(sessionContext.messages)
+      : sessionContext.messages;
     
     // Build unified tools via shared harness prompt context (project rules + deferred tools + plan mode)
     const toolParamsToSchema = (params: ToolParameter[]): JsonSchemaObject => {
@@ -962,9 +1061,7 @@ export class MythosAgentLoop {
     const allAgentTools = compactTool && !baseAgentTools.some((t) => t.id === 'compact_context')
       ? [...baseAgentTools, compactTool]
       : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
-    const contextUsagePct = this.currentContextLimit > 0
-      ? Math.round((this.sessionManager.getTokenUsage() / this.currentContextLimit) * 100)
-      : 0;
+    const currentGoal = this.sessionManager.getGoalContract();
     const mythosGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
     const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
       cwd: this.cwd,
@@ -973,10 +1070,10 @@ export class MythosAgentLoop {
       agent,
       planMode,
       compactionMode,
-      contextUsagePct,
-      goalContract: this.sessionManager.getGoalContract(),
+      goalContract: currentGoal,
       goalWorkflowConfig: mythosGoalConfig,
       icmStageContext: this.currentIcmStageContext,
+      precomputedStaticBlocks: this.getStaticHarnessBlocks(currentGoal, mythosGoalConfig),
     });
     if (this.currentUltrawork) {
       supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');
@@ -994,7 +1091,7 @@ export class MythosAgentLoop {
     const taskListToolPrompt = unifiedTools.some(t => t.name === UPDATE_TASK_LIST_TOOL_ID) ? TASK_LIST_TOOL_PROMPT : '';
 
     const providerMessages: ProviderMessage[] = [
-      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock(); const q = [...sessionContext.messages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, taskListToolPrompt, mb, wb, ...supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
+      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); return [sp, taskListToolPrompt, this.runMemoryBlock, this.runWikiBlock, ...supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
       ...maskedMessages.map(m => {
         if (m.role === 'tool') {
           return {
@@ -1104,6 +1201,8 @@ export class MythosAgentLoop {
         primaryProvider: provider,
         registry: this.providerRegistry,
         onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         },
         run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
@@ -1116,36 +1215,68 @@ export class MythosAgentLoop {
           effectiveProviderId = activePid;
           effectiveModel = activeMod;
           streamStartMs = Date.now();
-          const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
-          for await (const chunk of activeProv.stream(attemptReq)) {
-            if (signal?.aborted) break;
-            if (chunk.type === 'text') {
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              responseText += chunk.text;
-              this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix + responseText });
-            } else if (chunk.type === 'thinking') {
-              if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
-              accumulatedCodaThoughts += chunk.text;
-              this.emit({ type: 'thought_delta', requestId, accumulated: accumulatedCodaThoughts });
-            } else if (chunk.type === 'citations' && chunk.citations?.length) {
-              this.emit({ type: 'citations', requestId, citations: chunk.citations });
-            } else if (chunk.type === 'tool_calls') {
-              if (firstOutputMs === null) firstOutputMs = Date.now();
-              const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
-                id: tc.id,
-                function: { name: tc.name, arguments: tc.arguments },
-              }));
-              toolCalls.push(...newCalls);
-              this.emit({ type: 'tool_calls', requestId, toolCalls });
-            } else if (chunk.type === 'done') {
-              // Capture usage stats and doneReason from provider
-              if (chunk.usage) {
-                usage = { ...chunk.usage };
-              }
-              if (chunk.doneReason) doneReason = chunk.doneReason;
-            } else if (chunk.type === 'error') {
-              throw new Error(chunk.error || 'Provider stream returned an unknown error');
+          const textRedactor = new StreamDeltaRedactor();
+          const thoughtRedactor = new StreamDeltaRedactor();
+          const flushRedactors = () => {
+            const remText = textRedactor.flush();
+            if (remText) {
+              this.emit({ type: 'text', requestId, delta: remText }, true);
             }
+            const remThought = thoughtRedactor.flush();
+            if (remThought) {
+              this.emit({ type: 'thought_delta', requestId, delta: remThought }, true);
+            }
+          };
+          const attemptReq = activeMod === request.model ? request : { ...request, model: activeMod };
+          try {
+            for await (const chunk of activeProv.stream(attemptReq)) {
+              if (signal?.aborted) break;
+              if (chunk.type === 'text') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                responseText += chunk.text;
+                const safeDelta = textRedactor.push(chunk.text);
+                if (safeDelta) {
+                  this.emit({ type: 'text', requestId, delta: safeDelta }, true);
+                }
+              } else if (chunk.type === 'thinking') {
+                if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
+                accumulatedCodaThoughts += chunk.text;
+                const safeThought = thoughtRedactor.push(chunk.text);
+                if (safeThought) {
+                  this.emit({ type: 'thought_delta', requestId, delta: safeThought }, true);
+                }
+              } else if (chunk.type === 'citations' && chunk.citations?.length) {
+                this.emit({ type: 'citations', requestId, citations: chunk.citations });
+              } else if (chunk.type === 'tool_calls') {
+                const safeProse = textRedactor.drainSafeProse();
+                if (safeProse) {
+                  this.emit({ type: 'text', requestId, delta: safeProse }, true);
+                }
+                const safeThoughtProse = thoughtRedactor.drainSafeProse();
+                if (safeThoughtProse) {
+                  this.emit({ type: 'thought_delta', requestId, delta: safeThoughtProse }, true);
+                }
+                if (firstOutputMs === null) firstOutputMs = Date.now();
+                const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
+                  id: tc.id,
+                  function: { name: tc.name, arguments: tc.arguments },
+                }));
+                toolCalls.push(...newCalls);
+                this.emit({ type: 'tool_calls', requestId, toolCalls });
+              } else if (chunk.type === 'done') {
+                flushRedactors();
+                // Capture usage stats and doneReason from provider
+                if (chunk.usage) {
+                  usage = { ...chunk.usage };
+                }
+                if (chunk.doneReason) doneReason = chunk.doneReason;
+              } else if (chunk.type === 'error') {
+                flushRedactors();
+                throw new Error(chunk.error || 'Provider stream returned an unknown error');
+              }
+            }
+          } finally {
+            flushRedactors();
           }
         },
       });
@@ -1358,8 +1489,8 @@ export class MythosAgentLoop {
   /** Whether the run in progress is unattended (blocks shipping actions). */
   private currentUnattended = false;
 
-  private emit(event: OrchestratorStreamEvent): void {
-    const safeEvent = redactStreamEvent(event);
+  private emit(event: OrchestratorStreamEvent, alreadyRedacted = false): void {
+    const safeEvent = alreadyRedacted ? event : redactStreamEvent(event);
     if (this.onEvent) {
       this.onEvent(safeEvent);
       return;

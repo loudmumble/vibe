@@ -58,21 +58,92 @@ function normalizeSandboxConfig(raw: Partial<SandboxConfig> | null | undefined):
   };
 }
 
+let cachedSandboxConfig: {
+  path: string;
+  dirKey: string;
+  fileKey: string;
+  config: SandboxConfig;
+} | null = null;
+
+function formatStat(st: fs.Stats): string {
+  return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
+function statSignature(targetPath: string): string {
+  try {
+    const st = fs.lstatSync(targetPath);
+    const base = formatStat(st);
+    if (st.isSymbolicLink()) {
+      let linkTarget = '';
+      try {
+        linkTarget = fs.readlinkSync(targetPath);
+      } catch {
+        linkTarget = '?';
+      }
+      try {
+        const realPath = fs.realpathSync(targetPath);
+        const tst = fs.statSync(realPath);
+        const parentDir = path.dirname(realPath);
+        let parentSig = 'parent:missing';
+        try {
+          const pLst = fs.lstatSync(parentDir);
+          const pSt = pLst.isSymbolicLink() ? fs.statSync(parentDir) : pLst;
+          parentSig = `parent:${formatStat(pLst)}/${formatStat(pSt)}`;
+        } catch {
+          // Keep parent:missing
+        }
+        return `${base}->${linkTarget}|real:${realPath}:${formatStat(tst)}|${parentSig}`;
+      } catch {
+        return `${base}->${linkTarget}:dangling`;
+      }
+    }
+    return base;
+  } catch {
+    return 'missing';
+  }
+}
+
+export function invalidateSandboxConfigCache(): void {
+  cachedSandboxConfig = null;
+}
+
 export function getSandboxConfig(): SandboxConfig {
   const configPath = getSandboxConfigPath();
+  const dirKey = statSignature(path.dirname(configPath));
+  const fileKey = statSignature(configPath);
+  if (
+    cachedSandboxConfig &&
+    cachedSandboxConfig.path === configPath &&
+    cachedSandboxConfig.dirKey === dirKey &&
+    cachedSandboxConfig.fileKey === fileKey
+  ) {
+    return { ...cachedSandboxConfig.config };
+  }
+
   const trust = assertUserOwnedConfig(configPath, {
     baseDir: path.dirname(configPath),
     allowMissing: true,
   });
   if (!trust.trusted) {
     console.warn(`[SandboxConfig] Refusing to load untrusted config ${configPath}: ${trust.reason}`);
+    cachedSandboxConfig = null;
     return { ...DEFAULT_SANDBOX_CONFIG };
+  }
+  if (fileKey === 'missing') {
+    const fallback = { ...DEFAULT_SANDBOX_CONFIG };
+    cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: fallback };
+    return { ...fallback };
   }
   try {
     const content = fs.readFileSync(configPath, 'utf-8');
     const parsed = JSON.parse(content) as Partial<SandboxConfig>;
-    return normalizeSandboxConfig(parsed);
+    const normalized = normalizeSandboxConfig(parsed);
+    cachedSandboxConfig = { path: configPath, dirKey, fileKey, config: normalized };
+    return { ...normalized };
   } catch {
+    // Do NOT cache defaults when reading an existing config file failed, so a
+    // transient read error cannot keep returning defaults after readability recovers.
+    cachedSandboxConfig = null;
     return { ...DEFAULT_SANDBOX_CONFIG };
   }
 }
@@ -83,6 +154,9 @@ export function setSandboxConfig(partial: Partial<SandboxConfig>): SandboxConfig
   const configPath = getSandboxConfigPath();
 
   writeUserConfigAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
+  // Invalidate cache rather than storing `next` under post-write signatures so
+  // concurrent external edits cannot be masked by stale in-process policy.
+  cachedSandboxConfig = null;
 
-  return next;
+  return { ...next };
 }

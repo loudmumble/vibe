@@ -484,6 +484,7 @@ export class LspManager {
   }
 
   get(language: string, absPath: string): LspServer | undefined {
+    if (this.servers.size === 0) return undefined;
     const key = `${language}:${resolveRoot(absPath)}`;
     const srv = this.servers.get(key);
     if (srv && !srv.isAlive) {

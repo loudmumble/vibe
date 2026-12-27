@@ -392,6 +392,24 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
         event.sender.send(channel, ...args);
       }
     };
+    let lastCloudSentAt = 0;
+    let lastCloudSentLen = 0;
+    const emitCloudChunk = (text: string, force = false) => {
+      if (force) {
+        if (text.length !== lastCloudSentLen) {
+          lastCloudSentLen = text.length;
+          lastCloudSentAt = Date.now();
+          safeSend('ai:cloud-stream-chunk', text);
+        }
+        return;
+      }
+      const now = Date.now();
+      if (now - lastCloudSentAt >= 32) {
+        lastCloudSentAt = now;
+        lastCloudSentLen = text.length;
+        safeSend('ai:cloud-stream-chunk', text);
+      }
+    };
 
     try {
       if (provider === 'anthropic') {
@@ -453,12 +471,13 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
                 const delta = parsed.delta as Record<string, unknown> | undefined;
                 if (delta?.text) {
                   accumulated += delta.text as string;
-                  safeSend('ai:cloud-stream-chunk', accumulated);
+                  emitCloudChunk(accumulated);
                 }
               }
             } catch (_e: unknown) { void _e; }
           }
         }
+        emitCloudChunk(accumulated, true);
         return { success: true, text: accumulated };
       } else if (provider === 'google') {
         // Gemini streaming via SSE
@@ -525,13 +544,14 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
                   if (part?.thought === true) continue;
                   if (typeof part?.text === 'string' && part.text.length > 0) {
                     accumulated += part.text;
-                    safeSend('ai:cloud-stream-chunk', accumulated);
+                    emitCloudChunk(accumulated);
                   }
                 }
               }
             } catch (_e: unknown) { void _e; }
           }
         }
+        emitCloudChunk(accumulated, true);
         return { success: true, text: accumulated };
       } else {
         // OpenAI-compatible: openai, openrouter, llamacpp
@@ -598,11 +618,12 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
               const choices = parsed.choices as Array<{ delta: { content?: string } }> | undefined;
               if (choices?.[0]?.delta?.content) {
                 accumulated += choices[0].delta.content;
-                safeSend('ai:cloud-stream-chunk', accumulated);
+                emitCloudChunk(accumulated);
               }
             } catch (_e: unknown) { void _e; }
           }
         }
+        emitCloudChunk(accumulated, true);
         return { success: true, text: accumulated };
       }
     } catch (err: unknown) {
@@ -775,21 +796,28 @@ export function registerAIHandlers(mainWindow: BrowserWindow): void {
 
       let accumulated = '';
       let thinking = '';
+      let lastSentAt = 0;
+      let lastSentLen = 0;
 
       // Ollama streams newline-delimited JSON; readNdjson reassembles lines that
-      // arrive split across network chunks.
+      // arrive split across network chunks. Coalesce IPC updates (~32ms) so
+      // high-tok/s local models do not flood Electron IPC on every token.
       for await (const parsed of readNdjson<OllamaChatLine>(reader as AsyncIterable<Uint8Array>)) {
         if (parsed.error) throw new Error('Ollama: ' + parsed.error);
         if (parsed.message?.thinking) thinking += parsed.message.thinking;
         if (parsed.message?.content) {
           accumulated += parsed.message.content;
-          // Send incremental update to renderer
-          if (!event.sender.isDestroyed()) event.sender.send('ollama:stream-chunk', accumulated);
+          const now = Date.now();
+          if (now - lastSentAt >= 32 && !event.sender.isDestroyed()) {
+            lastSentAt = now;
+            lastSentLen = accumulated.length;
+            event.sender.send('ollama:stream-chunk', accumulated);
+          }
         }
       }
 
       const response = finalChatText(accumulated, thinking);
-      if (response !== accumulated && !event.sender.isDestroyed()) {
+      if ((response.length !== lastSentLen || response !== accumulated) && !event.sender.isDestroyed()) {
         event.sender.send('ollama:stream-chunk', response);
       }
       return { success: true, response };

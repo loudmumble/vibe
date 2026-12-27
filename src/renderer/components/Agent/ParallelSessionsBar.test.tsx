@@ -268,4 +268,54 @@ describe('ParallelSessionsBar', () => {
       );
     });
   });
+
+  it('flushes pending preview deltas before refresh replaces slots so the next animation frame does not double-append them', async () => {
+    let scheduledFrame: FrameRequestCallback | null = null;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      scheduledFrame = cb;
+      return 42;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {
+      scheduledFrame = null;
+    });
+
+    const runningSlot = makeSlot({
+      slotId: 'slot-flush',
+      label: 'Flush Worker',
+      status: 'running',
+      outputPreview: '',
+    });
+    mockApi.sessionsListSlots.mockResolvedValue({ success: true, slots: [runningSlot] });
+    useOrchestratorStore.getState().setSelectedParallelSlotId('slot-flush');
+
+    render(<ParallelSessionsBar cwd="/repo" />);
+    await screen.findByPlaceholderText('Send prompt to Flush Worker…');
+
+    // First delta flushes immediately (leading-edge) and schedules rAF;
+    // second delta is buffered waiting for the next frame.
+    act(() => {
+      streamHandler?.({ slotId: 'slot-flush', type: 'text', delta: 'part1-' });
+      streamHandler?.({ slotId: 'slot-flush', type: 'text', delta: 'part2' });
+    });
+
+    // Trigger refresh (via Abort button) while 'part2' is still buffered;
+    // server returns snapshot already containing 'part1-part2'.
+    mockApi.sessionsListSlots.mockResolvedValue({
+      success: true,
+      slots: [{ ...runningSlot, outputPreview: 'part1-part2' }],
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Abort' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('part1-part2')).toBeInTheDocument();
+    });
+
+    // If an old rAF callback were still active, firing it must NOT append 'part2' a second time
+    act(() => {
+      scheduledFrame?.(16);
+    });
+    expect(screen.getByText('part1-part2')).toBeInTheDocument();
+    expect(screen.queryByText('part1-part2part2')).not.toBeInTheDocument();
+  });
 });
+

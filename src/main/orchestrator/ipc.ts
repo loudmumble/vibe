@@ -370,35 +370,37 @@ function handleStreamEvent(event: OrchestratorStreamEvent): void {
           try {
             const system = getTicketSystem(orchestratorCwd);
             const tasks = (event as unknown as { tasks?: Array<{ id: string; content: string; status: string }> }).tasks || [];
-            
-            for (const task of tasks) {
-              const content = typeof task.content === 'string' ? task.content : JSON.stringify(task.content);
-              const status = task.status === 'completed' ? 'completed' : 
-                            task.status === 'in_progress' ? 'in_progress' : 'pending';
-              
-              // The full list is re-sent on every change: add each task once, then
-              // only update its status (this used to append a duplicate each time).
-              const alreadyTracked = system.getSession(sessionInfo.sessionId)?.tasks.some(t => t.id === task.id) ?? false;
-              if (!alreadyTracked) system.addTaskToSession(sessionInfo.sessionId, content, task.id);
-              system.updateTaskStatus(sessionInfo.sessionId, task.id, status);
-              
-              if (sessionInfo.ticketId) {
-                const currentSubtasks = system.getTicket(sessionInfo.ticketId)?.subtasks || [];
-                const existingSubtask = currentSubtasks.find(s => s.content === content);
+
+            system.runBatch(() => {
+              for (const task of tasks) {
+                const content = typeof task.content === 'string' ? task.content : JSON.stringify(task.content);
+                const status = task.status === 'completed' ? 'completed' : 
+                              task.status === 'in_progress' ? 'in_progress' : 'pending';
                 
-                if (!existingSubtask) {
-                  system.addSubtask(sessionInfo.ticketId, content);
-                }
+                // The full list is re-sent on every change: add each task once, then
+                // only update its status (this used to append a duplicate each time).
+                const alreadyTracked = system.getSession(sessionInfo.sessionId)?.tasks.some(t => t.id === task.id) ?? false;
+                if (!alreadyTracked) system.addTaskToSession(sessionInfo.sessionId, content, task.id);
+                system.updateTaskStatus(sessionInfo.sessionId, task.id, status);
                 
-                if (status === 'completed') {
-                  const updatedSubtasks = system.getTicket(sessionInfo.ticketId)?.subtasks || [];
-                  const subtask = updatedSubtasks.find(s => s.content === content);
-                  if (subtask && !subtask.completed) {
-                    system.toggleSubtask(sessionInfo.ticketId, subtask.id);
+                if (sessionInfo.ticketId) {
+                  const currentSubtasks = system.getTicket(sessionInfo.ticketId)?.subtasks || [];
+                  const existingSubtask = currentSubtasks.find(s => s.content === content);
+                  
+                  if (!existingSubtask) {
+                    system.addSubtask(sessionInfo.ticketId, content);
+                  }
+                  
+                  if (status === 'completed') {
+                    const updatedSubtasks = system.getTicket(sessionInfo.ticketId)?.subtasks || [];
+                    const subtask = updatedSubtasks.find(s => s.content === content);
+                    if (subtask && !subtask.completed) {
+                      system.toggleSubtask(sessionInfo.ticketId, subtask.id);
+                    }
                   }
                 }
               }
-            }
+            });
           } catch (tsErr: unknown) {
             log.warn('[handleStreamEvent] TicketSystem task_update failed (non-critical):', tsErr instanceof Error ? tsErr.message : String(tsErr));
           }

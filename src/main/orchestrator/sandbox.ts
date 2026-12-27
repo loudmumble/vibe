@@ -179,8 +179,13 @@ export class Sandbox {
 
   /**
    * Resolve the Python binary to use. Tries `python3` first, then `python`.
+   * Result is cached once per Sandbox instance to avoid spawning `--version` on every execution.
    */
+  private cachedPythonBin: string | null = null;
+
   private async resolvePythonBin(): Promise<string> {
+    if (this.cachedPythonBin) return this.cachedPythonBin;
+
     const check = (bin: string): Promise<boolean> => {
       return new Promise((resolve) => {
         const proc = spawn(bin, ['--version'], {
@@ -193,13 +198,16 @@ export class Sandbox {
     };
 
     if (await check('python3')) {
+      this.cachedPythonBin = 'python3';
       return 'python3';
     }
     if (await check('python')) {
+      this.cachedPythonBin = 'python';
       return 'python';
     }
 
     log.warn('[sandbox] Neither python3 nor python found, defaulting to python3');
+    this.cachedPythonBin = 'python3';
     return 'python3';
   }
 

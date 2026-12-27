@@ -26,6 +26,9 @@ export const editFileTool: ToolDefinition = {
     if (oldText === undefined || oldText === null) {
       return { success: false, output: 'Missing required parameter: oldText' };
     }
+    if (String(oldText).length === 0) {
+      return { success: false, output: 'Invalid parameter: oldText must not be empty. Provide the exact text to replace, or use write_file.' };
+    }
     if (newText === undefined || newText === null) {
       return { success: false, output: 'Missing required parameter: newText' };
     }

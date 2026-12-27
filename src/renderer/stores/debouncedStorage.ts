@@ -1,18 +1,22 @@
-import { createJSONStorage, type StateStorage } from 'zustand/middleware';
+import type { PersistStorage, StorageValue } from 'zustand/middleware';
 
 /**
  * Debounced, deduplicating localStorage adapter for Zustand `persist`.
  *
- * Eliminates synchronous `localStorage.setItem(JSON.stringify(...))` stalls on
+ * Eliminates synchronous `JSON.stringify` + `localStorage.setItem` stalls on
  * every editor keystroke and streamed AI token chunk:
+ * - Defers `JSON.stringify(...)` until the debounce timer fires (or `flushAll`)
  * - Skips writes completely when the serialized string is identical to the last value
  * - Coalesces rapid mutations within `delayMs` into a single write
  * - Flushes pending writes synchronously on `beforeunload` / `pagehide`
  * - Gracefully returns null/no-op when `localStorage` is unavailable (e.g. Node unit tests)
  */
-export function createDebouncedLocalStorage(delayMs = 400) {
+export function createDebouncedLocalStorage<S = unknown>(delayMs = 400): {
+  storage: PersistStorage<S>;
+  flushAll: () => void;
+} {
   const lastWritten = new Map<string, string>();
-  const pendingValues = new Map<string, string>();
+  const pendingValues = new Map<string, StorageValue<S>>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const getBackend = (): Storage | null => {
@@ -35,14 +39,16 @@ export function createDebouncedLocalStorage(delayMs = 400) {
       clearTimeout(timer);
       timers.delete(name);
     }
-    const val = pendingValues.get(name);
-    if (val === undefined) return;
+    if (!pendingValues.has(name)) return;
+    const val = pendingValues.get(name)!;
     pendingValues.delete(name);
     const backend = getBackend();
     if (!backend) return;
     try {
-      backend.setItem(name, val);
-      lastWritten.set(name, val);
+      const serialized = JSON.stringify(val);
+      if (lastWritten.get(name) === serialized) return;
+      backend.setItem(name, serialized);
+      lastWritten.set(name, serialized);
     } catch {
       // Quota exceeded or storage blocked — never throw during UI updates
     }
@@ -59,22 +65,21 @@ export function createDebouncedLocalStorage(delayMs = 400) {
     window.addEventListener('pagehide', flushAll);
   }
 
-  const rawStorage: StateStorage = {
-    getItem: (name: string): string | null => {
+  const storage: PersistStorage<S> = {
+    getItem: (name: string): StorageValue<S> | null => {
       if (pendingValues.has(name)) return pendingValues.get(name) ?? null;
       const backend = getBackend();
       if (!backend) return null;
       try {
-        const val = backend.getItem(name);
-        if (val !== null) lastWritten.set(name, val);
-        return val;
+        const raw = backend.getItem(name);
+        if (raw === null) return null;
+        lastWritten.set(name, raw);
+        return JSON.parse(raw) as StorageValue<S>;
       } catch {
         return null;
       }
     },
-    setItem: (name: string, value: string): void => {
-      if (pendingValues.get(name) === value) return;
-      if (!pendingValues.has(name) && lastWritten.get(name) === value) return;
+    setItem: (name: string, value: StorageValue<S>): void => {
       pendingValues.set(name, value);
       if (delayMs <= 0) {
         flushKey(name);
@@ -103,7 +108,7 @@ export function createDebouncedLocalStorage(delayMs = 400) {
   };
 
   return {
-    storage: createJSONStorage(() => rawStorage),
+    storage,
     flushAll,
   };
 }

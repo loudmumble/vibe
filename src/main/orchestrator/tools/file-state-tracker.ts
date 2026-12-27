@@ -34,15 +34,29 @@ function canonicalPath(filePath: string): string {
   }
 }
 
+const MAX_TRACKED_SESSIONS = 64;
+
 export class FileStateTracker {
   private readonly sessions = new Map<string, Map<string, TrackedFileState>>();
+  private readonly evictedSessions = new Set<string>();
 
   private getSessionMap(sessionId: string): Map<string, TrackedFileState> {
     let map = this.sessions.get(sessionId);
-    if (!map) {
-      map = new Map();
+    if (map) {
+      // Refresh LRU order
+      this.sessions.delete(sessionId);
       this.sessions.set(sessionId, map);
+      return map;
     }
+    if (this.sessions.size >= MAX_TRACKED_SESSIONS) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessions.delete(oldestKey);
+        this.evictedSessions.add(oldestKey);
+      }
+    }
+    map = new Map();
+    this.sessions.set(sessionId, map);
     return map;
   }
 
@@ -72,6 +86,8 @@ export class FileStateTracker {
    * - If the file was never tracked in this session (e.g. creating a new file or
    *   first-time write), returns `{ stale: false }` to avoid breaking existing
    *   workflows that write new files directly.
+   * - If the session's tracked state was evicted due to capacity, requires a fresh
+   *   `read_file` before mutating an existing file on disk.
    * - If the file WAS read/written earlier in this session and its on-disk
    *   `mtimeMs` (beyond 1ms clock jitter) or `size` changed externally, returns
    *   `{ stale: true, reason }`.
@@ -79,11 +95,25 @@ export class FileStateTracker {
   checkFileStaleness(sessionId: string | undefined, filePath: string): StalenessCheckResult {
     if (!sessionId || !filePath) return { stale: false };
     const sessionMap = this.sessions.get(sessionId);
-    if (!sessionMap) return { stale: false };
-
     const key = canonicalPath(filePath);
-    const prev = sessionMap.get(key);
-    if (!prev) return { stale: false };
+    const prev = sessionMap?.get(key);
+
+    if (!prev) {
+      if (this.evictedSessions.has(sessionId)) {
+        try {
+          if (fs.statSync(key).isFile()) {
+            return {
+              stale: true,
+              reason:
+                `Tracked file state for this session was evicted from memory. Call \`read_file\` on "${filePath}" to inspect the latest contents before editing.`,
+            };
+          }
+        } catch {
+          // File does not exist yet (new file creation) — allow write
+        }
+      }
+      return { stale: false };
+    }
 
     let stat: fs.Stats;
     try {
@@ -112,6 +142,7 @@ export class FileStateTracker {
   /** Drop tracked file states for a finished/cleared session. */
   clearSession(sessionId: string): void {
     this.sessions.delete(sessionId);
+    this.evictedSessions.delete(sessionId);
   }
 }
 

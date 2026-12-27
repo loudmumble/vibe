@@ -8,7 +8,7 @@
 
 import log from 'electron-log';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'crypto';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
@@ -77,6 +77,22 @@ function getOrCreateMachineKey(): string | null {
   }
 }
 
+const machineIdCache = new Map<string, { value: string; configSig: string }>();
+
+function readProviderSettingsSig(configPath: string): string {
+  try {
+    const st = statSync(configPath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+/** Clear the cached machine ID (primarily for tests and settings saves). */
+export function clearMachineIdCache(): void {
+  machineIdCache.clear();
+}
+
 /**
  * Get a machine-specific identifier for encryption key derivation.
  * Reads from provider_settings.json machineId field first, then falls back
@@ -85,43 +101,59 @@ function getOrCreateMachineKey(): string | null {
  * Last resort: hardcoded fallback (weak but functional).
  */
 export function getMachineId(fallback: string): string {
+  const configPath = join(VIBE_DIR, 'provider_settings.json');
+  const configSig = readProviderSettingsSig(configPath);
+  const cached = machineIdCache.get(fallback);
+  if (cached !== undefined && cached.configSig === configSig) return cached.value;
+
+  let resolved: string | undefined;
   try {
-    const configPath = join(VIBE_DIR, 'provider_settings.json');
     if (existsSync(configPath)) {
       const config = JSON.parse(readFileSync(configPath, 'utf8'));
       const id = config.machineId || config.machine_id;
-      if (id && typeof id === 'string') return id;
+      if (id && typeof id === 'string') resolved = id;
     }
   } catch {
     // Fall through to OS machine-id
   }
 
   // Try OS-specific machine identifier
-  try {
-    if (process.platform === 'linux') {
-      if (existsSync('/etc/machine-id')) {
-        const machineId = readFileSync('/etc/machine-id', 'utf8').trim();
-        if (machineId) return `linux-${machineId}`;
+  if (!resolved) {
+    try {
+      if (process.platform === 'linux') {
+        if (existsSync('/etc/machine-id')) {
+          const machineId = readFileSync('/etc/machine-id', 'utf8').trim();
+          if (machineId) resolved = `linux-${machineId}`;
+        }
+        if (!resolved && existsSync('/var/lib/dbus/machine-id')) {
+          const machineId = readFileSync('/var/lib/dbus/machine-id', 'utf8').trim();
+          if (machineId) resolved = `linux-${machineId}`;
+        }
+      } else if (process.platform === 'darwin') {
+        const { execSync } = require('child_process');
+        const machineId = execSync('ioreg -rd1 -c IOPlatformExpertDevice | awk -F\'"\' \'/IOPlatformUUID/ {print $4}\'', { encoding: 'utf8' }).trim();
+        if (machineId) resolved = `macos-${machineId}`;
+      } else if (process.platform === 'win32') {
+        const { execSync } = require('child_process');
+        const machineId = execSync('wmic csproduct get UUID 2>nul | findstr /v UUID', { encoding: 'utf8' }).trim();
+        if (machineId) resolved = `windows-${machineId}`;
       }
-      if (existsSync('/var/lib/dbus/machine-id')) {
-        const machineId = readFileSync('/var/lib/dbus/machine-id', 'utf8').trim();
-        if (machineId) return `linux-${machineId}`;
-      }
-    } else if (process.platform === 'darwin') {
-      const { execSync } = require('child_process');
-      const machineId = execSync('ioreg -rd1 -c IOPlatformExpertDevice | awk -F\'"\' \'/IOPlatformUUID/ {print $4}\'', { encoding: 'utf8' }).trim();
-      if (machineId) return `macos-${machineId}`;
-    } else if (process.platform === 'win32') {
-      const { execSync } = require('child_process');
-      const machineId = execSync('wmic csproduct get UUID 2>nul | findstr /v UUID', { encoding: 'utf8' }).trim();
-      if (machineId) return `windows-${machineId}`;
+    } catch {
+      // OS machine-id unavailable — fall through to persisted machine key
     }
-  } catch {
-    // OS machine-id unavailable — fall through to persisted machine key
   }
 
+  if (resolved) {
+    machineIdCache.set(fallback, { value: resolved, configSig });
+    return resolved;
+  }
+
+  // Do NOT cache the persisted-key or hardcoded fallback so later calls can
+  // retry OS machine-id lookup and pick up an OS-derived ID after recovery.
   const persistedKey = getOrCreateMachineKey();
-  if (persistedKey) return `key-${persistedKey}`;
+  if (persistedKey) {
+    return `key-${persistedKey}`;
+  }
 
   log.warn(`[CryptoUtils] Using fallback encryption key — credentials are NOT securely encrypted. Configure machineId in provider_settings.json.`);
   return fallback;

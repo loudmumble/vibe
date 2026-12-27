@@ -677,17 +677,18 @@ export class LlamaCppProvider implements AIProvider {
         signal: request.signal,
       });
 
-      // Retry up to 3 times with backoff for network-level failures (e.g. server
-      // still loading a model on first request). HTTP errors are NOT retried here.
+      // Retry once quickly for transient network-level failures (e.g. server
+      // still binding on first request) before surfacing to providerFailover.
+      // HTTP errors are NOT retried here.
       let streamingResponse!: Response;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
           streamingResponse = await send(payload);
           break;
         } catch (fetchErr) {
-          if (request.signal?.aborted || attempt === 2) throw fetchErr;
-          const delay = 600 * (attempt + 1);
-          log.warn(`[LlamaCppProvider] fetch attempt ${attempt + 1}/3 failed, retrying in ${delay}ms: ${fetchErr}`);
+          if (request.signal?.aborted || attempt === 1) throw fetchErr;
+          const delay = 500;
+          log.warn(`[LlamaCppProvider] fetch attempt ${attempt + 1}/2 failed, retrying in ${delay}ms: ${fetchErr}`);
           await new Promise<void>((resolve) => {
             const t = setTimeout(resolve, delay);
             request.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
@@ -1162,36 +1163,48 @@ export class LlamaCppProvider implements AIProvider {
       }
 
       const configuredCtx = this.config?.contextSize ?? 32768;
+      const needsPerModelProbe = (m: typeof modelList[number]) =>
+        Boolean(m.id || m.name || m.model) &&
+        (modelList.length > 1 || rootServerCtx === 0 || (rootServerCtx <= 4096 && configuredCtx > 4096));
+      const perModelCtxMap = new Map<string, number>();
+      const probeQueue = modelList
+        .filter(needsPerModelProbe)
+        .map((m) => m.id || m.name || m.model || '')
+        .filter(Boolean);
+      const PROBE_CONCURRENCY = 4;
+      for (let idx = 0; idx < probeQueue.length; idx += PROBE_CONCURRENCY) {
+        const batch = probeQueue.slice(idx, idx + PROBE_CONCURRENCY);
+        await Promise.all(
+          batch.map(async (modelName) => {
+            try {
+              const perModelRes = await fetch(`${baseUrl}/props?model=${encodeURIComponent(modelName)}`, {
+                headers, redirect,
+                signal: AbortSignal.timeout(2000),
+              });
+              if (perModelRes.ok) {
+                const perProps = await perModelRes.json() as LlamaCppProps;
+                const perCtx = perProps.default_generation_settings?.n_ctx ?? 0;
+                if (perCtx > 0) {
+                  perModelCtxMap.set(modelName, perCtx);
+                  log.info(`[LlamaCppProvider] /props?model=${modelName} reports n_ctx=${perCtx}`);
+                }
+              }
+            } catch (_perErr) {
+              // Router endpoint may not support ?model= or model is not yet loaded
+            }
+          }),
+        );
+      }
+
       for (const m of modelList) {
         const modelName = m.id || m.name || m.model || '';
         if (!modelName) continue;
         const family = detectModelFamily(modelName);
-        let modelServerCtx = rootServerCtx;
+        let modelServerCtx = perModelCtxMap.get(modelName) ?? rootServerCtx;
 
-        // In router mode (multiple models) or when root /props failed / returned a
-        // small placeholder (<= 4096), query per-model /props?model=<id> and inspect
-        // status.args so newly loaded models don't get stuck at 4096.
-        if (modelList.length > 1 || modelServerCtx === 0 || (modelServerCtx <= 4096 && configuredCtx > 4096)) {
-          try {
-            const perModelRes = await fetch(`${baseUrl}/props?model=${encodeURIComponent(modelName)}`, {
-              headers, redirect,
-              signal: AbortSignal.timeout(2000),
-            });
-            if (perModelRes.ok) {
-              const perProps = await perModelRes.json() as LlamaCppProps;
-              const perCtx = perProps.default_generation_settings?.n_ctx ?? 0;
-              if (perCtx > 0) {
-                modelServerCtx = perCtx;
-                log.info(`[LlamaCppProvider] /props?model=${modelName} reports n_ctx=${perCtx}`);
-              }
-            }
-          } catch (_perErr) {
-            // Router endpoint may not support ?model= or model is not yet loaded
-          }
-          if (modelServerCtx === 0 || (modelServerCtx <= 4096 && configuredCtx > 4096)) {
-            const argCtx = parseCtxFromArgs(m.status?.args);
-            if (argCtx > 0) modelServerCtx = argCtx;
-          }
+        if (modelServerCtx === 0 || (modelServerCtx <= 4096 && configuredCtx > 4096)) {
+          const argCtx = parseCtxFromArgs(m.status?.args);
+          if (argCtx > 0) modelServerCtx = argCtx;
         }
 
         const nativeTrainCtx = typeof m.meta?.n_ctx_train === 'number' && m.meta.n_ctx_train > 0

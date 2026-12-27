@@ -55,9 +55,9 @@ export function validateToolArgs(
     if (val === undefined || val === null) {
       missingRequired.push(p.name);
     } else if (p.type === 'string' && typeof val === 'string' && val.length === 0) {
-      // Allow empty string for newText/content/oldText if explicitly provided as ""?
-      // Only treat empty string as missing for identifier/path/command/query fields.
-      if (p.name !== 'newText' && p.name !== 'content' && p.name !== 'oldText' && p.name !== 'text') {
+      // Allow empty string for newText/content/text (e.g., deleting matched text or writing empty file).
+      // Reject empty oldText as well as identifier/path/command/query fields.
+      if (p.name !== 'newText' && p.name !== 'content' && p.name !== 'text') {
         missingRequired.push(p.name);
       }
     }
