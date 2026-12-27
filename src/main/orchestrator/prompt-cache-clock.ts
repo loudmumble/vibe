@@ -220,7 +220,8 @@ export function scheduleIdleCompaction(
   if (!delaySeconds || delaySeconds <= 0) return false;
 
   const entry = getOrCreate(sessionId);
-  // Local KV caches don't expire on a cloud TTL clock — skip automatic idle compaction unless explicitly requested.
+  // Local KV caches don't expire on a cloud TTL clock — skip automatic idle compaction.
+  if (isLocalProvider(entry.providerId)) return false;
   const expectedGen = entry.contextGeneration;
   const delayMs = Math.max(1_000, Math.round(delaySeconds * 1_000));
 

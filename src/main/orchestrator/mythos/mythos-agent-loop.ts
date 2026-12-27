@@ -31,6 +31,7 @@ import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   buildStageAllowedToolSet,
+  buildStaticHarnessPromptBlocks,
   runLifecycleHook,
   runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
@@ -110,6 +111,9 @@ export class MythosAgentLoop {
   private currentGstack = false;
   private currentEnableWebSearch = false;
   private currentIcmStageContext: import('../icm-types').IcmStageRunContext | null = null;
+  private runStaticHarnessBlocks?: string[];
+  private runMemoryBlock?: string;
+  private runWikiBlock: string | null = null;
 
   constructor(options: {
     window: BrowserWindow;
@@ -325,6 +329,24 @@ export class MythosAgentLoop {
         );
       }
     };
+
+    // Snapshot run-scoped static prompt components once per run to avoid 7x
+    // per-turn synchronous filesystem walks and keep prompts cache-stable.
+    const runGoalContract = this.sessionManager.getGoalContract();
+    const runGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
+    this.runStaticHarnessBlocks = buildStaticHarnessPromptBlocks({
+      cwd: this.cwd,
+      goalContract: runGoalContract,
+      goalWorkflowConfig: runGoalConfig,
+      goalEnrichmentBlock: options.goalEnrichmentBlock,
+      icmStageContext: this.currentIcmStageContext,
+    });
+    this.runMemoryBlock = this.currentIcmStageContext
+      ? undefined
+      : this.memoryStore?.buildContextBlock({ recordReference: true });
+    this.runWikiBlock = this.currentIcmStageContext
+      ? null
+      : new SyntheticWiki(this.cwd).buildReadBackBlock(userMessage);
 
     while (currentIteration < effectiveMaxIter) {
       if (signal?.aborted) break;
@@ -807,7 +829,10 @@ export class MythosAgentLoop {
     planMode = false,
   ): Promise<string> {
     const sessionContext = this.sessionManager.buildSessionContext();
-    const maskedMessages = this.sessionManager.maskObservations(sessionContext.messages);
+    const shouldMaskNow = this.sessionManager.getTokenUsage() >= Math.floor(this.currentContextLimit * 0.70);
+    const maskedMessages = shouldMaskNow
+      ? this.sessionManager.maskObservations(sessionContext.messages)
+      : sessionContext.messages;
     const harnessPrompt = buildHarnessPromptContext({
       cwd: this.cwd,
       sessionId: this.sessionManager.getSessionId(),
@@ -817,12 +842,13 @@ export class MythosAgentLoop {
       goalContract: this.sessionManager.getGoalContract(),
       goalEnrichmentBlock: null,
       icmStageContext: this.currentIcmStageContext,
+      precomputedStaticBlocks: this.runStaticHarnessBlocks,
     });
     // CRITICAL: Strip tool calls from reasoning pass history. The model sees previous
     // tool calls and re-generates them, causing the recurrence loop to repeat the same
     // commands. Reasoning passes are text-only — they must not see or produce tool calls.
     const messages: ProviderMessage[] = [
-      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock({ recordReference: false }); const q = [...maskedMessages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, mb, wb, ...harnessPrompt.supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
+      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); return [sp, this.runMemoryBlock, this.runWikiBlock, ...harnessPrompt.supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
       ...maskedMessages.map(m => ({
         role: (m.role === 'tool' ? 'user' : m.role) as 'user' | 'assistant' | 'system',
         content: m.role === 'tool'
@@ -948,7 +974,10 @@ export class MythosAgentLoop {
     planMode = false,
   ) {
     const sessionContext = this.sessionManager.buildSessionContext();
-    const maskedMessages = this.sessionManager.maskObservations(sessionContext.messages);
+    const shouldMaskNow = this.sessionManager.getTokenUsage() >= Math.floor(this.currentContextLimit * 0.70);
+    const maskedMessages = shouldMaskNow
+      ? this.sessionManager.maskObservations(sessionContext.messages)
+      : sessionContext.messages;
     
     // Build unified tools via shared harness prompt context (project rules + deferred tools + plan mode)
     const toolParamsToSchema = (params: ToolParameter[]): JsonSchemaObject => {
@@ -972,9 +1001,6 @@ export class MythosAgentLoop {
     const allAgentTools = compactTool && !baseAgentTools.some((t) => t.id === 'compact_context')
       ? [...baseAgentTools, compactTool]
       : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
-    const contextUsagePct = this.currentContextLimit > 0
-      ? Math.round((this.sessionManager.getTokenUsage() / this.currentContextLimit) * 100)
-      : 0;
     const mythosGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
     const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
       cwd: this.cwd,
@@ -983,10 +1009,10 @@ export class MythosAgentLoop {
       agent,
       planMode,
       compactionMode,
-      contextUsagePct,
       goalContract: this.sessionManager.getGoalContract(),
       goalWorkflowConfig: mythosGoalConfig,
       icmStageContext: this.currentIcmStageContext,
+      precomputedStaticBlocks: this.runStaticHarnessBlocks,
     });
     if (this.currentUltrawork) {
       supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');
@@ -1004,7 +1030,7 @@ export class MythosAgentLoop {
     const taskListToolPrompt = unifiedTools.some(t => t.name === UPDATE_TASK_LIST_TOOL_ID) ? TASK_LIST_TOOL_PROMPT : '';
 
     const providerMessages: ProviderMessage[] = [
-      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); const mb = this.memoryStore?.buildContextBlock(); const q = [...sessionContext.messages].reverse().find(m => m.role === 'user')?.content ?? ''; const wb = new SyntheticWiki(this.cwd).buildReadBackBlock(q); return [sp, taskListToolPrompt, mb, wb, ...supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
+      { role: 'system', content: (() => { const sp = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], model, undefined, this.forceFullPrompt, 0, this.currentContextLimit); return [sp, taskListToolPrompt, this.runMemoryBlock, this.runWikiBlock, ...supplementaryBlocks].filter(Boolean).join('\n\n'); })() },
       ...maskedMessages.map(m => {
         if (m.role === 'tool') {
           return {

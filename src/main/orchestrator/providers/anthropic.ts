@@ -235,7 +235,8 @@ export class AnthropicProvider implements AIProvider {
     const cachingEnabled = request.enablePromptCaching !== false;
 
     if (cachingEnabled && messages.length >= 2) {
-      // Attach an ephemeral cache breakpoint to the last user message before the final message
+      // Breakpoint 3: attach an ephemeral cache breakpoint to the last user message
+      // before the final message so prior turns hit cache immediately.
       for (let i = messages.length - 2; i >= 0; i--) {
         const msg = messages[i];
         if (msg.role !== 'user') continue;
@@ -248,6 +249,22 @@ export class AnthropicProvider implements AIProvider {
           }
         }
         break;
+      }
+
+      // Breakpoint 4 (Anthropic allows up to 4): when the final message is a user
+      // turn carrying tool_result blocks, cache it on Turn T so Turn T+1 reads the
+      // tool outputs from cache instead of re-prefilling them one turn late.
+      const finalMsg = messages[messages.length - 1];
+      if (
+        finalMsg.role === 'user' &&
+        Array.isArray(finalMsg.content) &&
+        finalMsg.content.length > 0 &&
+        finalMsg.content.some((b) => b.type === 'tool_result')
+      ) {
+        const lastBlock = finalMsg.content[finalMsg.content.length - 1];
+        if (lastBlock.type === 'text' || lastBlock.type === 'tool_result' || lastBlock.type === 'image' || lastBlock.type === 'document') {
+          lastBlock.cache_control = { type: 'ephemeral' };
+        }
       }
     }
 

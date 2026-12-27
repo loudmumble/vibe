@@ -97,6 +97,7 @@ import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
   buildStageAllowedToolSet,
+  buildStaticHarnessPromptBlocks,
   runLifecycleHook,
   runSharedGoalVerificationGate,
   runSharedPostTurnAudit,
@@ -483,6 +484,25 @@ export class PiAgentLoop {
       }
     };
 
+    // Snapshot run-scoped static prompt components ONCE per run to eliminate
+    // per-iteration synchronous filesystem walks (workspace layout, project rules,
+    // pinned folders, wiki pages, memory scores) and keep the system prompt
+    // byte-identical across turns for cloud prompt caching and local KV-cache reuse.
+    const runGoalContract = options.goalContract ?? this.sessionManager.getGoalContract();
+    const runStaticHarnessBlocks = buildStaticHarnessPromptBlocks({
+      cwd: this.cwd,
+      goalContract: runGoalContract,
+      goalWorkflowConfig: options.goalWorkflowConfig,
+      goalEnrichmentBlock: options.goalEnrichmentBlock,
+      icmStageContext: options.icmStageContext ?? null,
+    });
+    const runMemoryBlock = options.icmStageContext
+      ? undefined
+      : this.memoryStore?.buildContextBlock({ recordReference: true });
+    const runWikiBlock = options.icmStageContext
+      ? null
+      : new SyntheticWiki(this.cwd).buildReadBackBlock(userMessage);
+
     while (hasMoreToolCalls && iteration < maxIterations) {
       iteration++;
 
@@ -583,11 +603,10 @@ export class PiAgentLoop {
       }
 
       const ctx = this.sessionManager.buildSessionContext();
-      // Preserve cloud prompt cache prefix until the 70% cache-break threshold (D-25).
-      const isLocalIterProvider = iterProviderId === 'ollama' || iterProviderId === 'llamacpp';
-      const shouldMaskNow =
-        isLocalIterProvider ||
-        currentTokenEstimate >= Math.floor(contextLimit * 0.70);
+      // Preserve both cloud prompt cache and local KV-cache prefix reuse until
+      // context reaches the 70% cache-break threshold (D-25). Mutating earlier
+      // tool results on every local turn forces full prompt re-prefill in Ollama / llama.cpp.
+      const shouldMaskNow = currentTokenEstimate >= Math.floor(contextLimit * 0.70);
       const messages = shouldMaskNow
         ? this.sessionManager.maskObservations(ctx.messages)
         : ctx.messages;
@@ -596,9 +615,7 @@ export class PiAgentLoop {
       const effectiveThinkingBudget = thinkingOverride ?? 0;
       const systemPrompt = getAgentSystemPrompt(agent, this.skillRegistry.list(), [], iterModelName, undefined, forceFullPrompt, effectiveThinkingBudget, contextLimit) +
         (offersTaskListTool(agent.id) && (agent.tools?.length ?? 0) > 0 ? '\n\n' + TASK_LIST_TOOL_PROMPT : '');
-      const memoryBlock = options.icmStageContext
-        ? undefined
-        : this.memoryStore?.buildContextBlock({ recordReference: iteration === 1 });
+      const memoryBlock = runMemoryBlock;
 
       setToolSearchCatalogProvider(() => this.toolRegistry.list());
       const compactionMode = iterSettings.compactionMode ?? 'hybrid';
@@ -610,8 +627,12 @@ export class PiAgentLoop {
       const allAgentTools = compactTool && !baseAgentTools.some((t) => t.id === 'compact_context')
         ? [...baseAgentTools, compactTool]
         : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
-      const contextUsagePct = contextLimit > 0 ? Math.round((currentTokenEstimate / contextLimit) * 100) : 0;
       const activeGoalContract = options.goalContract ?? this.sessionManager.getGoalContract();
+      const staticBlocks = activeGoalContract === runGoalContract
+        ? runStaticHarnessBlocks
+        : undefined;
+      // Omit volatile contextUsagePct from the system prompt so the cached prefix
+      // stays byte-identical across iterations (the >=90% overflow guard still protects).
       const harnessPrompt = buildHarnessPromptContext({
         cwd: this.cwd,
         sessionId: this.sessionManager.getSessionId(),
@@ -619,11 +640,11 @@ export class PiAgentLoop {
         agent,
         planMode,
         compactionMode,
-        contextUsagePct,
         goalContract: activeGoalContract,
         goalWorkflowConfig: options.goalWorkflowConfig,
-        goalEnrichmentBlock: iteration === 1 ? options.goalEnrichmentBlock : null,
+        goalEnrichmentBlock: options.goalEnrichmentBlock,
         icmStageContext: options.icmStageContext ?? null,
+        precomputedStaticBlocks: staticBlocks,
       });
       const { activeTools } = harnessPrompt;
 
@@ -631,13 +652,9 @@ export class PiAgentLoop {
       for (const content of harnessPrompt.supplementaryBlocks) {
         supplementaryBlocks.push({ label: 'harness', content });
       }
-      // Project knowledge wiki read-back (FIX_PLAN E3) — skipped during strict ICM stage runs
-      if (!options.icmStageContext) {
-        const lastUserMsg = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
-        const wikiBlock = new SyntheticWiki(this.cwd).buildReadBackBlock(lastUserMsg);
-        if (wikiBlock) {
-          supplementaryBlocks.push({ label: 'wiki', content: wikiBlock });
-        }
+      // Project knowledge wiki read-back (FIX_PLAN E3) — snapshotted once per run
+      if (runWikiBlock) {
+        supplementaryBlocks.push({ label: 'wiki', content: runWikiBlock });
       }
       if (ultraworkEnabled) {
         supplementaryBlocks.push({ label: 'ultrawork', content: '<ultrawork_directive>\nYou are in ULTRAWORK mode. Non-negotiable rules:\n1. MANDATORY PLANNING: Before any implementation, analyze the full scope. Use sub-agents for research.\n2. PARALLEL EXECUTION: Fire multiple tool calls simultaneously whenever possible. Never sequential when parallel is available.\n3. ZERO SHORTCUTS: No "simplified versions", no "you can extend later", no partial implementations.\n4. EVIDENCE REQUIRED: Nothing is "done" without proof — build output, test results, or verifiable behavior.\n5. NO STOPPING EARLY: If you encounter an error, fix it. If you need clarification, ask. Never silently stop.\n6. COMPLETE OR FAIL: Either deliver 100% of the requested work, or explicitly report what blocked you and why.\n</ultrawork_directive>' });
