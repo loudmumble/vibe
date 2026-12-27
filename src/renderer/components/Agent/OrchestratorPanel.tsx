@@ -29,9 +29,12 @@ import { extractPastedImages, toImagePayload, type PastedImage } from './sharedA
 import { ArenaCheckpointBar } from './ArenaCheckpointBar';
 import { ParallelSessionsBar } from './ParallelSessionsBar';
 import SlashCommandPalette, {
+  applyWorkflowPrefix,
   buildSlashCommandItems,
+  detectActiveWorkflowPrefix,
   extractSlashQuery,
   filterSlashCommands,
+  stripWorkflowPrefix,
   type SlashCommandItem,
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
@@ -850,9 +853,11 @@ useEffect(() => {
     return () => clearTimeout(timeoutId);
   }, [orchInput]);
 
-  // ── Quick Templates State ────────────────────────────────────────────────
+  // ── Quick Templates & Composer Workflows State ───────────────────────────
   const [showTemplates, setShowTemplates] = useState(false);
   const templatesRef = useRef<HTMLDivElement>(null);
+  const [showWorkflowMenu, setShowWorkflowMenu] = useState(false);
+  const workflowMenuRef = useRef<HTMLDivElement>(null);
   const QUICK_TEMPLATES = [
     { name: 'Generate Function', prompt: 'Write a [language] function that [does X]. Include error handling, input validation, and unit tests. Follow [project] coding style.' },
     { name: 'Debug Error', prompt: 'I\'m getting this error:\n```\n[paste error]\n```\n\nIn <file:line>. I\'ve tried [things you tried]. The expected behavior is [what should happen]. Help me debug this.' },
@@ -889,6 +894,29 @@ useEffect(() => {
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
   }, [showTemplates]);
+
+  // Close composer workflows popover on outside click or Escape
+  useEffect(() => {
+    if (!showWorkflowMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (workflowMenuRef.current && !workflowMenuRef.current.contains(e.target as Node)) {
+        setShowWorkflowMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowWorkflowMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [showWorkflowMenu]);
 
   // Close portal dropdowns on outside click
   useEffect(() => {
@@ -1060,9 +1088,28 @@ useEffect(() => {
 
   const slashPaletteOpen = !slashDismissed && slashQuery !== null && matchingSlashCommands.length > 0;
 
-  const composerQuickButtons = useMemo(
-    () => allSlashCommands.filter((item) => item.composerButton),
-    [allSlashCommands],
+  const composerQuickButtons = useMemo(() => {
+    const priority = ['plan', 'goal', 'review', 'simplify'];
+    return allSlashCommands
+      .filter((item) => item.composerButton)
+      .sort((a, b) => {
+        const ia = priority.indexOf(a.name.toLowerCase());
+        const ib = priority.indexOf(b.name.toLowerCase());
+        if (ia !== -1 || ib !== -1) {
+          return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+        }
+        return a.name.localeCompare(b.name);
+      });
+  }, [allSlashCommands]);
+
+  const composerQuickNames = useMemo(
+    () => composerQuickButtons.map((item) => item.name),
+    [composerQuickButtons],
+  );
+
+  const activeWorkflowPrefix = useMemo(
+    () => detectActiveWorkflowPrefix(orchInput, composerQuickNames),
+    [orchInput, composerQuickNames],
   );
 
   const handleSelectSlashCommand = useCallback((item: SlashCommandItem) => {
@@ -1251,6 +1298,7 @@ useEffect(() => {
         showTreeView ||
         showScope ||
         showTemplates ||
+        showWorkflowMenu ||
         showTimeline ||
         showComparison ||
         showDiagnostic ||
@@ -1277,6 +1325,7 @@ useEffect(() => {
     showTreeView,
     showScope,
     showTemplates,
+    showWorkflowMenu,
     showTimeline,
     showComparison,
     showDiagnostic,
@@ -1323,6 +1372,7 @@ useEffect(() => {
   useEffect(() => {
     if (orchIsRunning) {
       if (rewindIndex !== null) setRewindIndex(null);
+      if (showWorkflowMenu) setShowWorkflowMenu(false);
       return;
     }
     const onIdleKeyDown = (e: KeyboardEvent) => {
@@ -1335,6 +1385,7 @@ useEffect(() => {
         showTreeView ||
         showScope ||
         showTemplates ||
+        showWorkflowMenu ||
         showTimeline ||
         showComparison ||
         showDiagnostic ||
@@ -1395,6 +1446,7 @@ useEffect(() => {
     showTreeView,
     showScope,
     showTemplates,
+    showWorkflowMenu,
     showTimeline,
     showComparison,
     showDiagnostic,
@@ -3444,28 +3496,8 @@ useEffect(() => {
               );
             })()}
 
-            {/* Composer Quick-Action Workflow Chips (items with composerButton: true) */}
-            {!orchIsRunning && composerQuickButtons.length > 0 && (
-              <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
-                {composerQuickButtons.map((item) => (
-                  <button
-                    key={`${item.kind}:${item.name}`}
-                    type="button"
-                    onClick={() => {
-                      setOrchInput(`/${item.name}`);
-                      orchInputRef.current?.focus();
-                    }}
-                    className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-surface0 border border-surface2 text-subtext0 hover:text-mauve hover:border-mauve/50 transition-colors"
-                    title={`${item.description}${item.hotkey ? ` (${item.hotkey})` : ''}`}
-                  >
-                    /{item.name}
-                  </button>
-                ))}
-              </div>
-            )}
-
             {/* Input controls row */}
-            <div className="relative flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">
+            <div className="relative flex gap-2">
               {slashPaletteOpen && (
                 <SlashCommandPalette
                   items={matchingSlashCommands}
@@ -3474,79 +3506,200 @@ useEffect(() => {
                   onSelect={handleSelectSlashCommand}
                 />
               )}
-              <textarea
-                ref={orchInputRef}
-                data-agent-input
-                value={orchInput}
-                onChange={e => {
-                  setOrchInput(e.target.value);
-                  setSlashDismissed(false);
-                  setSlashSelectedIdx(0);
-                }}
-                onPaste={e => {
-                  void extractPastedImages(e.clipboardData).then(imgs => {
-                    if (imgs.length) setOrchImages(prev => [...prev, ...imgs]);
-                  });
-                }}
-                onKeyDown={e => {
-                  if (slashPaletteOpen) {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setSlashSelectedIdx((i) => (i + 1) % matchingSlashCommands.length);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setSlashSelectedIdx((i) => (i - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
-                      return;
-                    }
-                    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-                      const chosen = matchingSlashCommands[Math.min(slashSelectedIdx, matchingSlashCommands.length - 1)];
-                      if (chosen) {
+              <div
+                className={`flex-1 flex flex-col bg-surface0 border rounded-lg transition-colors focus-within:ring-1 ${
+                  orchIsRunning
+                    ? 'border-yellow/40 focus-within:border-yellow focus-within:ring-yellow/30'
+                    : 'border-surface1 focus-within:border-mauve focus-within:ring-mauve/30'
+                }`}
+              >
+                <textarea
+                  ref={orchInputRef}
+                  data-agent-input
+                  value={orchInput}
+                  onChange={e => {
+                    setOrchInput(e.target.value);
+                    setSlashDismissed(false);
+                    setSlashSelectedIdx(0);
+                    if (showWorkflowMenu) setShowWorkflowMenu(false);
+                  }}
+                  onPaste={e => {
+                    void extractPastedImages(e.clipboardData).then(imgs => {
+                      if (imgs.length) setOrchImages(prev => [...prev, ...imgs]);
+                    });
+                  }}
+                  onKeyDown={e => {
+                    if (slashPaletteOpen) {
+                      if (e.key === 'ArrowDown') {
                         e.preventDefault();
-                        // If exact match on Enter, submit immediately; otherwise autocomplete with trailing space
-                        if (e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
-                          setSlashDismissed(true);
-                          orchSubmit();
-                        } else {
-                          handleSelectSlashCommand(chosen);
+                        setSlashSelectedIdx((i) => (i + 1) % matchingSlashCommands.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSlashSelectedIdx((i) => (i - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
+                        return;
+                      }
+                      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                        const chosen = matchingSlashCommands[Math.min(slashSelectedIdx, matchingSlashCommands.length - 1)];
+                        if (chosen) {
+                          e.preventDefault();
+                          // If exact match on Enter, submit immediately; otherwise autocomplete with trailing space
+                          if (e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
+                            setSlashDismissed(true);
+                            orchSubmit();
+                          } else {
+                            handleSelectSlashCommand(chosen);
+                          }
+                          return;
                         }
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.nativeEvent.stopImmediatePropagation();
+                        setSlashDismissed(true);
                         return;
                       }
                     }
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      e.nativeEvent.stopImmediatePropagation();
-                      setSlashDismissed(true);
-                      return;
+                    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); orchSubmit(); return; }
+                    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                      const ta = e.currentTarget;
+                      const lines = ta.value.split('\n');
+                      const lineIndex = ta.value.slice(0, ta.selectionStart).split('\n').length - 1;
+                      if (e.key === 'ArrowUp' && lineIndex !== 0) return;
+                      if (e.key === 'ArrowDown' && lineIndex !== lines.length - 1) return;
+                      if (e.key === 'ArrowUp') {
+                        const prev = promptHistory.historyUp(orchInput);
+                        if (prev !== null) { e.preventDefault(); setOrchInput(prev); }
+                      } else {
+                        const next = promptHistory.historyDown();
+                        if (next !== null) { e.preventDefault(); setOrchInput(next); }
+                      }
                     }
+                  }}
+                  placeholder={orchIsRunning
+                    ? `Agent running… type to queue a follow-up`
+                    : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
                   }
-                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); orchSubmit(); return; }
-                  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                    const ta = e.currentTarget;
-                    const lines = ta.value.split('\n');
-                    const lineIndex = ta.value.slice(0, ta.selectionStart).split('\n').length - 1;
-                    if (e.key === 'ArrowUp' && lineIndex !== 0) return;
-                    if (e.key === 'ArrowDown' && lineIndex !== lines.length - 1) return;
-                    if (e.key === 'ArrowUp') {
-                      const prev = promptHistory.historyUp(orchInput);
-                      if (prev !== null) { e.preventDefault(); setOrchInput(prev); }
-                    } else {
-                      const next = promptHistory.historyDown();
-                      if (next !== null) { e.preventDefault(); setOrchInput(next); }
-                    }
-                  }
-                }}
-                placeholder={orchIsRunning
-                  ? `Agent running… type to queue a follow-up`
-                  : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
-                }
-                className={`flex-1 bg-surface0 border rounded px-3 py-2 text-sm text-text placeholder-subtext0 resize-none outline-none transition-colors ${
-                  orchIsRunning ? 'border-yellow/40 focus:border-yellow' : 'border-surface1 focus:border-mauve'
-                }`}
-                rows={3}
-              />
+                  className="w-full bg-transparent px-3 pt-2 pb-1 text-sm text-text placeholder-subtext0 resize-none outline-none"
+                  rows={3}
+                />
+                {composerQuickButtons.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 px-2 pb-1.5 pt-0.5">
+                    <div ref={workflowMenuRef} className="relative flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={orchIsRunning}
+                        onClick={() => {
+                          setShowWorkflowMenu((v) => !v);
+                          setShowTemplates(false);
+                        }}
+                        aria-haspopup="menu"
+                        aria-expanded={showWorkflowMenu}
+                        data-testid="composer-workflows-trigger"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                          activeWorkflowPrefix
+                            ? 'bg-mauve/15 border-mauve/40 text-mauve font-medium'
+                            : showWorkflowMenu
+                              ? 'bg-surface1 border-mauve/50 text-mauve'
+                              : 'bg-mantle/80 border-surface1 text-subtext0 hover:text-mauve hover:border-mauve/50'
+                        }`}
+                        title="Choose a workflow mode (/plan, /goal, /review, /simplify)"
+                      >
+                        <span>{activeWorkflowPrefix ? `/${activeWorkflowPrefix}` : '/ Workflows'}</span>
+                        <span className="text-[9px] opacity-75">▾</span>
+                      </button>
+                      {activeWorkflowPrefix && !orchIsRunning && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOrchInput(stripWorkflowPrefix(orchInput, composerQuickNames));
+                            orchInputRef.current?.focus();
+                          }}
+                          className="px-1 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
+                          title={`Clear /${activeWorkflowPrefix} prefix`}
+                          aria-label={`Clear /${activeWorkflowPrefix} prefix`}
+                        >
+                          ✕
+                        </button>
+                      )}
+                      {showWorkflowMenu && !orchIsRunning && (
+                        <div
+                          role="menu"
+                          aria-label="Quick workflows"
+                          className="absolute left-0 bottom-full mb-1.5 w-80 bg-surface0 border border-surface2 rounded-lg shadow-xl z-50 overflow-hidden"
+                        >
+                          <div className="flex items-center justify-between px-3 py-1.5 bg-mantle border-b border-surface1 text-[10px] text-subtext0">
+                            <span className="font-semibold text-mauve">Workflows</span>
+                            <span>prefixes your prompt</span>
+                          </div>
+                          <div className="max-h-64 overflow-y-auto divide-y divide-surface1/40">
+                            {composerQuickButtons.map((item) => {
+                              const isActive = activeWorkflowPrefix?.toLowerCase() === item.name.toLowerCase();
+                              return (
+                                <button
+                                  key={`${item.kind}:${item.name}`}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickNames));
+                                    setShowWorkflowMenu(false);
+                                    setSlashDismissed(true);
+                                    orchInputRef.current?.focus();
+                                  }}
+                                  className={`w-full text-left px-3 py-2 transition-colors ${
+                                    isActive ? 'bg-mauve/15' : 'hover:bg-surface1'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono text-[11px] font-semibold text-mauve">
+                                      /{item.name}
+                                    </span>
+                                    {item.name.toLowerCase() === 'plan' && (
+                                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
+                                        read-only
+                                      </span>
+                                    )}
+                                    {item.hotkey && (
+                                      <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-surface1 text-subtext0 border border-surface2">
+                                        {item.hotkey}
+                                      </span>
+                                    )}
+                                    {isActive && (
+                                      <span className="ml-auto text-[10px] text-mauve font-semibold">✓</span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-subtext0 mt-0.5 line-clamp-2">
+                                    {item.description}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowWorkflowMenu(false);
+                              setOrchInput('/');
+                              setSlashDismissed(false);
+                              setSlashSelectedIdx(0);
+                              orchInputRef.current?.focus();
+                            }}
+                            className="w-full text-left px-3 py-1.5 bg-mantle border-t border-surface1 text-[10px] text-subtext0 hover:text-mauve transition-colors flex items-center justify-between"
+                          >
+                            <span>Browse all slash commands…</span>
+                            <span className="font-mono text-overlay0">{allSlashCommands.length}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <span className="hidden sm:inline text-[10px] text-overlay0 select-none">
+                      Type <span className="font-mono">/</span> for all commands · <span className="font-mono">Enter</span> to send
+                    </span>
+                  </div>
+                )}
+              </div>
               <div className="flex flex-col gap-1 self-end">
                 {(!defaultEngine || defaultEngine === 'pi') && (
                   <Skydive
@@ -3593,7 +3746,10 @@ useEffect(() => {
                 {/* Templates dropdown */}
                 <div ref={templatesRef} className="relative">
                   <button
-                    onClick={() => setShowTemplates(!showTemplates)}
+                    onClick={() => {
+                      setShowTemplates(!showTemplates);
+                      setShowWorkflowMenu(false);
+                    }}
                     className="px-2 py-1 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text hover:bg-surface2 transition-colors"
                     title="Quick templates"
                   >

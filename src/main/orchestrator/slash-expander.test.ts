@@ -64,8 +64,35 @@ describe('expandSlashCommand', () => {
     for (const raw of ['/etc/hosts check this', '/home/user/project/file.ts', '/not-a-real-cmd arg', 'normal message']) {
       const res = expandSlashCommand(raw, templateRegistry, skillRegistry);
       expect(res.matched).toBe(false);
+      expect(res.enforcePlanMode).toBeUndefined();
       expect(res.expanded).toBe(raw);
     }
+  });
+
+  it('registers built-in /plan workflow with composerButton=true and sets enforcePlanMode=true only for /plan', () => {
+    templateRegistry.loadWorkflowTemplates();
+    const planTpl = templateRegistry.get('plan');
+    expect(planTpl).toBeDefined();
+    expect(planTpl?.composerButton).toBe(true);
+    expect(planTpl?.category).toBe('design');
+
+    const planRes = expandSlashCommand('/plan migrate auth to OAuth2', templateRegistry, skillRegistry);
+    expect(planRes.matched).toBe(true);
+    expect(planRes.kind).toBe('template');
+    expect(planRes.name).toBe('plan');
+    expect(planRes.enforcePlanMode).toBe(true);
+    expect(planRes.expanded).toContain('migrate auth to OAuth2');
+    expect(planRes.expanded).toContain('Read-only Plan Mode');
+
+    // Negative: other workflow commands must NOT force Plan Mode
+    const reviewRes = expandSlashCommand('/review HEAD~1', templateRegistry, skillRegistry);
+    expect(reviewRes.matched).toBe(true);
+    expect(reviewRes.name).toBe('review');
+    expect(reviewRes.enforcePlanMode).toBeUndefined();
+
+    const simplifyRes = expandSlashCommand('/simplify recent changes', templateRegistry, skillRegistry);
+    expect(simplifyRes.matched).toBe(true);
+    expect(simplifyRes.enforcePlanMode).toBeUndefined();
   });
 });
 

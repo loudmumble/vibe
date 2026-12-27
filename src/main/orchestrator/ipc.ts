@@ -1363,7 +1363,7 @@ function registerOrchestratorHandlers(): void {
             : message;
         const slashResult =
           parsedGoal.matched
-            ? { expanded: rawPromptMessage, matched: false }
+            ? { expanded: rawPromptMessage, matched: false, enforcePlanMode: false }
             : expandSlashCommand(rawPromptMessage, templateRegistry, runSkillRegistry);
         const effectiveUserMessage = slashResult.matched ? slashResult.expanded : rawPromptMessage;
         if (slashResult.matched) {
@@ -1457,7 +1457,7 @@ function registerOrchestratorHandlers(): void {
           userImages: images && images.length ? images : undefined,
           attachments: extraOptions?.attachments && extraOptions.attachments.length ? extraOptions.attachments : undefined,
           enableWebSearch: extraOptions?.enableWebSearch || undefined,
-          planMode: extraOptions?.planMode || undefined,
+          planMode: extraOptions?.planMode || slashResult.enforcePlanMode || undefined,
           autoAudit: extraOptions?.autoAudit || undefined,
           agentId: activeAgent,
           requestId,

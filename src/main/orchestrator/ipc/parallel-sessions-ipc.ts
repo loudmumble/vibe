@@ -29,6 +29,7 @@ import {
   type SessionSlotEvent,
 } from '../session-slot-manager';
 import { backgroundActivityRegistry } from '../background-activity';
+import { expandSlashCommand } from '../slash-expander';
 
 export interface ParallelSessionsIpcDeps {
   ipcMain: IpcMain;
@@ -224,16 +225,18 @@ export function registerParallelSessionsIpc(deps: ParallelSessionsIpcDeps): void
               },
             });
             try {
+              const slashResult = expandSlashCommand(prompt, templateRegistry, skillRegistry);
+              const effectivePrompt = slashResult.matched ? slashResult.expanded : prompt;
               await loop.run({
                 requestId: runRequestId,
                 agentId: resolvedAgentId,
-                userMessage: prompt,
+                userMessage: effectivePrompt,
                 signal,
                 approvalMode: getAutoApprove()
                   ? 'autoApproveAll'
                   : 'destructiveReqConfirm',
                 approvalFollowsToggle: true,
-                planMode: options?.planMode ?? false,
+                planMode: (options?.planMode ?? false) || Boolean(slashResult.enforcePlanMode),
                 autoAudit: options?.autoAudit ?? false,
               });
             } finally {

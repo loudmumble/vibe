@@ -538,6 +538,24 @@ Follow the 7-step safe migration protocol strictly (load \`references/core.md\` 
   loadWorkflowTemplates(): void {
     const workflowTemplates: PromptTemplate[] = [
       {
+        name: 'plan',
+        description: 'Read-only planning mode: inspect the codebase and produce a structured implementation plan before any edits',
+        category: 'design',
+        composerButton: true,
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Create a concrete, structured implementation plan for this request: $ARGUMENTS
+
+Read-only Plan Mode is enforced for this turn — do NOT attempt to edit files, write files, or run mutating commands.
+
+1. **Explore first**: Inspect the relevant files, symbols, data flow, and existing tests so the plan is grounded in current code.
+2. **Files & Changes**: List the exact files to add or modify and what each change does.
+3. **Architecture & Trade-offs**: Explain key design decisions, constraints, and any non-obvious edge cases or alternatives.
+4. **Risks & Compatibility**: Call out potential regressions, migration/config impacts, or security considerations.
+5. **Verification Plan**: Specify exact positive and negative tests, typechecks, and build checks to validate the work.
+6. **Wait for Approval**: End with any open questions or decisions needed, and wait for the user's approval before implementing.`,
+      },
+      {
         name: 'goal',
         description: 'Pin a compact Goal Contract across compactions with auto context enrichment & Geometric Reasoner gate',
         category: 'design',

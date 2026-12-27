@@ -75,6 +75,49 @@ export function extractSlashQuery(input: string): string | null {
   return input.slice(1).toLowerCase();
 }
 
+const LEADING_WORKFLOW_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*)|(\r?\n[\s\S]*))?$/;
+
+/**
+ * Detect whether `input` starts with one of the `knownCommands` (case-insensitive)
+ * and return its canonical name from `knownCommands`, or `null` if not.
+ */
+export function detectActiveWorkflowPrefix(
+  input: string,
+  knownCommands: readonly string[],
+): string | null {
+  if (!input || !input.startsWith('/')) return null;
+  const match = LEADING_WORKFLOW_RE.exec(input);
+  if (!match) return null;
+  const tokenLower = match[1].toLowerCase();
+  return knownCommands.find((cmd) => cmd.toLowerCase() === tokenLower) ?? null;
+}
+
+/**
+ * Strip a leading known workflow prefix (`/cmd `) while preserving the rest of the user's text.
+ */
+export function stripWorkflowPrefix(
+  input: string,
+  knownCommands: readonly string[],
+): string {
+  if (!detectActiveWorkflowPrefix(input, knownCommands)) return input;
+  const match = LEADING_WORKFLOW_RE.exec(input);
+  if (!match) return input;
+  return (match[2] ?? match[3] ?? '').replace(/^[ \t]+/, '');
+}
+
+/**
+ * Apply or swap a workflow slash prefix (`/${commandName} `) at the start of `input`
+ * while preserving any existing user prompt text.
+ */
+export function applyWorkflowPrefix(
+  input: string,
+  commandName: string,
+  knownCommands: readonly string[],
+): string {
+  const remainder = stripWorkflowPrefix(input, knownCommands).trimStart();
+  return remainder ? `/${commandName} ${remainder}` : `/${commandName} `;
+}
+
 /**
  * Filter and rank slash commands by query against name, aliases, category, and description.
  */

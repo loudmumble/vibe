@@ -18,6 +18,8 @@ export interface SlashExpansionResult {
   name?: string;
   /** Raw argument string after the `/command` token. */
   rawArgs?: string;
+  /** True when the matched slash command requires harness-enforced read-only Plan Mode for this turn. */
+  enforcePlanMode?: boolean;
 }
 
 /**
@@ -50,7 +52,7 @@ export function expandSlashCommand(
   const token = match[1];
   const rawArgs = (match[2] ?? '').trim();
 
-  // 1. Prompt templates (e.g. /speckit.specify, /icm.build, /simplify, /review, /land)
+  // 1. Prompt templates (e.g. /plan, /speckit.specify, /icm.build, /simplify, /review, /land)
   if (templateRegistry) {
     const template = templateRegistry.getByNameOrAlias(token);
     if (template) {
@@ -63,6 +65,7 @@ export function expandSlashCommand(
           kind: 'template',
           name: template.name,
           rawArgs,
+          ...(template.name.toLowerCase() === 'plan' ? { enforcePlanMode: true } : {}),
         };
       }
     }

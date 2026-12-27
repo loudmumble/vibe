@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
+  applyWorkflowPrefix,
   buildSlashCommandItems,
+  detectActiveWorkflowPrefix,
   extractSlashQuery,
   filterSlashCommands,
+  stripWorkflowPrefix,
 } from './SlashCommandPalette';
 
 describe('SlashCommandPalette helpers', () => {
@@ -37,5 +40,26 @@ describe('SlashCommandPalette helpers', () => {
     expect(filterSlashCommands(items, 'vibeplan')[0]?.name).toBe('vplan');
     expect(filterSlashCommands(items, 'spec')[0]?.name).toBe('speckit.specify');
     expect(filterSlashCommands(items, 'review')[0]?.name).toBe('simplify');
+  });
+
+  it('detects, applies, swaps, and strips quick workflow prefixes while preserving typed text', () => {
+    const quick = ['plan', 'goal', 'review', 'simplify'];
+
+    expect(detectActiveWorkflowPrefix('/plan refactor auth', quick)).toBe('plan');
+    expect(detectActiveWorkflowPrefix('/PLAN', quick)).toBe('plan');
+    expect(detectActiveWorkflowPrefix('/plan\nline 2', quick)).toBe('plan');
+    expect(detectActiveWorkflowPrefix('/etc/hosts', quick)).toBeNull();
+    expect(detectActiveWorkflowPrefix('/unknown foo', quick)).toBeNull();
+    expect(detectActiveWorkflowPrefix('plain prompt', quick)).toBeNull();
+
+    expect(applyWorkflowPrefix('', 'plan', quick)).toBe('/plan ');
+    expect(applyWorkflowPrefix('refactor auth', 'plan', quick)).toBe('/plan refactor auth');
+    expect(applyWorkflowPrefix('/goal refactor auth', 'plan', quick)).toBe('/plan refactor auth');
+    expect(applyWorkflowPrefix('/goal ', 'review', quick)).toBe('/review ');
+
+    expect(stripWorkflowPrefix('/plan refactor auth', quick)).toBe('refactor auth');
+    expect(stripWorkflowPrefix('/plan ', quick)).toBe('');
+    expect(stripWorkflowPrefix('plain prompt', quick)).toBe('plain prompt');
+    expect(stripWorkflowPrefix('/etc/hosts', quick)).toBe('/etc/hosts');
   });
 });
