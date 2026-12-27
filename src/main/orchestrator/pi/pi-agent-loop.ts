@@ -464,7 +464,10 @@ export class PiAgentLoop {
 
     try {
     let auditBaselineTreeHash: string | undefined;
-    if (!planMode && this.cwd) {
+    let checkpointAttempted = false;
+    const ensurePreEditCheckpoint = async (): Promise<void> => {
+      if (checkpointAttempted || planMode || !this.cwd) return;
+      checkpointAttempted = true;
       try {
         const promptPreview = userMessage.replace(/\s+/g, ' ').trim().slice(0, 60);
         const cp = await checkpointManager.createCheckpoint(this.cwd, {
@@ -478,7 +481,7 @@ export class PiAgentLoop {
           cpErr instanceof Error ? cpErr.message : String(cpErr),
         );
       }
-    }
+    };
 
     while (hasMoreToolCalls && iteration < maxIterations) {
       iteration++;
@@ -785,11 +788,15 @@ export class PiAgentLoop {
             if (signal?.aborted) throw err;
             const msg = describeError(err);
             const isRetryable = msg.includes('HTTP 500') || msg.includes('HTTP 503') || msg.includes('fetch failed');
+            // Skip redundant outer retries when fallbackProviders are configured —
+            // providerFailover already rotated keys and fallbacks across candidates.
+            const hasFallbacks = (iterSettings.fallbackProviders?.length ?? 0) > 0;
+            const effectiveMaxRetries = hasFallbacks ? Math.min(1, maxRetryAttempts) : maxRetryAttempts;
 
-            if (retryEnabled && isRetryable && consecutiveErrors < maxRetryAttempts) {
+            if (retryEnabled && isRetryable && consecutiveErrors < effectiveMaxRetries) {
               consecutiveErrors++;
-              log.warn(`[PiAgent] Retryable error (attempt ${consecutiveErrors}/${maxRetryAttempts}) — retrying in ${retryDelayMs}ms`);
-              this.emit({ type: 'error', requestId, error: `${msg} (retry ${consecutiveErrors}/${maxRetryAttempts})` });
+              log.warn(`[PiAgent] Retryable error (attempt ${consecutiveErrors}/${effectiveMaxRetries}) — retrying in ${retryDelayMs}ms`);
+              this.emit({ type: 'error', requestId, error: `${msg} (retry ${consecutiveErrors}/${effectiveMaxRetries})` });
               await new Promise<void>(r => {
                 const t = setTimeout(r, retryDelayMs);
                 signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
@@ -882,6 +889,12 @@ export class PiAgentLoop {
       }
 
       if (toolCalls.length > 0) {
+        if (
+          !checkpointAttempted &&
+          toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name)))
+        ) {
+          await ensurePreEditCheckpoint();
+        }
         const toolResults = await this.executeToolCalls(
           toolCalls, requestId, agentId, signal, approvalMode, agent, contextLimit, traceToolCalls, planMode, activeStreamingExecutor,
         );
@@ -1402,6 +1415,7 @@ export class PiAgentLoop {
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {
+      await ensurePreEditCheckpoint();
       await this.runPostTurnAutoAudit({
         requestId,
         agentId,
@@ -1479,8 +1493,8 @@ export class PiAgentLoop {
     await compactor.forceCompact(requestId, contextLimit, signal, agentId);
   }
 
-  private emit(event: OrchestratorStreamEvent): void {
-    const safeEvent = redactStreamEvent(event);
+  private emit(event: OrchestratorStreamEvent, alreadyRedacted = false): void {
+    const safeEvent = alreadyRedacted ? event : redactStreamEvent(event);
     if (this.onEvent) {
       this.onEvent(safeEvent);
       return;
@@ -1766,11 +1780,11 @@ export class PiAgentLoop {
     const flushStreamRedactors = (): void => {
       const flushedThought = thoughtRedactor.flush();
       if (flushedThought) {
-        this.emit({ type: 'thought_delta', requestId, delta: flushedThought });
+        this.emit({ type: 'thought_delta', requestId, delta: flushedThought }, true);
       }
       const flushedText = textRedactor.flush();
       if (flushedText) {
-        this.emit({ type: 'text', requestId, delta: flushedText });
+        this.emit({ type: 'text', requestId, delta: flushedText }, true);
       }
     };
     let effectiveProviderId: ProviderId = provider.id;
@@ -1831,14 +1845,14 @@ export class PiAgentLoop {
               responseText += chunk.text;
               const safeDelta = textRedactor.push(chunk.text);
               if (safeDelta) {
-                this.emit({ type: 'text', requestId, delta: safeDelta });
+                this.emit({ type: 'text', requestId, delta: safeDelta }, true);
               }
             } else if (chunk.type === 'thinking') {
               if (firstOutputMs === null && chunk.text.length > 0) firstOutputMs = Date.now();
               accumulatedThoughts += chunk.text;
               const safeThought = thoughtRedactor.push(chunk.text);
               if (safeThought) {
-                this.emit({ type: 'thought_delta', requestId, delta: safeThought });
+                this.emit({ type: 'thought_delta', requestId, delta: safeThought }, true);
               }
             } else if (chunk.type === 'citations') {
               this.emit({ type: 'citations', requestId, citations: chunk.citations });

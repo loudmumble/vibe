@@ -120,6 +120,7 @@ const SENSITIVE_OBJECT_KEY_RE =
 let globalRedactionEnabled = true;
 const registeredRuntimeSecrets = new Set<string>();
 let cachedSortedRuntimeSecrets: Array<[string, string]> = [];
+let hasWhitespaceRuntimeSecret = false;
 
 function formatLiteralMask(secret: string): string {
   const hint = secret.length >= MIN_HINT_SECRET_LENGTH ? secret.slice(0, 4) : '';
@@ -130,6 +131,7 @@ function rebuildRuntimeSecretCache(): void {
   cachedSortedRuntimeSecrets = [...registeredRuntimeSecrets]
     .sort((a, b) => b.length - a.length)
     .map((s) => [s, formatLiteralMask(s)]);
+  hasWhitespaceRuntimeSecret = cachedSortedRuntimeSecrets.some(([s]) => /\s/.test(s));
 }
 
 /** Enable or disable local-session secret redaction (default: true). */
@@ -348,6 +350,21 @@ export function redactStreamEvent<T extends { type: string; delta?: string; accu
 }
 
 /**
+ * Matches an open Authorization / Proxy-Authorization header at the end of a
+ * whitespace-terminated prefix (e.g. `Authorization: `, `Authorization: Bearer `).
+ */
+const OPEN_AUTH_HEADER_RE =
+  /(?:^|[\s{,([;?&"'])(?:proxy-)?authorization["']?\s*(?:[:=]\s*(?:["']?(?:(?:Bearer|Basic|Token)\s+)?)?)?$/i;
+
+/**
+ * Matches an open secret key/value assignment at the end of a whitespace-terminated
+ * prefix: either awaiting `:`/`=`, awaiting the value after `:`/`=`, or inside an
+ * unclosed single/double-quoted value after `:`/`=`.
+ */
+const OPEN_SECRET_ASSIGNMENT_RE =
+  /(?:^|[\s{,([;?&])["']?(?!(?:max|min|bos|eos|pad|unk|cls|sep|mask|stop)[_-]?tokens?["']?\s*[:=])[A-Za-z0-9_-]*?(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|password|passwd|secret|token)["']?\s*(?:[:=]\s*(?:"(?:\\.|[^"\\])*|'(?:\\.|[^'\\])*)?)?$/i;
+
+/**
  * Stateful per-stream delta redactor for incremental `text` / `thought_delta`
  * chunks so secrets split across consecutive chunk boundaries cannot leak
  * before masking. Call `flush()` on stream completion, tool-call transition,
@@ -364,6 +381,18 @@ export class StreamDeltaRedactor {
     return maxSecret;
   }
 
+  private redactForcedCut(hold: number): string {
+    const redactedAll = redactSecrets(this.buffer);
+    if (redactedAll.length <= hold) {
+      this.buffer = redactedAll;
+      return '';
+    }
+    const cut = redactedAll.length - hold;
+    const head = redactedAll.slice(0, cut);
+    this.buffer = redactedAll.slice(cut);
+    return head;
+  }
+
   push(delta: string): string {
     if (!delta) return '';
     if (!globalRedactionEnabled) {
@@ -374,25 +403,84 @@ export class StreamDeltaRedactor {
 
     this.buffer += delta;
 
-    // Hold open PEM blocks until the matching END footer arrives (bounded at 8 KiB)
+    // Hold open PEM blocks until the complete matching END footer (-----END ...-----) arrives (bounded at 8 KiB)
     const pemStart = this.buffer.lastIndexOf('-----BEGIN ');
-    if (pemStart !== -1 && !this.buffer.slice(pemStart).includes('-----END ') && this.buffer.length - pemStart < 8192) {
-      if (pemStart > 0) {
-        const beforePem = this.buffer.slice(0, pemStart);
-        this.buffer = this.buffer.slice(pemStart);
-        return redactSecrets(beforePem);
+    let pemCompleteEnd = -1;
+    if (pemStart !== -1) {
+      const pemEndMatch = /-----END [A-Z0-9 ]*-----/.exec(this.buffer.slice(pemStart));
+      if (!pemEndMatch && this.buffer.length - pemStart < 8192) {
+        if (pemStart > 0) {
+          const beforePem = this.buffer.slice(0, pemStart);
+          this.buffer = this.buffer.slice(pemStart);
+          return redactSecrets(beforePem);
+        }
+        return '';
       }
-      return '';
+      if (pemEndMatch) {
+        pemCompleteEnd = pemStart + pemEndMatch.index + pemEndMatch[0].length;
+      }
     }
 
     const hold = this.computeHoldChars();
+
+    // Fast path when no registered runtime secret contains whitespace (the
+    // common case for API keys / tokens): single-token secrets cannot span a
+    // whitespace boundary, so we can flush immediately up to the last safe
+    // whitespace boundary instead of stalling TTFT for 128–1,024 chars.
+    if (!hasWhitespaceRuntimeSecret) {
+      let lastWs = -1;
+      for (let i = this.buffer.length - 1; i >= 0; i--) {
+        const ch = this.buffer.charCodeAt(i);
+        if (ch === 32 || ch === 10 || ch === 9 || ch === 13) {
+          lastWs = i;
+          break;
+        }
+      }
+
+      let splitIdx = lastWs + 1;
+      // Never split inside a completed PEM footer (e.g. between "PRIVATE" and "KEY-----")
+      if (pemCompleteEnd > splitIdx) {
+        splitIdx = pemCompleteEnd;
+      }
+
+      if (splitIdx === 0) {
+        if (this.buffer.length > hold + 512) {
+          return this.redactForcedCut(hold);
+        }
+        return '';
+      }
+      const windowStart = Math.max(0, splitIdx - 512);
+      const tailWindow = this.buffer.slice(windowStart, splitIdx);
+
+      const authMatch = OPEN_AUTH_HEADER_RE.exec(tailWindow);
+      const assignMatch = OPEN_SECRET_ASSIGNMENT_RE.exec(tailWindow);
+      let openStart = splitIdx;
+      if (authMatch && windowStart + authMatch.index < openStart) {
+        openStart = windowStart + authMatch.index;
+      }
+      if (assignMatch && windowStart + assignMatch.index < openStart) {
+        openStart = windowStart + assignMatch.index;
+      }
+      splitIdx = openStart;
+
+      if (splitIdx === 0) {
+        if (this.buffer.length > hold + 512) {
+          return this.redactForcedCut(hold);
+        }
+        return '';
+      }
+
+      const head = this.buffer.slice(0, splitIdx);
+      this.buffer = this.buffer.slice(splitIdx);
+      return redactSecrets(head);
+    }
+
+    // Fallback path when a registered runtime secret itself contains whitespace:
+    // retain a full `hold`-char tail so multi-word literal secrets cannot split.
     if (this.buffer.length <= hold) {
       return '';
     }
 
-    // Prefer cutting at a newline before the holdback tail so single-line
-    // patterns (e.g. `Authorization: Bearer ...`, `"api_key": "..."`) never
-    // split between key/prefix and value.
     const maxCut = this.buffer.length - hold;
     let splitIdx = 0;
     const lastNl = this.buffer.lastIndexOf('\n', maxCut - 1);
@@ -413,20 +501,9 @@ export class StreamDeltaRedactor {
         candidate--;
       }
     }
-    // If no safe boundary exists (e.g. giant unbroken token > 512 chars),
-    // redact the complete buffer BEFORE cutting so a secret spanning the cut
-    // boundary is never emitted unmasked, then retain the final `hold` chars.
     if (splitIdx === 0) {
       if (this.buffer.length > hold + 512) {
-        const redactedAll = redactSecrets(this.buffer);
-        if (redactedAll.length <= hold) {
-          this.buffer = redactedAll;
-          return '';
-        }
-        const cut = redactedAll.length - hold;
-        const head = redactedAll.slice(0, cut);
-        this.buffer = redactedAll.slice(cut);
-        return head;
+        return this.redactForcedCut(hold);
       } else {
         return '';
       }

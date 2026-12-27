@@ -16,7 +16,7 @@
  */
 
 import log from 'electron-log';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { encrypt, decrypt, getMachineId } from '../crypto-utils';
@@ -219,19 +219,64 @@ export function prepareProviderSettings(parsed: ProviderSettingsFile): ProviderS
   return openProviderSecrets(parsed);
 }
 
+interface SettingsCacheEntry {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  settings: ProviderSettingsFile;
+}
+
+let cachedSettings: SettingsCacheEntry | null = null;
+
+/** Invalidate the in-memory provider settings cache (e.g. after external edits or in tests). */
+export function invalidateProviderSettingsCache(): void {
+  cachedSettings = null;
+}
+
+function cloneSettings(settings: ProviderSettingsFile): ProviderSettingsFile {
+  return structuredClone(settings);
+}
+
 /**
  * Load provider settings from disk, merging any missing providers from defaults
  * and decrypting sealed secrets. Returns defaults when the file is absent or
- * unreadable.
+ * unreadable. Cached in memory by file stat (mtimeMs, ctimeMs, size) so hot
+ * paths like `fetchSavedOllama` avoid repeated disk reads and secret decryption.
  */
 export function loadProviderSettings(): ProviderSettingsFile {
   try {
     if (existsSync(PROVIDER_SETTINGS_PATH)) {
+      let st: { mtimeMs: number; ctimeMs: number; size: number } | null = null;
+      try {
+        st = statSync(PROVIDER_SETTINGS_PATH);
+      } catch {
+        // File may be mocked via existsSync/readFileSync or removed concurrently; fall through to readFileSync.
+      }
+      if (
+        st &&
+        cachedSettings &&
+        cachedSettings.mtimeMs === st.mtimeMs &&
+        cachedSettings.ctimeMs === st.ctimeMs &&
+        cachedSettings.size === st.size
+      ) {
+        return cloneSettings(cachedSettings.settings);
+      }
       const raw = readFileSync(PROVIDER_SETTINGS_PATH, 'utf-8');
       const parsed = JSON.parse(raw) as ProviderSettingsFile;
-      return prepareProviderSettings(parsed);
+      const prepared = prepareProviderSettings(parsed);
+      cachedSettings = st
+        ? {
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+            size: st.size,
+            settings: prepared,
+          }
+        : null;
+      return cloneSettings(prepared);
     }
+    cachedSettings = null;
   } catch (err: unknown) {
+    cachedSettings = null;
     const msg = err instanceof Error ? err.message : String(err);
     log.warn('[settings-persistence] Failed to load provider settings:', msg);
   }
@@ -258,8 +303,24 @@ export function saveProviderSettings(settings: ProviderSettingsFile): boolean {
       sealed.goalWorkflowConfig = normalizeGoalWorkflowConfig(sealed.goalWorkflowConfig);
     }
     writeFileSync(PROVIDER_SETTINGS_PATH, JSON.stringify(sealed, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    // Refresh in-memory cache with the prepared plaintext settings so the next
+    // loadProviderSettings() avoids re-reading and re-decrypting what we just saved.
+    try {
+      const st = statSync(PROVIDER_SETTINGS_PATH);
+      const prepared = prepareProviderSettings(cloneSettings(settings));
+      prepared.maxIterOverrideVersion = 2;
+      cachedSettings = {
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        size: st.size,
+        settings: prepared,
+      };
+    } catch {
+      cachedSettings = null;
+    }
     return true;
   } catch (err: unknown) {
+    cachedSettings = null;
     const msg = err instanceof Error ? err.message : String(err);
     log.error('[settings-persistence] Failed to save provider settings:', msg);
     return false;

@@ -77,6 +77,13 @@ function getOrCreateMachineKey(): string | null {
   }
 }
 
+const machineIdCache = new Map<string, string>();
+
+/** Clear the cached machine ID (primarily for tests). */
+export function clearMachineIdCache(): void {
+  machineIdCache.clear();
+}
+
 /**
  * Get a machine-specific identifier for encryption key derivation.
  * Reads from provider_settings.json machineId field first, then falls back
@@ -85,44 +92,57 @@ function getOrCreateMachineKey(): string | null {
  * Last resort: hardcoded fallback (weak but functional).
  */
 export function getMachineId(fallback: string): string {
+  const cached = machineIdCache.get(fallback);
+  if (cached !== undefined) return cached;
+
+  let resolved: string | undefined;
   try {
     const configPath = join(VIBE_DIR, 'provider_settings.json');
     if (existsSync(configPath)) {
       const config = JSON.parse(readFileSync(configPath, 'utf8'));
       const id = config.machineId || config.machine_id;
-      if (id && typeof id === 'string') return id;
+      if (id && typeof id === 'string') resolved = id;
     }
   } catch {
     // Fall through to OS machine-id
   }
 
   // Try OS-specific machine identifier
-  try {
-    if (process.platform === 'linux') {
-      if (existsSync('/etc/machine-id')) {
-        const machineId = readFileSync('/etc/machine-id', 'utf8').trim();
-        if (machineId) return `linux-${machineId}`;
+  if (!resolved) {
+    try {
+      if (process.platform === 'linux') {
+        if (existsSync('/etc/machine-id')) {
+          const machineId = readFileSync('/etc/machine-id', 'utf8').trim();
+          if (machineId) resolved = `linux-${machineId}`;
+        }
+        if (!resolved && existsSync('/var/lib/dbus/machine-id')) {
+          const machineId = readFileSync('/var/lib/dbus/machine-id', 'utf8').trim();
+          if (machineId) resolved = `linux-${machineId}`;
+        }
+      } else if (process.platform === 'darwin') {
+        const { execSync } = require('child_process');
+        const machineId = execSync('ioreg -rd1 -c IOPlatformExpertDevice | awk -F\'"\' \'/IOPlatformUUID/ {print $4}\'', { encoding: 'utf8' }).trim();
+        if (machineId) resolved = `macos-${machineId}`;
+      } else if (process.platform === 'win32') {
+        const { execSync } = require('child_process');
+        const machineId = execSync('wmic csproduct get UUID 2>nul | findstr /v UUID', { encoding: 'utf8' }).trim();
+        if (machineId) resolved = `windows-${machineId}`;
       }
-      if (existsSync('/var/lib/dbus/machine-id')) {
-        const machineId = readFileSync('/var/lib/dbus/machine-id', 'utf8').trim();
-        if (machineId) return `linux-${machineId}`;
-      }
-    } else if (process.platform === 'darwin') {
-      const { execSync } = require('child_process');
-      const machineId = execSync('ioreg -rd1 -c IOPlatformExpertDevice | awk -F\'"\' \'/IOPlatformUUID/ {print $4}\'', { encoding: 'utf8' }).trim();
-      if (machineId) return `macos-${machineId}`;
-    } else if (process.platform === 'win32') {
-      const { execSync } = require('child_process');
-      const machineId = execSync('wmic csproduct get UUID 2>nul | findstr /v UUID', { encoding: 'utf8' }).trim();
-      if (machineId) return `windows-${machineId}`;
+    } catch {
+      // OS machine-id unavailable — fall through to persisted machine key
     }
-  } catch {
-    // OS machine-id unavailable — fall through to persisted machine key
   }
 
-  const persistedKey = getOrCreateMachineKey();
-  if (persistedKey) return `key-${persistedKey}`;
+  if (!resolved) {
+    const persistedKey = getOrCreateMachineKey();
+    if (persistedKey) resolved = `key-${persistedKey}`;
+  }
 
-  log.warn(`[CryptoUtils] Using fallback encryption key — credentials are NOT securely encrypted. Configure machineId in provider_settings.json.`);
-  return fallback;
+  if (!resolved) {
+    log.warn(`[CryptoUtils] Using fallback encryption key — credentials are NOT securely encrypted. Configure machineId in provider_settings.json.`);
+    resolved = fallback;
+  }
+
+  machineIdCache.set(fallback, resolved);
+  return resolved;
 }

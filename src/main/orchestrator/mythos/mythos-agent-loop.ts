@@ -26,7 +26,7 @@ import type {
 } from '../providers/types';
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { computeThroughputSample } from '../throughput';
-import { executeToolCallBatch } from '../tool-pipeline';
+import { executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
@@ -307,7 +307,10 @@ export class MythosAgentLoop {
 
     try {
     let auditBaselineTreeHash: string | undefined;
-    if (!planMode && this.cwd) {
+    let checkpointAttempted = false;
+    const ensurePreEditCheckpoint = async (): Promise<void> => {
+      if (checkpointAttempted || planMode || !this.cwd) return;
+      checkpointAttempted = true;
       try {
         const promptPreview = userMessage.replace(/\s+/g, ' ').trim().slice(0, 60);
         const cp = await checkpointManager.createCheckpoint(this.cwd, {
@@ -321,7 +324,7 @@ export class MythosAgentLoop {
           cpErr instanceof Error ? cpErr.message : String(cpErr),
         );
       }
-    }
+    };
 
     while (currentIteration < effectiveMaxIter) {
       if (signal?.aborted) break;
@@ -493,6 +496,12 @@ export class MythosAgentLoop {
         }
 
         // Execute tools with the resolved approval mode
+        if (
+          !checkpointAttempted &&
+          finalResult.toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name)))
+        ) {
+          await ensurePreEditCheckpoint();
+        }
         const results = await this.executeToolCalls(finalResult.toolCalls, requestId, agentId, signal, approvalMode, agent, planMode);
         identicalTextOnlyCount = 0; // tool calls = real progress; reset the repetition guard
         lastTextOnlyResponse = '';
@@ -702,6 +711,7 @@ export class MythosAgentLoop {
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {
+      await ensurePreEditCheckpoint();
       await runSharedPostTurnAudit({
         cwd: this.cwd,
         baselineTreeHash: auditBaselineTreeHash,

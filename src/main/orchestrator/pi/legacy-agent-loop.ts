@@ -41,7 +41,7 @@ import type {
 } from '../providers/types';
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { computeThroughputSample } from '../throughput';
-import { executeToolCallBatch } from '../tool-pipeline';
+import { executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
@@ -305,7 +305,10 @@ export class LegacyAgentLoop {
     // ── Main Loop ─────────────────────────────────────────────────────────────
     try {
     let auditBaselineTreeHash: string | undefined;
-    if (!planMode && this.cwd) {
+    let checkpointAttempted = false;
+    const ensurePreEditCheckpoint = async (): Promise<void> => {
+      if (checkpointAttempted || planMode || !this.cwd) return;
+      checkpointAttempted = true;
       try {
         const promptPreview = userMessage.replace(/\s+/g, ' ').trim().slice(0, 60);
         const cp = await checkpointManager.createCheckpoint(this.cwd, {
@@ -319,7 +322,7 @@ export class LegacyAgentLoop {
           cpErr instanceof Error ? cpErr.message : String(cpErr),
         );
       }
-    }
+    };
 
     let iteration = 0;
     let consecutiveEmptyResponses = 0;
@@ -584,6 +587,12 @@ export class LegacyAgentLoop {
         }
 
         // Execute tools with approval gating
+        if (
+          !checkpointAttempted &&
+          toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name)))
+        ) {
+          await ensurePreEditCheckpoint();
+        }
         const results = await this.executeToolCalls(toolCalls, requestId, agentId, signal, approvalMode, agent, planMode);
         for (const res of results) {
           this.sessionManager.appendToolResult(res.toolCallId, capToolOutput(res.output, contextLimit, this.sessionManager.getTokenUsage()), res.metadata);
@@ -789,6 +798,7 @@ export class LegacyAgentLoop {
     }
 
     if (autoAudit && !planMode && !signal?.aborted) {
+      await ensurePreEditCheckpoint();
       await runSharedPostTurnAudit({
         cwd: this.cwd,
         baselineTreeHash: auditBaselineTreeHash,

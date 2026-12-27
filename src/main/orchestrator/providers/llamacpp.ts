@@ -677,17 +677,18 @@ export class LlamaCppProvider implements AIProvider {
         signal: request.signal,
       });
 
-      // Retry up to 3 times with backoff for network-level failures (e.g. server
-      // still loading a model on first request). HTTP errors are NOT retried here.
+      // Retry once quickly for transient network-level failures (e.g. server
+      // still binding on first request) before surfacing to providerFailover.
+      // HTTP errors are NOT retried here.
       let streamingResponse!: Response;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
           streamingResponse = await send(payload);
           break;
         } catch (fetchErr) {
-          if (request.signal?.aborted || attempt === 2) throw fetchErr;
-          const delay = 600 * (attempt + 1);
-          log.warn(`[LlamaCppProvider] fetch attempt ${attempt + 1}/3 failed, retrying in ${delay}ms: ${fetchErr}`);
+          if (request.signal?.aborted || attempt === 1) throw fetchErr;
+          const delay = 500;
+          log.warn(`[LlamaCppProvider] fetch attempt ${attempt + 1}/2 failed, retrying in ${delay}ms: ${fetchErr}`);
           await new Promise<void>((resolve) => {
             const t = setTimeout(resolve, delay);
             request.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });

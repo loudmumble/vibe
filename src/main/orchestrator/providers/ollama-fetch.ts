@@ -15,10 +15,15 @@ export function fetchOllama(url: string, init: RequestInit, config: Pick<Provide
   return fetch(url, { ...init, headers, redirect: 'error' });
 }
 
+let cachedLoadProviderSettings: (() => import('../settings-persistence').ProviderSettingsFile) | null = null;
+
 /** Auxiliary probes outside the provider instance read the current saved key. */
 export async function fetchSavedOllama(url: string, init: RequestInit): Promise<Response> {
-  const { loadProviderSettings } = await import('../settings-persistence');
-  const config = loadProviderSettings().providers.ollama;
+  if (!cachedLoadProviderSettings) {
+    const mod = await import('../settings-persistence');
+    cachedLoadProviderSettings = mod.loadProviderSettings;
+  }
+  const config = cachedLoadProviderSettings().providers.ollama;
   const base = normalizeOllamaEndpoint(config.baseUrl ?? DEFAULT_OLLAMA_URL);
   if (!base || !url.startsWith(base + '/api/')) return fetch(url, init);
   const picked = providerFailover.pickHealthyKey('ollama', config);

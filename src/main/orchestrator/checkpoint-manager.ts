@@ -75,6 +75,37 @@ function treeObjectExistsSync(repoRoot: string, treeHash: string): boolean {
   }
 }
 
+function filterExistingTreeHashesSync(repoRoot: string, hashes: string[]): Set<string> {
+  const valid = hashes.filter((h) => VALID_TREE_HASH_RE.test(h));
+  if (valid.length === 0) return new Set();
+  try {
+    const out = execFileSync('git', ['cat-file', '--batch-check'], {
+      cwd: repoRoot,
+      input: valid.join('\n') + '\n',
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    const existing = new Set<string>();
+    for (const line of out.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.endsWith(' missing')) continue;
+      const spaceIdx = trimmed.indexOf(' ');
+      if (spaceIdx > 0) {
+        existing.add(trimmed.slice(0, spaceIdx));
+      }
+    }
+    return existing;
+  } catch {
+    // Fallback to per-hash check if --batch-check fails on an older git
+    const existing = new Set<string>();
+    for (const h of valid) {
+      if (treeObjectExistsSync(repoRoot, h)) existing.add(h);
+    }
+    return existing;
+  }
+}
+
 function isValidCheckpointRecord(value: unknown): value is CheckpointRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
@@ -99,6 +130,7 @@ export class CheckpointManager {
   private checkpoints: CheckpointRecord[] = [];
   private loadedRepos = new Set<string>();
   private recordRepoRoots = new Map<string, string>();
+  private cwdToRepoRoot = new Map<string, string>();
 
   constructor(options?: CheckpointManagerOptions | string) {
     const dir = typeof options === 'string' ? options : options?.persistenceDir;
@@ -107,13 +139,22 @@ export class CheckpointManager {
     );
   }
 
+  private resolveRepoRootCached(cwd: string): string {
+    const normalized = path.resolve(cwd);
+    const cached = this.cwdToRepoRoot.get(normalized);
+    if (cached) return cached;
+    const resolved = resolveRepoRootSync(normalized);
+    this.cwdToRepoRoot.set(normalized, resolved);
+    return resolved;
+  }
+
   private getPersistenceFilePath(repoRoot: string): string {
     const hash = createHash('sha256').update(repoRoot).digest('hex').slice(0, 16);
     return path.join(this.persistenceDir, `${hash}.json`);
   }
 
   private ensureLoaded(cwd: string): string {
-    const repoRoot = resolveRepoRootSync(cwd);
+    const repoRoot = this.resolveRepoRootCached(cwd);
     if (this.loadedRepos.has(repoRoot)) {
       return repoRoot;
     }
@@ -134,12 +175,22 @@ export class CheckpointManager {
       const existingIds = new Set(this.checkpoints.map((cp) => cp.id));
       let prunedCount = 0;
 
+      const validItems: CheckpointRecord[] = [];
       for (const item of parsed) {
         if (!isValidCheckpointRecord(item)) {
           prunedCount++;
           continue;
         }
-        if (!treeObjectExistsSync(repoRoot, item.treeHash)) {
+        validItems.push(item);
+      }
+
+      const existingTrees = filterExistingTreeHashesSync(
+        repoRoot,
+        validItems.map((i) => i.treeHash),
+      );
+
+      for (const item of validItems) {
+        if (!existingTrees.has(item.treeHash)) {
           prunedCount++;
           continue;
         }
