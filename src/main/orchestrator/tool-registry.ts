@@ -383,13 +383,16 @@ export class ToolRegistry {
   // ── Safety: bash command blocklist ────────────────────────────────────────────────
 
   private cachedSecurityHome: string | null = null;
+  private cachedSecurityRealHome: string | null = null;
   private cachedCmdSensitivePatterns: RegExp[] = [];
   private cachedPathSensitivePatterns: Array<{ pattern: RegExp; label: string }> = [];
 
   private _ensureSecurityPatterns(): void {
     const home = os.homedir();
-    if (this.cachedSecurityHome === home) return;
+    const realHome = realpathOfTarget(home);
+    if (this.cachedSecurityHome === home && this.cachedSecurityRealHome === realHome) return;
     this.cachedSecurityHome = home;
+    this.cachedSecurityRealHome = realHome;
 
     const homeEsc = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const homePrefix = `(?:~|\\$HOME|\\$\\{HOME\\}|${homeEsc})`;
@@ -403,7 +406,6 @@ export class ToolRegistry {
       /\/etc\/passwd/i,
     ];
 
-    const realHome = realpathOfTarget(home);
     const realHomeEsc = realHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const homeGroup = realHome !== home ? `(?:${homeEsc}|${realHomeEsc})` : homeEsc;
     this.cachedPathSensitivePatterns = [

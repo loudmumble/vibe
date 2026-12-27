@@ -17,8 +17,10 @@ import { CheckpointManager } from './checkpoint-manager';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { OllamaProvider } from './providers/ollama';
 import type { ProviderModelInfo } from './providers/types';
+import { FileStateTracker } from './tools/file-state-tracker';
 import {
   getSandboxConfig,
+  setSandboxConfig,
   invalidateSandboxConfigCache,
 } from '../sandbox/sandbox-config';
 import type { ToolContext } from './tool-registry';
@@ -48,7 +50,11 @@ describe('PR #42 code-review regression tests', () => {
   });
 
   afterEach(() => {
-    process.env.HOME = originalHome;
+    if (originalHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = originalHome;
+    }
     vi.restoreAllMocks();
     clearProjectLanguageServiceCache();
     invalidateSandboxConfigCache();
@@ -162,19 +168,22 @@ describe('PR #42 code-review regression tests', () => {
       });
 
       // Simulate transient unreadable file (0o000 -> fails readFileSync, returns defaults),
-      // then restore readability (0o600): saved policy must be restored!
-      invalidateSandboxConfigCache();
-      fs.chmodSync(targetPath, 0o000);
-      try {
-        expect(getSandboxConfig().backend).toBe('auto');
-      } finally {
-        fs.chmodSync(targetPath, 0o600);
+      // then restore readability (0o600): saved policy must be restored.
+      // Only run where POSIX permissions actually block reads (non-Windows, non-root).
+      if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+        invalidateSandboxConfigCache();
+        fs.chmodSync(targetPath, 0o000);
+        try {
+          expect(getSandboxConfig().backend).toBe('auto');
+        } finally {
+          fs.chmodSync(targetPath, 0o600);
+        }
+        expect(getSandboxConfig()).toMatchObject({
+          backend: 'docker',
+          allowNetworkInAgent: true,
+          containerImage: 'alpine:3.20',
+        });
       }
-      expect(getSandboxConfig()).toMatchObject({
-        backend: 'docker',
-        allowNetworkInAgent: true,
-        containerImage: 'alpine:3.20',
-      });
     });
   });
 
@@ -417,7 +426,7 @@ describe('PR #42 code-review regression tests', () => {
 
       execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
       const resolved = (mgr as unknown as { resolveRepoRootCached: (c: string) => string }).resolveRepoRootCached(subDir);
-      expect(resolved).toBe(path.resolve(dir));
+      expect(resolved).toBe(fs.realpathSync(dir));
     });
   });
 
@@ -473,4 +482,161 @@ describe('PR #42 code-review regression tests', () => {
       expect(chatBodyModel).toBe('model-b:latest');
     });
   });
+
+  describe('Round-2 review regression tests', () => {
+    it('HooksEngine invalidates cached trust and rejection when a symlink target parent dir permissions change', async () => {
+      if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+        return;
+      }
+      const root = makeTmpDir('vibe-hooks-parent-');
+      tmpDirs.push(root);
+      const userDir = path.join(root, 'user');
+      const nestedDir = path.join(userDir, 'nested');
+      fs.mkdirSync(nestedDir, { mode: 0o700, recursive: true });
+      fs.chmodSync(userDir, 0o700);
+      fs.chmodSync(nestedDir, 0o700);
+
+      const target = path.join(nestedDir, 'real-hooks.json');
+      const link = path.join(userDir, 'hooks.json');
+      fs.writeFileSync(
+        target,
+        JSON.stringify({ hooks: [{ id: 'p1', event: 'PreToolUse', command: 'echo ok' }] }),
+        { mode: 0o600 },
+      );
+      fs.symlinkSync(target, link);
+
+      const store = new PermissionStore(path.join(root, 'perms.json'));
+      const engine = new HooksEngine({ userHooksPath: link, permissionStore: store });
+
+      expect(engine.inspectHooks(root).userHooksTrusted).toBe(true);
+      expect(engine.hasActiveToolHooks(root)).toBe(true);
+
+      // Make nested parent world-writable -> must invalidate cached trust
+      fs.chmodSync(nestedDir, 0o777);
+      try {
+        expect(engine.inspectHooks(root).userHooksTrusted).toBe(false);
+        expect(engine.hasActiveToolHooks(root)).toBe(false);
+      } finally {
+        fs.chmodSync(nestedDir, 0o700);
+      }
+
+      // Repair nested parent permissions -> must invalidate cached rejection
+      expect(engine.inspectHooks(root).userHooksTrusted).toBe(true);
+    });
+
+    it('FileStateTracker requires a fresh read after session eviction while preserving first-write for untracked sessions', () => {
+      const dir = makeTmpDir('vibe-fst-evict-');
+      tmpDirs.push(dir);
+      const existingFile = path.join(dir, 'app.ts');
+      const newFile = path.join(dir, 'brand-new.ts');
+      fs.writeFileSync(existingFile, 'export const a = 1;\n', 'utf-8');
+
+      const tracker = new FileStateTracker();
+      tracker.recordFileState('sess-0', existingFile);
+      expect(tracker.checkFileStaleness('sess-0', existingFile).stale).toBe(false);
+
+      // Evict sess-0 by inserting 64 newer sessions
+      for (let i = 1; i <= 64; i++) {
+        tracker.recordFileState(`sess-${i}`, existingFile);
+      }
+
+      // Evicted session must require a fresh read before editing existingFile
+      expect(tracker.checkFileStaleness('sess-0', existingFile).stale).toBe(true);
+      // Brand-new non-existent file creation is still allowed
+      expect(tracker.checkFileStaleness('sess-0', newFile).stale).toBe(false);
+      // After a fresh read, existingFile is no longer stale
+      tracker.recordFileState('sess-0', existingFile);
+      expect(tracker.checkFileStaleness('sess-0', existingFile).stale).toBe(false);
+
+      // Never-tracked session preserves first-write behavior
+      expect(tracker.checkFileStaleness('never-tracked', existingFile).stale).toBe(false);
+    });
+
+    it('CheckpointManager resolves updated repo root when symlinked cwd changes target', () => {
+      const root = makeTmpDir('vibe-cp-symcwd-');
+      tmpDirs.push(root);
+      const repoA = path.join(root, 'repo-a');
+      const repoB = path.join(root, 'repo-b');
+      fs.mkdirSync(repoA, { recursive: true });
+      fs.mkdirSync(repoB, { recursive: true });
+      execFileSync('git', ['init'], { cwd: repoA, stdio: 'ignore' });
+      execFileSync('git', ['init'], { cwd: repoB, stdio: 'ignore' });
+
+      const linkCwd = path.join(root, 'active-link');
+      fs.symlinkSync(repoA, linkCwd);
+
+      const mgr = new CheckpointManager(path.join(root, 'cp-store'));
+      const resolve = (c: string) =>
+        (mgr as unknown as { resolveRepoRootCached: (p: string) => string }).resolveRepoRootCached(c);
+
+      expect(resolve(linkCwd)).toBe(fs.realpathSync(repoA));
+
+      // Repoint symlink to repoB -> must resolve repoB, not stale repoA
+      fs.unlinkSync(linkCwd);
+      fs.symlinkSync(repoB, linkCwd);
+      expect(resolve(linkCwd)).toBe(fs.realpathSync(repoB));
+    });
+
+    it('code-intelligence tracks package.json tsconfig extends and extensionless missing extends targets', () => {
+      const dir = makeTmpDir('vibe-ci-pkg-ext-');
+      tmpDirs.push(dir);
+      const pkgDir = path.join(dir, 'node_modules', 'my-ts-preset');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      const looseCfg = path.join(pkgDir, 'loose.json');
+      const strictCfg = path.join(pkgDir, 'strict.json');
+      const pkgJson = path.join(pkgDir, 'package.json');
+      fs.writeFileSync(looseCfg, JSON.stringify({ compilerOptions: { strictNullChecks: false } }));
+      fs.writeFileSync(strictCfg, JSON.stringify({ compilerOptions: { strictNullChecks: true } }));
+      fs.writeFileSync(pkgJson, JSON.stringify({ name: 'my-ts-preset', tsconfig: './loose.json' }));
+
+      const childCfg = path.join(dir, 'tsconfig.json');
+      fs.writeFileSync(childCfg, JSON.stringify({ extends: 'my-ts-preset' }));
+      const srcFile = path.join(dir, 'index.ts');
+      fs.writeFileSync(srcFile, 'export const v: string = null;\n');
+
+      // Resolves loose.json via package.json "tsconfig" -> clean
+      expect(runQuickFileDiagnostics(srcFile, dir)).toBeNull();
+
+      // Update package.json "tsconfig" field to ./strict.json -> must invalidate cache and report TS2322
+      fs.writeFileSync(pkgJson, JSON.stringify({ name: 'my-ts-preset', tsconfig: './strict.json' }));
+      const diag = runQuickFileDiagnostics(srcFile, dir);
+      expect(diag).not.toBeNull();
+      expect(diag).toContain('TS2322');
+
+      // Extensionless missing relative extends: creating ./missing-base.json must invalidate cache
+      clearProjectLanguageServiceCache();
+      const dir2 = makeTmpDir('vibe-ci-missing-ext-');
+      tmpDirs.push(dir2);
+      const src2 = path.join(dir2, 'a.ts');
+      fs.writeFileSync(path.join(dir2, 'tsconfig.json'), JSON.stringify({ extends: './missing-base' }));
+      fs.writeFileSync(src2, 'export const s: string = null;\n');
+      expect(runQuickFileDiagnostics(src2, dir2)).toBeNull();
+
+      fs.writeFileSync(path.join(dir2, 'missing-base.json'), JSON.stringify({ compilerOptions: { strictNullChecks: true } }));
+      const diag2 = runQuickFileDiagnostics(src2, dir2);
+      expect(diag2).not.toBeNull();
+      expect(diag2).toContain('TS2322');
+    });
+
+    it('setSandboxConfig invalidates cache so concurrent external edits are picked up on next read', () => {
+      const fakeHome = makeTmpDir('vibe-sbx-inval-');
+      tmpDirs.push(fakeHome);
+      process.env.HOME = fakeHome;
+
+      setSandboxConfig({ backend: 'bwrap', allowNetworkInAgent: true });
+      const cfgPath = path.join(fakeHome, '.vibe', 'sandbox.json');
+      // External editor replaces file immediately after setSandboxConfig
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({ backend: 'docker', allowNetworkInAgent: false, containerImage: 'ubuntu:24.04' }),
+        { mode: 0o600 },
+      );
+
+      expect(getSandboxConfig()).toMatchObject({
+        backend: 'docker',
+        allowNetworkInAgent: false,
+      });
+    });
+  });
 });
+

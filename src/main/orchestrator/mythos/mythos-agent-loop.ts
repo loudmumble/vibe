@@ -27,6 +27,7 @@ import type {
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { computeThroughputSample } from '../throughput';
 import { executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
+import { hooksEngine } from '../hooks-engine';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
@@ -112,6 +113,7 @@ export class MythosAgentLoop {
   private currentEnableWebSearch = false;
   private currentIcmStageContext: import('../icm-types').IcmStageRunContext | null = null;
   private runStaticHarnessBlocks?: string[];
+  private runStaticHarnessKey: string | null = null;
   private runMemoryBlock?: string;
   private runWikiBlock: string | null = null;
 
@@ -330,16 +332,14 @@ export class MythosAgentLoop {
       }
     };
 
-    // Snapshot run-scoped static prompt components once per run to avoid 7x
-    // per-turn synchronous filesystem walks and keep prompts cache-stable.
+    // Snapshot run-scoped static prompt components once per run (revalidated on
+    // goal or workflow config changes) to avoid per-turn filesystem walks while
+    // never retaining stale goal or protocol blocks.
+    this.runStaticHarnessBlocks = undefined;
+    this.runStaticHarnessKey = null;
     const runGoalContract = this.sessionManager.getGoalContract();
     const runGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
-    this.runStaticHarnessBlocks = buildStaticHarnessPromptBlocks({
-      cwd: this.cwd,
-      goalContract: runGoalContract,
-      goalWorkflowConfig: runGoalConfig,
-      icmStageContext: this.currentIcmStageContext,
-    });
+    this.getStaticHarnessBlocks(runGoalContract, runGoalConfig);
     this.runMemoryBlock = this.currentIcmStageContext
       ? undefined
       : this.memoryStore?.buildContextBlock({ recordReference: true });
@@ -519,7 +519,8 @@ export class MythosAgentLoop {
         // Execute tools with the resolved approval mode
         if (
           !checkpointAttempted &&
-          finalResult.toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name)))
+          (finalResult.toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name))) ||
+            hooksEngine.hasActiveToolHooks(this.cwd))
         ) {
           await ensurePreEditCheckpoint();
         }
@@ -812,6 +813,29 @@ export class MythosAgentLoop {
     return resolved;
   }
 
+  private getStaticHarnessBlocks(
+    goalContract: import('../goal-contract').GoalContract | null | undefined,
+    goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig>,
+  ): string[] {
+    const key = JSON.stringify({
+      cwd: this.cwd,
+      goalContract: goalContract ?? null,
+      goalWorkflowConfig: goalWorkflowConfig ?? null,
+      icmStageContext: this.currentIcmStageContext ?? null,
+    });
+    if (this.runStaticHarnessBlocks && this.runStaticHarnessKey === key) {
+      return this.runStaticHarnessBlocks;
+    }
+    this.runStaticHarnessBlocks = buildStaticHarnessPromptBlocks({
+      cwd: this.cwd,
+      goalContract,
+      goalWorkflowConfig,
+      icmStageContext: this.currentIcmStageContext,
+    });
+    this.runStaticHarnessKey = key;
+    return this.runStaticHarnessBlocks;
+  }
+
   /**
    * Performs an internal reasoning pass without persisting to the main session.
    * This mimics the Recurrent-Depth internal state.
@@ -832,16 +856,19 @@ export class MythosAgentLoop {
     const maskedMessages = shouldMaskNow
       ? this.sessionManager.maskObservations(sessionContext.messages)
       : sessionContext.messages;
+    const currentGoal = this.sessionManager.getGoalContract();
+    const reasoningGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
     const harnessPrompt = buildHarnessPromptContext({
       cwd: this.cwd,
       sessionId: this.sessionManager.getSessionId(),
       allTools: [],
       agent,
       planMode,
-      goalContract: this.sessionManager.getGoalContract(),
+      goalContract: currentGoal,
+      goalWorkflowConfig: reasoningGoalConfig,
       goalEnrichmentBlock: null,
       icmStageContext: this.currentIcmStageContext,
-      precomputedStaticBlocks: this.runStaticHarnessBlocks,
+      precomputedStaticBlocks: this.getStaticHarnessBlocks(currentGoal, reasoningGoalConfig),
     });
     // CRITICAL: Strip tool calls from reasoning pass history. The model sees previous
     // tool calls and re-generates them, causing the recurrence loop to repeat the same
@@ -922,6 +949,7 @@ export class MythosAgentLoop {
         registry: this.providerRegistry,
         onFallback: (notice) => {
           this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         },
         run: async ({ provider: activeProv, model: activeMod }) => {
@@ -1033,6 +1061,7 @@ export class MythosAgentLoop {
     const allAgentTools = compactTool && !baseAgentTools.some((t) => t.id === 'compact_context')
       ? [...baseAgentTools, compactTool]
       : baseAgentTools.filter((t) => t.id !== 'compact_context' || Boolean(compactTool));
+    const currentGoal = this.sessionManager.getGoalContract();
     const mythosGoalConfig = (this.providerRegistry.getSettings() as { goalWorkflowConfig?: Partial<import('../goal-contract').GoalWorkflowConfig> }).goalWorkflowConfig;
     const { activeTools, supplementaryBlocks } = buildHarnessPromptContext({
       cwd: this.cwd,
@@ -1041,10 +1070,10 @@ export class MythosAgentLoop {
       agent,
       planMode,
       compactionMode,
-      goalContract: this.sessionManager.getGoalContract(),
+      goalContract: currentGoal,
       goalWorkflowConfig: mythosGoalConfig,
       icmStageContext: this.currentIcmStageContext,
-      precomputedStaticBlocks: this.runStaticHarnessBlocks,
+      precomputedStaticBlocks: this.getStaticHarnessBlocks(currentGoal, mythosGoalConfig),
     });
     if (this.currentUltrawork) {
       supplementaryBlocks.push('<ultrawork_directive>\nYou are in ULTRAWORK mode. Plan thoroughly, execute tools in parallel where safe, leave zero shortcuts, verify with real evidence, and complete the full scope.\n</ultrawork_directive>');
@@ -1173,6 +1202,7 @@ export class MythosAgentLoop {
         registry: this.providerRegistry,
         onFallback: (notice) => {
           this.emit({ type: 'text', requestId, accumulated: accumulatedPrefix });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         },
         run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
@@ -1218,7 +1248,6 @@ export class MythosAgentLoop {
               } else if (chunk.type === 'citations' && chunk.citations?.length) {
                 this.emit({ type: 'citations', requestId, citations: chunk.citations });
               } else if (chunk.type === 'tool_calls') {
-                flushRedactors();
                 if (firstOutputMs === null) firstOutputMs = Date.now();
                 const newCalls = chunk.toolCalls.map((tc: { id: string; name: string; arguments: Record<string, unknown> }) => ({
                   id: tc.id,

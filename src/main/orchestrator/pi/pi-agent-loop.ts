@@ -93,6 +93,7 @@ import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate
 import { computeThroughputSample } from '../throughput';
 import { mightRequireInteractiveApproval } from '../permissions';
 import { executeSingleToolCall, executeToolCallBatch, isParallelSafeTool, parseToolArguments } from '../tool-pipeline';
+import { hooksEngine } from '../hooks-engine';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
@@ -907,7 +908,8 @@ export class PiAgentLoop {
       if (toolCalls.length > 0) {
         if (
           !checkpointAttempted &&
-          toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name)))
+          (toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name))) ||
+            hooksEngine.hasActiveToolHooks(this.cwd))
         ) {
           await ensurePreEditCheckpoint();
         }
@@ -1823,6 +1825,8 @@ export class PiAgentLoop {
         primaryProvider: provider,
         registry: this.providerRegistry,
         onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: '' });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({
             type: 'provider_fallback',
             requestId,
@@ -1874,7 +1878,6 @@ export class PiAgentLoop {
             } else if (chunk.type === 'citations') {
               this.emit({ type: 'citations', requestId, citations: chunk.citations });
             } else if (chunk.type === 'tool_calls') {
-              flushStreamRedactors();
               if (firstOutputMs === null) firstOutputMs = Date.now();
               const newCalls = chunk.toolCalls.map(tc => ({
                 id: tc.id,

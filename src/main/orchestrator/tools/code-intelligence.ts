@@ -111,33 +111,113 @@ function readConfigSig(filePath: string): string {
   }
 }
 
-function resolveExtendedConfigPath(baseDir: string, spec: string): string | null {
-  const tryCandidates = (p: string): string | null => {
-    const candidates = [p, `${p}.json`, path.join(p, 'tsconfig.json')];
-    for (const c of candidates) {
-      try {
-        if (fs.statSync(c).isFile()) return path.resolve(c);
-      } catch {
-        // continue
+interface ResolvedExtendedConfig {
+  configPath: string | null;
+  extraDeps: string[];
+}
+
+function isFilePath(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolvePackageJsonTsconfig(dir: string): { configPath: string | null; pkgJsonPath: string } {
+  const pkgJsonPath = path.resolve(dir, 'package.json');
+  if (!isFilePath(pkgJsonPath)) {
+    return { configPath: null, pkgJsonPath };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8')) as { tsconfig?: unknown };
+    if (typeof raw.tsconfig === 'string' && raw.tsconfig.trim()) {
+      const target = path.resolve(dir, raw.tsconfig.trim());
+      for (const cand of [target, `${target}.json`]) {
+        if (isFilePath(cand)) {
+          return { configPath: path.resolve(cand), pkgJsonPath };
+        }
       }
+    }
+  } catch {
+    // Malformed package.json — fall through to tsconfig.json lookup
+  }
+  return { configPath: null, pkgJsonPath };
+}
+
+function resolveExtendedConfigPath(baseDir: string, spec: string): ResolvedExtendedConfig {
+  const tryFileOrJson = (p: string): string | null => {
+    for (const c of [p, `${p}.json`]) {
+      if (isFilePath(c)) return path.resolve(c);
     }
     return null;
   };
 
   if (spec.startsWith('.') || path.isAbsolute(spec)) {
-    return tryCandidates(path.resolve(baseDir, spec));
+    const abs = path.resolve(baseDir, spec);
+    const direct = tryFileOrJson(abs);
+    if (direct) return { configPath: direct, extraDeps: [] };
+    const dirTsconfig = path.join(abs, 'tsconfig.json');
+    if (isFilePath(dirTsconfig)) return { configPath: path.resolve(dirTsconfig), extraDeps: [] };
+    return { configPath: null, extraDeps: [] };
   }
 
-  // Package specifier (e.g. "@tsconfig/node20/tsconfig.json" or "my-pkg/tsconfig.base")
+  // Package specifier (e.g. "@tsconfig/node20", "@tsconfig/node20/tsconfig.json", "my-pkg/base")
+  // Follow TypeScript's node_modules lookup order, including package.json's "tsconfig" field.
+  const extraDeps: string[] = [];
+  const parts = spec.split('/');
+  const isScoped = spec.startsWith('@') && parts.length >= 2;
+  const pkgName = isScoped ? `${parts[0]}/${parts[1]}` : parts[0];
+  const subPath = isScoped ? parts.slice(2).join('/') : parts.slice(1).join('/');
+
   let cur = path.resolve(baseDir);
   for (let depth = 0; depth < 16; depth++) {
-    const found = tryCandidates(path.join(cur, 'node_modules', spec));
-    if (found) return found;
+    const pkgDir = path.join(cur, 'node_modules', pkgName);
+    const candidateBase = subPath ? path.join(pkgDir, subPath) : pkgDir;
+
+    if (!subPath) {
+      // 1. Package root: check package.json "tsconfig" field, then <pkgDir>/tsconfig.json
+      const fromPkg = resolvePackageJsonTsconfig(pkgDir);
+      if (isFilePath(fromPkg.pkgJsonPath)) {
+        extraDeps.push(fromPkg.pkgJsonPath);
+      }
+      if (fromPkg.configPath) {
+        return { configPath: fromPkg.configPath, extraDeps };
+      }
+      const rootTsconfig = path.join(pkgDir, 'tsconfig.json');
+      if (isFilePath(rootTsconfig)) {
+        // Also track package.json (even if currently absent) so adding a "tsconfig" field invalidates cache
+        if (!extraDeps.includes(fromPkg.pkgJsonPath)) extraDeps.push(fromPkg.pkgJsonPath);
+        return { configPath: path.resolve(rootTsconfig), extraDeps };
+      }
+    } else {
+      // 2. Package subpath: file / file.json / subpath package.json "tsconfig" / subpath/tsconfig.json
+      const rootPkgJson = path.resolve(pkgDir, 'package.json');
+      if (isFilePath(rootPkgJson)) {
+        extraDeps.push(rootPkgJson);
+      }
+      const direct = tryFileOrJson(candidateBase);
+      if (direct) {
+        return { configPath: direct, extraDeps };
+      }
+      const fromSubPkg = resolvePackageJsonTsconfig(candidateBase);
+      if (isFilePath(fromSubPkg.pkgJsonPath)) {
+        extraDeps.push(fromSubPkg.pkgJsonPath);
+      }
+      if (fromSubPkg.configPath) {
+        return { configPath: fromSubPkg.configPath, extraDeps };
+      }
+      const subTsconfig = path.join(candidateBase, 'tsconfig.json');
+      if (isFilePath(subTsconfig)) {
+        return { configPath: path.resolve(subTsconfig), extraDeps };
+      }
+    }
+
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
-  return null;
+  return { configPath: null, extraDeps };
 }
 
 function collectConfigDeps(tsMod: typeof ts, configPath: string | undefined): Map<string, string> {
@@ -156,13 +236,26 @@ function collectConfigDeps(tsMod: typeof ts, configPath: string | undefined): Ma
     const baseDir = path.dirname(abs);
     for (const item of list) {
       if (typeof item !== 'string' || !item.trim()) continue;
-      const next = resolveExtendedConfigPath(baseDir, item.trim());
-      if (next) {
-        visit(next);
+      const trimmed = item.trim();
+      const resolved = resolveExtendedConfigPath(baseDir, trimmed);
+      for (const extra of resolved.extraDeps) {
+        const absExtra = path.resolve(extra);
+        if (!deps.has(absExtra)) {
+          deps.set(absExtra, readConfigSig(absExtra));
+        }
+      }
+      if (resolved.configPath) {
+        visit(resolved.configPath);
       } else {
-        // Record unresolved relative target so creating it later invalidates the cache
-        const fallback = path.resolve(baseDir, item.trim());
+        // Record unresolved target and its .json / directory candidates so creating any invalidates cache
+        const fallback = path.resolve(baseDir, trimmed);
         if (!deps.has(fallback)) deps.set(fallback, 'missing');
+        if (!fallback.endsWith('.json')) {
+          const withJson = `${fallback}.json`;
+          if (!deps.has(withJson)) deps.set(withJson, 'missing');
+          const dirTsconfig = path.join(fallback, 'tsconfig.json');
+          if (!deps.has(dirTsconfig)) deps.set(dirTsconfig, 'missing');
+        }
       }
     }
   };

@@ -42,6 +42,7 @@ import type {
 import { currentApprovalMode, waitForNoPendingApprovals } from '../approval-gate';
 import { computeThroughputSample } from '../throughput';
 import { executeToolCallBatch, isParallelSafeTool } from '../tool-pipeline';
+import { hooksEngine } from '../hooks-engine';
 import {
   buildHarnessPromptContext,
   buildHarnessToolCallbacks,
@@ -621,7 +622,8 @@ export class LegacyAgentLoop {
         // Execute tools with approval gating
         if (
           !checkpointAttempted &&
-          toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name)))
+          (toolCalls.some((tc) => !isParallelSafeTool(this.toolRegistry.normalizeToolName(tc.function.name))) ||
+            hooksEngine.hasActiveToolHooks(this.cwd))
         ) {
           await ensurePreEditCheckpoint();
         }
@@ -1082,6 +1084,8 @@ export class LegacyAgentLoop {
         primaryProvider: provider,
         registry: this.providerRegistry,
         onFallback: (notice) => {
+          this.emit({ type: 'text', requestId, accumulated: '' });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
           this.emit({ type: 'provider_fallback', requestId, ...notice });
         },
         run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
@@ -1128,7 +1132,6 @@ export class LegacyAgentLoop {
               } else if (chunk.type === 'citations' && chunk.citations?.length) {
                 this.emit({ type: 'citations', requestId, citations: chunk.citations });
               } else if (chunk.type === 'tool_calls') {
-                flushRedactors();
                 if (firstOutputMs === null) firstOutputMs = Date.now();
                 const newCalls = chunk.toolCalls.map(tc => ({
                   id: tc.id,

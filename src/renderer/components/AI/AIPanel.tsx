@@ -99,7 +99,7 @@ const AIPanel: React.FC = () => {
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const messagesEnd                   = useRef<HTMLDivElement>(null);
   const textareaRef                   = useRef<HTMLTextAreaElement>(null);
-  const activeRequestRef              = useRef<{ requestId: string; sessionId: string; cancelled: boolean } | null>(null);
+  const activeRequestRef              = useRef<{ requestId: string; sessionId: string; cancelled: boolean; flush?: () => void } | null>(null);
   const [exportStatus, setExportStatus] = useState('');
   const [simpleAgentMode, setSimpleAgentMode] = useState(false);
   const [localModel, setLocalModel]   = useState('');
@@ -176,6 +176,7 @@ const AIPanel: React.FC = () => {
   const handleStop = useCallback(() => {
     const active = activeRequestRef.current;
     if (!active) return;
+    active.flush?.();
     active.cancelled = true;
     activeRequestRef.current = null;
     if (provider === 'ollama' && typeof window.electronAPI.abortOllama === 'function') {
@@ -303,19 +304,28 @@ const AIPanel: React.FC = () => {
         let pendingCloudText: string | null = null;
         let cloudRafId: number | null = null;
         const flushCloudText = () => {
-          cloudRafId = null;
+          if (cloudRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(cloudRafId);
+            cloudRafId = null;
+          }
           if (pendingCloudText !== null && isRequestActive()) {
             const text = pendingCloudText;
             pendingCloudText = null;
             useAIStore.getState().updateMessage(sid, assistantMsgId, text);
           }
         };
+        if (activeRequestRef.current?.requestId === requestId) {
+          activeRequestRef.current.flush = flushCloudText;
+        }
         const unsub = window.electronAPI.onCloudStreamChunk((accumulated: string) => {
           if (!isRequestActive()) return;
           pendingCloudText = accumulated;
           if (cloudRafId === null) {
             if (typeof requestAnimationFrame === 'function') {
-              cloudRafId = requestAnimationFrame(flushCloudText);
+              cloudRafId = requestAnimationFrame(() => {
+                cloudRafId = null;
+                flushCloudText();
+              });
             } else {
               flushCloudText();
             }
@@ -323,14 +333,17 @@ const AIPanel: React.FC = () => {
         });
         try {
           const result = await window.electronAPI.chatCloudStream(provider, allMessages, sendModel, temperature, maxTokens, imagePayload);
-          if (cloudRafId !== null) {
-            cancelAnimationFrame(cloudRafId);
-            flushCloudText();
-          }
+          flushCloudText();
           if (!isRequestActive()) return;
           if (!result.success) throw new Error(result.error || `${provider} streaming failed`);
         } finally {
-          if (cloudRafId !== null) cancelAnimationFrame(cloudRafId);
+          if (cloudRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(cloudRafId);
+            cloudRafId = null;
+          }
+          if (activeRequestRef.current?.requestId === requestId) {
+            activeRequestRef.current.flush = undefined;
+          }
           unsub();
         }
       }

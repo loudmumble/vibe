@@ -30,7 +30,9 @@ export interface TodoItem { id: string; content: string; status: string }
 // Defensive view of the OrchestratorStreamEvent union (renderer doesn't import main types).
 interface RawEvent {
   type?: string;
+  requestId?: string;
   accumulated?: string;
+  delta?: string;
   toolCallId?: string;
   toolId?: string;
   name?: string;
@@ -75,6 +77,7 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
   const [, setTick] = useState(0); // forces re-render while the in-progress bubble streams
 
   const current = useRef<{ id: string; text: string } | null>(null);
+  const rootRequestIdRef = useRef<string | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const rafRef = useRef<number | null>(null);
@@ -106,8 +109,17 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
   useEffect(() => {
     const off = window.electronAPI.onChatOnceEvent((payload) => {
       if (payload.chatId !== chatId || !payload.event) return;
-      const ev = payload.event as RawEvent & { delta?: string };
+      const ev = payload.event as RawEvent;
       switch (ev.type) {
+        case 'iteration': {
+          if (ev.requestId && rootRequestIdRef.current === null) {
+            rootRequestIdRef.current = ev.requestId;
+          }
+          if (!ev.requestId || !rootRequestIdRef.current || ev.requestId === rootRequestIdRef.current) {
+            commitCurrent();
+          }
+          break;
+        }
         case 'text': {
           if (typeof ev.delta === 'string') {
             if (!current.current) current.current = { id: genId(), text: ev.delta };
@@ -187,6 +199,7 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
   const send = useCallback(async (promptToSend: string, userDisplay: string, pushUser = true): Promise<string> => {
     if (pushUser) setEntries(prev => [...prev, { id: genId(), role: 'user', text: userDisplay }]);
     current.current = null;
+    rootRequestIdRef.current = null;
     setBusy(true);
     try {
       const r = await window.electronAPI.orchestratorChatOnce(chatId, promptToSend, agentId, optionsRef.current);
@@ -208,6 +221,7 @@ export function useChatSession(chatId: string, agentId: string, options?: ChatSe
     } finally {
       setBusy(false);
       current.current = null;
+      rootRequestIdRef.current = null;
       setEntries(prev => prev.some(e => e.tool && e.tool.status === 'running')
         ? prev.map(e => e.tool && e.tool.status === 'running' ? { ...e, tool: { ...e.tool, status: 'done' } } : e)
         : prev);

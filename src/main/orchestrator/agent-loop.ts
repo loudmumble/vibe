@@ -2083,7 +2083,11 @@ export class AgentLoop {
       primaryProvider: provider,
       registry: this.providerRegistry,
       onFallback: (notice) => {
-        if (!silent) this.emit({ type: 'provider_fallback', requestId, ...notice });
+        if (!silent) {
+          this.emit({ type: 'text', requestId, accumulated: '' });
+          this.emit({ type: 'thought_delta', requestId, accumulated: '' });
+          this.emit({ type: 'provider_fallback', requestId, ...notice });
+        }
       },
       run: async ({ provider: activeProv, providerId: activePid, model: activeMod }) => {
         accumulatedText = '';
@@ -2161,7 +2165,6 @@ export class AgentLoop {
                 break;
 
               case 'tool_calls':
-                flushRedactors();
                 if (firstOutputMs === null) firstOutputMs = Date.now();
                 for (const tc of chunk.toolCalls) {
                   toolCalls.push({

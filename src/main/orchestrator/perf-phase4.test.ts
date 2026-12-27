@@ -367,9 +367,14 @@ describe('Phase 4 performance & correctness fixes', () => {
 
       // Modify file externally
       fs.writeFileSync(file, 'v2-longer', 'utf-8');
-      // Oldest session (sess-0) was evicted by LRU cap; newest session (sess-79) is still tracked
-      expect(tracker.checkFileStaleness('sess-0', file).stale).toBe(false);
+      // Oldest session (sess-0) was evicted by LRU cap -> fails closed requiring fresh read;
+      // newest session (sess-79) is still tracked and detects the external modification;
+      // never-tracked session preserves first-write behavior.
+      const evictedCheck = tracker.checkFileStaleness('sess-0', file);
+      expect(evictedCheck.stale).toBe(true);
+      expect(evictedCheck.reason).toMatch(/evicted/i);
       expect(tracker.checkFileStaleness('sess-79', file).stale).toBe(true);
+      expect(tracker.checkFileStaleness('never-seen', file).stale).toBe(false);
     });
   });
 });

@@ -129,7 +129,6 @@ export class LifecycleHookBlockedError extends Error {
   }
 }
 
-const MAX_STARTED_LIFECYCLE_SESSIONS = 256;
 const startedLifecycleSessions = new Set<string>();
 
 /** Clear tracked SessionStart session IDs (primarily for unit tests). */
@@ -155,10 +154,6 @@ export async function runLifecycleHook(
       return {};
     }
     if (ctx.sessionId) {
-      if (startedLifecycleSessions.size >= MAX_STARTED_LIFECYCLE_SESSIONS) {
-        const oldest = startedLifecycleSessions.values().next().value;
-        if (oldest !== undefined) startedLifecycleSessions.delete(oldest);
-      }
       startedLifecycleSessions.add(ctx.sessionId);
     }
   }

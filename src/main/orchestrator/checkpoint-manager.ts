@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -45,15 +46,24 @@ async function execGit(
   return stdout;
 }
 
-function tryResolveGitRepoRootSync(normalized: string): string | null {
+function canonicalizeCwd(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function tryResolveGitRepoRootSync(canonicalCwd: string): string | null {
   try {
     const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: normalized,
+      cwd: canonicalCwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000,
     }).trim();
-    if (top) return path.resolve(top);
+    if (top) return canonicalizeCwd(top);
   } catch {
     // Not a git repo or git unavailable
   }
@@ -61,8 +71,8 @@ function tryResolveGitRepoRootSync(normalized: string): string | null {
 }
 
 function resolveRepoRootSync(cwd: string): string {
-  const normalized = path.resolve(cwd);
-  return tryResolveGitRepoRootSync(normalized) ?? normalized;
+  const canonical = canonicalizeCwd(cwd);
+  return tryResolveGitRepoRootSync(canonical) ?? canonical;
 }
 
 function treeObjectExistsSync(repoRoot: string, treeHash: string): boolean {
@@ -163,20 +173,20 @@ export class CheckpointManager {
   }
 
   private resolveRepoRootCached(cwd: string): string {
-    const normalized = path.resolve(cwd);
-    const cached = this.cwdToRepoRoot.get(normalized);
+    const canonical = canonicalizeCwd(cwd);
+    const cached = this.cwdToRepoRoot.get(canonical);
     if (cached) {
-      if (this.isCachedRepoRootValid(normalized, cached)) {
+      if (this.isCachedRepoRootValid(canonical, cached)) {
         return cached;
       }
-      this.cwdToRepoRoot.delete(normalized);
+      this.cwdToRepoRoot.delete(canonical);
     }
-    const resolved = tryResolveGitRepoRootSync(normalized);
+    const resolved = tryResolveGitRepoRootSync(canonical);
     if (resolved) {
-      this.cwdToRepoRoot.set(normalized, resolved);
+      this.cwdToRepoRoot.set(canonical, resolved);
       return resolved;
     }
-    return normalized;
+    return canonical;
   }
 
   private getPersistenceFilePath(repoRoot: string): string {

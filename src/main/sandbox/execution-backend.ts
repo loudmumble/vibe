@@ -40,7 +40,7 @@ export interface SandboxExecOptions {
   env?: Record<string, string>;
 }
 
-const DETECTION_CACHE_TTL_MS = 120_000;
+const DETECTION_CACHE_TTL_MS = 30_000;
 const PROBE_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_VIBE_AGENT_SOCKET = '/run/vibe-agent/runner.sock';
@@ -64,6 +64,7 @@ const SENSITIVE_ENV_PREFIXES = [
 ];
 
 let cachedDetection: { result: SandboxDetectionResult; expiresAt: number } | null = null;
+const directProbeCache = new Map<string, { available: boolean; expiresAt: number }>();
 
 function probeCliVersion(binary: string): { available: boolean; reason?: string } {
   try {
@@ -254,6 +255,9 @@ function probeContainerRuntime(cmd: 'docker' | 'podman'): { available: boolean; 
 
 export function detectSandboxBackends(forceRefresh = false): SandboxDetectionResult {
   const now = Date.now();
+  if (forceRefresh) {
+    directProbeCache.clear();
+  }
   if (!forceRefresh && cachedDetection && now < cachedDetection.expiresAt) {
     return {
       available: [...cachedDetection.result.available],
@@ -315,13 +319,26 @@ export function resolveSandboxBackend(configured: SandboxBackendKind): ResolvedS
     }
     return cachedDetection.result.details[configured]?.available ? configured : 'host';
   }
-  // When cache is cold, avoid spawning slow podman/docker info probes if bwrap
-  // (highest priority in 'auto') or the specifically requested backend resolves directly.
+  // When full-detection cache is cold, probe directly requested fast backends
+  // with an independent per-backend TTL without populating cachedDetection.
   if (configured === 'vibe-agent') {
-    return probeVibeAgentSocket().available ? 'vibe-agent' : 'host';
+    const key = `vibe-agent:${process.env.VIBE_TOOL_RUNNER_SOCKET?.trim() ?? ''}`;
+    const cached = directProbeCache.get(key);
+    if (cached && now < cached.expiresAt) {
+      return cached.available ? 'vibe-agent' : 'host';
+    }
+    const available = probeVibeAgentSocket().available;
+    directProbeCache.set(key, { available, expiresAt: now + DETECTION_CACHE_TTL_MS });
+    return available ? 'vibe-agent' : 'host';
   }
   if (configured === 'bwrap') {
-    return probeBwrap().available ? 'bwrap' : 'host';
+    const cached = directProbeCache.get('bwrap');
+    if (cached && now < cached.expiresAt) {
+      return cached.available ? 'bwrap' : 'host';
+    }
+    const available = probeBwrap().available;
+    directProbeCache.set('bwrap', { available, expiresAt: now + DETECTION_CACHE_TTL_MS });
+    return available ? 'bwrap' : 'host';
   }
   const detection = detectSandboxBackends();
   if (configured === 'auto') {

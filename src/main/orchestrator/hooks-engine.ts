@@ -337,10 +337,14 @@ export class HooksEngine {
     { fileSig: string; present: boolean; sha256?: string; rules: HookRule[] }
   >();
 
+  private formatStat(st: fs.Stats): string {
+    return `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  }
+
   private statSig(filePath: string): string {
     try {
       const st = fs.lstatSync(filePath);
-      const base = `${st.dev}:${st.ino}:${st.mode}:${st.uid}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      const base = this.formatStat(st);
       if (st.isSymbolicLink()) {
         let linkTarget = '';
         try {
@@ -349,8 +353,18 @@ export class HooksEngine {
           linkTarget = '?';
         }
         try {
-          const tst = fs.statSync(filePath);
-          return `${base}->${linkTarget}:${tst.dev}:${tst.ino}:${tst.mode}:${tst.uid}:${tst.size}:${tst.mtimeMs}:${tst.ctimeMs}`;
+          const realPath = fs.realpathSync(filePath);
+          const tst = fs.statSync(realPath);
+          const parentDir = path.dirname(realPath);
+          let parentSig = 'parent:missing';
+          try {
+            const pLst = fs.lstatSync(parentDir);
+            const pSt = pLst.isSymbolicLink() ? fs.statSync(parentDir) : pLst;
+            parentSig = `parent:${this.formatStat(pLst)}/${this.formatStat(pSt)}`;
+          } catch {
+            // Keep parent:missing
+          }
+          return `${base}->${linkTarget}|real:${realPath}:${this.formatStat(tst)}|${parentSig}`;
         } catch {
           return `${base}->${linkTarget}:dangling`;
         }
@@ -444,6 +458,26 @@ export class HooksEngine {
       approved,
       rules: cached.rules,
     };
+  }
+
+  /**
+   * Returns true when any trusted user hook or approved workspace hook is registered
+   * for `PreToolUse` or `PostToolUse`, indicating tool dispatch may mutate the workspace
+   * even for read-only/parallel-safe tool calls.
+   */
+  hasActiveToolHooks(cwd: string): boolean {
+    const user = this.loadUserHooks();
+    if (
+      user.trusted &&
+      user.rules.some((r) => r.event === 'PreToolUse' || r.event === 'PostToolUse')
+    ) {
+      return true;
+    }
+    const ws = this.loadWorkspaceHooks(cwd);
+    return (
+      ws.approved &&
+      ws.rules.some((r) => r.event === 'PreToolUse' || r.event === 'PostToolUse')
+    );
   }
 
   inspectHooks(cwd: string): HooksStatusSnapshot {

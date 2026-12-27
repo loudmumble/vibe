@@ -154,12 +154,9 @@ export function setSandboxConfig(partial: Partial<SandboxConfig>): SandboxConfig
   const configPath = getSandboxConfigPath();
 
   writeUserConfigAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
-  cachedSandboxConfig = {
-    path: configPath,
-    dirKey: statSignature(path.dirname(configPath)),
-    fileKey: statSignature(configPath),
-    config: next,
-  };
+  // Invalidate cache rather than storing `next` under post-write signatures so
+  // concurrent external edits cannot be masked by stale in-process policy.
+  cachedSandboxConfig = null;
 
   return { ...next };
 }

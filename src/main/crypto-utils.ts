@@ -140,7 +140,7 @@ export function getMachineId(fallback: string): string {
 
   if (!resolved) {
     log.warn(`[CryptoUtils] Using fallback encryption key — credentials are NOT securely encrypted. Configure machineId in provider_settings.json.`);
-    resolved = fallback;
+    return fallback;
   }
 
   machineIdCache.set(fallback, resolved);

@@ -326,4 +326,30 @@ describe('ArenaCheckpointBar', () => {
       window.removeEventListener('vibe:switch-panel', switchPanelListener);
     }
   });
+
+  it('marks arena finished when both contenders emit terminal slot_status in the same tick', async () => {
+    render(<ArenaCheckpointBar cwd="/repo" />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Worktree A\/B Arena/i }));
+    const promptInput = screen.getByPlaceholderText('Prompt to run concurrently in both worktrees…');
+    fireEvent.change(promptInput, { target: { value: 'Same-tick test' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run Both in Parallel' }));
+
+    await waitFor(() => {
+      expect(mockApi.sessionsPromptSlot).toHaveBeenCalledTimes(2);
+    });
+
+    // Both contenders emit text + completed in the exact same synchronous tick
+    act(() => {
+      streamHandler?.({ slotId: 'slot-a', type: 'text', delta: 'A output' });
+      streamHandler?.({ slotId: 'slot-a', type: 'slot_status', slot: { status: 'completed' } });
+      streamHandler?.({ slotId: 'slot-b', type: 'text', delta: 'B output' });
+      streamHandler?.({ slotId: 'slot-b', type: 'slot_status', slot: { status: 'completed' } });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Both arena contenders finished — diffs refreshed.')).toBeInTheDocument();
+    });
+    expect(mockApi.arenaDiffs).toHaveBeenCalledWith('arena-1');
+  });
 });
