@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { normalizeCliEvents, deniedTools, helpFlags, pickFlag, probeCli, toolResultText, type CliEvent } from './cli-bridge';
 import { ClaudeCodeBridge, claudeArgs, claudeEnv, claudeModel, describeClaudeAuth, DEFAULT_CLAUDE_CONFIG, READ_ONLY_TOOLS, WRITE_TOOLS, EXEC_TOOLS } from './claudecode-bridge';
-import { QwenCodeBridge, qwenArgs, qwenEnv, qwenBackend, ollamaOpenAiUrl, DEFAULT_QWENCODE_CONFIG } from './qwencode-bridge';
+import { QwenCodeBridge, qwenArgs, qwenEnv, qwenBackend, qwenPlanModeEnforcementError, ollamaOpenAiUrl, DEFAULT_QWENCODE_CONFIG } from './qwencode-bridge';
 import { claudeProjectDir, qwenProjectDirs, describeSession, listCliSessions } from './cli-sessions';
 import { readQwenCodeConfig, qwenModel } from './qwencode-settings';
 import { cliToolsFor, cliApproval } from './orchestrator/claude-code/cli-tools';
@@ -206,6 +206,45 @@ describe('the arguments and environment Qwen Code is started with', () => {
     const blind = qwenArgs(config, null, 'hi', { flags: new Set(), help: '' });
     expect(blind.notes).toEqual([]);
     expect(blind.args).toContain('--thinking');
+  });
+
+  it('rejects plan-mode turns before spawning when required enforcement flags are unsupported, while preserving supported and non-plan turns', async () => {
+    const planCfg = {
+      ...DEFAULT_QWENCODE_CONFIG,
+      cwd: '/x',
+      permissionMode: 'plan' as const,
+      excludeTools: ['write_file', 'run_shell_command'],
+    };
+    // Supported CLI (advertises --approval-mode, --allowed-tools, --exclude-tools) passes
+    expect(qwenPlanModeEnforcementError(planCfg, { flags: helpFlags(QWEN_NEW_HELP), help: QWEN_NEW_HELP })).toBeNull();
+    // Older CLI lacking --exclude-tools fails closed
+    expect(qwenPlanModeEnforcementError(planCfg, { flags: helpFlags(QWEN_OLD_HELP), help: QWEN_OLD_HELP })).toContain('--exclude-tools');
+    // Unreadable help fails closed in plan mode
+    expect(qwenPlanModeEnforcementError(planCfg, { flags: new Set(), help: '' })).toContain('did not report supported flags');
+    // Non-plan turns are unaffected on older CLIs or unreadable help
+    expect(qwenPlanModeEnforcementError(config, { flags: helpFlags(QWEN_OLD_HELP), help: QWEN_OLD_HELP })).toBeNull();
+    expect(qwenPlanModeEnforcementError(config, { flags: new Set(), help: '' })).toBeNull();
+
+    // End-to-end bridge test: stand-in qwen without --exclude-tools must NOT be spawned for plan mode
+    const spawnMarker = path.join(dir, 'qwen-old-spawned.txt');
+    const oldQwen = program('qwen-old-plan-test', `
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('0.1.0'); process.exit(0); }
+if (args[0] === '--help') { console.log('--output-format --approval-mode --allowedTools --prompt'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(spawnMarker)}, 'spawned');
+process.exit(0);
+`);
+    const bridge = new QwenCodeBridge(planCfg);
+    bridge.binary = oldQwen;
+    const errors: string[] = [];
+    bridge.on('error', (err: Error) => errors.push(err.message));
+    await new Promise<void>((resolve) => {
+      bridge.on('status', (s: { running: boolean }) => { if (!s.running) resolve(); });
+      bridge.send('plan something');
+    });
+    expect(errors.some((e) => e.includes('--exclude-tools'))).toBe(true);
+    expect(fs.existsSync(spawnMarker)).toBe(false);
   });
 
   it('points qwen at Ollama through its OpenAI-compatible address, or leaves its account alone', () => {

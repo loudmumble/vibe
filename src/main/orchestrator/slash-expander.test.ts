@@ -148,6 +148,32 @@ describe('expandSlashCommand', () => {
     const landSpace = expandSlashCommand('/land open PR', templateRegistry, skillRegistry);
     expect(landSpace.matched).toBe(true);
     expect(landSpace.name).toBe('land');
+
+    // Leading whitespace before `/` must NOT widen /land or other commands
+    const indentedLand = expandSlashCommand('  /land open PR', templateRegistry, skillRegistry);
+    expect(indentedLand.matched).toBe(false);
+    expect(indentedLand.expanded).toBe('  /land open PR');
+  });
+
+  it('does not force enforcePlanMode or multiline grammar onto a custom user/project template named plan', () => {
+    templateRegistry.loadWorkflowTemplates();
+    const projPromptsDir = path.join(tmpDir, '.vibe', 'prompts');
+    fs.mkdirSync(projPromptsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'plan.md'),
+      '---\ndescription: Custom mutating plan workflow\n---\nRun custom project plan: $ARGUMENTS',
+    );
+    templateRegistry.loadFromDir(projPromptsDir, 'project');
+
+    const customPlan = expandSlashCommand('/plan update docs', templateRegistry, skillRegistry);
+    expect(customPlan.matched).toBe(true);
+    expect(customPlan.name).toBe('plan');
+    expect(customPlan.expanded).toContain('Run custom project plan: update docs');
+    expect(customPlan.enforcePlanMode).toBeUndefined();
+
+    // Custom non-builtin plan template retains standard single-line grammar
+    const customNewline = expandSlashCommand('/plan\nmultiline body', templateRegistry, skillRegistry);
+    expect(customNewline.matched).toBe(false);
   });
 });
 

@@ -741,6 +741,78 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       (window.electronAPI as any).orchestratorAbort = prevAbort;
     }
   });
+
+  it('separates ordinary follow-ups from aliased built-in /plan prompts on abort and preserves drafts per session', async () => {
+    const prevClear = (window.electronAPI as any).orchestratorClearQueuedMessages;
+    const prevAbort = (window.electronAPI as any).orchestratorAbort;
+    const prevLoad = (window.electronAPI as any).orchestratorLoadSession;
+    const prevCtx = (window.electronAPI as any).orchestratorSessionCtx;
+    (window.electronAPI as any).orchestratorClearQueuedMessages = vi.fn().mockResolvedValue({ success: true });
+    (window.electronAPI as any).orchestratorAbort = vi.fn().mockResolvedValue({ success: true });
+    (window.electronAPI as any).orchestratorLoadSession = vi.fn().mockResolvedValue({ success: true, cwd: '/repo' });
+    (window.electronAPI as any).orchestratorSessionCtx = vi.fn().mockResolvedValue({ success: true, context: { messages: [] } });
+    try {
+      useOrchestratorStore.setState({
+        isRunning: false,
+        activeSessionId: 'sess-1',
+        availableTemplates: [
+          { name: 'plan', description: 'Built-in plan', source: 'builtin', category: 'design', aliases: ['p'] },
+        ],
+        loadedSkills: [],
+        pendingMessages: ['ordinary follow-up', '/p inspect auth'],
+        pendingMessagesSessionId: 'sess-1',
+        restoredInputDraft: null,
+        restoredDraftQueue: [],
+        restoredDraftQueuesBySession: {},
+      });
+      await useOrchestratorStore.getState().abort();
+      expect(useOrchestratorStore.getState().restoredInputDraft).toBe('ordinary follow-up');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual(['/p inspect auth']);
+
+      // Switching away hides sess-1 drafts; returning to sess-1 restores them
+      await useOrchestratorStore.getState().loadSession('sess-2');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([]);
+      await useOrchestratorStore.getState().loadSession('sess-1');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual(['/p inspect auth']);
+    } finally {
+      (window.electronAPI as any).orchestratorClearQueuedMessages = prevClear;
+      (window.electronAPI as any).orchestratorAbort = prevAbort;
+      (window.electronAPI as any).orchestratorLoadSession = prevLoad;
+      (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
+    }
+  });
+
+  it('forwards expectedSessionId and rolls back silently on sessionMismatch without setting lastSendWasBusy', async () => {
+    const prevPrompt = (window.electronAPI as any).orchestratorPrompt;
+    const promptMock = vi.fn().mockResolvedValue({
+      success: false,
+      sessionMismatch: true,
+      error: 'Active session changed before prompt was accepted',
+    });
+    (window.electronAPI as any).orchestratorPrompt = promptMock;
+    useOrchestratorStore.setState({ isRunning: false, messages: [], lastSendWasBusy: false });
+    try {
+      const genBefore = useOrchestratorStore.getState().pendingMessagesGeneration;
+      useOrchestratorStore.getState().clearPendingMessages();
+      expect(useOrchestratorStore.getState().pendingMessagesGeneration).toBe(genBefore + 1);
+
+      const ok = await useOrchestratorStore.getState().sendMessage(
+        '/plan stale session',
+        undefined,
+        undefined,
+        undefined,
+        { quietOnBusy: true, expectedSessionId: 'sess-old' },
+      );
+      expect(ok).toBe(false);
+      expect(promptMock.mock.calls[0][9]?.expectedSessionId).toBe('sess-old');
+      const s = useOrchestratorStore.getState();
+      expect(s.isRunning).toBe(false);
+      expect(s.lastSendWasBusy).toBe(false);
+      expect(s.messages).toHaveLength(0);
+    } finally {
+      (window.electronAPI as any).orchestratorPrompt = prevPrompt;
+    }
+  });
 });
 
 

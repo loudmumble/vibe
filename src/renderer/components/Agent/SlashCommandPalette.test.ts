@@ -89,5 +89,15 @@ describe('SlashCommandPalette helpers', () => {
     expect(isProtectedPlanInput('  /plan\nline 2', eligibleSpecs)).toBe(true);
     expect(isProtectedPlanInput('/p refactor auth', eligibleSpecs)).toBe(true);
     expect(isProtectedPlanInput('/review HEAD~1', eligibleSpecs)).toBe(false);
+
+    // Custom project/user plan overrides do not inherit built-in read-only plan protection or multiline matching
+    const customOverrideSpecs = [
+      { name: 'plan', aliases: ['p'], source: 'project', kind: 'template' as const },
+      { name: 'goal', source: 'builtin' },
+    ];
+    expect(isProtectedPlanInput('/plan mutate docs', customOverrideSpecs)).toBe(false);
+    expect(isProtectedPlanInput('/p mutate docs', customOverrideSpecs)).toBe(false);
+    expect(detectActiveWorkflowPrefix('/plan\nmultiline', customOverrideSpecs)).toBeNull();
+    expect(detectActiveWorkflowPrefix('/plan mutate docs', customOverrideSpecs)).toBe('plan');
   });
 });

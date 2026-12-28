@@ -40,18 +40,14 @@ export function expandSlashCommand(
   templateRegistry: PromptTemplateRegistry | null | undefined,
   skillRegistry: SkillRegistry | null | undefined,
 ): SlashExpansionResult {
-  if (!input) {
+  if (!input || !input.startsWith('/')) {
     return { expanded: input, matched: false };
   }
 
-  const trimmed = input.trimStart();
-  if (!trimmed.startsWith('/')) {
-    return { expanded: input, matched: false };
-  }
-  let match = SLASH_COMMAND_RE.exec(trimmed);
+  let match = SLASH_COMMAND_RE.exec(input);
   let matchedViaNewline = false;
   if (!match) {
-    match = MULTILINE_SLASH_RE.exec(trimmed);
+    match = MULTILINE_SLASH_RE.exec(input);
     matchedViaNewline = Boolean(match);
   }
   if (!match) {
@@ -65,11 +61,12 @@ export function expandSlashCommand(
   if (templateRegistry) {
     const template = templateRegistry.getByNameOrAlias(token);
     if (template) {
-      const isPlanTemplate = template.name.toLowerCase() === 'plan';
-      // Only `/plan` accepts a newline immediately after the command token (e.g. `/plan\n...`
-      // or bare `/plan` with appended active-file context); keep other commands like `/land`
-      // on the stricter single-line token grammar so multiline prose never accidentally grants `/land`.
-      if (matchedViaNewline && !isPlanTemplate) {
+      const isBuiltinPlanTemplate =
+        template.source === 'builtin' && template.name.toLowerCase() === 'plan';
+      // Only the built-in `/plan` template accepts an immediate newline and forces read-only
+      // Plan Mode; custom user/project templates named `plan` and commands like `/land`
+      // keep their existing single-line grammar and permissions.
+      if (matchedViaNewline && !isBuiltinPlanTemplate) {
         return { expanded: input, matched: false };
       }
       const args = parseCommandArgs(rawArgs);
@@ -81,7 +78,7 @@ export function expandSlashCommand(
           kind: 'template',
           name: template.name,
           rawArgs,
-          ...(isPlanTemplate ? { enforcePlanMode: true } : {}),
+          ...(isBuiltinPlanTemplate ? { enforcePlanMode: true } : {}),
         };
       }
     }

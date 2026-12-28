@@ -78,28 +78,35 @@ export function extractSlashQuery(input: string): string | null {
 const LEADING_WORKFLOW_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*)|(\r?\n[\s\S]*))?$/;
 const MULTILINE_WORKFLOW_NAMES = new Set(['plan', 'goal']);
 
-export type WorkflowCommandSpec = string | { name: string; aliases?: readonly string[] };
+export type WorkflowCommandSpec =
+  | string
+  | { name: string; aliases?: readonly string[]; source?: string; kind?: 'template' | 'skill' };
 
 function matchWorkflowCommand(
   tokenLower: string,
   knownCommands: readonly WorkflowCommandSpec[],
-): string | null {
+): { name: string; source?: string; kind?: 'template' | 'skill' } | null {
   for (const entry of knownCommands) {
     if (typeof entry === 'string') {
-      if (entry.toLowerCase() === tokenLower) return entry;
+      if (entry.toLowerCase() === tokenLower) return { name: entry };
     } else {
-      if (entry.name.toLowerCase() === tokenLower) return entry.name;
-      if (entry.aliases?.some((a) => a.toLowerCase() === tokenLower)) return entry.name;
+      if (entry.name.toLowerCase() === tokenLower) return entry;
+      if (entry.aliases?.some((a) => a.toLowerCase() === tokenLower)) return entry;
     }
   }
   return null;
+}
+
+function isCustomPlanOverride(entry: WorkflowCommandSpec | undefined): boolean {
+  if (!entry || typeof entry === 'string') return false;
+  return (entry.source !== undefined && entry.source !== 'builtin') || entry.kind === 'skill';
 }
 
 /**
  * Detect whether `input` starts with one of the `knownCommands` or any of their
  * aliases (case-insensitive) and return its canonical name, or `null` if not.
  * An immediate newline after the command token is only accepted for commands
- * whose main-process dispatcher supports newline-delimited bodies (`/plan`, `/goal`).
+ * whose main-process dispatcher supports newline-delimited bodies (built-in `/plan`, `/goal`).
  */
 export function detectActiveWorkflowPrefix(
   input: string,
@@ -110,12 +117,14 @@ export function detectActiveWorkflowPrefix(
   if (!trimmed.startsWith('/')) return null;
   const match = LEADING_WORKFLOW_RE.exec(trimmed);
   if (!match) return null;
-  const canonical = matchWorkflowCommand(match[1].toLowerCase(), knownCommands);
-  if (!canonical) return null;
-  if (match[3] !== undefined && !MULTILINE_WORKFLOW_NAMES.has(canonical.toLowerCase())) {
-    return null;
+  const matched = matchWorkflowCommand(match[1].toLowerCase(), knownCommands);
+  if (!matched) return null;
+  const lowerName = matched.name.toLowerCase();
+  if (match[3] !== undefined) {
+    if (!MULTILINE_WORKFLOW_NAMES.has(lowerName)) return null;
+    if (lowerName === 'plan' && isCustomPlanOverride(matched)) return null;
   }
-  return canonical;
+  return matched.name;
 }
 
 /**
@@ -146,14 +155,20 @@ export function applyWorkflowPrefix(
 }
 
 /**
- * Returns true when `input` invokes the read-only `/plan` workflow (or an alias
- * resolving to `plan`), which requires a fresh read-only turn rather than mid-run injection.
+ * Returns true when `input` invokes the built-in read-only `/plan` workflow (or an alias
+ * resolving to it), which requires a fresh read-only turn rather than mid-run injection.
+ * Custom user/project templates that override `plan` do not force Plan Mode.
  */
 export function isProtectedPlanInput(
   input: string,
   knownCommands: readonly WorkflowCommandSpec[] = [],
 ): boolean {
   const trimmed = input.trimStart();
+  if (!trimmed.startsWith('/')) return false;
+  const planSpec = knownCommands.find(
+    (entry) => (typeof entry === 'string' ? entry : entry.name).toLowerCase() === 'plan',
+  );
+  if (isCustomPlanOverride(planSpec)) return false;
   if (/^\/plan(?:$|\s)/i.test(trimmed)) return true;
   return detectActiveWorkflowPrefix(trimmed, knownCommands)?.toLowerCase() === 'plan';
 }

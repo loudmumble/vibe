@@ -1191,7 +1191,7 @@ function registerOrchestratorHandlers(): void {
       engine: OrchestratorEngine = 'pi',
       useFullSystemPrompt?: boolean,
       images?: Array<{ media_type: string; data: string }>,
-      extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: ContentPart[] },
+      extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: ContentPart[]; expectedSessionId?: string },
     ) => {
       log.info(`[orchestrator:prompt] RECEIVED: agentId=${agentId}, messageLen=${message?.length}, engine=${engine}`);
       if (!orchestratorManager || !sessionManager) {
@@ -1200,6 +1200,17 @@ function registerOrchestratorHandlers(): void {
       // Synchronous guard + promise lock to prevent concurrent runs from IPC + HTTP
       if (isRunning || runLock) {
         return { success: false, busy: true, error: 'Agent loop already running' };
+      }
+      if (
+        typeof extraOptions?.expectedSessionId === 'string' &&
+        extraOptions.expectedSessionId.length > 0 &&
+        sessionManager.getSessionId() !== extraOptions.expectedSessionId
+      ) {
+        return {
+          success: false,
+          sessionMismatch: true,
+          error: 'Active session changed before prompt was accepted',
+        };
       }
       const selectedLoop = orchestratorManager.getEngine(engine);
       if (!selectedLoop) {

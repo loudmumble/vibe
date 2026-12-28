@@ -1247,7 +1247,7 @@ useEffect(() => {
     msg: string,
     images: PastedImage[] = [],
     attachments: MultimodalAttachment[] = [],
-    options?: { quietOnBusy?: boolean },
+    options?: { quietOnBusy?: boolean; expectedSessionId?: string | null },
   ) => {
     const trimmed = msg.trim();
     if (!trimmed) return false;
@@ -1562,6 +1562,7 @@ useEffect(() => {
         return;
       }
       const startAbortEpoch = store.abortEpoch;
+      const startQueueGen = store.pendingMessagesGeneration;
       const next = shiftPendingMessage();
       if (!next) {
         drainingPendingRef.current = false;
@@ -1569,11 +1570,10 @@ useEffect(() => {
       }
 
       try {
-        const started = await orchSendMessage(next, [], [], { quietOnBusy: true });
-        if (panelUnmountedRef.current) {
-          drainingPendingRef.current = false;
-          return;
-        }
+        const started = await orchSendMessage(next, [], [], {
+          quietOnBusy: true,
+          expectedSessionId: originSessionId ?? undefined,
+        });
         const afterStore = useOrchestratorStore.getState();
         if (!started && afterStore.lastSendWasBusy) {
           if (afterStore.activeSessionId !== originSessionId) {
@@ -1586,9 +1586,19 @@ useEffect(() => {
             drainingPendingRef.current = false;
             return;
           }
+          if (afterStore.pendingMessagesGeneration !== startQueueGen) {
+            // Queue was explicitly cleared while in-flight; neither restore nor retry.
+            drainingPendingRef.current = false;
+            return;
+          }
           // Main process may still be awaiting a Stop hook while runLock releases.
-          // Restore the prompt to the front of this session's queue and retry shortly.
+          // Restore the prompt to this session's queue even if the panel unmounted in-flight,
+          // without scheduling a timer from an unmounted component.
           unshiftPendingMessage(next, originSessionId);
+          if (panelUnmountedRef.current) {
+            drainingPendingRef.current = false;
+            return;
+          }
           if (attempt < MAX_BUSY_RETRIES) {
             drainRetryTimerRef.current = setTimeout(() => {
               drainRetryTimerRef.current = null;
@@ -1599,6 +1609,10 @@ useEffect(() => {
           log.warn('Deferred prompt stayed busy after retries; restored to composer draft');
           const restored = shiftPendingMessage();
           if (restored) pushRestoredDraft(restored);
+          drainingPendingRef.current = false;
+          return;
+        }
+        if (panelUnmountedRef.current) {
           drainingPendingRef.current = false;
           return;
         }

@@ -262,6 +262,35 @@ export function qwenArgs(config: QwenCodeConfig, sessionId: string | null, messa
   return { args, notes };
 }
 
+/**
+ * Verify that an installed `qwen` CLI supports the flags needed to enforce read-only
+ * Plan Mode before spawning. Returns an error message when enforcement cannot be
+ * guaranteed, or `null` when enforced (or when not in `plan` mode).
+ */
+export function qwenPlanModeEnforcementError(
+  config: QwenCodeConfig,
+  probe: Pick<CliProbe, 'flags' | 'help'>,
+): string | null {
+  if (config.permissionMode !== 'plan') return null;
+  const missing: string[] = [];
+  if (probe.flags.size === 0) {
+    return 'Read-only Plan Mode (/plan) requires verifiable Qwen Code CLI flags, but `qwen --help` did not report supported flags. Update Qwen Code or switch engines for /plan.';
+  }
+  if (!pickFlag(probe, '--approval-mode')) {
+    missing.push('--approval-mode');
+  }
+  const hasAllowed = (config.allowedTools ?? []).some((t) => t.trim().length > 0);
+  if (hasAllowed && !pickFlag(probe, '--allowed-tools', '--allowedTools')) {
+    missing.push('--allowed-tools');
+  }
+  const hasExcluded = (config.excludeTools ?? []).some((t) => t.trim().length > 0);
+  if (hasExcluded && !pickFlag(probe, '--exclude-tools', '--disallowed-tools', '--disallowedTools')) {
+    missing.push('--exclude-tools');
+  }
+  if (missing.length === 0) return null;
+  return `Read-only Plan Mode (/plan) cannot be enforced because this version of \`qwen\` does not support required flag(s): ${missing.join(', ')}. Update Qwen Code or switch engines for /plan.`;
+}
+
 // ─── Bridge ───────────────────────────────────────────────────────────────────
 
 export class QwenCodeBridge extends CliBridge {
@@ -288,6 +317,8 @@ export class QwenCodeBridge extends CliBridge {
     const probe = await probeCli(this.binary, env);
     if (!probe.installed) throw new Error(`The \`${this.binary}\` program was not found. ${this.installHint}`);
     const { args, notes } = qwenArgs(this._config, this._sessionId, message, probe);
+    const planErr = qwenPlanModeEnforcementError(this._config, probe);
+    if (planErr) throw new Error(planErr);
     // Each thing left out is said once, not on every turn.
     const fresh = notes.filter((n) => !this.saidNotes.has(n));
     fresh.forEach((n) => this.saidNotes.add(n));
