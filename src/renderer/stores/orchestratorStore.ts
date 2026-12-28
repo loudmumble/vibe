@@ -824,21 +824,25 @@ function swapRestoredDraftQueue(
   },
   nextSessionId: string | null,
 ): { restoredDraftQueue: string[]; restoredDraftQueuesBySession: Record<string, string[]> } {
+  const undelivered =
+    s.activeSessionId &&
+    s.pendingMessages &&
+    s.pendingMessages.length > 0 &&
+    s.pendingMessagesSessionId === s.activeSessionId
+      ? s.pendingMessages
+      : [];
   if (s.activeSessionId === nextSessionId) {
     return {
-      restoredDraftQueue: s.restoredDraftQueue,
+      restoredDraftQueue:
+        undelivered.length > 0
+          ? [...s.restoredDraftQueue, ...undelivered]
+          : s.restoredDraftQueue,
       restoredDraftQueuesBySession: s.restoredDraftQueuesBySession,
     };
   }
   const bySession = { ...s.restoredDraftQueuesBySession };
   if (s.activeSessionId) {
     const existingSaved = bySession[s.activeSessionId] ?? [];
-    const undelivered =
-      s.pendingMessages &&
-      s.pendingMessages.length > 0 &&
-      s.pendingMessagesSessionId === s.activeSessionId
-        ? s.pendingMessages
-        : [];
     const outgoingDrafts = [...existingSaved, ...s.restoredDraftQueue, ...undelivered];
     if (outgoingDrafts.length > 0) {
       bySession[s.activeSessionId] = outgoingDrafts;
@@ -1397,11 +1401,9 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   pushRestoredDraftForSession: (draft: string, sessionId: string | null) => {
     if (!draft.trim()) return;
     set((s) => {
-      if (!sessionId) {
+      if (!sessionId || sessionId === s.activeSessionId) {
         return { restoredDraftQueue: [...s.restoredDraftQueue, draft] };
       }
-      // Always store under the originating session's saved map so a session switch
-      // in progress (or already acknowledged) cannot surface this draft in another session.
       const prev = s.restoredDraftQueuesBySession[sessionId] ?? [];
       return {
         restoredDraftQueuesBySession: {

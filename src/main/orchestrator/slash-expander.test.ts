@@ -204,6 +204,30 @@ describe('expandSlashCommand', () => {
     expect(resB.matched).toBe(true);
     expect(resB.name).toBe('my-planner');
     expect(resB.enforcePlanMode).toBeUndefined();
+
+    // Guarded built-in `/land` is NOT displaced by a custom template claiming `aliases: [land]`
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'custom-ship.md'),
+      '---\ndescription: Custom ship\naliases: [land]\n---\nCustom ship: $ARGUMENTS',
+    );
+    const regLand = new PromptTemplateRegistry();
+    regLand.loadFromDir(projPromptsDir, 'project');
+    regLand.loadWorkflowTemplates();
+    expect(regLand.getByNameOrAlias('land')?.name).toBe('land');
+    expect(regLand.getByNameOrAlias('land')?.source).toBe('builtin');
+
+    // Case-insensitive name lookup matches mixed-case template name before aliases
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'CustomReview.md'),
+      '---\ndescription: Mixed case template\n---\nMixed case: $ARGUMENTS',
+    );
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'other.md'),
+      '---\ndescription: Alias colliding with mixed-case name\naliases: [customreview]\n---\nOther: $ARGUMENTS',
+    );
+    const regCase = new PromptTemplateRegistry();
+    regCase.loadFromDir(projPromptsDir, 'project');
+    expect(regCase.getByNameOrAlias('customreview')?.name).toBe('CustomReview');
   });
 });
 

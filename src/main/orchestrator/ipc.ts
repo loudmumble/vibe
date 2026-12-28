@@ -2776,13 +2776,17 @@ function registerOrchestratorHandlers(): void {
     sessionManager = freshSession;
     rebuildAgentLoop();
 
-    // Inject pending tasks into the new session so they persist across sessions
-    if (pendingTasks.length > 0) {
-      freshSession.appendCustom('task_state', pendingTasks);
+    // Inject pending tasks into the new session so they persist across sessions.
+    // Downgrade in_progress -> pending because the new session does not own any in-flight run.
+    const carriedTasks = pendingTasks.map((t) =>
+      t.status === 'in_progress' ? { ...t, status: 'pending' as const } : t,
+    );
+    if (carriedTasks.length > 0) {
+      freshSession.appendCustom('task_state', carriedTasks);
       try {
         const { TaskPersistence } = require('./task-persistence');
         const tp = new TaskPersistence(nextCwd);
-        tp.writeTaskFile(freshSession.getSessionId(), pendingTasks);
+        tp.writeTaskFile(freshSession.getSessionId(), carriedTasks);
       } catch (e) {
         log.warn('[IPC] Failed to persist carry-over tasks:', e);
       }
@@ -2792,7 +2796,7 @@ function registerOrchestratorHandlers(): void {
       success: true,
       sessionId: freshSession.getSessionId(),
       cwd: nextCwd,
-      tasks: pendingTasks,
+      tasks: carriedTasks,
       ...getWorkspaceWorkflowSnapshot(),
     };
   });
@@ -6624,12 +6628,13 @@ function registerOrchestratorHandlers(): void {
         approvalFollowsToggle: true,
       };
 
+      const runSession = sessionManager;
       await selectedLoop.run(runOptions);
       if (breakdownSignal.aborted) {
         return { success: false, error: 'Breakdown cancelled by user' };
       }
 
-      const breakdownResult = getLastAssistantMessageText(sessionManager);
+      const breakdownResult = getLastAssistantMessageText(runSession);
       const subtaskMatches = breakdownResult.match(/^\d+\.\s+(.+)$/gm) || [];
       const newSubtasks = subtaskMatches.map((m: string) => m.replace(/^\d+\.\s+/, '').trim()).filter(Boolean);
       
@@ -7119,6 +7124,7 @@ function registerOrchestratorHandlers(): void {
       const approvalMode: import('./providers/types').ApprovalMode =
         autoApproveEnabled ? 'autoApproveAll' : 'destructiveReqConfirm';
 
+      const runSession = sessionManager;
       await selectedLoop.run({
         userMessage: researchContext,
         agentId: (options.agentId || 'manus') as AgentId,
@@ -7133,7 +7139,7 @@ function registerOrchestratorHandlers(): void {
         return { success: false, error: 'Research cancelled by user' };
       }
 
-      const researchText = getLastAssistantMessageText(sessionManager);
+      const researchText = getLastAssistantMessageText(runSession);
       
       for (const ticket of tickets) {
         if (ticket) system.addNote(ticket.id, `Autoresearch completed: ${options.prompt.slice(0, 80)}...`);

@@ -838,8 +838,17 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
         restoredDraftQueue: [],
         restoredDraftQueuesBySession: {},
       });
-      // Simulate a shifted prompt rejected with sessionMismatch before switch ack
+      // Active-session pushRestoredDraftForSession appends to visible restoredDraftQueue
       useOrchestratorStore.getState().pushRestoredDraftForSession('/plan shifted A', 'sess-A');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual(['/plan shifted A']);
+
+      // Reloading the SAME active session adopts undelivered pendingMessages instead of dropping them
+      await useOrchestratorStore.getState().loadSession('sess-A');
+      expect(useOrchestratorStore.getState().pendingMessages).toEqual([]);
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([
+        '/plan shifted A',
+        '/plan inspect A',
+      ]);
 
       // Switch workspace via setCwd -> isolates drafts to sess-A and refreshes templates atomically
       await useOrchestratorStore.getState().setCwd('/repo-b');
@@ -848,11 +857,16 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([]);
       expect(useOrchestratorStore.getState().availableTemplates[0]?.source).toBe('builtin');
 
-      // Returning to sess-A recovers both the shifted and unshifted undelivered plans
+      // Inactive-session pushRestoredDraftForSession stores under saved map without leaking into active sess-B
+      useOrchestratorStore.getState().pushRestoredDraftForSession('/plan late A', 'sess-A');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([]);
+
+      // Returning to sess-A recovers all preserved drafts
       await useOrchestratorStore.getState().loadSession('sess-A');
       expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([
         '/plan shifted A',
         '/plan inspect A',
+        '/plan late A',
       ]);
     } finally {
       (window.electronAPI as any).orchestratorLoadSession = prevLoad;

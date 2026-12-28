@@ -244,15 +244,13 @@ export class PromptTemplateRegistry {
           const existing = this.templates.get(template.name);
           if (!existing || existing.source === 'builtin' || (existing.source === 'user' && source === 'project')) {
             this.templates.set(template.name, template);
-            // If this custom template claims an alias that matches a built-in template's name
-            // (e.g. a custom workflow with `aliases: [plan]`), drop the shadowed built-in so
-            // exact-name lookup does not hijack the custom alias.
-            if (template.aliases?.length) {
-              for (const alias of template.aliases) {
-                for (const [key, candidate] of this.templates.entries()) {
-                  if (candidate.source === 'builtin' && key.toLowerCase() === alias) {
-                    this.templates.delete(key);
-                  }
+            // If this custom template claims `plan` as an alias, drop the newly added
+            // built-in `plan` template so existing custom aliases keep working without
+            // disturbing pre-existing guarded built-ins like `/land`.
+            if (template.aliases?.includes('plan')) {
+              for (const [key, candidate] of this.templates.entries()) {
+                if (candidate.source === 'builtin' && key.toLowerCase() === 'plan') {
+                  this.templates.delete(key);
                 }
               }
             }
@@ -306,6 +304,11 @@ export class PromptTemplateRegistry {
     const directLower = this.templates.get(lowered);
     if (directLower) return directLower;
     for (const template of this.templates.values()) {
+      if (template.name.toLowerCase() === lowered) {
+        return template;
+      }
+    }
+    for (const template of this.templates.values()) {
       if (template.aliases?.includes(lowered)) {
         return template;
       }
@@ -322,7 +325,7 @@ export class PromptTemplateRegistry {
     if (this.templates.has(template.name)) return;
     for (const existing of this.templates.values()) {
       if (existing.name.toLowerCase() === loweredName) return;
-      if (existing.aliases?.includes(loweredName)) return;
+      if (loweredName === 'plan' && existing.aliases?.includes('plan')) return;
     }
     this.templates.set(template.name, template);
   }
