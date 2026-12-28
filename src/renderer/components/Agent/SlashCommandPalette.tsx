@@ -165,10 +165,13 @@ export function isProtectedPlanInput(
 ): boolean {
   const trimmed = input.trimStart();
   if (!trimmed.startsWith('/')) return false;
-  const planSpec = knownCommands.find(
-    (entry) => (typeof entry === 'string' ? entry : entry.name).toLowerCase() === 'plan',
-  );
-  if (isCustomPlanOverride(planSpec)) return false;
+  const planTokenOwner = matchWorkflowCommand('plan', knownCommands);
+  if (
+    planTokenOwner &&
+    (planTokenOwner.name.toLowerCase() !== 'plan' || isCustomPlanOverride(planTokenOwner))
+  ) {
+    return false;
+  }
   if (/^\/plan(?:$|\s)/i.test(trimmed)) return true;
   return detectActiveWorkflowPrefix(trimmed, knownCommands)?.toLowerCase() === 'plan';
 }

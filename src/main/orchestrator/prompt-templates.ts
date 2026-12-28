@@ -244,6 +244,18 @@ export class PromptTemplateRegistry {
           const existing = this.templates.get(template.name);
           if (!existing || existing.source === 'builtin' || (existing.source === 'user' && source === 'project')) {
             this.templates.set(template.name, template);
+            // If this custom template claims an alias that matches a built-in template's name
+            // (e.g. a custom workflow with `aliases: [plan]`), drop the shadowed built-in so
+            // exact-name lookup does not hijack the custom alias.
+            if (template.aliases?.length) {
+              for (const alias of template.aliases) {
+                for (const [key, candidate] of this.templates.entries()) {
+                  if (candidate.source === 'builtin' && key.toLowerCase() === alias) {
+                    this.templates.delete(key);
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -306,9 +318,13 @@ export class PromptTemplateRegistry {
   }
 
   registerBuiltIn(template: PromptTemplate): void {
-    if (!this.templates.has(template.name)) {
-      this.templates.set(template.name, template);
+    const loweredName = template.name.toLowerCase();
+    if (this.templates.has(template.name)) return;
+    for (const existing of this.templates.values()) {
+      if (existing.name.toLowerCase() === loweredName) return;
+      if (existing.aliases?.includes(loweredName)) return;
     }
+    this.templates.set(template.name, template);
   }
 
   loadSpecKitTemplates(): void {

@@ -175,6 +175,36 @@ describe('expandSlashCommand', () => {
     const customNewline = expandSlashCommand('/plan\nmultiline body', templateRegistry, skillRegistry);
     expect(customNewline.matched).toBe(false);
   });
+
+  it('preserves a custom template owning alias `plan` over built-in /plan in both load orders', () => {
+    const projPromptsDir = path.join(tmpDir, '.vibe', 'prompts');
+    fs.mkdirSync(projPromptsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'my-planner.md'),
+      '---\ndescription: Custom aliased planner\naliases: [plan]\n---\nCustom planner: $ARGUMENTS',
+    );
+
+    // Order A: custom templates loaded BEFORE built-in workflow templates (normal main init order)
+    const regA = new PromptTemplateRegistry();
+    regA.loadFromDir(projPromptsDir, 'project');
+    regA.loadWorkflowTemplates();
+    expect(regA.get('plan')).toBeUndefined();
+    const resA = expandSlashCommand('/plan ship feature', regA, skillRegistry);
+    expect(resA.matched).toBe(true);
+    expect(resA.name).toBe('my-planner');
+    expect(resA.enforcePlanMode).toBeUndefined();
+    expect(resA.expanded).toContain('Custom planner: ship feature');
+
+    // Order B: built-in workflow templates loaded BEFORE custom templates
+    const regB = new PromptTemplateRegistry();
+    regB.loadWorkflowTemplates();
+    regB.loadFromDir(projPromptsDir, 'project');
+    expect(regB.get('plan')).toBeUndefined();
+    const resB = expandSlashCommand('/plan ship feature', regB, skillRegistry);
+    expect(resB.matched).toBe(true);
+    expect(resB.name).toBe('my-planner');
+    expect(resB.enforcePlanMode).toBeUndefined();
+  });
 });
 
 describe('SkillRegistry multi-file discovery, .agents/skills, jail, and read_skill_resource', () => {

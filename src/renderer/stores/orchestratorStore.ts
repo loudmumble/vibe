@@ -498,6 +498,8 @@ export interface OrchestratorState {
   pendingMessagesGeneration: number;
   /** True when the most recent sendMessage failed solely because main's runLock was still releasing. */
   lastSendWasBusy: boolean;
+  /** True when the most recent sendMessage was rejected because main switched sessions first. */
+  lastSendWasSessionMismatch: boolean;
   /** Monotonic counter incremented on abort() so in-flight deferred drains cannot re-queue after Stop. */
   abortEpoch: number;
   restoredInputDraft: string | null;
@@ -512,6 +514,7 @@ export interface OrchestratorState {
   clearPendingMessages: () => string[];
   consumeRestoredInputDraft: () => string | null;
   pushRestoredDraft: (draft: string) => void;
+  pushRestoredDraftForSession: (draft: string, sessionId: string | null) => void;
   consumeNextRestoredDraft: () => string | null;
   clearRestoredDraftQueue: () => void;
   /** Queued tool/path approval requests (managed in store so they survive panel unmount). */
@@ -799,6 +802,7 @@ const initialState = {
   pendingMessagesSessionId: null as string | null,
   pendingMessagesGeneration: 0,
   lastSendWasBusy: false,
+  lastSendWasSessionMismatch: false,
   abortEpoch: 0,
   restoredInputDraft: null as string | null,
   restoredDraftQueue: [] as string[],
@@ -813,6 +817,8 @@ const initialState = {
 function swapRestoredDraftQueue(
   s: {
     activeSessionId: string | null;
+    pendingMessages?: string[];
+    pendingMessagesSessionId?: string | null;
     restoredDraftQueue: string[];
     restoredDraftQueuesBySession: Record<string, string[]>;
   },
@@ -826,8 +832,16 @@ function swapRestoredDraftQueue(
   }
   const bySession = { ...s.restoredDraftQueuesBySession };
   if (s.activeSessionId) {
-    if (s.restoredDraftQueue.length > 0) {
-      bySession[s.activeSessionId] = s.restoredDraftQueue;
+    const existingSaved = bySession[s.activeSessionId] ?? [];
+    const undelivered =
+      s.pendingMessages &&
+      s.pendingMessages.length > 0 &&
+      s.pendingMessagesSessionId === s.activeSessionId
+        ? s.pendingMessages
+        : [];
+    const outgoingDrafts = [...existingSaved, ...s.restoredDraftQueue, ...undelivered];
+    if (outgoingDrafts.length > 0) {
+      bySession[s.activeSessionId] = outgoingDrafts;
     } else {
       delete bySession[s.activeSessionId];
     }
@@ -1189,6 +1203,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     set((s) => ({
       isRunning: true,
       lastSendWasBusy: false,
+      lastSendWasSessionMismatch: false,
       currentRequestId: requestId,
       streamingText: '',
       streamingThoughts: '',
@@ -1241,14 +1256,15 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       if (promptResult && promptResult.success === false) {
         const errMessage = promptResult.error || 'Failed to start orchestrator run';
         const isBusyRejection =
-          Boolean((promptResult as { busy?: boolean }).busy) ||
+          Boolean(promptResult.busy) ||
           errMessage === 'Agent loop already running';
-        const isSessionMismatch = Boolean((promptResult as { sessionMismatch?: boolean }).sessionMismatch);
+        const isSessionMismatch = Boolean(promptResult.sessionMismatch);
         clearStreamBuffer();
         if (options?.quietOnBusy && isBusyRejection) {
           set((s) => ({
             isRunning: false,
             lastSendWasBusy: true,
+            lastSendWasSessionMismatch: false,
             currentRequestId: null,
             streamingText: '',
             streamingThoughts: '',
@@ -1260,6 +1276,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           set((s) => ({
             isRunning: false,
             lastSendWasBusy: false,
+            lastSendWasSessionMismatch: true,
             currentRequestId: null,
             streamingText: '',
             streamingThoughts: '',
@@ -1270,6 +1287,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         set((s) => ({
           isRunning: false,
           lastSendWasBusy: false,
+          lastSendWasSessionMismatch: false,
           currentRequestId: null,
           streamingText: '',
           streamingThoughts: '',
@@ -1374,6 +1392,24 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   pushRestoredDraft: (draft: string) => {
     if (!draft.trim()) return;
     set((s) => ({ restoredDraftQueue: [...s.restoredDraftQueue, draft] }));
+  },
+
+  pushRestoredDraftForSession: (draft: string, sessionId: string | null) => {
+    if (!draft.trim()) return;
+    set((s) => {
+      if (!sessionId) {
+        return { restoredDraftQueue: [...s.restoredDraftQueue, draft] };
+      }
+      // Always store under the originating session's saved map so a session switch
+      // in progress (or already acknowledged) cannot surface this draft in another session.
+      const prev = s.restoredDraftQueuesBySession[sessionId] ?? [];
+      return {
+        restoredDraftQueuesBySession: {
+          ...s.restoredDraftQueuesBySession,
+          [sessionId]: [...prev, draft],
+        },
+      };
+    });
   },
 
   consumeNextRestoredDraft: () => {
@@ -1535,11 +1571,17 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         const recentProjects = nextCwd
           ? [nextCwd, ...get().recentProjects.filter((p) => p !== nextCwd)].slice(0, 12)
           : get().recentProjects;
+        const nextTemplates = Array.isArray((result as { templates?: unknown }).templates)
+          ? ((result as { templates?: PromptTemplateInfo[] }).templates)
+          : undefined;
+        const nextSkills = Array.isArray((result as { skills?: unknown }).skills)
+          ? ((result as { skills?: SkillInfo[] }).skills)
+          : undefined;
         // Preserve pendingApprovals across session switches so any active wait in
         // approval-gate.ts remains answerable until resolved or cancelled by main.
-        // Clear pendingMessages so deferred prompts bound to the previous session
-        // cannot fire into the newly selected session, while retaining cancelled
-        // drafts per session so returning to the origin recovers them.
+        // Move undelivered pendingMessages for the outgoing session into its saved
+        // draft queue so returning to the origin recovers them without leaking into
+        // the newly selected session.
         set((s) => ({
           activeSessionId: sessionId,
           cwd: nextCwd,
@@ -1553,6 +1595,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           pendingMessagesSessionId: null,
           pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
           ...swapRestoredDraftQueue(s, sessionId),
+          ...(nextTemplates !== undefined ? { availableTemplates: nextTemplates } : {}),
+          ...(nextSkills !== undefined ? { loadedSkills: nextSkills } : {}),
           sessionCostUsd: 0,
           sessionCacheSavingsUsd: 0,
           sessionCacheReadTokens: 0,
@@ -1560,6 +1604,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           latestAuditReport: null,
           throughput: null,
         }));
+        if (nextTemplates === undefined) void get().loadTemplates();
+        if (nextSkills === undefined) void get().loadSkills();
         get().loadSessionContext();
       }
     } catch (err: unknown) {
@@ -1579,6 +1625,12 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           ? [nextCwd, ...get().recentProjects.filter((p) => p !== nextCwd)].slice(0, 12)
           : get().recentProjects;
         const nextSessionId = result.sessionId ?? null;
+        const nextTemplates = Array.isArray((result as { templates?: unknown }).templates)
+          ? ((result as { templates?: PromptTemplateInfo[] }).templates)
+          : undefined;
+        const nextSkills = Array.isArray((result as { skills?: unknown }).skills)
+          ? ((result as { skills?: SkillInfo[] }).skills)
+          : undefined;
         // Preserve pendingApprovals across newSession so open approval waits stay answerable.
         set((s) => ({
           activeSessionId: nextSessionId,
@@ -1594,6 +1646,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           pendingMessagesSessionId: null,
           pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
           ...swapRestoredDraftQueue(s, nextSessionId),
+          ...(nextTemplates !== undefined ? { availableTemplates: nextTemplates } : {}),
+          ...(nextSkills !== undefined ? { loadedSkills: nextSkills } : {}),
           sessionCostUsd: 0,
           sessionCacheSavingsUsd: 0,
           sessionCacheReadTokens: 0,
@@ -1601,6 +1655,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           latestAuditReport: null,
           throughput: null,
         }));
+        if (nextTemplates === undefined) void get().loadTemplates();
+        if (nextSkills === undefined) void get().loadSkills();
         get().loadSessions();
       }
     } catch (err: unknown) {
@@ -1613,8 +1669,22 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       const result = await window.electronAPI.orchestratorClearSessions();
       if (result.success) {
         clearStreamBuffer();
+        let nextSessionId: string | null =
+          typeof (result as { sessionId?: unknown }).sessionId === 'string' &&
+          (result as { sessionId?: string }).sessionId!.length > 0
+            ? (result as { sessionId: string }).sessionId
+            : null;
+        if (!nextSessionId) {
+          try {
+            const stateRes = await window.electronAPI.orchestratorState?.();
+            if (stateRes?.success && typeof stateRes.state?.activeSession === 'string') {
+              nextSessionId = stateRes.state.activeSession;
+            }
+          } catch (_e: unknown) { void _e; }
+        }
         // Preserve pendingApprovals so active approval waits remain answerable.
         set((s) => ({
+          activeSessionId: nextSessionId,
           sessions: [],
           messages: [],
           toolCalls: [],
@@ -1902,8 +1972,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
 
   loadSkills: async () => {
     try {
-      const result = await window.electronAPI.orchestratorSkills();
-      if (result.success) {
+      const result = await window.electronAPI?.orchestratorSkills?.();
+      if (result?.success) {
         set({ loadedSkills: result.skills ?? [] });
       }
     } catch (err: unknown) {
@@ -1913,8 +1983,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
 
   loadTemplates: async () => {
     try {
-      const result = await window.electronAPI.orchestratorTemplates();
-      if (result.success) {
+      const result = await window.electronAPI?.orchestratorTemplates?.();
+      if (result?.success) {
         set({ availableTemplates: result.templates ?? [] });
       }
     } catch (err: unknown) {
@@ -2972,11 +3042,29 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           ? [resolved, ...get().recentProjects.filter((p) => p !== resolved)].slice(0, 12)
           : get().recentProjects;
         const sessionId = (result as { sessionId?: string }).sessionId;
-        set({
+        const nextTemplates = Array.isArray((result as { templates?: unknown }).templates)
+          ? ((result as { templates?: PromptTemplateInfo[] }).templates)
+          : undefined;
+        const nextSkills = Array.isArray((result as { skills?: unknown }).skills)
+          ? ((result as { skills?: SkillInfo[] }).skills)
+          : undefined;
+        set((s) => ({
           cwd: resolved,
           recentProjects,
-          ...(sessionId ? { activeSessionId: sessionId } : {}),
-        });
+          ...(sessionId
+            ? {
+                activeSessionId: sessionId,
+                pendingMessages: [],
+                pendingMessagesSessionId: null,
+                pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+                ...swapRestoredDraftQueue(s, sessionId),
+              }
+            : {}),
+          ...(nextTemplates !== undefined ? { availableTemplates: nextTemplates } : {}),
+          ...(nextSkills !== undefined ? { loadedSkills: nextSkills } : {}),
+        }));
+        if (nextTemplates === undefined) void get().loadTemplates();
+        if (nextSkills === undefined) void get().loadSkills();
       }
     } catch (err: unknown) {
       log.error('Failed to set cwd:', err);

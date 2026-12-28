@@ -467,6 +467,42 @@ function rebuildAgentLoop(): void {
   });
 }
 
+function getWorkspaceWorkflowSnapshot(): {
+  templates?: Array<Record<string, unknown>>;
+  skills?: Array<Record<string, unknown>>;
+} {
+  return {
+    ...(templateRegistry
+      ? {
+          templates: templateRegistry.list().map((t) => ({
+            name: t.name,
+            description: t.description,
+            source: t.source,
+            category: t.category,
+            composerButton: t.composerButton,
+            hotkey: t.hotkey,
+            aliases: t.aliases,
+          })),
+        }
+      : {}),
+    ...(skillRegistry
+      ? {
+          skills: skillRegistry.list().map((s) => ({
+            name: s.name,
+            description: s.description,
+            source: s.source,
+            category: s.category,
+            composerButton: s.composerButton,
+            hotkey: s.hotkey,
+            aliases: s.aliases,
+            disableModelInvocation: s.disableModelInvocation,
+            resources: s.resources,
+          })),
+        }
+      : {}),
+  };
+}
+
 // ─── Initialization ──────────────────────────────────────────────────────────
 
 export async function initializeOrchestrator(
@@ -1212,6 +1248,7 @@ function registerOrchestratorHandlers(): void {
           error: 'Active session changed before prompt was accepted',
         };
       }
+      const runSession = sessionManager;
       const selectedLoop = orchestratorManager.getEngine(engine);
       if (!selectedLoop) {
         return { success: false, error: 'Engine not available: ' + engine };
@@ -1552,12 +1589,12 @@ function registerOrchestratorHandlers(): void {
         if (wasAborted && orchestratorCwd) {
           try {
             const tp = new TaskPersistence(orchestratorCwd);
-            const sid = sessionManager.getSessionId();
+            const sid = runSession.getSessionId();
             const current = await tp.readTaskFile(sid);
             if (current && current.some(t => t.status === 'in_progress')) {
               const updated = current.map(t => t.status === 'in_progress' ? { ...t, status: 'aborted' as const } : t);
               tp.writeTaskFile(sid, updated);
-              sessionManager.appendCustom('task_state', updated);
+              runSession.appendCustom('task_state', updated);
               if (orchestratorWindow && !orchestratorWindow.isDestroyed()) {
                 orchestratorWindow.webContents.send('orchestrator:stream', { type: 'task_update', requestId, tasks: updated });
               }
@@ -2484,7 +2521,7 @@ function registerOrchestratorHandlers(): void {
       rebuildAgentLoop();
 
       log.info(`[orchestrator:clear-sessions] Cleared ${filesRemoved} files, ${dbRemoved} DB rows`);
-      return { success: true, filesRemoved, dbRemoved };
+      return { success: true, sessionId: sessionManager.getSessionId(), filesRemoved, dbRemoved };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[orchestrator:clear-sessions] Error:', msg);
@@ -2631,7 +2668,11 @@ function registerOrchestratorHandlers(): void {
         }
         rebuildAgentLoop();
 
-        return { success: true, cwd: sessionManager.getCwd() || orchestratorCwd };
+        return {
+          success: true,
+          cwd: sessionManager.getCwd() || orchestratorCwd,
+          ...getWorkspaceWorkflowSnapshot(),
+        };
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         log.error('[orchestrator:load-session] Error:', msg);
@@ -2716,24 +2757,44 @@ function registerOrchestratorHandlers(): void {
         sessionManager.setSessionDb(sessionDb);
       }
       rebuildAgentLoop();
-      return { success: true, sessionId: sessionManager.getSessionId(), cwd: synced.cwd, tasks: [] };
+      return {
+        success: true,
+        sessionId: sessionManager.getSessionId(),
+        cwd: synced.cwd,
+        tasks: [],
+        ...getWorkspaceWorkflowSnapshot(),
+      };
     }
 
-    sm.newSession();
+    // Create a fresh SessionManager instance instead of resetting `sm` in place so any
+    // in-flight turn bound to `sm` keeps writing only to its originating session.
+    const nextCwd = orchestratorCwd || sm.getCwd();
+    const freshSession = SessionManager.create(nextCwd, SESSIONS_DIR);
+    if (sessionDb) {
+      freshSession.setSessionDb(sessionDb);
+    }
+    sessionManager = freshSession;
+    rebuildAgentLoop();
 
     // Inject pending tasks into the new session so they persist across sessions
     if (pendingTasks.length > 0) {
-      sm.appendCustom('task_state', pendingTasks);
+      freshSession.appendCustom('task_state', pendingTasks);
       try {
         const { TaskPersistence } = require('./task-persistence');
-        const tp = new TaskPersistence(orchestratorCwd!);
-        tp.writeTaskFile(sm.getSessionId(), pendingTasks);
+        const tp = new TaskPersistence(nextCwd);
+        tp.writeTaskFile(freshSession.getSessionId(), pendingTasks);
       } catch (e) {
         log.warn('[IPC] Failed to persist carry-over tasks:', e);
       }
     }
 
-    return { success: true, sessionId: sm.getSessionId(), cwd: orchestratorCwd, tasks: pendingTasks };
+    return {
+      success: true,
+      sessionId: freshSession.getSessionId(),
+      cwd: nextCwd,
+      tasks: pendingTasks,
+      ...getWorkspaceWorkflowSnapshot(),
+    };
   });
 
   // ── orchestrator:fork-session ──────────────────────────────────────────
@@ -4304,7 +4365,12 @@ function registerOrchestratorHandlers(): void {
       rebuildAgentLoop();
 
       log.info('[orchestrator] CWD changed to ' + resolvedCwd);
-      return { success: true, cwd: resolvedCwd, sessionId: sessionManager.getSessionId() };
+      return {
+        success: true,
+        cwd: resolvedCwd,
+        sessionId: sessionManager.getSessionId(),
+        ...getWorkspaceWorkflowSnapshot(),
+      };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       log.error('[orchestrator:set-cwd] Error:', msg);

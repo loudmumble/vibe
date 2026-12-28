@@ -755,6 +755,7 @@ export const OrchestratorPanel: React.FC<{
   const clearPendingMessages       = useOrchestratorStore(s => s.clearPendingMessages);
   const consumeRestoredInputDraft  = useOrchestratorStore(s => s.consumeRestoredInputDraft);
   const pushRestoredDraft          = useOrchestratorStore(s => s.pushRestoredDraft);
+  const pushRestoredDraftForSession = useOrchestratorStore(s => s.pushRestoredDraftForSession);
   const consumeNextRestoredDraft   = useOrchestratorStore(s => s.consumeNextRestoredDraft);
   const clearRestoredDraftQueue    = useOrchestratorStore(s => s.clearRestoredDraftQueue);
   const pendingApprovals           = useOrchestratorStore(s => s.pendingApprovals);
@@ -1575,8 +1576,14 @@ useEffect(() => {
           expectedSessionId: originSessionId ?? undefined,
         });
         const afterStore = useOrchestratorStore.getState();
+        if (!started && afterStore.lastSendWasSessionMismatch) {
+          pushRestoredDraftForSession(next, originSessionId);
+          drainingPendingRef.current = false;
+          return;
+        }
         if (!started && afterStore.lastSendWasBusy) {
           if (afterStore.activeSessionId !== originSessionId) {
+            pushRestoredDraftForSession(next, originSessionId);
             drainingPendingRef.current = false;
             return;
           }
@@ -1646,6 +1653,7 @@ useEffect(() => {
     shiftPendingMessage,
     unshiftPendingMessage,
     pushRestoredDraft,
+    pushRestoredDraftForSession,
     orchSendMessage,
   ]);
 
@@ -3879,7 +3887,7 @@ useEffect(() => {
                                     <span className="font-mono text-[11px] font-semibold text-mauve">
                                       /{item.name}
                                     </span>
-                                    {item.name.toLowerCase() === 'plan' && (
+                                    {item.kind === 'template' && item.source === 'builtin' && item.name.toLowerCase() === 'plan' && (
                                       <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
                                         read-only
                                       </span>

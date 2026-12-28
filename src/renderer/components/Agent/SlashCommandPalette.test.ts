@@ -99,5 +99,11 @@ describe('SlashCommandPalette helpers', () => {
     expect(isProtectedPlanInput('/p mutate docs', customOverrideSpecs)).toBe(false);
     expect(detectActiveWorkflowPrefix('/plan\nmultiline', customOverrideSpecs)).toBeNull();
     expect(detectActiveWorkflowPrefix('/plan mutate docs', customOverrideSpecs)).toBe('plan');
+
+    // A custom template named something else that owns `plan` as an alias is also not built-in Plan Mode
+    const customAliasedOwner = [
+      { name: 'my-planner', aliases: ['plan'], source: 'project', kind: 'template' as const },
+    ];
+    expect(isProtectedPlanInput('/plan ship feature', customAliasedOwner)).toBe(false);
   });
 });

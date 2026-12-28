@@ -808,9 +808,116 @@ describe('orchestratorStore — cached-token cost formula (D-12/D-13) & approval
       const s = useOrchestratorStore.getState();
       expect(s.isRunning).toBe(false);
       expect(s.lastSendWasBusy).toBe(false);
+      expect(s.lastSendWasSessionMismatch).toBe(true);
       expect(s.messages).toHaveLength(0);
     } finally {
       (window.electronAPI as any).orchestratorPrompt = prevPrompt;
+    }
+  });
+
+  it('preserves undelivered pending prompts and session-mismatch drafts per session across loadSession and setCwd', async () => {
+    const prevLoad = (window.electronAPI as any).orchestratorLoadSession;
+    const prevCtx = (window.electronAPI as any).orchestratorSessionCtx;
+    const prevSetCwd = (window.electronAPI as any).orchestratorSetCwd;
+    (window.electronAPI as any).orchestratorLoadSession = vi.fn().mockResolvedValue({ success: true, cwd: '/repo-a' });
+    (window.electronAPI as any).orchestratorSessionCtx = vi.fn().mockResolvedValue({ success: true, context: { messages: [] } });
+    (window.electronAPI as any).orchestratorSetCwd = vi.fn().mockResolvedValue({
+      success: true,
+      cwd: '/repo-b',
+      sessionId: 'sess-B',
+      templates: [{ name: 'plan', description: 'Built-in plan', source: 'builtin', category: 'design' }],
+      skills: [],
+    });
+    try {
+      useOrchestratorStore.setState({
+        activeSessionId: 'sess-A',
+        cwd: '/repo-a',
+        availableTemplates: [{ name: 'plan', description: 'Custom plan', source: 'project', category: 'custom' }],
+        pendingMessages: ['/plan inspect A'],
+        pendingMessagesSessionId: 'sess-A',
+        restoredDraftQueue: [],
+        restoredDraftQueuesBySession: {},
+      });
+      // Simulate a shifted prompt rejected with sessionMismatch before switch ack
+      useOrchestratorStore.getState().pushRestoredDraftForSession('/plan shifted A', 'sess-A');
+
+      // Switch workspace via setCwd -> isolates drafts to sess-A and refreshes templates atomically
+      await useOrchestratorStore.getState().setCwd('/repo-b');
+      expect(useOrchestratorStore.getState().activeSessionId).toBe('sess-B');
+      expect(useOrchestratorStore.getState().pendingMessages).toEqual([]);
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([]);
+      expect(useOrchestratorStore.getState().availableTemplates[0]?.source).toBe('builtin');
+
+      // Returning to sess-A recovers both the shifted and unshifted undelivered plans
+      await useOrchestratorStore.getState().loadSession('sess-A');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual([
+        '/plan shifted A',
+        '/plan inspect A',
+      ]);
+    } finally {
+      (window.electronAPI as any).orchestratorLoadSession = prevLoad;
+      (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
+      (window.electronAPI as any).orchestratorSetCwd = prevSetCwd;
+    }
+  });
+
+  it('refreshes templates on loadSession so Stop classifies built-in /plan correctly after leaving a custom-plan workspace', async () => {
+    const prevLoad = (window.electronAPI as any).orchestratorLoadSession;
+    const prevCtx = (window.electronAPI as any).orchestratorSessionCtx;
+    const prevClear = (window.electronAPI as any).orchestratorClearQueuedMessages;
+    const prevAbort = (window.electronAPI as any).orchestratorAbort;
+    (window.electronAPI as any).orchestratorLoadSession = vi.fn().mockResolvedValue({
+      success: true,
+      cwd: '/repo-builtin',
+      templates: [{ name: 'plan', description: 'Built-in plan', source: 'builtin', category: 'design' }],
+      skills: [],
+    });
+    (window.electronAPI as any).orchestratorSessionCtx = vi.fn().mockResolvedValue({ success: true, context: { messages: [] } });
+    (window.electronAPI as any).orchestratorClearQueuedMessages = vi.fn().mockResolvedValue({ success: true });
+    (window.electronAPI as any).orchestratorAbort = vi.fn().mockResolvedValue({ success: true });
+    try {
+      // Start in a workspace with a custom project `plan` template
+      useOrchestratorStore.setState({
+        activeSessionId: 'sess-custom',
+        availableTemplates: [{ name: 'plan', description: 'Custom', source: 'project', category: 'custom' }],
+        loadedSkills: [],
+      });
+      // Switch to a workspace using built-in `/plan`
+      await useOrchestratorStore.getState().loadSession('sess-builtin');
+      expect(useOrchestratorStore.getState().availableTemplates[0]?.source).toBe('builtin');
+
+      useOrchestratorStore.setState({
+        pendingMessages: ['ordinary follow-up', '/plan read-only audit'],
+        pendingMessagesSessionId: 'sess-builtin',
+        restoredInputDraft: null,
+        restoredDraftQueue: [],
+      });
+      await useOrchestratorStore.getState().abort();
+      expect(useOrchestratorStore.getState().restoredInputDraft).toBe('ordinary follow-up');
+      expect(useOrchestratorStore.getState().restoredDraftQueue).toEqual(['/plan read-only audit']);
+    } finally {
+      (window.electronAPI as any).orchestratorLoadSession = prevLoad;
+      (window.electronAPI as any).orchestratorSessionCtx = prevCtx;
+      (window.electronAPI as any).orchestratorClearQueuedMessages = prevClear;
+      (window.electronAPI as any).orchestratorAbort = prevAbort;
+    }
+  });
+
+  it('updates activeSessionId to the replacement session ID after clearSessions', async () => {
+    const prevClear = (window.electronAPI as any).orchestratorClearSessions;
+    const prevSessions = (window.electronAPI as any).orchestratorSessions;
+    (window.electronAPI as any).orchestratorClearSessions = vi.fn().mockResolvedValue({
+      success: true,
+      sessionId: 'sess-fresh-99',
+    });
+    (window.electronAPI as any).orchestratorSessions = vi.fn().mockResolvedValue({ success: true, sessions: [] });
+    try {
+      useOrchestratorStore.setState({ activeSessionId: 'sess-old-1' });
+      await useOrchestratorStore.getState().clearSessions();
+      expect(useOrchestratorStore.getState().activeSessionId).toBe('sess-fresh-99');
+    } finally {
+      (window.electronAPI as any).orchestratorClearSessions = prevClear;
+      (window.electronAPI as any).orchestratorSessions = prevSessions;
     }
   });
 });
