@@ -2,6 +2,7 @@ import { isCompletion } from '../utils/taskCompletion';
 import { create } from 'zustand';
 import { logger } from '../utils/logger';
 import { useAIStore } from './aiStore';
+import { buildSlashCommandItems, isProtectedPlanInput } from '../components/Agent/SlashCommandPalette';
 
 const MAX_RENDERER_MESSAGES = 500;
 import type {
@@ -487,15 +488,35 @@ export interface OrchestratorState {
     images?: Array<{ media_type: string; data: string }>,
     attachments?: MultimodalAttachment[],
     skydive?: { id: string; speech: string },
+    options?: { quietOnBusy?: boolean; expectedSessionId?: string | null },
   ) => Promise<boolean>;
   abort: () => Promise<void>;
   pendingMessages: string[];
+  /** Session ID that owns pendingMessages so deferred prompts never fire into a different session. */
+  pendingMessagesSessionId: string | null;
+  /** Monotonic counter incremented whenever pendingMessages is explicitly cleared or invalidated. */
+  pendingMessagesGeneration: number;
+  /** True when the most recent sendMessage failed solely because main's runLock was still releasing. */
+  lastSendWasBusy: boolean;
+  /** True when the most recent sendMessage was rejected because main switched sessions first. */
+  lastSendWasSessionMismatch: boolean;
+  /** Monotonic counter incremented on abort() so in-flight deferred drains cannot re-queue after Stop. */
+  abortEpoch: number;
   restoredInputDraft: string | null;
+  /** Additional cancelled drafts kept separate when Stop interrupts mixed ordinary and /plan messages. */
+  restoredDraftQueue: string[];
+  /** Per-session saved cancelled draft queues so switching sessions preserves recoverable work. */
+  restoredDraftQueuesBySession: Record<string, string[]>;
   enqueuePendingMessage: (msg: string) => void;
+  unshiftPendingMessage: (msg: string, expectedSessionId: string | null) => void;
   removePendingMessageByText: (msg: string) => void;
   shiftPendingMessage: () => string | undefined;
   clearPendingMessages: () => string[];
   consumeRestoredInputDraft: () => string | null;
+  pushRestoredDraft: (draft: string) => void;
+  pushRestoredDraftForSession: (draft: string, sessionId: string | null) => void;
+  consumeNextRestoredDraft: () => string | null;
+  clearRestoredDraftQueue: () => void;
   /** Queued tool/path approval requests (managed in store so they survive panel unmount). */
   pendingApprovals: PendingApprovalRequest[];
   /** Latest model read (prefill) & write (decode) throughput telemetry */
@@ -778,13 +799,64 @@ const initialState = {
   isGraphifyBuilding: false,
   // Pending message queue (shared so App Emergency Stop & OrchestratorPanel Stop both clear it)
   pendingMessages: [] as string[],
+  pendingMessagesSessionId: null as string | null,
+  pendingMessagesGeneration: 0,
+  lastSendWasBusy: false,
+  lastSendWasSessionMismatch: false,
+  abortEpoch: 0,
   restoredInputDraft: null as string | null,
+  restoredDraftQueue: [] as string[],
+  restoredDraftQueuesBySession: {} as Record<string, string[]>,
   // Pending approval requests (persists across panel unmount/mode switch)
   pendingApprovals: [] as PendingApprovalRequest[],
   // Latest model read/write throughput telemetry
   throughput: null as ModelThroughput | null,
   cacheClock: null,
 };
+
+function swapRestoredDraftQueue(
+  s: {
+    activeSessionId: string | null;
+    pendingMessages?: string[];
+    pendingMessagesSessionId?: string | null;
+    restoredDraftQueue: string[];
+    restoredDraftQueuesBySession: Record<string, string[]>;
+  },
+  nextSessionId: string | null,
+): { restoredDraftQueue: string[]; restoredDraftQueuesBySession: Record<string, string[]> } {
+  const undelivered =
+    s.activeSessionId &&
+    s.pendingMessages &&
+    s.pendingMessages.length > 0 &&
+    s.pendingMessagesSessionId === s.activeSessionId
+      ? s.pendingMessages
+      : [];
+  if (s.activeSessionId === nextSessionId) {
+    return {
+      restoredDraftQueue:
+        undelivered.length > 0
+          ? [...s.restoredDraftQueue, ...undelivered]
+          : s.restoredDraftQueue,
+      restoredDraftQueuesBySession: s.restoredDraftQueuesBySession,
+    };
+  }
+  const bySession = { ...s.restoredDraftQueuesBySession };
+  if (s.activeSessionId) {
+    const existingSaved = bySession[s.activeSessionId] ?? [];
+    const outgoingDrafts = [...existingSaved, ...s.restoredDraftQueue, ...undelivered];
+    if (outgoingDrafts.length > 0) {
+      bySession[s.activeSessionId] = outgoingDrafts;
+    } else {
+      delete bySession[s.activeSessionId];
+    }
+  }
+  const restored = nextSessionId ? (bySession[nextSessionId] ?? []) : [];
+  if (nextSessionId) delete bySession[nextSessionId];
+  return {
+    restoredDraftQueue: restored,
+    restoredDraftQueuesBySession: bySession,
+  };
+}
 
 export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   // ── RAF-Coalesced Streaming Buffer ────────────────────────────────────────
@@ -1111,6 +1183,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     images?: Array<{ media_type: string; data: string }>,
     attachments?: MultimodalAttachment[],
     skydive?: { id: string; speech: string },
+    options?: { quietOnBusy?: boolean; expectedSessionId?: string | null },
   ) => {
     const { activeAgent, isRunning } = get();
     if (isRunning || (skydive && get().activeEngine !== 'pi')) return false;
@@ -1133,6 +1206,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     clearStreamBuffer();
     set((s) => ({
       isRunning: true,
+      lastSendWasBusy: false,
+      lastSendWasSessionMismatch: false,
       currentRequestId: requestId,
       streamingText: '',
       streamingThoughts: '',
@@ -1157,13 +1232,16 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         systemPromptOverride = useAIStore.getState().systemPrompt || undefined;
       } catch (_e: unknown) { void _e; }
 
-      const extraOptions = skydive ? { skydive } :
-        get().webSearchEnabled || get().planMode || get().autoAuditEnabled || (attachments && attachments.length > 0)
+      const expectedSessionId = options?.expectedSessionId || undefined;
+      const extraOptions = skydive
+        ? { skydive, ...(expectedSessionId ? { expectedSessionId } : {}) }
+        : get().webSearchEnabled || get().planMode || get().autoAuditEnabled || (attachments && attachments.length > 0) || expectedSessionId
           ? {
               enableWebSearch: get().webSearchEnabled || undefined,
               planMode: get().planMode || undefined,
               autoAudit: get().autoAuditEnabled || undefined,
               attachments: attachments && attachments.length > 0 ? (attachments as unknown as Array<Record<string, unknown>>) : undefined,
+              ...(expectedSessionId ? { expectedSessionId } : {}),
             }
           : undefined;
 
@@ -1181,9 +1259,39 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       );
       if (promptResult && promptResult.success === false) {
         const errMessage = promptResult.error || 'Failed to start orchestrator run';
+        const isBusyRejection =
+          Boolean(promptResult.busy) ||
+          errMessage === 'Agent loop already running';
+        const isSessionMismatch = Boolean(promptResult.sessionMismatch);
         clearStreamBuffer();
+        if (options?.quietOnBusy && isBusyRejection) {
+          set((s) => ({
+            isRunning: false,
+            lastSendWasBusy: true,
+            lastSendWasSessionMismatch: false,
+            currentRequestId: null,
+            streamingText: '',
+            streamingThoughts: '',
+            messages: s.messages.filter((m) => m.id !== requestId),
+          }));
+          return false;
+        }
+        if (isSessionMismatch) {
+          set((s) => ({
+            isRunning: false,
+            lastSendWasBusy: false,
+            lastSendWasSessionMismatch: true,
+            currentRequestId: null,
+            streamingText: '',
+            streamingThoughts: '',
+            messages: s.messages.filter((m) => m.id !== requestId),
+          }));
+          return false;
+        }
         set((s) => ({
           isRunning: false,
+          lastSendWasBusy: false,
+          lastSendWasSessionMismatch: false,
           currentRequestId: null,
           streamingText: '',
           streamingThoughts: '',
@@ -1205,6 +1313,7 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       clearStreamBuffer();
       set({
         isRunning: false,
+        lastSendWasBusy: false,
         currentRequestId: null,
         streamingText: '',
         streamingThoughts: '',
@@ -1221,18 +1330,36 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   enqueuePendingMessage: (msg: string) => {
-    set((s) => ({ pendingMessages: [...s.pendingMessages, msg] }));
+    set((s) => {
+      const sameSession = s.pendingMessages.length === 0 || s.pendingMessagesSessionId === s.activeSessionId;
+      return {
+        pendingMessages: sameSession ? [...s.pendingMessages, msg] : [msg],
+        pendingMessagesSessionId: s.activeSessionId,
+      };
+    });
+  },
+
+  unshiftPendingMessage: (msg: string, expectedSessionId: string | null) => {
+    set((s) => {
+      if (s.activeSessionId !== expectedSessionId) return s;
+      return {
+        pendingMessages: [msg, ...s.pendingMessages],
+        pendingMessagesSessionId: expectedSessionId,
+      };
+    });
   },
 
   removePendingMessageByText: (msg: string) => {
     set((s) => {
       const idx = s.pendingMessages.indexOf(msg);
       if (idx === -1) return s;
+      const next = [
+        ...s.pendingMessages.slice(0, idx),
+        ...s.pendingMessages.slice(idx + 1),
+      ];
       return {
-        pendingMessages: [
-          ...s.pendingMessages.slice(0, idx),
-          ...s.pendingMessages.slice(idx + 1),
-        ],
+        pendingMessages: next,
+        pendingMessagesSessionId: next.length > 0 ? s.pendingMessagesSessionId : null,
       };
     });
   },
@@ -1241,13 +1368,20 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     const current = get().pendingMessages;
     if (current.length === 0) return undefined;
     const [next, ...rest] = current;
-    set({ pendingMessages: rest });
+    set({
+      pendingMessages: rest,
+      pendingMessagesSessionId: rest.length > 0 ? get().pendingMessagesSessionId : null,
+    });
     return next;
   },
 
   clearPendingMessages: () => {
     const current = get().pendingMessages;
-    set({ pendingMessages: [] });
+    set((s) => ({
+      pendingMessages: [],
+      pendingMessagesSessionId: null,
+      pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+    }));
     return current;
   },
 
@@ -1257,6 +1391,39 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       set({ restoredInputDraft: null });
     }
     return draft;
+  },
+
+  pushRestoredDraft: (draft: string) => {
+    if (!draft.trim()) return;
+    set((s) => ({ restoredDraftQueue: [...s.restoredDraftQueue, draft] }));
+  },
+
+  pushRestoredDraftForSession: (draft: string, sessionId: string | null) => {
+    if (!draft.trim()) return;
+    set((s) => {
+      if (!sessionId || sessionId === s.activeSessionId) {
+        return { restoredDraftQueue: [...s.restoredDraftQueue, draft] };
+      }
+      const prev = s.restoredDraftQueuesBySession[sessionId] ?? [];
+      return {
+        restoredDraftQueuesBySession: {
+          ...s.restoredDraftQueuesBySession,
+          [sessionId]: [...prev, draft],
+        },
+      };
+    });
+  },
+
+  consumeNextRestoredDraft: () => {
+    const current = get().restoredDraftQueue;
+    if (current.length === 0) return null;
+    const [next, ...rest] = current;
+    set({ restoredDraftQueue: rest });
+    return next;
+  },
+
+  clearRestoredDraftQueue: () => {
+    set({ restoredDraftQueue: [] });
   },
 
   respondApproval: (
@@ -1280,18 +1447,45 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
   },
 
   abort: async () => {
-    // Clear any queued follow-up messages BEFORE aborting so neither the main
-    // loop nor OrchestratorPanel's auto-drain effect can restart the agent after Stop.
-    const queued = get().pendingMessages;
-    if (queued.length > 0) {
+    // Bump abortEpoch and pendingMessagesGeneration synchronously so any in-flight
+    // deferred-queue drain sees Stop immediately. Clear any queued follow-up messages
+    // BEFORE aborting so neither the main loop nor OrchestratorPanel's auto-drain
+    // effect can restart the agent after Stop.
+    set((s) => {
+      const nextEpoch = s.abortEpoch + 1;
+      const nextQueueGen = s.pendingMessagesGeneration + 1;
+      const queued = s.pendingMessages;
+      if (queued.length === 0) {
+        return { abortEpoch: nextEpoch, pendingMessagesGeneration: nextQueueGen };
+      }
+      const knownCommands = buildSlashCommandItems(s.availableTemplates, s.loadedSkills);
+      const isPlan = (m: string) => isProtectedPlanInput(m, knownCommands);
+      const combined = [...(s.restoredInputDraft ? [s.restoredInputDraft] : []), ...queued];
+      const hasPlan = combined.some(isPlan);
+      if (hasPlan && combined.length > 1) {
+        // Never merge a protected /plan prompt (or alias) with another message — keep each
+        // cancelled request distinct so resubmitting preserves read-only boundaries.
+        const [first, ...rest] = combined;
+        return {
+          abortEpoch: nextEpoch,
+          pendingMessagesGeneration: nextQueueGen,
+          pendingMessages: [],
+          pendingMessagesSessionId: null,
+          restoredInputDraft: first,
+          restoredDraftQueue: [...s.restoredDraftQueue, ...rest],
+        };
+      }
       const joined = queued.join('\n\n');
-      set((s) => ({
+      return {
+        abortEpoch: nextEpoch,
+        pendingMessagesGeneration: nextQueueGen,
         pendingMessages: [],
+        pendingMessagesSessionId: null,
         restoredInputDraft: s.restoredInputDraft
           ? `${s.restoredInputDraft}\n\n${joined}`
           : joined,
-      }));
-    }
+      };
+    });
     try {
       await window.electronAPI.orchestratorClearQueuedMessages?.();
     } catch (err: unknown) {
@@ -1379,9 +1573,18 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         const recentProjects = nextCwd
           ? [nextCwd, ...get().recentProjects.filter((p) => p !== nextCwd)].slice(0, 12)
           : get().recentProjects;
+        const nextTemplates = Array.isArray((result as { templates?: unknown }).templates)
+          ? ((result as { templates?: PromptTemplateInfo[] }).templates)
+          : undefined;
+        const nextSkills = Array.isArray((result as { skills?: unknown }).skills)
+          ? ((result as { skills?: SkillInfo[] }).skills)
+          : undefined;
         // Preserve pendingApprovals across session switches so any active wait in
         // approval-gate.ts remains answerable until resolved or cancelled by main.
-        set({
+        // Move undelivered pendingMessages for the outgoing session into its saved
+        // draft queue so returning to the origin recovers them without leaking into
+        // the newly selected session.
+        set((s) => ({
           activeSessionId: sessionId,
           cwd: nextCwd,
           recentProjects,
@@ -1390,13 +1593,21 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           streamingText: '',
           streamingThoughts: '',
           tasks: [],
+          pendingMessages: [],
+          pendingMessagesSessionId: null,
+          pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+          ...swapRestoredDraftQueue(s, sessionId),
+          ...(nextTemplates !== undefined ? { availableTemplates: nextTemplates } : {}),
+          ...(nextSkills !== undefined ? { loadedSkills: nextSkills } : {}),
           sessionCostUsd: 0,
           sessionCacheSavingsUsd: 0,
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
           throughput: null,
-        });
+        }));
+        if (nextTemplates === undefined) void get().loadTemplates();
+        if (nextSkills === undefined) void get().loadSkills();
         get().loadSessionContext();
       }
     } catch (err: unknown) {
@@ -1415,9 +1626,16 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
         const recentProjects = nextCwd
           ? [nextCwd, ...get().recentProjects.filter((p) => p !== nextCwd)].slice(0, 12)
           : get().recentProjects;
+        const nextSessionId = result.sessionId ?? null;
+        const nextTemplates = Array.isArray((result as { templates?: unknown }).templates)
+          ? ((result as { templates?: PromptTemplateInfo[] }).templates)
+          : undefined;
+        const nextSkills = Array.isArray((result as { skills?: unknown }).skills)
+          ? ((result as { skills?: SkillInfo[] }).skills)
+          : undefined;
         // Preserve pendingApprovals across newSession so open approval waits stay answerable.
-        set({
-          activeSessionId: result.sessionId ?? null,
+        set((s) => ({
+          activeSessionId: nextSessionId,
           cwd: nextCwd,
           recentProjects,
           messages: [],
@@ -1426,13 +1644,21 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           streamingThoughts: '',
           currentIteration: 0,
           tasks: (result.tasks as TaskItem[]) || [],
+          pendingMessages: [],
+          pendingMessagesSessionId: null,
+          pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+          ...swapRestoredDraftQueue(s, nextSessionId),
+          ...(nextTemplates !== undefined ? { availableTemplates: nextTemplates } : {}),
+          ...(nextSkills !== undefined ? { loadedSkills: nextSkills } : {}),
           sessionCostUsd: 0,
           sessionCacheSavingsUsd: 0,
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
           throughput: null,
-        });
+        }));
+        if (nextTemplates === undefined) void get().loadTemplates();
+        if (nextSkills === undefined) void get().loadSkills();
         get().loadSessions();
       }
     } catch (err: unknown) {
@@ -1445,8 +1671,22 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
       const result = await window.electronAPI.orchestratorClearSessions();
       if (result.success) {
         clearStreamBuffer();
+        let nextSessionId: string | null =
+          typeof (result as { sessionId?: unknown }).sessionId === 'string' &&
+          (result as { sessionId?: string }).sessionId!.length > 0
+            ? (result as { sessionId: string }).sessionId
+            : null;
+        if (!nextSessionId) {
+          try {
+            const stateRes = await window.electronAPI.orchestratorState?.();
+            if (stateRes?.success && typeof stateRes.state?.activeSession === 'string') {
+              nextSessionId = stateRes.state.activeSession;
+            }
+          } catch (_e: unknown) { void _e; }
+        }
         // Preserve pendingApprovals so active approval waits remain answerable.
-        set({
+        set((s) => ({
+          activeSessionId: nextSessionId,
           sessions: [],
           messages: [],
           toolCalls: [],
@@ -1454,13 +1694,18 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           streamingThoughts: '',
           currentIteration: 0,
           tasks: [],
+          pendingMessages: [],
+          pendingMessagesSessionId: null,
+          pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+          restoredDraftQueue: [],
+          restoredDraftQueuesBySession: {},
           sessionCostUsd: 0,
           sessionCacheSavingsUsd: 0,
           sessionCacheReadTokens: 0,
           sessionCitations: [],
           latestAuditReport: null,
           throughput: null,
-        });
+        }));
         // Reload to pick up the fresh session created by the backend
         await get().loadSessions();
       }
@@ -1473,7 +1718,15 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     try {
       const result = await window.electronAPI.orchestratorForkSession(entryId);
       if (result.success && result.sessionId) {
-        set({ activeSessionId: result.sessionId, tasks: [] });
+        const nextSessionId = result.sessionId;
+        set((s) => ({
+          activeSessionId: nextSessionId,
+          tasks: [],
+          pendingMessages: [],
+          pendingMessagesSessionId: null,
+          pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+          ...swapRestoredDraftQueue(s, nextSessionId),
+        }));
         // Reload both the session list and context for the new fork
         await get().loadSessions();
         await get().loadSessionContext();
@@ -1721,8 +1974,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
 
   loadSkills: async () => {
     try {
-      const result = await window.electronAPI.orchestratorSkills();
-      if (result.success) {
+      const result = await window.electronAPI?.orchestratorSkills?.();
+      if (result?.success) {
         set({ loadedSkills: result.skills ?? [] });
       }
     } catch (err: unknown) {
@@ -1732,8 +1985,8 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
 
   loadTemplates: async () => {
     try {
-      const result = await window.electronAPI.orchestratorTemplates();
-      if (result.success) {
+      const result = await window.electronAPI?.orchestratorTemplates?.();
+      if (result?.success) {
         set({ availableTemplates: result.templates ?? [] });
       }
     } catch (err: unknown) {
@@ -2791,11 +3044,29 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
           ? [resolved, ...get().recentProjects.filter((p) => p !== resolved)].slice(0, 12)
           : get().recentProjects;
         const sessionId = (result as { sessionId?: string }).sessionId;
-        set({
+        const nextTemplates = Array.isArray((result as { templates?: unknown }).templates)
+          ? ((result as { templates?: PromptTemplateInfo[] }).templates)
+          : undefined;
+        const nextSkills = Array.isArray((result as { skills?: unknown }).skills)
+          ? ((result as { skills?: SkillInfo[] }).skills)
+          : undefined;
+        set((s) => ({
           cwd: resolved,
           recentProjects,
-          ...(sessionId ? { activeSessionId: sessionId } : {}),
-        });
+          ...(sessionId
+            ? {
+                activeSessionId: sessionId,
+                pendingMessages: [],
+                pendingMessagesSessionId: null,
+                pendingMessagesGeneration: s.pendingMessagesGeneration + 1,
+                ...swapRestoredDraftQueue(s, sessionId),
+              }
+            : {}),
+          ...(nextTemplates !== undefined ? { availableTemplates: nextTemplates } : {}),
+          ...(nextSkills !== undefined ? { loadedSkills: nextSkills } : {}),
+        }));
+        if (nextTemplates === undefined) void get().loadTemplates();
+        if (nextSkills === undefined) void get().loadSkills();
       }
     } catch (err: unknown) {
       log.error('Failed to set cwd:', err);

@@ -734,7 +734,7 @@ export interface ElectronAPI {
   mobileGenerateToken:  ()                                                    => Promise<{ success: boolean; error?: string; token?: string }>;
 
   // ─── Orchestrator ────────────────────────────────────────────────────────
-  orchestratorPrompt:              (message: string, agentId?: string, timeoutMs?: number, maxIterOverride?: number, systemPromptOverride?: string, autoApprove?: boolean, engine?: string, useFullSystemPrompt?: boolean, images?: Array<{ media_type: string; data: string }>, extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: Array<Record<string, unknown>> }) => Promise<IpcResult>;
+  orchestratorPrompt:              (message: string, agentId?: string, timeoutMs?: number, maxIterOverride?: number, systemPromptOverride?: string, autoApprove?: boolean, engine?: string, useFullSystemPrompt?: boolean, images?: Array<{ media_type: string; data: string }>, extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: Array<Record<string, unknown>>; expectedSessionId?: string }) => Promise<IpcResult & { busy?: boolean; sessionMismatch?: boolean }>;
   orchestratorAbort:               ()                                   => Promise<IpcResult>;
   orchestratorChatOnce:            (chatId: string, message: string, agentId: string, options?: { maxIterations?: number; systemPromptOverride?: string }) => Promise<IpcResult & { text?: string }>;
   orchestratorChatOnceAbort:       (chatId: string)                     => Promise<IpcResult>;

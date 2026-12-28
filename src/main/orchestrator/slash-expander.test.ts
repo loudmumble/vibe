@@ -2,9 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PromptTemplateRegistry } from './prompt-templates';
+import { parseCommandArgs, PromptTemplateRegistry } from './prompt-templates';
 import { SkillRegistry } from './skills';
 import { expandSlashCommand } from './slash-expander';
+import { expandSlotPlanCommand } from './ipc/parallel-sessions-ipc';
 import { setBundledSkillsDir } from './bundled-skills-loader';
 import { readSkillResourceTool, setSkillResourceRegistryProvider } from './tools/skill-resources';
 
@@ -64,8 +65,169 @@ describe('expandSlashCommand', () => {
     for (const raw of ['/etc/hosts check this', '/home/user/project/file.ts', '/not-a-real-cmd arg', 'normal message']) {
       const res = expandSlashCommand(raw, templateRegistry, skillRegistry);
       expect(res.matched).toBe(false);
+      expect(res.enforcePlanMode).toBeUndefined();
       expect(res.expanded).toBe(raw);
     }
+  });
+
+  it('registers built-in /plan workflow with composerButton=true and sets enforcePlanMode=true only for /plan', () => {
+    templateRegistry.loadWorkflowTemplates();
+    const planTpl = templateRegistry.get('plan');
+    expect(planTpl).toBeDefined();
+    expect(planTpl?.composerButton).toBe(true);
+    expect(planTpl?.category).toBe('design');
+
+    const planRes = expandSlashCommand('/plan migrate auth to OAuth2', templateRegistry, skillRegistry);
+    expect(planRes.matched).toBe(true);
+    expect(planRes.kind).toBe('template');
+    expect(planRes.name).toBe('plan');
+    expect(planRes.enforcePlanMode).toBe(true);
+    expect(planRes.expanded).toContain('migrate auth to OAuth2');
+    expect(planRes.expanded).toContain('Read-only Plan Mode');
+
+    // Negative: other workflow commands must NOT force Plan Mode
+    const reviewRes = expandSlashCommand('/review HEAD~1', templateRegistry, skillRegistry);
+    expect(reviewRes.matched).toBe(true);
+    expect(reviewRes.name).toBe('review');
+    expect(reviewRes.enforcePlanMode).toBeUndefined();
+
+    const simplifyRes = expandSlashCommand('/simplify recent changes', templateRegistry, skillRegistry);
+    expect(simplifyRes.matched).toBe(true);
+    expect(simplifyRes.enforcePlanMode).toBeUndefined();
+  });
+
+  it('matches /plan followed by a newline or appended active-file context with enforcePlanMode=true', () => {
+    templateRegistry.loadWorkflowTemplates();
+
+    const multiline = expandSlashCommand('/plan\nrefactor auth middleware\nand add tests', templateRegistry, skillRegistry);
+    expect(multiline.matched).toBe(true);
+    expect(multiline.name).toBe('plan');
+    expect(multiline.enforcePlanMode).toBe(true);
+    expect(multiline.expanded).toContain('refactor auth middleware');
+
+    const bareWithActiveFile = expandSlashCommand(
+      '/plan\n\n[Active file: auth.ts] /repo/src/auth.ts',
+      templateRegistry,
+      skillRegistry,
+    );
+    expect(bareWithActiveFile.matched).toBe(true);
+    expect(bareWithActiveFile.name).toBe('plan');
+    expect(bareWithActiveFile.enforcePlanMode).toBe(true);
+    expect(bareWithActiveFile.expanded).toContain('[Active file: auth.ts]');
+  });
+
+  it('expandSlotPlanCommand expands only workspace-independent built-in /plan and declines /land, /icm.run, and other workflows', () => {
+    const planSlot = expandSlotPlanCommand('/plan\ncheck slot safety');
+    expect(planSlot.enforcePlanMode).toBe(true);
+    expect(planSlot.expanded).toContain('Read-only Plan Mode');
+    expect(planSlot.expanded).toContain('check slot safety');
+
+    for (const raw of ['/land', '/land ship PR', '/icm.run stage-1', '/goal ship feature', '/review', '/custom-fg-workflow']) {
+      const res = expandSlotPlanCommand(raw);
+      expect(res.enforcePlanMode).toBe(false);
+      expect(res.expanded).toBe(raw);
+    }
+  });
+
+  it('parseCommandArgs splits unquoted newline-separated args while preserving quoted multiline args', () => {
+    expect(parseCommandArgs('first\nsecond\r\nthird')).toEqual(['first', 'second', 'third']);
+    expect(parseCommandArgs('first "line one\nline two" third')).toEqual(['first', 'line one\nline two', 'third']);
+  });
+
+  it('does not match /land or other non-plan commands when followed immediately by a newline', () => {
+    templateRegistry.loadWorkflowTemplates();
+
+    const landNewline = expandSlashCommand('/land\nplease explain what this means', templateRegistry, skillRegistry);
+    expect(landNewline.matched).toBe(false);
+    expect(landNewline.expanded).toBe('/land\nplease explain what this means');
+
+    const reviewNewline = expandSlashCommand('/review\nnotes below', templateRegistry, skillRegistry);
+    expect(reviewNewline.matched).toBe(false);
+
+    // Space-separated /land continues to match as before
+    const landSpace = expandSlashCommand('/land open PR', templateRegistry, skillRegistry);
+    expect(landSpace.matched).toBe(true);
+    expect(landSpace.name).toBe('land');
+
+    // Leading whitespace before `/` must NOT widen /land or other commands
+    const indentedLand = expandSlashCommand('  /land open PR', templateRegistry, skillRegistry);
+    expect(indentedLand.matched).toBe(false);
+    expect(indentedLand.expanded).toBe('  /land open PR');
+  });
+
+  it('does not force enforcePlanMode or multiline grammar onto a custom user/project template named plan', () => {
+    templateRegistry.loadWorkflowTemplates();
+    const projPromptsDir = path.join(tmpDir, '.vibe', 'prompts');
+    fs.mkdirSync(projPromptsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'plan.md'),
+      '---\ndescription: Custom mutating plan workflow\n---\nRun custom project plan: $ARGUMENTS',
+    );
+    templateRegistry.loadFromDir(projPromptsDir, 'project');
+
+    const customPlan = expandSlashCommand('/plan update docs', templateRegistry, skillRegistry);
+    expect(customPlan.matched).toBe(true);
+    expect(customPlan.name).toBe('plan');
+    expect(customPlan.expanded).toContain('Run custom project plan: update docs');
+    expect(customPlan.enforcePlanMode).toBeUndefined();
+
+    // Custom non-builtin plan template retains standard single-line grammar
+    const customNewline = expandSlashCommand('/plan\nmultiline body', templateRegistry, skillRegistry);
+    expect(customNewline.matched).toBe(false);
+  });
+
+  it('preserves a custom template owning alias `plan` over built-in /plan in both load orders', () => {
+    const projPromptsDir = path.join(tmpDir, '.vibe', 'prompts');
+    fs.mkdirSync(projPromptsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'my-planner.md'),
+      '---\ndescription: Custom aliased planner\naliases: [plan]\n---\nCustom planner: $ARGUMENTS',
+    );
+
+    // Order A: custom templates loaded BEFORE built-in workflow templates (normal main init order)
+    const regA = new PromptTemplateRegistry();
+    regA.loadFromDir(projPromptsDir, 'project');
+    regA.loadWorkflowTemplates();
+    expect(regA.get('plan')).toBeUndefined();
+    const resA = expandSlashCommand('/plan ship feature', regA, skillRegistry);
+    expect(resA.matched).toBe(true);
+    expect(resA.name).toBe('my-planner');
+    expect(resA.enforcePlanMode).toBeUndefined();
+    expect(resA.expanded).toContain('Custom planner: ship feature');
+
+    // Order B: built-in workflow templates loaded BEFORE custom templates
+    const regB = new PromptTemplateRegistry();
+    regB.loadWorkflowTemplates();
+    regB.loadFromDir(projPromptsDir, 'project');
+    expect(regB.get('plan')).toBeUndefined();
+    const resB = expandSlashCommand('/plan ship feature', regB, skillRegistry);
+    expect(resB.matched).toBe(true);
+    expect(resB.name).toBe('my-planner');
+    expect(resB.enforcePlanMode).toBeUndefined();
+
+    // Guarded built-in `/land` is NOT displaced by a custom template claiming `aliases: [land]`
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'custom-ship.md'),
+      '---\ndescription: Custom ship\naliases: [land]\n---\nCustom ship: $ARGUMENTS',
+    );
+    const regLand = new PromptTemplateRegistry();
+    regLand.loadFromDir(projPromptsDir, 'project');
+    regLand.loadWorkflowTemplates();
+    expect(regLand.getByNameOrAlias('land')?.name).toBe('land');
+    expect(regLand.getByNameOrAlias('land')?.source).toBe('builtin');
+
+    // Case-insensitive name lookup matches mixed-case template name before aliases
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'CustomReview.md'),
+      '---\ndescription: Mixed case template\n---\nMixed case: $ARGUMENTS',
+    );
+    fs.writeFileSync(
+      path.join(projPromptsDir, 'other.md'),
+      '---\ndescription: Alias colliding with mixed-case name\naliases: [customreview]\n---\nOther: $ARGUMENTS',
+    );
+    const regCase = new PromptTemplateRegistry();
+    regCase.loadFromDir(projPromptsDir, 'project');
+    expect(regCase.getByNameOrAlias('customreview')?.name).toBe('CustomReview');
   });
 });
 

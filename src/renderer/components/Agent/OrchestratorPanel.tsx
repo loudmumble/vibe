@@ -29,9 +29,13 @@ import { extractPastedImages, toImagePayload, type PastedImage } from './sharedA
 import { ArenaCheckpointBar } from './ArenaCheckpointBar';
 import { ParallelSessionsBar } from './ParallelSessionsBar';
 import SlashCommandPalette, {
+  applyWorkflowPrefix,
   buildSlashCommandItems,
+  detectActiveWorkflowPrefix,
   extractSlashQuery,
   filterSlashCommands,
+  isProtectedPlanInput,
+  stripWorkflowPrefix,
   type SlashCommandItem,
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
@@ -742,11 +746,18 @@ export const OrchestratorPanel: React.FC<{
   const [showTaskList,          setShowTaskList]          = useState(false);
   const [autoGitCommit,         setAutoGitCommit]         = useState(false);
   const pendingMessages            = useOrchestratorStore(s => s.pendingMessages);
+  const pendingMessagesSessionId   = useOrchestratorStore(s => s.pendingMessagesSessionId);
   const restoredInputDraft         = useOrchestratorStore(s => s.restoredInputDraft);
+  const restoredDraftQueue         = useOrchestratorStore(s => s.restoredDraftQueue);
   const enqueuePendingMessage      = useOrchestratorStore(s => s.enqueuePendingMessage);
+  const unshiftPendingMessage      = useOrchestratorStore(s => s.unshiftPendingMessage);
   const shiftPendingMessage        = useOrchestratorStore(s => s.shiftPendingMessage);
   const clearPendingMessages       = useOrchestratorStore(s => s.clearPendingMessages);
   const consumeRestoredInputDraft  = useOrchestratorStore(s => s.consumeRestoredInputDraft);
+  const pushRestoredDraft          = useOrchestratorStore(s => s.pushRestoredDraft);
+  const pushRestoredDraftForSession = useOrchestratorStore(s => s.pushRestoredDraftForSession);
+  const consumeNextRestoredDraft   = useOrchestratorStore(s => s.consumeNextRestoredDraft);
+  const clearRestoredDraftQueue    = useOrchestratorStore(s => s.clearRestoredDraftQueue);
   const pendingApprovals           = useOrchestratorStore(s => s.pendingApprovals);
   const respondApproval            = useOrchestratorStore(s => s.respondApproval);
   const activeGoalContract         = useOrchestratorStore(s => s.activeGoalContract);
@@ -850,9 +861,13 @@ useEffect(() => {
     return () => clearTimeout(timeoutId);
   }, [orchInput]);
 
-  // ── Quick Templates State ────────────────────────────────────────────────
+  // ── Quick Templates & Composer Workflows State ───────────────────────────
   const [showTemplates, setShowTemplates] = useState(false);
   const templatesRef = useRef<HTMLDivElement>(null);
+  const [showWorkflowMenu, setShowWorkflowMenu] = useState(false);
+  const workflowMenuRef = useRef<HTMLDivElement>(null);
+  const workflowTriggerRef = useRef<HTMLButtonElement>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
   const QUICK_TEMPLATES = [
     { name: 'Generate Function', prompt: 'Write a [language] function that [does X]. Include error handling, input validation, and unit tests. Follow [project] coding style.' },
     { name: 'Debug Error', prompt: 'I\'m getting this error:\n```\n[paste error]\n```\n\nIn <file:line>. I\'ve tried [things you tried]. The expected behavior is [what should happen]. Help me debug this.' },
@@ -889,6 +904,30 @@ useEffect(() => {
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
   }, [showTemplates]);
+
+  // Close composer workflows popover on outside click or Escape
+  useEffect(() => {
+    if (!showWorkflowMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (workflowMenuRef.current && !workflowMenuRef.current.contains(e.target as Node)) {
+        setShowWorkflowMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowWorkflowMenu(false);
+        workflowTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [showWorkflowMenu]);
 
   // Close portal dropdowns on outside click
   useEffect(() => {
@@ -1045,6 +1084,7 @@ useEffect(() => {
   // ── Unified Slash Command & Workflow Palette ─────────────────────────────
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashBrowseOpen, setSlashBrowseOpen] = useState(false);
 
   const allSlashCommands = useMemo(
     () => buildSlashCommandItems(availableTemplates, loadedSkills),
@@ -1058,19 +1098,63 @@ useEffect(() => {
     [allSlashCommands, slashQuery],
   );
 
-  const slashPaletteOpen = !slashDismissed && slashQuery !== null && matchingSlashCommands.length > 0;
+  const effectiveSlashItems = slashBrowseOpen ? allSlashCommands : matchingSlashCommands;
+  const slashPaletteOpen = !slashDismissed && effectiveSlashItems.length > 0 && (slashBrowseOpen || slashQuery !== null);
 
-  const composerQuickButtons = useMemo(
-    () => allSlashCommands.filter((item) => item.composerButton),
-    [allSlashCommands],
+  useEffect(() => {
+    if (!slashBrowseOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (composerBoxRef.current && !composerBoxRef.current.contains(e.target as Node)) {
+        setSlashBrowseOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSlashBrowseOpen(false);
+        setSlashDismissed(true);
+        orchInputRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [slashBrowseOpen]);
+
+  const composerQuickButtons = useMemo(() => {
+    const priority = ['plan', 'goal', 'review', 'simplify'];
+    return allSlashCommands
+      .filter((item) => item.composerButton)
+      .sort((a, b) => {
+        const ia = priority.indexOf(a.name.toLowerCase());
+        const ib = priority.indexOf(b.name.toLowerCase());
+        if (ia !== -1 || ib !== -1) {
+          return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+        }
+        return a.name.localeCompare(b.name);
+      });
+  }, [allSlashCommands]);
+
+  const activeWorkflowPrefix = useMemo(
+    () => detectActiveWorkflowPrefix(orchInput, composerQuickButtons),
+    [orchInput, composerQuickButtons],
   );
 
   const handleSelectSlashCommand = useCallback((item: SlashCommandItem) => {
-    setOrchInput(`/${item.name} `);
+    setOrchInput((prev) =>
+      extractSlashQuery(prev) !== null
+        ? `/${item.name} `
+        : applyWorkflowPrefix(prev, item.name, allSlashCommands),
+    );
+    setSlashBrowseOpen(false);
     setSlashDismissed(true);
     setSlashSelectedIdx(0);
     orchInputRef.current?.focus();
-  }, []);
+  }, [allSlashCommands]);
 
   // ── Orchestrator init on mount ───────────────────────────────────────────
   // initialize() is idempotent — it checks the `initialized` flag internally.
@@ -1156,10 +1240,18 @@ useEffect(() => {
   // Tool approval requests & queued_message_injected are handled persistently in
   // orchestratorStore (via OrchestratorBackground) so panel switches never drop approvals.
 
+  const orchInputLatestRef = useRef(orchInput);
+  orchInputLatestRef.current = orchInput;
+
   // ── Orchestrator submit ──────────────────────────────────────────────────
-  const orchSendMessage = useCallback(async (msg: string, images: PastedImage[] = [], attachments: MultimodalAttachment[] = []) => {
+  const orchSendMessage = useCallback(async (
+    msg: string,
+    images: PastedImage[] = [],
+    attachments: MultimodalAttachment[] = [],
+    options?: { quietOnBusy?: boolean; expectedSessionId?: string | null },
+  ) => {
     const trimmed = msg.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
 
     let finalMsg = trimmed;
     const notes: string[] = [];
@@ -1176,27 +1268,33 @@ useEffect(() => {
       finalMsg += '\n\n[Auto-instructions:\n' + notes.map(n => `- ${n}`).join('\n') + ']';
     }
     
-    await sendMessageToAgent(
+    return sendMessageToAgent(
       finalMsg,
       images.length ? toImagePayload(images) : undefined,
       attachments.length ? attachments : undefined,
+      undefined,
+      options,
     );
   }, [autoGitCommit, browserVerify, sendMessageToAgent]);
 
   const orchSubmit = useCallback(() => {
     const trimmed = orchInput.trim();
     if (!trimmed) return;
+    setSlashBrowseOpen(false);
 
     if (orchIsRunning) {
-      // Track in store as the fallback (drained when the run finishes), AND hand
-      // the message to the main process so the agent loop can inject it at its
-      // next iteration. On injection the engine emits queued_message_injected,
-      // which removes the message from the pending list.
+      // Track in store as the fallback (drained when the run finishes). For ordinary
+      // follow-ups, also hand the message to the main process so the agent loop can
+      // inject it at its next iteration. Protected `/plan` turns must NOT be injected
+      // mid-run under the active turn's permissions — leave them in pendingMessages
+      // so they launch as a fresh read-only turn once the current run finishes.
       enqueuePendingMessage(trimmed);
       setOrchInput('');
-      window.electronAPI.orchestratorQueueMessage(trimmed).catch((err: unknown) => {
-        log.error('Queue mid-run message failed (will send when agent finishes):', err);
-      });
+      if (!isProtectedPlanInput(trimmed, allSlashCommands)) {
+        window.electronAPI.orchestratorQueueMessage(trimmed).catch((err: unknown) => {
+          log.error('Queue mid-run message failed (will send when agent finishes):', err);
+        });
+      }
       return;
     }
     promptHistory.addToHistory(trimmed);
@@ -1218,7 +1316,7 @@ useEffect(() => {
     orchSendMessage(msg, imagesToSend, attachmentsToSend).catch((err: unknown) => {
       log.error('Send orchestrator message failed:', err);
     });
-  }, [orchInput, orchImages, orchAttachments, orchIsRunning, orchSendMessage, promptHistory, enqueuePendingMessage]);
+  }, [orchInput, orchImages, orchAttachments, orchIsRunning, orchSendMessage, promptHistory, enqueuePendingMessage, allSlashCommands]);
 
   // ── Stop ─────────────────────────────────────────────────────────────────
   // orchAbort() atomically clears both store & main queued messages and stores
@@ -1228,14 +1326,24 @@ useEffect(() => {
     orchAbort().catch((err: unknown) => log.error('Abort failed:', err));
   }, [orchAbort]);
 
-  // Restore any queued messages cleared by Stop back into the input box.
+  // Restore any queued messages cleared by Stop back into the input box without
+  // merging a protected `/plan` draft with an ordinary composer draft.
   useEffect(() => {
     if (!restoredInputDraft) return;
     const draft = consumeRestoredInputDraft();
-    if (draft) {
-      setOrchInput(prev => (prev.trim() ? draft + '\n\n' + prev : draft));
+    if (!draft) return;
+    const current = orchInputLatestRef.current;
+    if (!current.trim()) {
+      setOrchInput(draft);
+    } else if (
+      isProtectedPlanInput(draft, allSlashCommands) ||
+      isProtectedPlanInput(current, allSlashCommands)
+    ) {
+      pushRestoredDraft(draft);
+    } else {
+      setOrchInput(draft + '\n\n' + current);
     }
-  }, [restoredInputDraft, consumeRestoredInputDraft]);
+  }, [restoredInputDraft, consumeRestoredInputDraft, pushRestoredDraft, allSlashCommands]);
 
   // Escape stops the active orchestrator run when no modal/dropdown is open.
   useEffect(() => {
@@ -1251,6 +1359,8 @@ useEffect(() => {
         showTreeView ||
         showScope ||
         showTemplates ||
+        showWorkflowMenu ||
+        slashBrowseOpen ||
         showTimeline ||
         showComparison ||
         showDiagnostic ||
@@ -1277,6 +1387,8 @@ useEffect(() => {
     showTreeView,
     showScope,
     showTemplates,
+    showWorkflowMenu,
+    slashBrowseOpen,
     showTimeline,
     showComparison,
     showDiagnostic,
@@ -1323,6 +1435,8 @@ useEffect(() => {
   useEffect(() => {
     if (orchIsRunning) {
       if (rewindIndex !== null) setRewindIndex(null);
+      if (showWorkflowMenu) setShowWorkflowMenu(false);
+      if (slashBrowseOpen) setSlashBrowseOpen(false);
       return;
     }
     const onIdleKeyDown = (e: KeyboardEvent) => {
@@ -1335,6 +1449,8 @@ useEffect(() => {
         showTreeView ||
         showScope ||
         showTemplates ||
+        showWorkflowMenu ||
+        slashBrowseOpen ||
         showTimeline ||
         showComparison ||
         showDiagnostic ||
@@ -1395,6 +1511,8 @@ useEffect(() => {
     showTreeView,
     showScope,
     showTemplates,
+    showWorkflowMenu,
+    slashBrowseOpen,
     showTimeline,
     showComparison,
     showDiagnostic,
@@ -1403,16 +1521,141 @@ useEffect(() => {
   ]);
 
   // ── Drain pending message queue when agent finishes ──────────────────────
+  const drainingPendingRef = useRef(false);
+  const drainRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelUnmountedRef = useRef(false);
+
   useEffect(() => {
-    if (!orchIsRunning && pendingMessages.length > 0) {
-      const next = shiftPendingMessage();
-      if (next) {
-        orchSendMessage(next).catch((err: unknown) => {
-          log.error('Send queued message failed:', err);
-        });
+    panelUnmountedRef.current = false;
+    return () => {
+      panelUnmountedRef.current = true;
+      drainingPendingRef.current = false;
+      if (drainRetryTimerRef.current !== null) {
+        clearTimeout(drainRetryTimerRef.current);
+        drainRetryTimerRef.current = null;
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (orchIsRunning || pendingMessages.length === 0 || drainingPendingRef.current) return;
+    // Never dispatch a queued prompt into a different session than the one that queued it.
+    if (pendingMessagesSessionId !== activeSessionId) {
+      clearPendingMessages();
+      return;
     }
-  }, [orchIsRunning, pendingMessages.length, shiftPendingMessage, orchSendMessage]);
+
+    drainingPendingRef.current = true;
+    const MAX_BUSY_RETRIES = 40;
+
+    const attemptDrain = async (attempt: number, originSessionId: string | null) => {
+      if (panelUnmountedRef.current) {
+        drainingPendingRef.current = false;
+        return;
+      }
+      const store = useOrchestratorStore.getState();
+      if (store.isRunning || store.pendingMessages.length === 0) {
+        drainingPendingRef.current = false;
+        return;
+      }
+      if (store.activeSessionId !== originSessionId || store.pendingMessagesSessionId !== originSessionId) {
+        drainingPendingRef.current = false;
+        return;
+      }
+      const startAbortEpoch = store.abortEpoch;
+      const startQueueGen = store.pendingMessagesGeneration;
+      const next = shiftPendingMessage();
+      if (!next) {
+        drainingPendingRef.current = false;
+        return;
+      }
+
+      try {
+        const started = await orchSendMessage(next, [], [], {
+          quietOnBusy: true,
+          expectedSessionId: originSessionId ?? undefined,
+        });
+        const afterStore = useOrchestratorStore.getState();
+        if (!started && afterStore.lastSendWasSessionMismatch) {
+          pushRestoredDraftForSession(next, originSessionId);
+          drainingPendingRef.current = false;
+          return;
+        }
+        if (!started && afterStore.lastSendWasBusy) {
+          if (afterStore.activeSessionId !== originSessionId) {
+            pushRestoredDraftForSession(next, originSessionId);
+            drainingPendingRef.current = false;
+            return;
+          }
+          if (afterStore.abortEpoch !== startAbortEpoch) {
+            // Stop was clicked while waiting for main's busy response; preserve as draft without retrying.
+            pushRestoredDraft(next);
+            drainingPendingRef.current = false;
+            return;
+          }
+          if (afterStore.pendingMessagesGeneration !== startQueueGen) {
+            // Queue was explicitly cleared while in-flight; neither restore nor retry.
+            drainingPendingRef.current = false;
+            return;
+          }
+          // Main process may still be awaiting a Stop hook while runLock releases.
+          // Restore the prompt to this session's queue even if the panel unmounted in-flight,
+          // without scheduling a timer from an unmounted component.
+          unshiftPendingMessage(next, originSessionId);
+          if (panelUnmountedRef.current) {
+            drainingPendingRef.current = false;
+            return;
+          }
+          if (attempt < MAX_BUSY_RETRIES) {
+            drainRetryTimerRef.current = setTimeout(() => {
+              drainRetryTimerRef.current = null;
+              void attemptDrain(attempt + 1, originSessionId);
+            }, 150);
+            return;
+          }
+          log.warn('Deferred prompt stayed busy after retries; restored to composer draft');
+          const restored = shiftPendingMessage();
+          if (restored) pushRestoredDraft(restored);
+          drainingPendingRef.current = false;
+          return;
+        }
+        if (panelUnmountedRef.current) {
+          drainingPendingRef.current = false;
+          return;
+        }
+      } catch (err: unknown) {
+        log.error('Send queued message failed:', err);
+      }
+
+      // If another prompt was queued while the drained run executed, continue draining it now
+      // rather than leaving it stranded when drainingPendingRef flips back to false.
+      const tail = useOrchestratorStore.getState();
+      if (
+        !panelUnmountedRef.current &&
+        !tail.isRunning &&
+        tail.pendingMessages.length > 0 &&
+        tail.pendingMessagesSessionId === tail.activeSessionId &&
+        tail.abortEpoch === startAbortEpoch
+      ) {
+        void attemptDrain(0, tail.activeSessionId);
+        return;
+      }
+      drainingPendingRef.current = false;
+    };
+
+    void attemptDrain(0, activeSessionId);
+  }, [
+    orchIsRunning,
+    pendingMessages.length,
+    pendingMessagesSessionId,
+    activeSessionId,
+    clearPendingMessages,
+    shiftPendingMessage,
+    unshiftPendingMessage,
+    pushRestoredDraft,
+    pushRestoredDraftForSession,
+    orchSendMessage,
+  ]);
 
   // ── Orchestrator export ──────────────────────────────────────────────────
   const handleOrchExport = async (format: 'md' | 'txt' | 'html') => {
@@ -3076,6 +3319,41 @@ useEffect(() => {
                 }} className="ml-auto text-red/60 hover:text-red text-[10px]">✕</button>
               </div>
             )}
+            {/* Separated cancelled drafts (preserves /plan vs ordinary boundaries after Stop) */}
+            {restoredDraftQueue.length > 0 && (
+              <div className="flex items-center gap-2 text-[11px] text-subtext1 bg-surface0 border border-surface2 rounded px-2 py-1 mb-1.5">
+                <span className="truncate">
+                  {restoredDraftQueue.length} more cancelled draft{restoredDraftQueue.length > 1 ? 's' : ''}:{' '}
+                  <span className="font-mono text-mauve">
+                    {restoredDraftQueue[0].replace(/\s+/g, ' ').slice(0, 60)}
+                    {restoredDraftQueue[0].length > 60 ? '…' : ''}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = consumeNextRestoredDraft();
+                    if (next) {
+                      const current = orchInputLatestRef.current.trim();
+                      if (current) pushRestoredDraft(current);
+                      setOrchInput(next);
+                      orchInputRef.current?.focus();
+                    }
+                  }}
+                  className="ml-auto px-1.5 py-0.5 rounded bg-mauve/15 text-mauve hover:bg-mauve/25 text-[10px] shrink-0"
+                >
+                  Load next
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearRestoredDraftQueue()}
+                  className="text-subtext0 hover:text-red text-[10px] shrink-0"
+                  title="Dismiss remaining cancelled drafts"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
             {toolCalls.filter(tc => tc.state === 'running' || tc.state === 'pending').map(tc => {
               // For delegate tool calls, show the sub-agent name and task preview
               const isDelegation = tc.toolId === 'delegate';
@@ -3444,109 +3722,215 @@ useEffect(() => {
               );
             })()}
 
-            {/* Composer Quick-Action Workflow Chips (items with composerButton: true) */}
-            {!orchIsRunning && composerQuickButtons.length > 0 && (
-              <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
-                {composerQuickButtons.map((item) => (
-                  <button
-                    key={`${item.kind}:${item.name}`}
-                    type="button"
-                    onClick={() => {
-                      setOrchInput(`/${item.name}`);
-                      orchInputRef.current?.focus();
-                    }}
-                    className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-surface0 border border-surface2 text-subtext0 hover:text-mauve hover:border-mauve/50 transition-colors"
-                    title={`${item.description}${item.hotkey ? ` (${item.hotkey})` : ''}`}
-                  >
-                    /{item.name}
-                  </button>
-                ))}
-              </div>
-            )}
-
             {/* Input controls row */}
-            <div className="relative flex gap-2 focus-within:ring-1 focus-within:ring-mauve/30 rounded-lg transition-shadow">
+            <div ref={composerBoxRef} className="relative flex gap-2">
               {slashPaletteOpen && (
                 <SlashCommandPalette
-                  items={matchingSlashCommands}
-                  selectedIndex={Math.min(slashSelectedIdx, Math.max(0, matchingSlashCommands.length - 1))}
+                  items={effectiveSlashItems}
+                  selectedIndex={Math.min(slashSelectedIdx, Math.max(0, effectiveSlashItems.length - 1))}
                   onHover={setSlashSelectedIdx}
                   onSelect={handleSelectSlashCommand}
                 />
               )}
-              <textarea
-                ref={orchInputRef}
-                data-agent-input
-                value={orchInput}
-                onChange={e => {
-                  setOrchInput(e.target.value);
-                  setSlashDismissed(false);
-                  setSlashSelectedIdx(0);
-                }}
-                onPaste={e => {
-                  void extractPastedImages(e.clipboardData).then(imgs => {
-                    if (imgs.length) setOrchImages(prev => [...prev, ...imgs]);
-                  });
-                }}
-                onKeyDown={e => {
-                  if (slashPaletteOpen) {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setSlashSelectedIdx((i) => (i + 1) % matchingSlashCommands.length);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setSlashSelectedIdx((i) => (i - 1 + matchingSlashCommands.length) % matchingSlashCommands.length);
-                      return;
-                    }
-                    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-                      const chosen = matchingSlashCommands[Math.min(slashSelectedIdx, matchingSlashCommands.length - 1)];
-                      if (chosen) {
+              <div
+                className={`flex-1 flex flex-col bg-surface0 border rounded-lg transition-colors focus-within:ring-1 ${
+                  orchIsRunning
+                    ? 'border-yellow/40 focus-within:border-yellow focus-within:ring-yellow/30'
+                    : 'border-surface1 focus-within:border-mauve focus-within:ring-mauve/30'
+                }`}
+              >
+                <textarea
+                  ref={orchInputRef}
+                  data-agent-input
+                  value={orchInput}
+                  onChange={e => {
+                    setOrchInput(e.target.value);
+                    setSlashBrowseOpen(false);
+                    setSlashDismissed(false);
+                    setSlashSelectedIdx(0);
+                    if (showWorkflowMenu) setShowWorkflowMenu(false);
+                  }}
+                  onPaste={e => {
+                    void extractPastedImages(e.clipboardData).then(imgs => {
+                      if (imgs.length) setOrchImages(prev => [...prev, ...imgs]);
+                    });
+                  }}
+                  onKeyDown={e => {
+                    if (slashPaletteOpen) {
+                      if (e.key === 'ArrowDown') {
                         e.preventDefault();
-                        // If exact match on Enter, submit immediately; otherwise autocomplete with trailing space
-                        if (e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
-                          setSlashDismissed(true);
-                          orchSubmit();
-                        } else {
-                          handleSelectSlashCommand(chosen);
+                        setSlashSelectedIdx((i) => (i + 1) % effectiveSlashItems.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSlashSelectedIdx((i) => (i - 1 + effectiveSlashItems.length) % effectiveSlashItems.length);
+                        return;
+                      }
+                      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                        const chosen = effectiveSlashItems[Math.min(slashSelectedIdx, effectiveSlashItems.length - 1)];
+                        if (chosen) {
+                          e.preventDefault();
+                          // If exact match on Enter (not browse mode), submit immediately; otherwise apply command
+                          if (!slashBrowseOpen && e.key === 'Enter' && orchInput.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`) {
+                            setSlashDismissed(true);
+                            orchSubmit();
+                          } else {
+                            handleSelectSlashCommand(chosen);
+                          }
+                          return;
                         }
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.nativeEvent.stopImmediatePropagation();
+                        setSlashBrowseOpen(false);
+                        setSlashDismissed(true);
                         return;
                       }
                     }
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      e.nativeEvent.stopImmediatePropagation();
-                      setSlashDismissed(true);
-                      return;
+                    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); orchSubmit(); return; }
+                    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                      const ta = e.currentTarget;
+                      const lines = ta.value.split('\n');
+                      const lineIndex = ta.value.slice(0, ta.selectionStart).split('\n').length - 1;
+                      if (e.key === 'ArrowUp' && lineIndex !== 0) return;
+                      if (e.key === 'ArrowDown' && lineIndex !== lines.length - 1) return;
+                      if (e.key === 'ArrowUp') {
+                        const prev = promptHistory.historyUp(orchInput);
+                        if (prev !== null) { e.preventDefault(); setOrchInput(prev); }
+                      } else {
+                        const next = promptHistory.historyDown();
+                        if (next !== null) { e.preventDefault(); setOrchInput(next); }
+                      }
                     }
+                  }}
+                  placeholder={orchIsRunning
+                    ? `Agent running… type to queue a follow-up`
+                    : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
                   }
-                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); orchSubmit(); return; }
-                  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-                    const ta = e.currentTarget;
-                    const lines = ta.value.split('\n');
-                    const lineIndex = ta.value.slice(0, ta.selectionStart).split('\n').length - 1;
-                    if (e.key === 'ArrowUp' && lineIndex !== 0) return;
-                    if (e.key === 'ArrowDown' && lineIndex !== lines.length - 1) return;
-                    if (e.key === 'ArrowUp') {
-                      const prev = promptHistory.historyUp(orchInput);
-                      if (prev !== null) { e.preventDefault(); setOrchInput(prev); }
-                    } else {
-                      const next = promptHistory.historyDown();
-                      if (next !== null) { e.preventDefault(); setOrchInput(next); }
-                    }
-                  }
-                }}
-                placeholder={orchIsRunning
-                  ? `Agent running… type to queue a follow-up`
-                  : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
-                }
-                className={`flex-1 bg-surface0 border rounded px-3 py-2 text-sm text-text placeholder-subtext0 resize-none outline-none transition-colors ${
-                  orchIsRunning ? 'border-yellow/40 focus:border-yellow' : 'border-surface1 focus:border-mauve'
-                }`}
-                rows={3}
-              />
+                  className="w-full bg-transparent px-3 pt-2 pb-1 text-sm text-text placeholder-subtext0 resize-none outline-none"
+                  rows={3}
+                />
+                {composerQuickButtons.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 px-2 pb-1.5 pt-0.5">
+                    <div ref={workflowMenuRef} className="relative flex items-center gap-1">
+                      <button
+                        ref={workflowTriggerRef}
+                        type="button"
+                        disabled={orchIsRunning}
+                        onClick={() => {
+                          setShowWorkflowMenu((v) => !v);
+                          setShowTemplates(false);
+                          setSlashBrowseOpen(false);
+                        }}
+                        aria-haspopup="menu"
+                        aria-expanded={showWorkflowMenu}
+                        data-testid="composer-workflows-trigger"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                          activeWorkflowPrefix
+                            ? 'bg-mauve/15 border-mauve/40 text-mauve font-medium'
+                            : showWorkflowMenu
+                              ? 'bg-surface1 border-mauve/50 text-mauve'
+                              : 'bg-mantle/80 border-surface1 text-subtext0 hover:text-mauve hover:border-mauve/50'
+                        }`}
+                        title="Choose a workflow mode (/plan, /goal, /review, /simplify)"
+                      >
+                        <span>{activeWorkflowPrefix ? `/${activeWorkflowPrefix}` : '/ Workflows'}</span>
+                        <span className="text-[9px] opacity-75">▾</span>
+                      </button>
+                      {activeWorkflowPrefix && !orchIsRunning && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOrchInput(stripWorkflowPrefix(orchInput, composerQuickButtons));
+                            orchInputRef.current?.focus();
+                          }}
+                          className="px-1 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
+                          title={`Clear /${activeWorkflowPrefix} prefix`}
+                          aria-label={`Clear /${activeWorkflowPrefix} prefix`}
+                        >
+                          ✕
+                        </button>
+                      )}
+                      {showWorkflowMenu && !orchIsRunning && (
+                        <div
+                          role="menu"
+                          aria-label="Quick workflows"
+                          className="absolute left-0 bottom-full mb-1.5 w-80 bg-surface0 border border-surface2 rounded-lg shadow-xl z-50 overflow-hidden"
+                        >
+                          <div className="flex items-center justify-between px-3 py-1.5 bg-mantle border-b border-surface1 text-[10px] text-subtext0">
+                            <span className="font-semibold text-mauve">Workflows</span>
+                            <span>prefixes your prompt</span>
+                          </div>
+                          <div className="max-h-64 overflow-y-auto divide-y divide-surface1/40">
+                            {composerQuickButtons.map((item) => {
+                              const isActive = activeWorkflowPrefix?.toLowerCase() === item.name.toLowerCase();
+                              return (
+                                <button
+                                  key={`${item.kind}:${item.name}`}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickButtons));
+                                    setShowWorkflowMenu(false);
+                                    setSlashBrowseOpen(false);
+                                    setSlashDismissed(true);
+                                    orchInputRef.current?.focus();
+                                  }}
+                                  className={`w-full text-left px-3 py-2 transition-colors ${
+                                    isActive ? 'bg-mauve/15' : 'hover:bg-surface1'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono text-[11px] font-semibold text-mauve">
+                                      /{item.name}
+                                    </span>
+                                    {item.kind === 'template' && item.source === 'builtin' && item.name.toLowerCase() === 'plan' && (
+                                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
+                                        read-only
+                                      </span>
+                                    )}
+                                    {item.hotkey && (
+                                      <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-surface1 text-subtext0 border border-surface2">
+                                        {item.hotkey}
+                                      </span>
+                                    )}
+                                    {isActive && (
+                                      <span className="ml-auto text-[10px] text-mauve font-semibold">✓</span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-subtext0 mt-0.5 line-clamp-2">
+                                    {item.description}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowWorkflowMenu(false);
+                              setSlashBrowseOpen(true);
+                              setSlashDismissed(false);
+                              setSlashSelectedIdx(0);
+                              orchInputRef.current?.focus();
+                            }}
+                            className="w-full text-left px-3 py-1.5 bg-mantle border-t border-surface1 text-[10px] text-subtext0 hover:text-mauve transition-colors flex items-center justify-between"
+                          >
+                            <span>Browse all slash commands…</span>
+                            <span className="font-mono text-overlay0">{allSlashCommands.length}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <span className="hidden sm:inline text-[10px] text-overlay0 select-none">
+                      Type <span className="font-mono">/</span> for all commands · <span className="font-mono">Enter</span> to send
+                    </span>
+                  </div>
+                )}
+              </div>
               <div className="flex flex-col gap-1 self-end">
                 {(!defaultEngine || defaultEngine === 'pi') && (
                   <Skydive
@@ -3593,7 +3977,10 @@ useEffect(() => {
                 {/* Templates dropdown */}
                 <div ref={templatesRef} className="relative">
                   <button
-                    onClick={() => setShowTemplates(!showTemplates)}
+                    onClick={() => {
+                      setShowTemplates(!showTemplates);
+                      setShowWorkflowMenu(false);
+                    }}
                     className="px-2 py-1 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text hover:bg-surface2 transition-colors"
                     title="Quick templates"
                   >

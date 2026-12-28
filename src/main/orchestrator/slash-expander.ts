@@ -18,6 +18,8 @@ export interface SlashExpansionResult {
   name?: string;
   /** Raw argument string after the `/command` token. */
   rawArgs?: string;
+  /** True when the matched slash command requires harness-enforced read-only Plan Mode for this turn. */
+  enforcePlanMode?: boolean;
 }
 
 /**
@@ -26,6 +28,7 @@ export interface SlashExpansionResult {
  * never match as slash commands.
  */
 const SLASH_COMMAND_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*))?$/;
+const MULTILINE_SLASH_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)\r?\n([\s\S]*)$/;
 
 /**
  * Expand a leading `/command [args...]` invocation against `templateRegistry` first,
@@ -41,8 +44,12 @@ export function expandSlashCommand(
     return { expanded: input, matched: false };
   }
 
-  const trimmed = input.trimStart();
-  const match = SLASH_COMMAND_RE.exec(trimmed);
+  let match = SLASH_COMMAND_RE.exec(input);
+  let matchedViaNewline = false;
+  if (!match) {
+    match = MULTILINE_SLASH_RE.exec(input);
+    matchedViaNewline = Boolean(match);
+  }
   if (!match) {
     return { expanded: input, matched: false };
   }
@@ -50,10 +57,18 @@ export function expandSlashCommand(
   const token = match[1];
   const rawArgs = (match[2] ?? '').trim();
 
-  // 1. Prompt templates (e.g. /speckit.specify, /icm.build, /simplify, /review, /land)
+  // 1. Prompt templates (e.g. /plan, /speckit.specify, /icm.build, /simplify, /review, /land)
   if (templateRegistry) {
     const template = templateRegistry.getByNameOrAlias(token);
     if (template) {
+      const isBuiltinPlanTemplate =
+        template.source === 'builtin' && template.name.toLowerCase() === 'plan';
+      // Only the built-in `/plan` template accepts an immediate newline and forces read-only
+      // Plan Mode; custom user/project templates named `plan` and commands like `/land`
+      // keep their existing single-line grammar and permissions.
+      if (matchedViaNewline && !isBuiltinPlanTemplate) {
+        return { expanded: input, matched: false };
+      }
       const args = parseCommandArgs(rawArgs);
       const expanded = templateRegistry.expand(template.name, args);
       if (expanded !== undefined) {
@@ -63,9 +78,14 @@ export function expandSlashCommand(
           kind: 'template',
           name: template.name,
           rawArgs,
+          ...(isBuiltinPlanTemplate ? { enforcePlanMode: true } : {}),
         };
       }
     }
+  }
+
+  if (matchedViaNewline) {
+    return { expanded: input, matched: false };
   }
 
   // 2. Skills (e.g. /icm-architect, /grilling, /vplan, /domain-modeling, /wait-what, /handoff)

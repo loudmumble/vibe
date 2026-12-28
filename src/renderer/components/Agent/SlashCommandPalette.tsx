@@ -75,6 +75,107 @@ export function extractSlashQuery(input: string): string | null {
   return input.slice(1).toLowerCase();
 }
 
+const LEADING_WORKFLOW_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[ \t]+([\s\S]*)|(\r?\n[\s\S]*))?$/;
+const MULTILINE_WORKFLOW_NAMES = new Set(['plan', 'goal']);
+
+export type WorkflowCommandSpec =
+  | string
+  | { name: string; aliases?: readonly string[]; source?: string; kind?: 'template' | 'skill' };
+
+function matchWorkflowCommand(
+  tokenLower: string,
+  knownCommands: readonly WorkflowCommandSpec[],
+): { name: string; source?: string; kind?: 'template' | 'skill' } | null {
+  for (const entry of knownCommands) {
+    if (typeof entry === 'string') {
+      if (entry.toLowerCase() === tokenLower) return { name: entry };
+    } else {
+      if (entry.name.toLowerCase() === tokenLower) return entry;
+      if (entry.aliases?.some((a) => a.toLowerCase() === tokenLower)) return entry;
+    }
+  }
+  return null;
+}
+
+function isCustomPlanOverride(entry: WorkflowCommandSpec | undefined): boolean {
+  if (!entry || typeof entry === 'string') return false;
+  return (entry.source !== undefined && entry.source !== 'builtin') || entry.kind === 'skill';
+}
+
+/**
+ * Detect whether `input` starts with one of the `knownCommands` or any of their
+ * aliases (case-insensitive) and return its canonical name, or `null` if not.
+ * An immediate newline after the command token is only accepted for commands
+ * whose main-process dispatcher supports newline-delimited bodies (built-in `/plan`, `/goal`).
+ */
+export function detectActiveWorkflowPrefix(
+  input: string,
+  knownCommands: readonly WorkflowCommandSpec[],
+): string | null {
+  if (!input) return null;
+  const trimmed = input.trimStart();
+  if (!trimmed.startsWith('/')) return null;
+  const match = LEADING_WORKFLOW_RE.exec(trimmed);
+  if (!match) return null;
+  const matched = matchWorkflowCommand(match[1].toLowerCase(), knownCommands);
+  if (!matched) return null;
+  const lowerName = matched.name.toLowerCase();
+  if (match[3] !== undefined) {
+    if (!MULTILINE_WORKFLOW_NAMES.has(lowerName)) return null;
+    if (lowerName === 'plan' && isCustomPlanOverride(matched)) return null;
+  }
+  return matched.name;
+}
+
+/**
+ * Strip a leading known workflow prefix (or any of its aliases) while preserving
+ * the rest of the user's text.
+ */
+export function stripWorkflowPrefix(
+  input: string,
+  knownCommands: readonly WorkflowCommandSpec[],
+): string {
+  if (!detectActiveWorkflowPrefix(input, knownCommands)) return input;
+  const match = LEADING_WORKFLOW_RE.exec(input.trimStart());
+  if (!match) return input;
+  return (match[2] ?? match[3] ?? '').replace(/^[ \t]+/, '');
+}
+
+/**
+ * Apply or swap a workflow slash prefix (`/${commandName} `) at the start of `input`
+ * while preserving any existing user prompt text.
+ */
+export function applyWorkflowPrefix(
+  input: string,
+  commandName: string,
+  knownCommands: readonly WorkflowCommandSpec[],
+): string {
+  const remainder = stripWorkflowPrefix(input, knownCommands).trimStart();
+  return remainder ? `/${commandName} ${remainder}` : `/${commandName} `;
+}
+
+/**
+ * Returns true when `input` invokes the built-in read-only `/plan` workflow (or an alias
+ * resolving to it), which requires a fresh read-only turn rather than mid-run injection.
+ * Custom user/project templates that override `plan` do not force Plan Mode.
+ */
+export function isProtectedPlanInput(
+  input: string,
+  knownCommands: readonly WorkflowCommandSpec[] = [],
+): boolean {
+  const trimmed = input.trimStart();
+  if (!trimmed.startsWith('/')) return false;
+  const planTokenOwner = matchWorkflowCommand('plan', knownCommands);
+  if (
+    planTokenOwner &&
+    (planTokenOwner.name.toLowerCase() !== 'plan' || isCustomPlanOverride(planTokenOwner))
+  ) {
+    return false;
+  }
+  if (/^\/plan(?:$|\s)/i.test(trimmed)) return true;
+  return detectActiveWorkflowPrefix(trimmed, knownCommands)?.toLowerCase() === 'plan';
+}
+
 /**
  * Filter and rank slash commands by query against name, aliases, category, and description.
  */

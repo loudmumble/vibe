@@ -90,8 +90,12 @@ export class QwenCodeEngine {
       options.maxIterations,
     );
     const maxSessionTurns = isUnlimited ? undefined : displayMax;
-    const permissionMode = options.approvalMode === 'autoApproveAll' ? 'yolo'
-      : 'default';
+    const planMode = Boolean(options.planMode);
+    const permissionMode = planMode
+      ? 'plan'
+      : options.approvalMode === 'autoApproveAll'
+        ? 'yolo'
+        : 'default';
 
     // The same local model the Qwen Code panel uses (Vibe's Ollama settings), when there
     // is one; otherwise qwen's own account. The agent's tools are Vibe's own names, so the
@@ -102,7 +106,14 @@ export class QwenCodeEngine {
       cwd: this.cwd,
       ...saved,
       permissionMode: permissionMode as QwenCodeConfig['permissionMode'],
-      allowedTools: cliToolsFor(agent.tools, { read: QC_READ_TOOLS, write: QC_WRITE_TOOLS, exec: QC_EXEC_TOOLS }, cliApproval(options.approvalMode)),
+      allowedTools: cliToolsFor(
+        agent.tools,
+        { read: QC_READ_TOOLS, write: QC_WRITE_TOOLS, exec: QC_EXEC_TOOLS },
+        planMode ? 'read' : cliApproval(options.approvalMode),
+      ),
+      ...(planMode
+        ? { excludeTools: [...new Set([...(saved.excludeTools ?? []), ...QC_WRITE_TOOLS, ...QC_EXEC_TOOLS])] }
+        : {}),
       model,
       enableThinking: (agent.thinkingBudget ?? 0) > 0,
       maxSessionTurns,

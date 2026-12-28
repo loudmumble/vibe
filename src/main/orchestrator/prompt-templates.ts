@@ -120,7 +120,7 @@ export function parseCommandArgs(argsString: string): string[] {
       }
     } else if (char === '"' || char === "'") {
       inQuote = char;
-    } else if (char === ' ' || char === '\t') {
+    } else if (char === ' ' || char === '\t' || char === '\n' || char === '\r') {
       if (current) {
         args.push(current);
         current = '';
@@ -244,6 +244,16 @@ export class PromptTemplateRegistry {
           const existing = this.templates.get(template.name);
           if (!existing || existing.source === 'builtin' || (existing.source === 'user' && source === 'project')) {
             this.templates.set(template.name, template);
+            // If this custom template claims `plan` as an alias, drop the newly added
+            // built-in `plan` template so existing custom aliases keep working without
+            // disturbing pre-existing guarded built-ins like `/land`.
+            if (template.aliases?.includes('plan')) {
+              for (const [key, candidate] of this.templates.entries()) {
+                if (candidate.source === 'builtin' && key.toLowerCase() === 'plan') {
+                  this.templates.delete(key);
+                }
+              }
+            }
           }
         }
       }
@@ -294,6 +304,11 @@ export class PromptTemplateRegistry {
     const directLower = this.templates.get(lowered);
     if (directLower) return directLower;
     for (const template of this.templates.values()) {
+      if (template.name.toLowerCase() === lowered) {
+        return template;
+      }
+    }
+    for (const template of this.templates.values()) {
       if (template.aliases?.includes(lowered)) {
         return template;
       }
@@ -306,9 +321,13 @@ export class PromptTemplateRegistry {
   }
 
   registerBuiltIn(template: PromptTemplate): void {
-    if (!this.templates.has(template.name)) {
-      this.templates.set(template.name, template);
+    const loweredName = template.name.toLowerCase();
+    if (this.templates.has(template.name)) return;
+    for (const existing of this.templates.values()) {
+      if (existing.name.toLowerCase() === loweredName) return;
+      if (loweredName === 'plan' && existing.aliases?.includes('plan')) return;
     }
+    this.templates.set(template.name, template);
   }
 
   loadSpecKitTemplates(): void {
@@ -537,6 +556,24 @@ Follow the 7-step safe migration protocol strictly (load \`references/core.md\` 
 
   loadWorkflowTemplates(): void {
     const workflowTemplates: PromptTemplate[] = [
+      {
+        name: 'plan',
+        description: 'Read-only planning mode: inspect the codebase and produce a structured implementation plan before any edits',
+        category: 'design',
+        composerButton: true,
+        source: 'builtin',
+        filePath: 'built-in:workflows',
+        content: `Create a concrete, structured implementation plan for this request: $ARGUMENTS
+
+Read-only Plan Mode is enforced for this turn — do NOT attempt to edit files, write files, or run mutating commands.
+
+1. **Explore first**: Inspect the relevant files, symbols, data flow, and existing tests so the plan is grounded in current code.
+2. **Files & Changes**: List the exact files to add or modify and what each change does.
+3. **Architecture & Trade-offs**: Explain key design decisions, constraints, and any non-obvious edge cases or alternatives.
+4. **Risks & Compatibility**: Call out potential regressions, migration/config impacts, or security considerations.
+5. **Verification Plan**: Specify exact positive and negative tests, typechecks, and build checks to validate the work.
+6. **Wait for Approval**: End with any open questions or decisions needed, and wait for the user's approval before implementing.`,
+      },
       {
         name: 'goal',
         description: 'Pin a compact Goal Contract across compactions with auto context enrichment & Geometric Reasoner gate',
