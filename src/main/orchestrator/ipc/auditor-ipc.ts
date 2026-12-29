@@ -160,7 +160,7 @@ export function registerAuditorIpc(deps: AuditorIpcDeps): void {
             }
             const gpuPermit = isLocalInferenceProvider(req.provider)
               ? await localInferenceScheduler.acquire({
-                  slotId: `auditor:manual:${Date.now()}`,
+                  slotId: `auditor:manual:${req.provider}:${req.model}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
                   provider: req.provider,
                   model: req.model,
                   endpointKey: resolveLocalEndpointKey(req.provider, req.model, settings),

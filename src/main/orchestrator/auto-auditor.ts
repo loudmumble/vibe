@@ -19,6 +19,8 @@ import {
   type AuditDisposition,
   type AuditDispositionRecord,
   type AuditFinding,
+  type AuditorRunSummary,
+  type AuditorSlotConfig,
   type AuditRoundReport,
   type AuditSeverity,
   type AuditSummaryReport,
@@ -197,11 +199,161 @@ export function normalizeAutoAuditorConfig(
   if (auditorModel !== undefined) {
     normalized.auditorModel = auditorModel;
   }
+  if (Array.isArray(input.auditors)) {
+    const seen = new Set<string>();
+    const cleanAuditors: AuditorSlotConfig[] = [];
+    for (let i = 0; i < input.auditors.length; i++) {
+      const raw = input.auditors[i];
+      if (!raw || typeof raw !== 'object') continue;
+      const provider = typeof raw.provider === 'string' ? raw.provider.trim() : '';
+      const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+      if (!provider || !model) continue;
+      const key = `${provider}::${model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `aud-${i + 1}`;
+      const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : undefined;
+      cleanAuditors.push({
+        id,
+        provider,
+        model,
+        ...(label ? { label } : {}),
+        enabled: raw.enabled !== false,
+      });
+    }
+    normalized.auditors = cleanAuditors;
+  }
   if (verifyCommand !== undefined) {
     normalized.verifyCommand = verifyCommand;
   }
 
   return normalized;
+}
+
+export interface ResolvedAuditorTarget {
+  provider: string;
+  model: string;
+  label: string;
+  isDistinct: boolean;
+}
+
+/**
+ * Resolve all auditor targets for a round.
+ * If `config.auditors` has 1+ enabled entries, all of them run in parallel across their
+ * endpoints. Otherwise falls back to `selectDistinctAuditorModel` (single auditor).
+ */
+export function resolveAuditorTargets(
+  authorProvider: string,
+  authorModel: string,
+  config: AutoAuditorConfig,
+  candidates: Array<{ provider: string; model: string }>,
+): ResolvedAuditorTarget[] {
+  const configured = (config.auditors ?? []).filter(
+    (a) => a.enabled && a.provider.trim().length > 0 && a.model.trim().length > 0,
+  );
+  if (configured.length > 0) {
+    const seen = new Set<string>();
+    const targets: ResolvedAuditorTarget[] = [];
+    for (const slot of configured) {
+      const provider = slot.provider.trim();
+      const model = slot.model.trim();
+      const key = `${provider}::${model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push({
+        provider,
+        model,
+        label: slot.label?.trim() || `${provider}/${model}`,
+        isDistinct: model !== authorModel || provider !== authorProvider,
+      });
+    }
+    if (targets.length > 0) return targets;
+  }
+
+  const single = selectDistinctAuditorModel(authorProvider, authorModel, config, candidates);
+  return [
+    {
+      provider: single.provider,
+      model: single.model,
+      label: `${single.provider}/${single.model}`,
+      isDistinct: single.isDistinct,
+    },
+  ];
+}
+
+/**
+ * Merge and deduplicate findings produced concurrently by multiple auditor models.
+ * Overlapping defects (same file + category + line proximity within ±3 lines or identical
+ * normalized title) combine their `reportedBy` provenance and retain the higher severity
+ * and confidence so multi-model consensus is preserved without duplicate noise.
+ */
+export function mergeParallelAuditFindings(
+  batches: Array<{ label: string; findings: AuditFinding[] }>,
+): AuditFinding[] {
+  if (batches.length === 1) {
+    const only = batches[0];
+    return only.findings.map((f) => ({
+      ...f,
+      reportedBy: f.reportedBy && f.reportedBy.length > 0 ? f.reportedBy : [only.label],
+    }));
+  }
+
+  const merged: AuditFinding[] = [];
+  for (const batch of batches) {
+    for (const finding of batch.findings) {
+      const fileNorm = finding.file.trim().toLowerCase();
+      const titleNorm = finding.title.trim().toLowerCase();
+      const existing = merged.find((m) => {
+        if (m.file.trim().toLowerCase() !== fileNorm) return false;
+        if (m.category !== finding.category) return false;
+        if (m.title.trim().toLowerCase() === titleNorm) return true;
+        if (m.lineStart !== undefined && finding.lineStart !== undefined) {
+          return Math.abs(m.lineStart - finding.lineStart) <= 3;
+        }
+        return false;
+      });
+
+      if (!existing) {
+        merged.push({
+          ...finding,
+          reportedBy: [batch.label],
+        });
+      } else {
+        const reporters = new Set(existing.reportedBy ?? []);
+        reporters.add(batch.label);
+        existing.reportedBy = [...reporters];
+        if (SEVERITY_RANK[finding.severity] > SEVERITY_RANK[existing.severity]) {
+          existing.severity = finding.severity;
+        }
+        if (finding.confidence > existing.confidence) {
+          existing.confidence = finding.confidence;
+        }
+        if (finding.description.length > existing.description.length) {
+          existing.description = finding.description;
+        }
+        if (
+          finding.suggestedFix &&
+          (!existing.suggestedFix || finding.suggestedFix.length > existing.suggestedFix.length)
+        ) {
+          existing.suggestedFix = finding.suggestedFix;
+        }
+      }
+    }
+  }
+
+  // Sort by severity desc, consensus count desc, confidence desc, and assign clean IDs
+  merged.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const repDiff = (b.reportedBy?.length ?? 1) - (a.reportedBy?.length ?? 1);
+    if (repDiff !== 0) return repDiff;
+    return b.confidence - a.confidence;
+  });
+
+  return merged.map((f, idx) => ({
+    ...f,
+    id: `AUD-${idx + 1}`,
+  }));
 }
 
 /**
@@ -866,12 +1018,22 @@ export async function runAuditRemediationLoop(
 ): Promise<AuditSummaryReport> {
   const startedAt = Date.now();
   const cfg = normalizeAutoAuditorConfig(params.config);
-  const selected = selectDistinctAuditorModel(
+  const targets = resolveAuditorTargets(
     params.authorProvider,
     params.authorModel,
     cfg,
     params.candidateModels ?? [],
   );
+  const primaryTarget = targets[0];
+  const summaryAuditorProvider =
+    targets.length > 1
+      ? Array.from(new Set(targets.map((t) => t.provider))).join('+')
+      : primaryTarget.provider;
+  const summaryAuditorModel =
+    targets.length > 1
+      ? targets.map((t) => t.label).join(' + ')
+      : primaryTarget.model;
+  const anyDistinct = targets.some((t) => t.isDistinct);
 
   const rounds: AuditRoundReport[] = [];
   const overriddenSignatures = new Set<string>();
@@ -909,9 +1071,9 @@ export async function runAuditRemediationLoop(
       status: effectiveStatus,
       authorProvider: params.authorProvider,
       authorModel: params.authorModel,
-      auditorProvider: selected.provider,
-      auditorModel: selected.model,
-      isDistinctModel: selected.isDistinct,
+      auditorProvider: summaryAuditorProvider,
+      auditorModel: summaryAuditorModel,
+      isDistinctModel: anyDistinct,
       rounds,
       totals: {
         findings: seenFindingKeys.size,
@@ -982,27 +1144,75 @@ export async function runAuditRemediationLoop(
       latestVerification,
     );
 
-    let auditorText = '';
     let roundCostUsd = 0;
-    try {
-      const rawAuditorResult = await params.callAuditor({
-        provider: selected.provider,
-        model: selected.model,
-        systemPrompt: AUDITOR_SYSTEM_PROMPT,
-        userPrompt,
-        responseSchema: AUDITOR_RESPONSE_SCHEMA,
-        round,
-        signal: params.signal,
-      });
-      if (typeof rawAuditorResult === 'string') {
-        auditorText = rawAuditorResult;
+    const auditorRuns: AuditorRunSummary[] = [];
+    const findingBatches: Array<{ label: string; findings: AuditFinding[] }> = [];
+    const failureMessages: string[] = [];
+
+    const settled = await Promise.allSettled(
+      targets.map(async (target) => {
+        const tStart = Date.now();
+        const rawAuditorResult = await params.callAuditor({
+          provider: target.provider,
+          model: target.model,
+          systemPrompt: AUDITOR_SYSTEM_PROMPT,
+          userPrompt,
+          responseSchema: AUDITOR_RESPONSE_SCHEMA,
+          round,
+          signal: params.signal,
+        });
+        const text =
+          typeof rawAuditorResult === 'string'
+            ? rawAuditorResult
+            : (rawAuditorResult.text ?? '');
+        const costUsd =
+          typeof rawAuditorResult === 'object' &&
+          rawAuditorResult !== null &&
+          typeof rawAuditorResult.costUsd === 'number' &&
+          Number.isFinite(rawAuditorResult.costUsd)
+            ? rawAuditorResult.costUsd
+            : 0;
+        const parsed = parseAuditFindings(text);
+        return {
+          target,
+          parsed,
+          costUsd,
+          durationMs: Date.now() - tStart,
+        };
+      }),
+    );
+
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i];
+      const target = targets[i];
+      if (outcome.status === 'fulfilled') {
+        const { parsed, costUsd, durationMs } = outcome.value;
+        roundCostUsd += costUsd;
+        findingBatches.push({ label: target.label, findings: parsed });
+        auditorRuns.push({
+          provider: target.provider,
+          model: target.model,
+          label: target.label,
+          durationMs,
+          findingsCount: parsed.length,
+          costUsd,
+        });
       } else {
-        auditorText = rawAuditorResult.text ?? '';
-        if (typeof rawAuditorResult.costUsd === 'number' && Number.isFinite(rawAuditorResult.costUsd)) {
-          roundCostUsd += rawAuditorResult.costUsd;
-        }
+        const msg =
+          outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+        failureMessages.push(targets.length > 1 ? `${target.label}: ${msg}` : msg);
+        auditorRuns.push({
+          provider: target.provider,
+          model: target.model,
+          label: target.label,
+          durationMs: Date.now() - roundStart,
+          findingsCount: 0,
+          error: msg,
+        });
       }
-    } catch (err: unknown) {
+    }
+
+    if (findingBatches.length === 0) {
       if (params.signal?.aborted) {
         return makeSummary(
           rounds.length === 0 ? 'skipped' : 'unresolved',
@@ -1010,11 +1220,17 @@ export async function runAuditRemediationLoop(
           'Audit aborted',
         );
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      return makeSummary('error', 0, `Auditor call failed: ${msg}`);
+      return makeSummary(
+        'error',
+        0,
+        `Auditor call failed: ${failureMessages.join('; ') || 'all auditors failed'}`,
+      );
     }
 
-    const findings = parseAuditFindings(auditorText);
+    const findings =
+      targets.length === 1
+        ? findingBatches[0].findings
+        : mergeParallelAuditFindings(findingBatches);
     for (const f of findings) {
       seenFindingKeys.add(findingSignature(f));
     }
@@ -1036,15 +1252,16 @@ export async function runAuditRemediationLoop(
       totalCostUsd += roundCostUsd;
       const roundReport: AuditRoundReport = {
         round,
-        auditorProvider: selected.provider,
-        auditorModel: selected.model,
+        auditorProvider: summaryAuditorProvider,
+        auditorModel: summaryAuditorModel,
         authorProvider: params.authorProvider,
         authorModel: params.authorModel,
-        isDistinctModel: selected.isDistinct,
+        isDistinctModel: anyDistinct,
         diffStats: diffResult.stats,
         findings,
         actionableFindings: [],
         dispositions: [],
+        auditorRuns,
         ...(latestVerification !== undefined ? { verification: latestVerification } : {}),
         durationMs: Date.now() - roundStart,
         costUsd: roundCostUsd,
@@ -1061,15 +1278,16 @@ export async function runAuditRemediationLoop(
       totalCostUsd += roundCostUsd;
       const roundReport: AuditRoundReport = {
         round,
-        auditorProvider: selected.provider,
-        auditorModel: selected.model,
+        auditorProvider: summaryAuditorProvider,
+        auditorModel: summaryAuditorModel,
         authorProvider: params.authorProvider,
         authorModel: params.authorModel,
-        isDistinctModel: selected.isDistinct,
+        isDistinctModel: anyDistinct,
         diffStats: diffResult.stats,
         findings,
         actionableFindings: remainingActionable,
         dispositions: [],
+        auditorRuns,
         ...(latestVerification !== undefined ? { verification: latestVerification } : {}),
         durationMs: Date.now() - roundStart,
         costUsd: roundCostUsd,
@@ -1163,15 +1381,16 @@ export async function runAuditRemediationLoop(
     totalCostUsd += roundCostUsd;
     const roundReport: AuditRoundReport = {
       round,
-      auditorProvider: selected.provider,
-      auditorModel: selected.model,
+      auditorProvider: summaryAuditorProvider,
+      auditorModel: summaryAuditorModel,
       authorProvider: params.authorProvider,
       authorModel: params.authorModel,
-      isDistinctModel: selected.isDistinct,
+      isDistinctModel: anyDistinct,
       diffStats: diffResult.stats,
       findings,
       actionableFindings: remainingActionable,
       dispositions,
+      auditorRuns,
       ...(latestVerification !== undefined ? { verification: latestVerification } : {}),
       durationMs: Date.now() - roundStart,
       costUsd: roundCostUsd,

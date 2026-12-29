@@ -530,7 +530,7 @@ export async function runSharedPostTurnAudit(
         }
         const gpuPermit = isLocalInferenceProvider(req.provider)
           ? await localInferenceScheduler.acquire({
-              slotId: `auditor:${requestId}`,
+              slotId: `auditor:${requestId}:${req.provider}:${req.model}:${Math.random().toString(36).slice(2, 6)}`,
               provider: req.provider,
               model: req.model,
               endpointKey: resolveLocalEndpointKey(req.provider, req.model, settings),

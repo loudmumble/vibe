@@ -36,6 +36,8 @@ export interface AuditFinding {
   description: string;
   suggestedFix?: string;
   confidence: number; // 0..1
+  /** Auditor model/endpoint labels that reported this finding (for parallel multi-model consensus). */
+  reportedBy?: string[];
 }
 
 export interface AuditDispositionRecord {
@@ -54,10 +56,30 @@ export interface VerifyGateResult {
   durationMs: number;
 }
 
+export interface AuditorSlotConfig {
+  id: string;
+  provider: string;
+  model: string;
+  label?: string;
+  enabled: boolean;
+}
+
+export interface AuditorRunSummary {
+  provider: string;
+  model: string;
+  label?: string;
+  durationMs: number;
+  findingsCount: number;
+  costUsd?: number;
+  error?: string;
+}
+
 export interface AutoAuditorConfig {
   enabled: boolean;
   auditorProvider?: string;
   auditorModel?: string;
+  /** Optional list of parallel auditor models/endpoints executed concurrently per round. */
+  auditors?: AuditorSlotConfig[];
   minSeverity: AuditSeverity;
   maxRounds: number;
   autoRemediate: boolean;
@@ -92,6 +114,8 @@ export interface AuditRoundReport {
   findings: AuditFinding[];
   actionableFindings: AuditFinding[];
   dispositions: AuditDispositionRecord[];
+  /** Per-model telemetry when one or more auditors ran in this round. */
+  auditorRuns?: AuditorRunSummary[];
   verification?: VerifyGateResult;
   durationMs: number;
   costUsd?: number;
