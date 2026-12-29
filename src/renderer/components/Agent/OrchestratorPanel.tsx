@@ -1172,15 +1172,22 @@ useEffect(() => {
     });
   }, [initialize, loadCustomPersonas, loadUndoTurns]);
 
-  // ── Apply default agent/engine if provided ───────────────────────────────
+  // ── Apply default agent/engine only on mount or when tab default props change ──
+  // Do NOT depend on activeAgent / activeEngine here, or user selections in the
+  // in-panel agent/engine dropdown immediately snap back to the tab defaults.
+  const appliedDefaultsRef = useRef<{ agent?: string; engine?: string } | null>(null);
   useEffect(() => {
-    if (defaultAgentId && activeAgent !== defaultAgentId) {
+    const prev = appliedDefaultsRef.current;
+    const isInitial = prev === null;
+    const { activeAgent: curAgent, activeEngine: curEngine } = useOrchestratorStore.getState();
+    if (defaultAgentId && (isInitial || prev.agent !== defaultAgentId) && curAgent !== defaultAgentId) {
       switchAgent(defaultAgentId as AgentId);
     }
-    if (defaultEngine && activeEngine !== defaultEngine) {
+    if (defaultEngine && (isInitial || prev.engine !== defaultEngine) && curEngine !== defaultEngine) {
       setActiveEngine(defaultEngine);
     }
-  }, [defaultAgentId, defaultEngine, activeAgent, activeEngine, switchAgent, setActiveEngine]);
+    appliedDefaultsRef.current = { agent: defaultAgentId, engine: defaultEngine };
+  }, [defaultAgentId, defaultEngine, switchAgent, setActiveEngine]);
 
   // ── Auto-scroll orchestrator messages (paused when user scrolls up) ──────
   useEffect(() => {
@@ -3932,7 +3939,7 @@ useEffect(() => {
                 )}
               </div>
               <div className="flex flex-col gap-1 self-end">
-                {(!defaultEngine || defaultEngine === 'pi') && (
+                {activeEngine === 'pi' && (
                   <Skydive
                     key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
                     model={activeModelName}
