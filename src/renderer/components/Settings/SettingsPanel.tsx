@@ -20,6 +20,14 @@ import { ComfyUISettingsSection, type ComfyUISettingsHandle } from './ComfyUISet
 import { GoalWorkflowSettingsSection } from './GoalWorkflowSettingsSection';
 import { LocalEndpointsSettingsSection } from './LocalEndpointsSettingsSection';
 import {
+  LEGACY_TAB_TO_CATEGORY,
+  SETTINGS_CATEGORIES,
+  filterSettingsSearch,
+  resolveSettingsRoute,
+  type LegacySettingsTab,
+  type SettingsCategoryId,
+} from './settingsNavigation';
+import {
   CATPPUCCIN_THEMES,
   PRESET_ACCENT_COLORS,
   sanitizeAccentColor,
@@ -60,8 +68,6 @@ const SnippetAdder: React.FC<{ onAdd: (s: Omit<UserSnippet, 'id'>) => void }> = 
     </div>
   );
 };
-
-type Tab = 'editor' | 'provider' | 'models' | 'prompts' | 'permissions' | 'mcp' | 'remote' | 'security' | 'game' | 'about' | 'terminal' | 'accounts' | 'mobile';
 
 // ─── Provider Config Local State ─────────────────────────────────────────────
 
@@ -104,7 +110,12 @@ const PROVIDER_ICONS: Record<ProviderId, string> = {
 };
 
 const SettingsPanel: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<Tab>('provider');
+  const [activeTab, setActiveTab] = useState<LegacySettingsTab>('provider');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [presetNotice, setPresetNotice] = useState<string | null>(null);
+  const [savingProviderId, setSavingProviderId] = useState<ProviderId | null>(null);
+  const [providerCardStatus, setProviderCardStatus] = useState<Partial<Record<ProviderId, { ok: boolean; text: string }>>>({});
+  const localEndpointsAnchorRef = useRef<HTMLDivElement | null>(null);
   const [apiKeys, setApiKeys] = useState({ ollamaUrl: '', ghidraHome: '' });
   const [isSaving, setIsSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState('');
@@ -113,6 +124,21 @@ const SettingsPanel: React.FC = () => {
   const [googleAuthState, setGoogleAuthState] = useState('');
   const [googleAuthCode, setGoogleAuthCode] = useState('');
   const [googleAuthLoading, setGoogleAuthLoading] = useState(false);
+
+  // Support deep-linking from anywhere in the app using either a new 6-category ID
+  // or any legacy tab ID (e.g. 'models', 'permissions', 'security').
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tab?: string }>).detail;
+      if (detail?.tab) {
+        const route = resolveSettingsRoute(detail.tab);
+        setActiveTab(route.subTab);
+        setSearchQuery('');
+      }
+    };
+    window.addEventListener('vibe:open-settings', handler);
+    return () => window.removeEventListener('vibe:open-settings', handler);
+  }, []);
 
   const [ollamaRefOpen, setOllamaRefOpen] = useState(false);
   const [llamacppRefOpen, setLlamacppRefOpen] = useState(false);
@@ -413,6 +439,160 @@ const SettingsPanel: React.FC = () => {
     }
   };
 
+  const buildProviderUpdate = (
+    pid: ProviderId,
+  ): { ok: true; update: Record<string, unknown> } | { ok: false; error: string } => {
+    const local = providerState[pid];
+    const update: Record<string, unknown> = { enabled: local.enabled };
+
+    if (pid === 'ollama') {
+      update.baseUrl = local.baseUrl;
+      if (local.apiKey.trim()) update.apiKey = local.apiKey.trim();
+      else if (local.clearApiKey) update.apiKey = '';
+    } else if (pid === 'llamacpp') {
+      const typedKey = local.apiKey.trim();
+      const llamacppApiKey: string | undefined = typedKey
+        ? typedKey
+        : local.clearApiKey
+          ? ''
+          : undefined;
+      const effectiveMode = local.mode === 'binary' ? 'binary' : 'server';
+
+      if (llamacppApiKey !== undefined) update.apiKey = llamacppApiKey;
+      if (local.enabled) {
+        const parsedArgs = parseLlamaCliArgs(effectiveMode === 'binary' ? local.argsText || '' : '');
+        if (!parsedArgs.ok) {
+          return { ok: false, error: `llama.cpp: ${parsedArgs.error}` };
+        }
+        update.llamacpp = {
+          mode: effectiveMode,
+          ...(effectiveMode === 'server'
+            ? { baseUrl: local.baseUrl }
+            : { binaryPath: local.binaryPath, args: parsedArgs.args }),
+          contextSize: local.contextSize || 32768,
+          modelsDir: local.modelsDir,
+          flashAttention: local.flashAttention ?? true,
+        };
+      }
+    } else if (pid === 'google') {
+      const typedGemini = local.geminiApiKey.trim();
+      const googlePatch: Record<string, unknown> = {
+        useAntigravity: local.googleUseAntigravity,
+      };
+      if (typedGemini) {
+        googlePatch.geminiApiKey = typedGemini;
+      } else if (local.clearApiKey) {
+        googlePatch.geminiApiKey = '';
+      }
+      update.google = googlePatch;
+    } else {
+      const typedKey = local.apiKey.trim();
+      if (typedKey) {
+        update.apiKey = typedKey;
+      } else if (local.clearApiKey) {
+        update.apiKey = '';
+      }
+    }
+
+    return { ok: true, update };
+  };
+
+  const saveSingleProvider = async (pid: ProviderId) => {
+    setSavingProviderId(pid);
+    setProviderCardStatus((prev) => ({ ...prev, [pid]: undefined }));
+    try {
+      const built = buildProviderUpdate(pid);
+      if (!built.ok) {
+        setProviderCardStatus((prev) => ({ ...prev, [pid]: { ok: false, text: built.error } }));
+        return;
+      }
+      const res = await window.electronAPI.orchestratorConfigureProvider(pid, built.update);
+      if (res && res.success === false && res.error) {
+        setProviderCardStatus((prev) => ({ ...prev, [pid]: { ok: false, text: res.error! } }));
+        return;
+      }
+      await loadProviders();
+      await loadProviderModels();
+      if (pid === 'ollama') {
+        const ollamaUrlToCheck = providerState.ollama.baseUrl || apiKeys.ollamaUrl || undefined;
+        const check = await window.electronAPI.checkOllama(ollamaUrlToCheck);
+        if (check.running) { setOllamaStatus('connected'); setAvailableModels('ollama', check.models ?? []); }
+        else setOllamaStatus('disconnected');
+      }
+      if (res?.authError || res?.discoveryError) {
+        setProviderCardStatus((prev) => ({
+          ...prev,
+          [pid]: { ok: false, text: res.authError || res.discoveryError || 'Discovery failed' },
+        }));
+        return;
+      }
+      const count = res?.modelCount ?? 0;
+      setProviderCardStatus((prev) => ({
+        ...prev,
+        [pid]: {
+          ok: true,
+          text: providerState[pid].enabled
+            ? `Saved · ${count} model${count === 1 ? '' : 's'}`
+            : 'Disabled & saved',
+        },
+      }));
+    } catch (err: unknown) {
+      setProviderCardStatus((prev) => ({
+        ...prev,
+        [pid]: { ok: false, text: err instanceof Error ? err.message : 'Save failed' },
+      }));
+    } finally {
+      setSavingProviderId(null);
+    }
+  };
+
+  const applyQuickSetupPreset = (preset: 'llamacpp' | 'dual_device' | 'ollama' | 'cloud') => {
+    setActiveTab('provider');
+    if (preset === 'llamacpp') {
+      setProviderState((prev) => ({
+        ...prev,
+        llamacpp: {
+          ...prev.llamacpp,
+          enabled: true,
+          mode: 'server',
+          baseUrl: prev.llamacpp.baseUrl || 'http://localhost:11435',
+        },
+      }));
+      setPresetNotice('Enabled llama.cpp (server mode). Verify your server URL/API key and click Save.');
+    } else if (preset === 'dual_device') {
+      setProviderState((prev) => ({
+        ...prev,
+        llamacpp: {
+          ...prev.llamacpp,
+          enabled: true,
+          mode: 'server',
+          baseUrl: prev.llamacpp.baseUrl || 'http://localhost:11435',
+        },
+      }));
+      setPresetNotice('Dual-Device Local: configure your primary server above and add Device 2+ in Local Endpoints below, then assign tiers in Models & Routing.');
+      setTimeout(() => {
+        localEndpointsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    } else if (preset === 'ollama') {
+      setProviderState((prev) => ({
+        ...prev,
+        ollama: {
+          ...prev.ollama,
+          enabled: true,
+          baseUrl: prev.ollama.baseUrl || 'http://localhost:11434',
+        },
+      }));
+      setPresetNotice('Enabled local Ollama. Verify the endpoint URL and click Save.');
+    } else if (preset === 'cloud') {
+      setProviderState((prev) => ({
+        ...prev,
+        anthropic: { ...prev.anthropic, enabled: true },
+        openai: { ...prev.openai, enabled: true },
+      }));
+      setPresetNotice('Enabled Anthropic & OpenAI cards. Enter your API key(s) and click Save.');
+    }
+  };
+
   const saveConfig = async () => {
     setIsSaving(true);
     setSaveError('');
@@ -423,60 +603,12 @@ const SettingsPanel: React.FC = () => {
       // Save provider configs via orchestrator IPC directly (refresh once after loop
       // so mid-loop loadProviders() never overwrites unsaved local providerState).
       for (const pid of PROVIDER_IDS) {
-        const local = providerState[pid];
-        const update: Record<string, unknown> = { enabled: local.enabled };
-
-        if (pid === 'ollama') {
-          update.baseUrl = local.baseUrl;
-          if (local.apiKey.trim()) update.apiKey = local.apiKey.trim();
-          else if (local.clearApiKey) update.apiKey = '';
-        } else if (pid === 'llamacpp') {
-          const typedKey = local.apiKey.trim();
-          const llamacppApiKey: string | undefined = typedKey
-            ? typedKey
-            : local.clearApiKey
-              ? ''
-              : undefined;
-          const effectiveMode = local.mode === 'binary' ? 'binary' : 'server';
-
-          if (llamacppApiKey !== undefined) update.apiKey = llamacppApiKey;
-          if (local.enabled) {
-            const parsedArgs = parseLlamaCliArgs(effectiveMode === 'binary' ? local.argsText || '' : '');
-            if (!parsedArgs.ok) {
-              errors.push(`llama.cpp: ${parsedArgs.error}`);
-              continue;
-            }
-            update.llamacpp = {
-              mode: effectiveMode,
-              ...(effectiveMode === 'server'
-                ? { baseUrl: local.baseUrl }
-                : { binaryPath: local.binaryPath, args: parsedArgs.args }),
-              contextSize: local.contextSize || 32768,
-              modelsDir: local.modelsDir,
-              flashAttention: local.flashAttention ?? true,
-            };
-          }
-        } else if (pid === 'google') {
-          const typedGemini = local.geminiApiKey.trim();
-          const googlePatch: Record<string, unknown> = {
-            useAntigravity: local.googleUseAntigravity,
-          };
-          if (typedGemini) {
-            googlePatch.geminiApiKey = typedGemini;
-          } else if (local.clearApiKey) {
-            googlePatch.geminiApiKey = '';
-          }
-          update.google = googlePatch;
-        } else {
-          const typedKey = local.apiKey.trim();
-          if (typedKey) {
-            update.apiKey = typedKey;
-          } else if (local.clearApiKey) {
-            update.apiKey = '';
-          }
+        const built = buildProviderUpdate(pid);
+        if (!built.ok) {
+          errors.push(built.error);
+          continue;
         }
-
-        const res = await window.electronAPI.orchestratorConfigureProvider(pid, update);
+        const res = await window.electronAPI.orchestratorConfigureProvider(pid, built.update);
         if (res && res.success === false && res.error) {
           errors.push(`${pid}: ${res.error}`);
         } else if (res?.authError || res?.discoveryError) {
@@ -589,43 +721,206 @@ const SettingsPanel: React.FC = () => {
     } finally { setMobileBusy(false); }
   };
 
-  const TABS: { id: Tab; label: string; icon: string }[] = [
-    { id: 'provider', label: 'Provider', icon: '\u{1F527}' },
-    { id: 'models',   label: 'Models',   icon: '🎛️' },
-    { id: 'prompts',  label: 'Goals & Prompts',  icon: '\u{1F3AF}' },
-    { id: 'editor',   label: 'Editor',   icon: '\u{1F4DD}' },
-    { id: 'terminal', label: 'Terminal', icon: '📟' },
-    { id: 'accounts', label: 'Accounts', icon: '\uD83D\uDCEC' },
-    { id: 'permissions', label: 'Permissions', icon: '\u{1F6E1}\uFE0F' },
-    { id: 'mcp', label: 'MCP Servers', icon: '\u{1F50C}' },
-    { id: 'remote', label: 'Remote SSH', icon: '\u{1F5A5}\uFE0F' },
-    { id: 'security', label: 'Security', icon: '\u{1F512}' },
-    { id: 'mobile',   label: 'Mobile',   icon: '\u{1F4F1}' },
-    { id: 'game',     label: 'Progress', icon: '\u{1F3AE}' },
-    { id: 'about',    label: 'About',    icon: '\u2139\uFE0F' },
-  ];
+  const activeCategoryId: SettingsCategoryId = LEGACY_TAB_TO_CATEGORY[activeTab] ?? 'ai';
+  const activeCategory =
+    SETTINGS_CATEGORIES.find((c) => c.id === activeCategoryId) ?? SETTINGS_CATEGORIES[0];
+  const searchResults = filterSettingsSearch(searchQuery);
+  const configuredProviderCount = providers.filter((p) => p.isConfigured).length;
+  const activeLocalEndpointCount =
+    providers.find((p) => p.id === 'local_endpoint')?.localEndpoints?.filter((e) => e.enabled).length ?? 0;
 
   return (
     <div className="h-full flex flex-col bg-mantle">
       <div className="flex items-center gap-2 px-3 py-2 border-b border-surface0 flex-shrink-0">
         <span>{'\u2699\uFE0F'}</span>
         <span className="font-semibold text-sm">Settings</span>
+        <span className="text-[11px] text-subtext0 hidden sm:inline">
+          · {activeCategory.label}
+        </span>
         {saveMsg && <span className="text-green text-xs ml-auto">{saveMsg}</span>}
         {saveError && <span className="text-red text-xs ml-auto" role="alert">{saveError}</span>}
       </div>
 
-      <div className="flex items-center flex-wrap gap-1 px-3 py-1.5 border-b border-surface0 overflow-x-auto flex-shrink-0">
-        {TABS.map(t => (
-          <button key={t.id} onClick={() => setActiveTab(t.id)}
-            className={'tab-button whitespace-nowrap ' + (activeTab === t.id ? 'tab-button-active' : 'tab-button-inactive')}>
-            {t.icon} {t.label}
-          </button>
-        ))}
-      </div>
+      <div className="flex-1 flex min-h-0">
+        {/* ── Searchable 6-Category Left Rail ─────────────────────────── */}
+        <aside
+          aria-label="Settings categories"
+          className="w-44 sm:w-52 shrink-0 border-r border-surface0 bg-crust/40 flex flex-col p-2 gap-2 overflow-y-auto"
+        >
+          <div className="relative">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search settings…"
+              aria-label="Search settings"
+              className="input text-xs py-1 pl-2 pr-6 w-full bg-surface0/70"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear settings search"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-subtext0 hover:text-text"
+              >
+                ✕
+              </button>
+            )}
+          </div>
 
-      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+          {searchQuery.trim() ? (
+            <div className="space-y-1">
+              {searchResults.length === 0 ? (
+                <p className="text-[11px] text-subtext0 px-2 py-2">
+                  No matching settings.
+                </p>
+              ) : (
+                searchResults.map((res) => (
+                  <button
+                    key={res.section.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(res.section.id);
+                      setSearchQuery('');
+                    }}
+                    className={`w-full text-left px-2 py-1.5 rounded text-xs transition-colors ${
+                      activeTab === res.section.id
+                        ? 'bg-mauve/20 text-mauve border border-mauve/30'
+                        : 'hover:bg-surface0 text-text'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-medium truncate">
+                      <span>{res.section.icon}</span>
+                      <span className="truncate">{res.section.label}</span>
+                    </div>
+                    <div className="text-[10px] text-subtext0 truncate pl-5">
+                      {res.categoryLabel}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          ) : (
+            <nav className="space-y-1">
+              {SETTINGS_CATEGORIES.map((cat) => {
+                const isActive = cat.id === activeCategoryId;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setActiveTab(cat.sections[0].id)}
+                    className={`w-full text-left px-2 py-1.5 rounded transition-colors ${
+                      isActive
+                        ? 'bg-mauve/20 text-mauve border border-mauve/35'
+                        : 'text-subtext1 hover:bg-surface0/80 hover:text-text border border-transparent'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-medium flex items-center gap-1.5 truncate">
+                        <span>{cat.icon}</span>
+                        <span className="truncate">{cat.label}</span>
+                      </span>
+                      {cat.id === 'ai' && configuredProviderCount > 0 && (
+                        <span
+                          className="text-[10px] px-1 rounded bg-green/15 text-green shrink-0"
+                          title={`${configuredProviderCount} configured provider(s)`}
+                        >
+                          {configuredProviderCount}
+                        </span>
+                      )}
+                      {cat.id === 'integrations' && mobileStatus?.running && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-green shrink-0"
+                          title="Mobile companion server running"
+                        />
+                      )}
+                    </div>
+                    <div className="text-[10px] text-subtext0 truncate pl-5 mt-0.5">
+                      {cat.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+        </aside>
+
+        {/* ── Right Content Pane ──────────────────────────────────────── */}
+        <div className="flex-1 flex flex-col min-w-0">
+          {activeCategory.sections.length > 1 && (
+            <div className="flex items-center gap-1 px-3 py-1.5 border-b border-surface0 bg-base/40 flex-shrink-0">
+              {activeCategory.sections.map((sec) => (
+                <button
+                  key={sec.id}
+                  type="button"
+                  onClick={() => setActiveTab(sec.id)}
+                  className={
+                    'tab-button whitespace-nowrap text-xs ' +
+                    (activeTab === sec.id ? 'tab-button-active' : 'tab-button-inactive')
+                  }
+                >
+                  {sec.icon} {sec.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-4">
 
         {activeTab === 'provider' && <>
+          {/* ── Quick Setup Presets ────────────────────────────────────── */}
+          <div className="panel p-2.5 space-y-2 border-mauve/25">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[11px] font-semibold text-subtext0 uppercase tracking-wider">
+                ⚡ Quick Setup
+              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => applyQuickSetupPreset('llamacpp')}
+                  className="btn-secondary text-[11px] px-2 py-0.5"
+                >
+                  💻 Local llama-server
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyQuickSetupPreset('dual_device')}
+                  className="btn-secondary text-[11px] px-2 py-0.5"
+                >
+                  🖥️ Dual-Device Local
+                  {activeLocalEndpointCount > 0 ? ` (${activeLocalEndpointCount})` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyQuickSetupPreset('ollama')}
+                  className="btn-secondary text-[11px] px-2 py-0.5"
+                >
+                  🦙 Local Ollama
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyQuickSetupPreset('cloud')}
+                  className="btn-secondary text-[11px] px-2 py-0.5"
+                >
+                  ☁️ Cloud (Claude / OpenAI)
+                </button>
+              </div>
+            </div>
+            {presetNotice && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-mauve bg-mauve/10 border border-mauve/25 rounded px-2 py-1">
+                <span>{presetNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setPresetNotice(null)}
+                  className="text-subtext0 hover:text-text shrink-0"
+                  aria-label="Dismiss preset notice"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* ── Providers Section ──────────────────────────────────────── */}
           <div className="panel p-3 space-y-3">
             <div className="flex items-center justify-between">
@@ -638,8 +933,14 @@ const SettingsPanel: React.FC = () => {
               </button>
             </div>
             <p className="text-[10px] text-subtext0">
-              Configure API keys and endpoints. Model selection and tuning live in the{' '}
-              <span className="text-mauve">🎛️ Models</span> tab.
+              Configure API keys and endpoints. Model selection and dual-model routing live in{' '}
+              <button
+                type="button"
+                onClick={() => setActiveTab('models')}
+                className="text-mauve hover:underline"
+              >
+                🎛️ Models &amp; Routing
+              </button>.
             </p>
 
             {/* Provider cards */}
@@ -648,29 +949,51 @@ const SettingsPanel: React.FC = () => {
               const local = providerState[pid];
               const isConfigured = info?.isConfigured ?? false;
               const modelCount = info?.modelCount ?? 0;
+              const cardStatus = providerCardStatus[pid];
+              const isCardSaving = savingProviderId === pid;
 
               return (
                 <div key={pid} className="bg-surface0 rounded p-2 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       <span className="text-sm">{PROVIDER_ICONS[pid]}</span>
-                      <span className="text-xs font-medium text-text">
+                      <span className="text-xs font-medium text-text truncate">
                         {info?.displayName ?? pid}
                       </span>
-                      <span className={'w-2 h-2 rounded-full ' + (isConfigured ? 'bg-green' : 'bg-overlay0')} />
+                      <span className={'w-2 h-2 rounded-full shrink-0 ' + (isConfigured ? 'bg-green' : 'bg-overlay0')} />
                       {modelCount > 0 && (
-                        <span className="text-xs text-subtext0 bg-mantle rounded px-1">
+                        <span className="text-xs text-subtext0 bg-mantle rounded px-1 shrink-0">
                           {modelCount + ' models'}
                         </span>
                       )}
+                      {cardStatus && (
+                        <span
+                          className={`text-[10px] truncate ${cardStatus.ok ? 'text-green' : 'text-red'}`}
+                          title={cardStatus.text}
+                        >
+                          {cardStatus.ok ? '✓ ' : '✕ '}
+                          {cardStatus.text}
+                        </span>
+                      )}
                     </div>
-                    <label className="flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={local.enabled}
-                        onChange={(e) => updateProviderField(pid, 'enabled', e.target.checked)}
-                      />
-                    </label>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isCardSaving || isSaving}
+                        onClick={() => void saveSingleProvider(pid)}
+                        className="btn-secondary text-[11px] px-2 py-0.5 disabled:opacity-40"
+                        title="Save and refresh models for this provider"
+                      >
+                        {isCardSaving ? 'Saving…' : 'Save'}
+                      </button>
+                      <label className="flex items-center cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={local.enabled}
+                          onChange={(e) => updateProviderField(pid, 'enabled', e.target.checked)}
+                        />
+                      </label>
+                    </div>
                   </div>
 
                   {local.enabled && (
@@ -1178,7 +1501,9 @@ const SettingsPanel: React.FC = () => {
           </div>
 
           {/* ── Named Multi-Device Local Endpoints ──────────────────────────── */}
-          <LocalEndpointsSettingsSection />
+          <div ref={localEndpointsAnchorRef}>
+            <LocalEndpointsSettingsSection />
+          </div>
 
           {/* ── Ollama Server Reference ─────────────────────────────────────── */}
           {providerState.ollama.enabled && (
@@ -2003,12 +2328,14 @@ const SettingsPanel: React.FC = () => {
             </button>
           </div>
         )}
-      </div>
+          </div>
 
-      <div className="p-3 border-t border-surface0">
-        <button onClick={saveConfig} disabled={isSaving} className="btn-primary text-sm w-full">
-          {isSaving ? '\u23F3 Saving...' : '\u{1F4BE} Save Settings'}
-        </button>
+          <div className="p-3 border-t border-surface0 flex-shrink-0">
+            <button onClick={saveConfig} disabled={isSaving} className="btn-primary text-sm w-full">
+              {isSaving ? '\u23F3 Saving...' : '\u{1F4BE} Save All Settings'}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );
