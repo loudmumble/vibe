@@ -40,6 +40,10 @@ import SlashCommandPalette, {
 } from './SlashCommandPalette';
 import BackgroundActivityMonitor from './BackgroundActivityMonitor';
 import { Skydive } from './Skydive';
+import {
+  groupModelsForQuickPicker,
+  getComposerRunOptionBadges,
+} from '../../utils/workspacePinnedTabs';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = React.memo(() => {
@@ -799,9 +803,17 @@ export const OrchestratorPanel: React.FC<{
   const workflowDropdownRef = useRef<HTMLDivElement>(null);
   const exportButtonRef     = useRef<HTMLButtonElement>(null);
   const exportDropdownRef   = useRef<HTMLDivElement>(null);
+  const modelChipRef        = useRef<HTMLButtonElement>(null);
+  const modelPickerRef      = useRef<HTMLDivElement>(null);
+  const runOptionsTriggerRef = useRef<HTMLButtonElement>(null);
+  const runOptionsPopoverRef = useRef<HTMLDivElement>(null);
   const [agentDropdownPos, setAgentDropdownPos] = useState<{ top: number; left: number } | null>(null);
 
   const [exportDropdownPos, setExportDropdownPos] = useState<{ top: number; left: number } | null>(null);
+  const [showModelPicker, setShowModelPicker] = useState(false);
+  const [modelPickerQuery, setModelPickerQuery] = useState('');
+  const [modelPickerPos, setModelPickerPos] = useState<{ top: number; left: number } | null>(null);
+  const [showRunOptions, setShowRunOptions] = useState(false);
   
   const [activeFramework, setActiveFramework] = useState<'Native' | 'OMO' | 'Manus'>('Native');
 
@@ -953,6 +965,54 @@ useEffect(() => {
     return () => document.removeEventListener('mousedown', handler);
   }, [showExportDropdown]);
 
+  useEffect(() => {
+    if (!showModelPicker) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!modelChipRef.current?.contains(t) && !modelPickerRef.current?.contains(t)) {
+        setShowModelPicker(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowModelPicker(false);
+        modelChipRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [showModelPicker]);
+
+  useEffect(() => {
+    if (!showRunOptions) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!runOptionsTriggerRef.current?.contains(t) && !runOptionsPopoverRef.current?.contains(t)) {
+        setShowRunOptions(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowRunOptions(false);
+        runOptionsTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [showRunOptions]);
+
   const openAgentDropdown = useCallback(() => {
     if (workflowButtonRef.current) {
       const r = workflowButtonRef.current.getBoundingClientRect();
@@ -1007,6 +1067,7 @@ useEffect(() => {
     agentModelOverrides,
     defaultProvider,
     defaultModel,
+    setDefaultProvider,
     setAgentOverride,
     removeAgentOverride,
     loadProviderModels,
@@ -1073,8 +1134,23 @@ useEffect(() => {
     modelChangeToast,
   } = useOrchestratorStore();
 
-  // loadProviderModels is available for future UI use (provider model list loading)
-  void loadProviderModels;
+  const openModelPicker = useCallback(() => {
+    if (modelChipRef.current) {
+      const r = modelChipRef.current.getBoundingClientRect();
+      const clampedLeft = Math.max(8, Math.min(r.left, window.innerWidth - 296));
+      setModelPickerPos({ top: r.bottom + 4, left: clampedLeft });
+    }
+    setModelPickerQuery('');
+    setShowModelPicker(true);
+    if (providerModels.length === 0) {
+      void loadProviderModels();
+    }
+  }, [providerModels.length, loadProviderModels]);
+
+  const groupedQuickPickerModels = useMemo(
+    () => groupModelsForQuickPicker(providerModels, providers, modelPickerQuery),
+    [providerModels, providers, modelPickerQuery],
+  );
 
   const undoTurnsById = useMemo(
     () => new Map(undoTurns.map((t) => [t.turnEntryId, t] as const)),
@@ -1452,6 +1528,8 @@ useEffect(() => {
         showModelAssignments ||
         showAgentDropdown ||
         showExportDropdown ||
+        showModelPicker ||
+        showRunOptions ||
         showMemoryPanel ||
         showTreeView ||
         showScope ||
@@ -1514,6 +1592,8 @@ useEffect(() => {
     showModelAssignments,
     showAgentDropdown,
     showExportDropdown,
+    showModelPicker,
+    showRunOptions,
     showMemoryPanel,
     showTreeView,
     showScope,
@@ -2106,17 +2186,134 @@ useEffect(() => {
             document.body
           )}
 
-          {/* Model chip — quick model indicator + picker */}
+          {/* Model chip — 1-click quick model & endpoint picker */}
           <div className="relative flex-shrink-0">
             <button
-              onClick={() => setShowScope(s => !s)}
-              className="flex items-center gap-1 text-[10px] bg-surface0/60 border border-surface1 rounded px-1.5 py-0.5 text-subtext0 hover:text-mauve hover:border-mauve/40 transition-colors truncate max-w-[140px]"
-              title={`Model: ${activeModelName || defaultModel || 'none'} — click Scope to change`}
+              ref={modelChipRef}
+              type="button"
+              onClick={() => (showModelPicker ? setShowModelPicker(false) : openModelPicker())}
+              aria-haspopup="listbox"
+              aria-expanded={showModelPicker}
+              className={`flex items-center gap-1 text-[10px] border rounded px-1.5 py-0.5 transition-colors truncate max-w-[160px] ${
+                showModelPicker
+                  ? 'bg-mauve/15 border-mauve/50 text-mauve'
+                  : 'bg-surface0/60 border-surface1 text-subtext0 hover:text-mauve hover:border-mauve/40'
+              }`}
+              title={`Active model: ${activeModelProvider ? `${activeModelProvider} / ` : ''}${activeModelName || defaultModel || 'none'} — click to switch model`}
             >
               <span className="text-overlay0">·</span>
               <span className="truncate">{activeModelName || defaultModel || 'no model'}</span>
+              <span className="text-[8px] opacity-70 flex-shrink-0">▾</span>
             </button>
           </div>
+          {showModelPicker && modelPickerPos && createPortal(
+            <div
+              ref={modelPickerRef}
+              role="listbox"
+              aria-label="Select model"
+              className="fixed bg-mantle border border-surface1 rounded-lg shadow-2xl w-72 overflow-hidden flex flex-col"
+              style={{ top: modelPickerPos.top, left: modelPickerPos.left, zIndex: 9999, maxHeight: '60vh' }}
+            >
+              <div className="px-2.5 py-1.5 border-b border-surface0 flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-subtext0">
+                  Switch Model
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => { void loadProviderModels(); }}
+                    className="text-[10px] text-subtext0 hover:text-text px-1 py-0.5 rounded hover:bg-surface0 transition-colors"
+                    title="Refresh available models"
+                  >
+                    ↻
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowModelPicker(false); setShowScope(true); }}
+                    className="text-[10px] text-mauve hover:underline"
+                    title="Open Scope & Optimization settings"
+                  >
+                    Scope
+                  </button>
+                </div>
+              </div>
+              {activeOverride && (
+                <div className="px-2.5 py-1 bg-yellow/10 border-b border-surface0 flex items-center justify-between gap-2 text-[10px]">
+                  <span className="text-yellow truncate">
+                    Per-agent override ({activeAgentInfo?.name ?? activeAgent})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void removeAgentOverride(activeAgent);
+                      setShowModelPicker(false);
+                    }}
+                    className="text-subtext0 hover:text-text underline flex-shrink-0"
+                  >
+                    Reset
+                  </button>
+                </div>
+              )}
+              {providerModels.length > 6 && (
+                <div className="p-1.5 border-b border-surface0">
+                  <input
+                    type="text"
+                    value={modelPickerQuery}
+                    onChange={e => setModelPickerQuery(e.target.value)}
+                    placeholder="Filter models or endpoints…"
+                    autoFocus
+                    className="w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-[11px] text-text placeholder:text-overlay0 outline-none focus:border-mauve"
+                  />
+                </div>
+              )}
+              <div className="overflow-y-auto flex-1 py-1">
+                {groupedQuickPickerModels.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-[11px] text-subtext0">
+                    {providerModels.length === 0
+                      ? 'No models discovered yet. Configure a provider in Settings or refresh.'
+                      : 'No models match your filter.'}
+                  </div>
+                ) : (
+                  groupedQuickPickerModels.map((group) => (
+                    <div key={group.groupKey} className="mb-1 last:mb-0">
+                      <div className="px-2.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-overlay1">
+                        {group.groupLabel}
+                      </div>
+                      {group.models.map((m) => {
+                        const isSelected = m.provider === activeModelProvider && m.id === activeModelName;
+                        return (
+                          <button
+                            key={`${m.provider}:${m.id}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onClick={() => {
+                              if (activeOverride) {
+                                void setAgentOverride(activeAgent, m.provider, m.id);
+                              } else {
+                                void setDefaultProvider(m.provider, m.id);
+                              }
+                              setShowModelPicker(false);
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2 transition-colors ${
+                              isSelected
+                                ? 'bg-mauve/15 text-mauve font-medium'
+                                : 'text-text hover:bg-surface0'
+                            }`}
+                            title={`${m.provider} / ${m.id}`}
+                          >
+                            <span className="truncate">{m.displayName || m.id}</span>
+                            {isSelected && <span className="text-[10px] flex-shrink-0">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>,
+            document.body
+          )}
 
           <button
             onClick={() => setShowScope(s => !s)}
@@ -4071,98 +4268,180 @@ useEffect(() => {
               </div>
             )}
 
-            {/* Checkbox row: git commit + include file + iterations */}
-            <div className="flex items-center gap-3 mt-2 flex-wrap">
-              <label className="flex items-center gap-1.5 text-[10px] text-subtext0 cursor-pointer hover:text-text transition-colors">
-                <input
-                  type="checkbox"
-                  checked={autoGitCommit}
-                  onChange={e => setAutoGitCommit(e.target.checked)}
-                  className="accent-mauve"
-                />
-                Auto git commit &amp; push
-              </label>
-              <label className="flex items-center gap-1.5 text-[10px] text-subtext0 cursor-pointer hover:text-text transition-colors">
-                <input
-                  type="checkbox"
-                  checked={browserVerify}
-                  onChange={e => setBrowserVerify(e.target.checked)}
-                  className="accent-mauve"
-                />
-                Verify with Browser
-              </label>
-              <label className="flex items-center gap-1.5 text-[10px] text-subtext0 cursor-pointer hover:text-text transition-colors" title="Bypass all tool approval gates — use with trusted agents only. Takes effect immediately, including for an agent that is already running.">
-                <input
-                  type="checkbox"
-                  checked={autoApprove}
-                  onChange={e => {
-                    const enabled = e.target.checked;
-                    // setAutoApprove updates store state and calls orchestratorSetAutoApprove(enabled).
-                    setAutoApprove(enabled);
-                    // Switched on while a tool is waiting for approval: approve it, as the
-                    // toggle now says. (The running agent also re-reads the toggle for
-                    // its later tool calls.)
-                    if (enabled && pendingApprovals.length > 0) {
-                      for (const req of pendingApprovals) {
-                        if (req.autoReleasable) {
-                          respondApproval(req.approvalId, true);
-                        }
-                      }
-                    }
-                  }}
-                  className="accent-red"
-                />
-                Auto-approve tools
-              </label>
-              <label className="flex items-center gap-1.5 text-[10px] text-subtext0 cursor-pointer hover:text-text transition-colors" title="⚠️ SECURITY RISK: Allow file tools to access paths outside working directory. Only enable for trusted environments.">
-                <input
-                  type="checkbox"
-                  checked={pathJailOverride}
-                  onChange={async e => {
-                    await setPathJailOverride(e.target.checked);
-                  }}
-                  className="accent-red"
-                />
-                <span className="text-red">⚠️</span> Path Jail Override
-              </label>
-              <label
-                className="flex items-center gap-1.5 text-[10px] text-subtext0 cursor-pointer hover:text-text transition-colors"
-                title="Mask API keys, tokens, and private keys in tool output, spill files, and stream events (recommended ON; toggle off only for local security/RE sessions — exports remain redacted)."
-              >
-                <input
-                  type="checkbox"
-                  checked={secretRedactionEnabled}
-                  onChange={async e => {
-                    await setSecretRedactionEnabled(e.target.checked);
-                  }}
-                  className="accent-green"
-                />
-                Redact secrets
-              </label>
-              {(() => {
-                const defaultMaxIter = agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500;
-                const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
-                return (
-                  <div className="flex items-center gap-1.5 text-[10px] text-subtext0 ml-auto">
-                    <span>Max iterations:</span>
-                    <NumberInput
-                      min={0}
-                      defaultValue={defaultMaxIter}
-                      value={effectiveMaxIter}
-                      onChange={v => {
-                        if (v === effectiveMaxIter) return;
-                        setMaxIterOverride(v);
-                      }}
-                      title="Max agent iterations (0 = unlimited)"
-                      className="w-20 bg-surface0 border border-surface1 rounded px-1 py-0.5 text-text outline-none focus:border-mauve text-[10px] text-center"
-                    />
-                    <span className="text-surface2" title="Set to 0 for unlimited steps">
-                      {effectiveMaxIter === 0 ? '∞ unlimited' : '(0 = ∞)'}
-                    </span>
-                  </div>
-                );
-              })()}
-            </div>
+            {/* Compact Run Options row — always surfaces danger overrides inline */}
+            {(() => {
+              const defaultMaxIter = agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500;
+              const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
+              const activeBadges = getComposerRunOptionBadges({
+                pathJailOverride,
+                secretRedactionEnabled,
+                autoApprove,
+                autoGitCommit,
+                browserVerify,
+                maxIterOverride,
+                defaultMaxIter,
+              });
+              const hasDangerOverride = activeBadges.some((b) => b.tone === 'danger');
+              return (
+                <div className="relative flex items-center gap-1.5 mt-1.5 flex-wrap">
+                  <button
+                    ref={runOptionsTriggerRef}
+                    type="button"
+                    onClick={() => setShowRunOptions((prev) => !prev)}
+                    aria-haspopup="dialog"
+                    aria-expanded={showRunOptions}
+                    className={`flex items-center gap-1 text-[10px] px-2 py-0.5 rounded border transition-colors ${
+                      showRunOptions
+                        ? 'bg-mauve/15 border-mauve/50 text-mauve'
+                        : hasDangerOverride
+                          ? 'bg-red/10 border-red/40 text-red hover:bg-red/15'
+                          : 'bg-surface0/60 border-surface1 text-subtext0 hover:text-text hover:border-surface2'
+                    }`}
+                    title="Configure run options (auto-approve, git commit, browser verify, path jail, secret redaction, max iterations)"
+                  >
+                    <span>⚙</span>
+                    <span>Run Options</span>
+                    <span className="text-[8px] opacity-70">{showRunOptions ? '▴' : '▾'}</span>
+                  </button>
+
+                  {activeBadges.map((badge) => (
+                    <button
+                      key={badge.id}
+                      type="button"
+                      onClick={() => setShowRunOptions(true)}
+                      title={badge.title}
+                      className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors ${
+                        badge.tone === 'danger'
+                          ? 'bg-red/15 border-red/50 text-red font-semibold hover:bg-red/25'
+                          : badge.tone === 'warn'
+                            ? 'bg-yellow/15 border-yellow/40 text-yellow hover:bg-yellow/25'
+                            : 'bg-surface0 border-surface1 text-subtext1 hover:border-surface2'
+                      }`}
+                    >
+                      {badge.label}
+                    </button>
+                  ))}
+
+                  {showRunOptions && (
+                    <div
+                      ref={runOptionsPopoverRef}
+                      role="dialog"
+                      aria-label="Run Options"
+                      className="absolute bottom-full left-0 mb-1.5 z-40 w-72 bg-mantle border border-surface1 rounded-lg shadow-2xl p-2.5 space-y-2"
+                    >
+                      <div className="flex items-center justify-between border-b border-surface0 pb-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-subtext0">
+                          Run Options
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowRunOptions(false)}
+                          className="text-[11px] text-subtext0 hover:text-text px-1"
+                          aria-label="Close run options"
+                        >
+                          ×
+                        </button>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={autoGitCommit}
+                            onChange={e => setAutoGitCommit(e.target.checked)}
+                            className="accent-mauve"
+                          />
+                          Auto git commit &amp; push
+                        </label>
+                        <label className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={browserVerify}
+                            onChange={e => setBrowserVerify(e.target.checked)}
+                            className="accent-mauve"
+                          />
+                          Verify with Browser
+                        </label>
+                        <label
+                          className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                          title="Bypass all tool approval gates — use with trusted agents only. Takes effect immediately, including for an agent that is already running."
+                        >
+                          <input
+                            type="checkbox"
+                            checked={autoApprove}
+                            onChange={e => {
+                              const enabled = e.target.checked;
+                              // setAutoApprove updates store state and calls orchestratorSetAutoApprove(enabled).
+                              setAutoApprove(enabled);
+                              // Switched on while a tool is waiting for approval: approve it, as the
+                              // toggle now says. (The running agent also re-reads the toggle for
+                              // its later tool calls.)
+                              if (enabled && pendingApprovals.length > 0) {
+                                for (const req of pendingApprovals) {
+                                  if (req.autoReleasable) {
+                                    respondApproval(req.approvalId, true);
+                                  }
+                                }
+                              }
+                            }}
+                            className="accent-red"
+                          />
+                          Auto-approve tools
+                        </label>
+                        <label
+                          className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                          title="⚠️ SECURITY RISK: Allow file tools to access paths outside working directory. Only enable for trusted environments."
+                        >
+                          <input
+                            type="checkbox"
+                            checked={pathJailOverride}
+                            onChange={async e => {
+                              await setPathJailOverride(e.target.checked);
+                            }}
+                            className="accent-red"
+                          />
+                          <span><span className="text-red">⚠️</span> Path Jail Override</span>
+                        </label>
+                        <label
+                          className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                          title="Mask API keys, tokens, and private keys in tool output, spill files, and stream events (recommended ON; toggle off only for local security/RE sessions — exports remain redacted)."
+                        >
+                          <input
+                            type="checkbox"
+                            checked={secretRedactionEnabled}
+                            onChange={async e => {
+                              await setSecretRedactionEnabled(e.target.checked);
+                            }}
+                            className="accent-green"
+                          />
+                          Redact secrets
+                        </label>
+                      </div>
+
+                      <div className="pt-1.5 border-t border-surface0 flex items-center justify-between gap-2 text-[11px] text-subtext0">
+                        <span>Max iterations</span>
+                        <div className="flex items-center gap-1.5">
+                          <NumberInput
+                            min={0}
+                            defaultValue={defaultMaxIter}
+                            value={effectiveMaxIter}
+                            onChange={v => {
+                              if (v === effectiveMaxIter) return;
+                              setMaxIterOverride(v);
+                            }}
+                            title="Max agent iterations (0 = unlimited)"
+                            className="w-20 bg-surface0 border border-surface1 rounded px-1.5 py-0.5 text-text outline-none focus:border-mauve text-[11px] text-center"
+                          />
+                          <span className="text-[10px] text-surface2" title="Set to 0 for unlimited steps">
+                            {effectiveMaxIter === 0 ? '∞' : '(0=∞)'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Status bar */}
