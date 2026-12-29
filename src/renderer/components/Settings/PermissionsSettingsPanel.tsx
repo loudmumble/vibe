@@ -105,7 +105,6 @@ export const PermissionsSettingsPanel: React.FC = () => {
     maxRounds: number;
     autoRemediate: boolean;
   } | null>(null);
-  const [auditorModelInput, setAuditorModelInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const setStoreAutoApprove = useOrchestratorStore(s => s.setAutoApprove);
@@ -163,29 +162,11 @@ export const PermissionsSettingsPanel: React.FC = () => {
         const res = await window.electronAPI.auditorGetConfig();
         if (res && res.success && res.config) {
           setAuditorConfig(res.config);
-          setAuditorModelInput(res.config.auditorModel ?? '');
           setStoreAutoAudit(res.config.enabled);
         }
       }
     } catch {
       // Non-fatal if auditor IPC unavailable
-    }
-  }, [setStoreAutoAudit]);
-
-  const updateAuditor = useCallback(async (patch: Record<string, unknown>) => {
-    if (typeof window.electronAPI?.auditorSetConfig !== 'function') return;
-    setBusy(true);
-    try {
-      const res = await window.electronAPI.auditorSetConfig(patch);
-      if (res && res.success && res.config) {
-        setAuditorConfig(res.config);
-        setAuditorModelInput(res.config.auditorModel ?? '');
-        setStoreAutoAudit(res.config.enabled);
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
     }
   }, [setStoreAutoAudit]);
 
@@ -569,8 +550,8 @@ export const PermissionsSettingsPanel: React.FC = () => {
 
       {auditorConfig && (
         <div className="panel p-3 space-y-2">
-          <div className="flex items-center gap-2">
-            <h3 className="text-sm font-semibold text-blue">Autonomous Code Auditor (Cross-Model)</h3>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold text-blue">Parallel Code Auditors</h3>
             <span
               className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
                 auditorConfig.enabled ? 'bg-green/20 text-green' : 'bg-surface1 text-subtext0'
@@ -578,65 +559,18 @@ export const PermissionsSettingsPanel: React.FC = () => {
             >
               {auditorConfig.enabled ? 'Auto-Audit ON' : 'Manual Only'}
             </span>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('vibe:open-settings', { detail: { tab: 'models' } }))}
+              className="ml-auto text-[11px] text-mauve hover:underline"
+            >
+              Configure Parallel Auditors →
+            </button>
           </div>
           <p className="text-[11px] text-subtext0">
-            Audits working-tree diffs read-only using a distinct model/provider from the Author, then sends findings back so the Author can{' '}
-            <span className="font-mono text-green">FIX</span> bugs/security flaws or record a justified{' '}
-            <span className="font-mono text-blue">OVERRIDE</span>.
+            Configure one or more concurrent auditor models across your local endpoints in{' '}
+            <span className="text-text font-medium">AI &amp; Models → Models &amp; Parallel Auditors</span>.
           </p>
-          <label className="flex items-center gap-2 text-[11px] text-subtext1 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={auditorConfig.enabled}
-              disabled={busy}
-              onChange={(e) => void updateAuditor({ enabled: e.target.checked })}
-            />
-            Automatically audit &amp; remediate after agent edits finish
-          </label>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 text-[11px]">
-            <label className="space-y-0.5">
-              <span className="text-[10px] text-subtext0 block">Auditor Model (blank = auto-pick distinct)</span>
-              <input
-                type="text"
-                className="w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-[11px] font-mono text-text"
-                placeholder="e.g. gemini-2.5-pro"
-                value={auditorModelInput}
-                onChange={(e) => setAuditorModelInput(e.target.value)}
-                onBlur={() => {
-                  const trimmed = auditorModelInput.trim() || undefined;
-                  if (trimmed !== auditorConfig.auditorModel) {
-                    void updateAuditor({ auditorModel: trimmed });
-                  }
-                }}
-              />
-            </label>
-            <label className="space-y-0.5">
-              <span className="text-[10px] text-subtext0 block">Minimum Severity to Remediate</span>
-              <select
-                className="w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-[11px] text-text"
-                value={auditorConfig.minSeverity}
-                disabled={busy}
-                onChange={(e) => void updateAuditor({ minSeverity: e.target.value })}
-              >
-                <option value="critical">Critical only</option>
-                <option value="high">High &amp; Critical (recommended)</option>
-                <option value="medium">Medium &amp; above</option>
-                <option value="low">All (Low &amp; above)</option>
-              </select>
-            </label>
-            <label className="space-y-0.5">
-              <span className="text-[10px] text-subtext0 block">Max Audit Rounds (1–5)</span>
-              <input
-                type="number"
-                min={1}
-                max={5}
-                className="w-full bg-surface0 border border-surface1 rounded px-2 py-1 text-[11px] font-mono text-text"
-                value={auditorConfig.maxRounds}
-                disabled={busy}
-                onChange={(e) => void updateAuditor({ maxRounds: Number(e.target.value) || 2 })}
-              />
-            </label>
-          </div>
         </div>
       )}
 

@@ -78,6 +78,14 @@ describe('settingsNavigation', () => {
     const theme = filterSettingsSearch('catppuccin');
     expect(theme.length).toBeGreaterThan(0);
     expect(theme[0].section.id).toBe('editor');
+
+    const parallelAuditor = filterSettingsSearch('parallel auditor');
+    expect(parallelAuditor.length).toBeGreaterThan(0);
+    expect(['models', 'provider']).toContain(parallelAuditor[0].section.id);
+
+    const appCat = SETTINGS_CATEGORIES.find((c) => c.id === 'app');
+    const aboutSec = appCat?.sections.find((s) => s.id === 'about');
+    expect(aboutSec?.label).toBe('About');
   });
 
   it('returns empty array for empty, whitespace, or non-matching queries', () => {

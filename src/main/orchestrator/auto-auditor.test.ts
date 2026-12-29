@@ -3,6 +3,8 @@ import {
   AUDITOR_RESPONSE_SCHEMA,
   AUDITOR_SYSTEM_PROMPT,
   normalizeAutoAuditorConfig,
+  resolveAuditorTargets,
+  mergeParallelAuditFindings,
   selectDistinctAuditorModel,
   parseAuditFindings,
   filterActionableFindings,
@@ -687,6 +689,194 @@ describe('auto-auditor', () => {
       expect(report.status).toBe('remediated');
       expect(report.verification?.passed).toBe(true);
       expect(report.rounds[0].verification?.passed).toBe(true);
+    });
+
+    it('runs multiple configured auditor endpoints concurrently and merges overlapping findings with consensus', async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let releaseFirst!: () => void;
+      const firstBarrier = new Promise<void>((r) => { releaseFirst = r; });
+
+      const callAuditor = vi.fn(async (req: { provider: string; model: string }) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (inFlight === 2) {
+          releaseFirst();
+        } else {
+          await firstBarrier;
+        }
+        inFlight--;
+
+        if (req.model === 'ep:rig-b::qwen3') {
+          return JSON.stringify({
+            findings: [
+              {
+                id: 'A1',
+                severity: 'high',
+                category: 'security',
+                file: 'src/auth.ts',
+                lineStart: 42,
+                title: 'SQL injection in login query',
+                description: 'Unparameterized user input interpolated directly into SQL.',
+                confidence: 0.85,
+              },
+              {
+                id: 'A2',
+                severity: 'medium',
+                category: 'bug',
+                file: 'src/cache.ts',
+                lineStart: 10,
+                title: 'Unbounded cache map',
+                description: 'Map grows without eviction.',
+                confidence: 0.8,
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          findings: [
+            {
+              id: 'B1',
+              severity: 'critical',
+              category: 'security',
+              file: 'src/auth.ts',
+              lineStart: 43,
+              title: 'SQL injection in query builder',
+              description: 'User input concatenated directly into SQL query string without parameterization.',
+              suggestedFix: 'Use prepared statement parameters.',
+              confidence: 0.96,
+            },
+          ],
+        });
+      });
+
+      const report = await runAuditRemediationLoop({
+        cwd: '/tmp/fake-repo',
+        config: {
+          enabled: true,
+          maxRounds: 1,
+          minSeverity: 'high',
+          autoRemediate: false,
+          auditors: [
+            { id: 'slot-1', provider: 'local_endpoint', model: 'ep:rig-b::qwen3', label: 'Rig B (Qwen3)', enabled: true },
+            { id: 'slot-2', provider: 'local_endpoint', model: 'ep:rig-c::deepseek', label: 'Rig C (DeepSeek)', enabled: true },
+            { id: 'slot-disabled', provider: 'ollama', model: 'ignored:7b', enabled: false },
+          ],
+        },
+        authorProvider: 'llamacpp',
+        authorModel: 'local-author',
+        getDiff: async () => ({
+          diff: 'diff --git a/src/auth.ts b/src/auth.ts\n+const sql = `SELECT * FROM u WHERE id=${id}`;\n',
+          stats: { filesChanged: 1, linesAdded: 1, linesRemoved: 0 },
+        }),
+        callAuditor,
+      });
+
+      expect(callAuditor).toHaveBeenCalledTimes(2);
+      expect(maxInFlight).toBe(2); // Proves true concurrent execution
+      expect(report.rounds).toHaveLength(1);
+      expect(report.rounds[0].auditorRuns).toHaveLength(2);
+      // Overlapping finding at line 42 & 43 merged into 1 critical finding reported by both models
+      expect(report.rounds[0].findings).toHaveLength(2);
+      const mergedSql = report.rounds[0].findings[0];
+      expect(mergedSql.severity).toBe('critical');
+      expect(mergedSql.confidence).toBe(0.96);
+      expect(mergedSql.reportedBy).toEqual(['Rig B (Qwen3)', 'Rig C (DeepSeek)']);
+      expect(mergedSql.suggestedFix).toBe('Use prepared statement parameters.');
+    });
+
+    it('succeeds with partial results when one parallel auditor endpoint fails, and errors if all fail', async () => {
+      const partialReport = await runAuditRemediationLoop({
+        cwd: '/tmp/fake-repo',
+        config: {
+          enabled: true,
+          maxRounds: 1,
+          minSeverity: 'high',
+          autoRemediate: false,
+          auditors: [
+            { id: 'ok', provider: 'local_endpoint', model: 'ep:rig-b::qwen3', label: 'Rig B', enabled: true },
+            { id: 'down', provider: 'local_endpoint', model: 'ep:rig-c::offline', label: 'Rig C', enabled: true },
+          ],
+        },
+        authorProvider: 'llamacpp',
+        authorModel: 'local-author',
+        getDiff: async () => ({
+          diff: 'diff --git a/a.ts b/a.ts\n+export const ok = true;\n',
+          stats: { filesChanged: 1, linesAdded: 1, linesRemoved: 0 },
+        }),
+        callAuditor: async (req) => {
+          if (req.model === 'ep:rig-c::offline') throw new Error('ECONNREFUSED');
+          return JSON.stringify({ findings: [] });
+        },
+      });
+
+      expect(partialReport.status).toBe('clean');
+      expect(partialReport.rounds[0].auditorRuns?.find((r) => r.label === 'Rig C')?.error).toContain('ECONNREFUSED');
+
+      const allFailReport = await runAuditRemediationLoop({
+        cwd: '/tmp/fake-repo',
+        config: {
+          enabled: true,
+          maxRounds: 1,
+          minSeverity: 'high',
+          autoRemediate: false,
+          auditors: [
+            { id: 'down-1', provider: 'local_endpoint', model: 'ep:a::m1', label: 'Rig A', enabled: true },
+            { id: 'down-2', provider: 'local_endpoint', model: 'ep:b::m2', label: 'Rig B', enabled: true },
+          ],
+        },
+        authorProvider: 'llamacpp',
+        authorModel: 'local-author',
+        getDiff: async () => ({
+          diff: 'diff --git a/a.ts b/a.ts\n+export const ok = true;\n',
+          stats: { filesChanged: 1, linesAdded: 1, linesRemoved: 0 },
+        }),
+        callAuditor: async () => {
+          throw new Error('offline');
+        },
+      });
+
+      expect(allFailReport.status).toBe('error');
+      expect(allFailReport.reason).toContain('Rig A');
+      expect(allFailReport.reason).toContain('Rig B');
+    });
+
+    it('falls back to single distinct model when auditors list has no enabled entries and deduplicates helpers', () => {
+      const fallback = resolveAuditorTargets(
+        'llamacpp',
+        'author-model',
+        normalizeAutoAuditorConfig({ auditors: [{ id: 'x', provider: 'ollama', model: 'm', enabled: false }] }),
+        [{ provider: 'local_endpoint', model: 'ep:rig-b::reviewer' }],
+      );
+      expect(fallback).toHaveLength(1);
+      expect(fallback[0]).toMatchObject({
+        provider: 'local_endpoint',
+        model: 'ep:rig-b::reviewer',
+        isDistinct: true,
+      });
+
+      const merged = mergeParallelAuditFindings([
+        {
+          label: 'M1',
+          findings: [
+            { id: '1', severity: 'medium', category: 'bug', file: 'f.ts', lineStart: 10, title: 'Null ref', description: 'short', confidence: 0.7 },
+          ],
+        },
+        {
+          label: 'M2',
+          findings: [
+            { id: '2', severity: 'high', category: 'bug', file: 'f.ts', lineStart: 12, title: 'Possible null deref', description: 'much longer detailed explanation', confidence: 0.9 },
+          ],
+        },
+      ]);
+      expect(merged).toHaveLength(1);
+      expect(merged[0]).toMatchObject({
+        id: 'AUD-1',
+        severity: 'high',
+        confidence: 0.9,
+        description: 'much longer detailed explanation',
+        reportedBy: ['M1', 'M2'],
+      });
     });
   });
 

@@ -215,7 +215,7 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
         <div>
           <h3 className="text-xs font-semibold text-subtext0 uppercase tracking-widest flex items-center gap-1.5">
             <span>🖥️</span>
-            <span>Local Endpoints (Multi-Device)</span>
+            <span>Additional Local Endpoints (Parallel Author &amp; Auditor Fleet)</span>
             {activeCount > 0 && (
               <span className="text-[10px] font-normal normal-case tracking-normal bg-green/15 text-green px-1.5 py-0.5 rounded">
                 {activeCount} active
@@ -223,9 +223,9 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
             )}
           </h3>
           <p className="text-[10px] text-subtext0 mt-0.5">
-            Connect additional <span className="font-mono">llama-server</span> or{' '}
-            <span className="font-mono">Ollama</span> instances on other LAN devices or secondary local ports.
-            Each endpoint gets its own concurrency pool for dual-model tier routing, sub-agents, and parallel sessions without VRAM swaps.
+            Add <span className="font-mono">llama-server</span> or <span className="font-mono">Ollama</span>{' '}
+            instances on other GPUs or LAN devices so Author and multiple Auditor models run{' '}
+            <span className="text-text font-medium">at the same time</span> without VRAM swapping.
           </p>
         </div>
         <button
@@ -239,9 +239,10 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
 
       {endpoints.length === 0 ? (
         <div className="rounded border border-dashed border-surface1 bg-surface0/30 p-3 text-center space-y-1">
-          <p className="text-xs text-subtext0">No secondary local endpoints configured yet.</p>
+          <p className="text-xs text-subtext0">No additional local endpoints configured yet.</p>
           <p className="text-[10px] text-overlay1">
-            Example: Keep your primary <span className="font-mono">llama-server</span> for Planning (Tier 1) and add a second machine (e.g. Mac Studio or second GPU rig) for fast Building (Tier 2).
+            Example: Run your Author model on this machine while one or more LAN GPUs run parallel code auditors in{' '}
+            <span className="text-text">Models &amp; Routing</span>.
           </p>
         </div>
       ) : (

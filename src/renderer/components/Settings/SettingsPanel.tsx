@@ -19,6 +19,7 @@ import { RemoteSshPanel } from './RemoteSshPanel';
 import { ComfyUISettingsSection, type ComfyUISettingsHandle } from './ComfyUISettingsSection';
 import { GoalWorkflowSettingsSection } from './GoalWorkflowSettingsSection';
 import { LocalEndpointsSettingsSection } from './LocalEndpointsSettingsSection';
+import { ParallelAuditorSettingsSection } from './ParallelAuditorSettingsSection';
 import {
   LEGACY_TAB_TO_CATEGORY,
   SETTINGS_CATEGORIES,
@@ -97,7 +98,9 @@ const DEFAULT_PROVIDER_STATE: Record<ProviderId, ProviderLocalState> = {
   local_endpoint: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: false, geminiApiKey: '' },
 };
 
-const PROVIDER_IDS: ProviderId[] = ['ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp'];
+const LOCAL_PROVIDER_IDS: ProviderId[] = ['llamacpp', 'ollama'];
+const CLOUD_PROVIDER_IDS: ProviderId[] = ['anthropic', 'openai', 'google', 'openrouter'];
+const PROVIDER_IDS: ProviderId[] = [...LOCAL_PROVIDER_IDS, ...CLOUD_PROVIDER_IDS];
 
 const PROVIDER_ICONS: Record<ProviderId, string> = {
   ollama: '\u{1F4BB}',
@@ -112,10 +115,9 @@ const PROVIDER_ICONS: Record<ProviderId, string> = {
 const SettingsPanel: React.FC = () => {
   const [activeTab, setActiveTab] = useState<LegacySettingsTab>('provider');
   const [searchQuery, setSearchQuery] = useState('');
-  const [presetNotice, setPresetNotice] = useState<string | null>(null);
+  const [showCloudProviders, setShowCloudProviders] = useState(false);
   const [savingProviderId, setSavingProviderId] = useState<ProviderId | null>(null);
   const [providerCardStatus, setProviderCardStatus] = useState<Partial<Record<ProviderId, { ok: boolean; text: string }>>>({});
-  const localEndpointsAnchorRef = useRef<HTMLDivElement | null>(null);
   const [apiKeys, setApiKeys] = useState({ ollamaUrl: '', ghidraHome: '' });
   const [isSaving, setIsSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState('');
@@ -546,52 +548,10 @@ const SettingsPanel: React.FC = () => {
     }
   };
 
-  const applyQuickSetupPreset = (preset: 'llamacpp' | 'dual_device' | 'ollama' | 'cloud') => {
-    setActiveTab('provider');
-    if (preset === 'llamacpp') {
-      setProviderState((prev) => ({
-        ...prev,
-        llamacpp: {
-          ...prev.llamacpp,
-          enabled: true,
-          mode: 'server',
-          baseUrl: prev.llamacpp.baseUrl || 'http://localhost:11435',
-        },
-      }));
-      setPresetNotice('Enabled llama.cpp (server mode). Verify your server URL/API key and click Save.');
-    } else if (preset === 'dual_device') {
-      setProviderState((prev) => ({
-        ...prev,
-        llamacpp: {
-          ...prev.llamacpp,
-          enabled: true,
-          mode: 'server',
-          baseUrl: prev.llamacpp.baseUrl || 'http://localhost:11435',
-        },
-      }));
-      setPresetNotice('Dual-Device Local: configure your primary server above and add Device 2+ in Local Endpoints below, then assign tiers in Models & Routing.');
-      setTimeout(() => {
-        localEndpointsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 60);
-    } else if (preset === 'ollama') {
-      setProviderState((prev) => ({
-        ...prev,
-        ollama: {
-          ...prev.ollama,
-          enabled: true,
-          baseUrl: prev.ollama.baseUrl || 'http://localhost:11434',
-        },
-      }));
-      setPresetNotice('Enabled local Ollama. Verify the endpoint URL and click Save.');
-    } else if (preset === 'cloud') {
-      setProviderState((prev) => ({
-        ...prev,
-        anthropic: { ...prev.anthropic, enabled: true },
-        openai: { ...prev.openai, enabled: true },
-      }));
-      setPresetNotice('Enabled Anthropic & OpenAI cards. Enter your API key(s) and click Save.');
-    }
-  };
+  const handleReplayWalkthrough = useCallback(() => {
+    localStorage.removeItem('vibe_walkthrough_v1');
+    window.location.reload();
+  }, []);
 
   const saveConfig = async () => {
     setIsSaving(true);
@@ -726,8 +686,9 @@ const SettingsPanel: React.FC = () => {
     SETTINGS_CATEGORIES.find((c) => c.id === activeCategoryId) ?? SETTINGS_CATEGORIES[0];
   const searchResults = filterSettingsSearch(searchQuery);
   const configuredProviderCount = providers.filter((p) => p.isConfigured).length;
-  const activeLocalEndpointCount =
-    providers.find((p) => p.id === 'local_endpoint')?.localEndpoints?.filter((e) => e.enabled).length ?? 0;
+  const configuredCloudCount = providers.filter(
+    (p) => CLOUD_PROVIDER_IDS.includes(p.id) && p.isConfigured,
+  ).length;
 
   return (
     <div className="h-full flex flex-col bg-mantle">
@@ -843,6 +804,19 @@ const SettingsPanel: React.FC = () => {
               })}
             </nav>
           )}
+
+          {/* Dedicated standalone Replay Walkthrough button (separate from About) */}
+          <div className="mt-auto pt-2 border-t border-surface0">
+            <button
+              type="button"
+              onClick={handleReplayWalkthrough}
+              className="w-full text-left px-2 py-1.5 rounded text-xs text-subtext1 hover:bg-surface0/80 hover:text-text transition-colors flex items-center gap-1.5"
+              title="Replay the first-run walkthrough"
+            >
+              <span>{'\u{1F3AC}'}</span>
+              <span>Replay Walkthrough</span>
+            </button>
+          </div>
         </aside>
 
         {/* ── Right Content Pane ──────────────────────────────────────── */}
@@ -862,97 +836,31 @@ const SettingsPanel: React.FC = () => {
                   {sec.icon} {sec.label}
                 </button>
               ))}
+              {activeCategory.id === 'app' && (
+                <button
+                  type="button"
+                  onClick={handleReplayWalkthrough}
+                  className="tab-button tab-button-inactive whitespace-nowrap text-xs ml-auto"
+                  title="Replay the first-run walkthrough"
+                >
+                  {'\u{1F3AC}'} Replay Walkthrough
+                </button>
+              )}
             </div>
           )}
 
           <div className="flex-1 overflow-y-auto p-3 space-y-4">
 
-        {activeTab === 'provider' && <>
-          {/* ── Quick Setup Presets ────────────────────────────────────── */}
-          <div className="panel p-2.5 space-y-2 border-mauve/25">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-[11px] font-semibold text-subtext0 uppercase tracking-wider">
-                ⚡ Quick Setup
-              </span>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => applyQuickSetupPreset('llamacpp')}
-                  className="btn-secondary text-[11px] px-2 py-0.5"
-                >
-                  💻 Local llama-server
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyQuickSetupPreset('dual_device')}
-                  className="btn-secondary text-[11px] px-2 py-0.5"
-                >
-                  🖥️ Dual-Device Local
-                  {activeLocalEndpointCount > 0 ? ` (${activeLocalEndpointCount})` : ''}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyQuickSetupPreset('ollama')}
-                  className="btn-secondary text-[11px] px-2 py-0.5"
-                >
-                  🦙 Local Ollama
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyQuickSetupPreset('cloud')}
-                  className="btn-secondary text-[11px] px-2 py-0.5"
-                >
-                  ☁️ Cloud (Claude / OpenAI)
-                </button>
-              </div>
-            </div>
-            {presetNotice && (
-              <div className="flex items-center justify-between gap-2 text-[11px] text-mauve bg-mauve/10 border border-mauve/25 rounded px-2 py-1">
-                <span>{presetNotice}</span>
-                <button
-                  type="button"
-                  onClick={() => setPresetNotice(null)}
-                  className="text-subtext0 hover:text-text shrink-0"
-                  aria-label="Dismiss preset notice"
-                >
-                  ✕
-                </button>
-              </div>
-            )}
-          </div>
+        {activeTab === 'provider' && (() => {
+          const renderProviderCard = (pid: ProviderId) => {
+            const info = providers.find((p) => p.id === pid);
+            const local = providerState[pid];
+            const isConfigured = info?.isConfigured ?? false;
+            const modelCount = info?.modelCount ?? 0;
+            const cardStatus = providerCardStatus[pid];
+            const isCardSaving = savingProviderId === pid;
 
-          {/* ── Providers Section ──────────────────────────────────────── */}
-          <div className="panel p-3 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-mauve">Providers</h3>
-              <button
-                onClick={() => refreshModels()}
-                className="btn-secondary text-xs px-2 py-0.5"
-              >
-                {'\u{1F504}'} Refresh Models
-              </button>
-            </div>
-            <p className="text-[10px] text-subtext0">
-              Configure API keys and endpoints. Model selection and dual-model routing live in{' '}
-              <button
-                type="button"
-                onClick={() => setActiveTab('models')}
-                className="text-mauve hover:underline"
-              >
-                🎛️ Models &amp; Routing
-              </button>.
-            </p>
-
-            {/* Provider cards */}
-            {PROVIDER_IDS.map((pid) => {
-              const info = providers.find((p) => p.id === pid);
-              const local = providerState[pid];
-              const isConfigured = info?.isConfigured ?? false;
-              const modelCount = info?.modelCount ?? 0;
-              const cardStatus = providerCardStatus[pid];
-              const isCardSaving = savingProviderId === pid;
-
-              return (
+            return (
                 <div key={pid} className="bg-surface0 rounded p-2 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -1497,13 +1405,66 @@ const SettingsPanel: React.FC = () => {
                   )}
                 </div>
               );
-            })}
-          </div>
+          };
 
-          {/* ── Named Multi-Device Local Endpoints ──────────────────────────── */}
-          <div ref={localEndpointsAnchorRef}>
+          return <>
+            {/* ── Primary Local Servers ──────────────────────────────────── */}
+            <div className="panel p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-mauve">Primary Local Servers</h3>
+                  <p className="text-[10px] text-subtext0 mt-0.5">
+                    Configure your local <span className="font-mono">llama-server</span> or <span className="font-mono">Ollama</span> instance. Assign concurrent auditor models in{' '}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('models')}
+                      className="text-mauve hover:underline"
+                    >
+                      Models &amp; Parallel Auditors
+                    </button>.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => refreshModels()}
+                  className="btn-secondary text-xs px-2 py-0.5 shrink-0"
+                >
+                  {'\u{1F504}'} Refresh Models
+                </button>
+              </div>
+              {LOCAL_PROVIDER_IDS.map(renderProviderCard)}
+            </div>
+
+            {/* ── Additional Local Endpoints (Parallel Author & Auditor Fleet) ── */}
             <LocalEndpointsSettingsSection />
-          </div>
+
+            {/* ── Optional Cloud Providers (collapsed by default) ────────── */}
+            <div className="panel p-3 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setShowCloudProviders((v) => !v)}
+                className="flex items-center justify-between w-full text-left"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-subtext0 uppercase tracking-widest">
+                    Optional Cloud Providers
+                  </span>
+                  {configuredCloudCount > 0 && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-green/15 text-green">
+                      {configuredCloudCount} configured
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs text-subtext0">
+                  {showCloudProviders ? '▲ Hide' : '▼ Show (Anthropic, OpenAI, Google, OpenRouter)'}
+                </span>
+              </button>
+              {showCloudProviders && (
+                <div className="space-y-2 pt-1">
+                  {CLOUD_PROVIDER_IDS.map(renderProviderCard)}
+                </div>
+              )}
+            </div>
 
           {/* ── Ollama Server Reference ─────────────────────────────────────── */}
           {providerState.ollama.enabled && (
@@ -1779,12 +1740,16 @@ const SettingsPanel: React.FC = () => {
             </div>
           )}
           <ComfyUISettingsSection ref={comfySettingsRef} />
-        </>}
+        </>;
+        })()}
 
         {activeTab === 'models' && (
-          <React.Suspense fallback={<div className="text-center text-subtext0 text-xs py-8">Loading...</div>}>
-            <ModelsPanel />
-          </React.Suspense>
+          <div className="space-y-4">
+            <ParallelAuditorSettingsSection />
+            <React.Suspense fallback={<div className="text-center text-subtext0 text-xs py-8">Loading...</div>}>
+              <ModelsPanel />
+            </React.Suspense>
+          </div>
         )}
 
         {activeTab === 'prompts' && <>
@@ -2319,13 +2284,6 @@ const SettingsPanel: React.FC = () => {
               <p>{'\u2022'} Titlebar parent-sections + custom theme-fit navbar icons</p>
             </div>
             <p className="text-xs text-overlay0">Built with Electron + React + Monaco + xterm.js</p>
-            <button
-              onClick={() => { localStorage.removeItem('vibe_walkthrough_v1'); window.location.reload(); }}
-              className="btn-secondary text-xs px-3 py-1.5 mt-2"
-              title="Replay the first-run walkthrough tour"
-            >
-              {'\u{1F3AC}'} Replay Walkthrough
-            </button>
           </div>
         )}
           </div>
