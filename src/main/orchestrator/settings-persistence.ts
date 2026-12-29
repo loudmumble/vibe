@@ -151,6 +151,13 @@ function openProviderSecrets(settings: ProviderSettingsFile): ProviderSettingsFi
           }
         }
       }
+      if (Array.isArray(conf.localEndpoints)) {
+        for (const ep of conf.localEndpoints) {
+          if (ep && typeof ep.apiKey === 'string' && ep.apiKey) {
+            ep.apiKey = openSecret(ep.apiKey);
+          }
+        }
+      }
     }
   }
   return settings;
@@ -181,6 +188,13 @@ function sealProviderSecrets(settings: ProviderSettingsFile): ProviderSettingsFi
           }
         }
       }
+      if (Array.isArray(conf.localEndpoints)) {
+        for (const ep of conf.localEndpoints) {
+          if (ep && typeof ep.apiKey === 'string' && ep.apiKey) {
+            ep.apiKey = sealSecret(ep.apiKey);
+          }
+        }
+      }
     }
   }
   return clone;
@@ -197,6 +211,9 @@ export function prepareProviderSettings(parsed: ProviderSettingsFile): ProviderS
     } else {
       parsed.providers[pid].id = pid;
     }
+  }
+  if (!Array.isArray(parsed.providers.local_endpoint.localEndpoints)) {
+    parsed.providers.local_endpoint.localEndpoints = [];
   }
   // Pin a key without a URL to the same default used during validation.
   // Startup must not pair it with an unrelated legacy Ollama URL.

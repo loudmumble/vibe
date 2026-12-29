@@ -50,7 +50,7 @@ export function emitAgentOsc(sequence: string, stream: { isTTY?: boolean; write:
 }
 
 export interface CLIConfig {
-  provider: 'ollama' | 'llamacpp' | 'anthropic' | 'openai' | 'openrouter' | 'google';
+  provider: 'ollama' | 'llamacpp' | 'anthropic' | 'openai' | 'openrouter' | 'google' | 'local_endpoint';
   model: string;
   agent: string;
   baseUrl: string;
@@ -70,6 +70,7 @@ const VALID_PROVIDERS = new Set<CLIConfig['provider']>([
   'openai',
   'openrouter',
   'google',
+  'local_endpoint',
 ]);
 
 const DEFAULT_PROVIDER_URLS: Partial<Record<CLIConfig['provider'], string>> = {

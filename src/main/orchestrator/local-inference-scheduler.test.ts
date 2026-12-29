@@ -365,4 +365,76 @@ describe('LocalInferenceScheduler', () => {
     expect(acquired).toEqual(['slot-b', 'slot-a3']);
     pA3.release();
   });
+
+  it('recognizes local_endpoint and grants concurrent permits across distinct endpointKey buckets', async () => {
+    expect(isLocalInferenceProvider('local_endpoint')).toBe(true);
+    const scheduler = new LocalInferenceScheduler();
+
+    const pPrimary = await scheduler.acquire({
+      slotId: 'slot-primary',
+      provider: 'llamacpp',
+      model: 'qwen-heavy',
+      endpointKey: 'local-primary',
+    });
+    const pDevice2 = await scheduler.acquire({
+      slotId: 'slot-dev2',
+      provider: 'local_endpoint',
+      model: 'ep:mac-studio/qwen-fast',
+      endpointKey: 'endpoint:192.168.1.50:9931',
+    });
+
+    expect(pPrimary.wasQueued).toBe(false);
+    expect(pDevice2.wasQueued).toBe(false);
+    expect(scheduler.getStatus().activeCount).toBe(2);
+    expect(scheduler.getStatus().queuedCount).toBe(0);
+
+    // A second request on Device 1 queues, while a request on Device 3 runs immediately
+    let queuedDev1Resolved = false;
+    const pPrimary2Promise = scheduler
+      .acquire({
+        slotId: 'slot-primary-2',
+        provider: 'llamacpp',
+        model: 'qwen-heavy',
+        endpointKey: 'local-primary',
+      })
+      .then((p) => {
+        queuedDev1Resolved = true;
+        return p;
+      });
+
+    // Queue a second request on Device 2 behind pDevice2 — releasing pDevice2 must wake
+    // Device 2's waiter even though Device 1's waiter sits ahead of it in the global queue!
+    let queuedDev2Resolved = false;
+    const pDevice2NextPromise = scheduler
+      .acquire({
+        slotId: 'slot-dev2-next',
+        provider: 'local_endpoint',
+        model: 'ep:mac-studio/qwen-fast',
+        endpointKey: 'endpoint:192.168.1.50:9931',
+      })
+      .then((p) => {
+        queuedDev2Resolved = true;
+        return p;
+      });
+
+    await flushMicrotasks();
+    expect(queuedDev1Resolved).toBe(false);
+    expect(queuedDev2Resolved).toBe(false);
+
+    // Releasing Device 2 MUST unblock Device 2's queued waiter without being blocked by Device 1's waiter
+    pDevice2.release();
+    const pDevice2Next = await pDevice2NextPromise;
+    expect(queuedDev2Resolved).toBe(true);
+    expect(pDevice2Next.wasQueued).toBe(true);
+    expect(queuedDev1Resolved).toBe(false);
+
+    pPrimary.release();
+    const pPrimary2 = await pPrimary2Promise;
+    expect(queuedDev1Resolved).toBe(true);
+
+    pDevice2Next.release();
+    pPrimary2.release();
+    expect(scheduler.getStatus().activeCount).toBe(0);
+    expect(scheduler.getStatus().queuedCount).toBe(0);
+  });
 });

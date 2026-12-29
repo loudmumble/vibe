@@ -2,6 +2,13 @@ export interface InferenceAcquireRequest {
   slotId: string;
   provider: string;
   model: string;
+  /**
+   * Concurrency bucket key (e.g. `'local-primary'` or `'endpoint:192.168.1.50:9931'`).
+   * Requests targeting distinct endpoints run concurrently without blocking each other,
+   * while requests sharing the same endpoint serialize/respect its slot limit.
+   * Defaults to `'local-primary'` when omitted.
+   */
+  endpointKey?: string;
   singleGpuParallelEnabled?: boolean;
   maxLocalParallelSlots?: number;
   maxLoadedModels?: number;
@@ -18,6 +25,7 @@ export interface LocalInferenceSlotSummary {
   slotId: string;
   provider: string;
   model: string;
+  endpointKey?: string;
 }
 
 export interface LocalInferenceSchedulerStatus {
@@ -32,6 +40,7 @@ interface ActiveEntry {
   slotId: string;
   provider: string;
   model: string;
+  endpointKey: string;
 }
 
 interface QueuedWaiter {
@@ -42,9 +51,21 @@ interface QueuedWaiter {
   cleanupAbort?: () => void;
 }
 
+const DEFAULT_ENDPOINT_KEY = 'local-primary';
+
+function normalizeBucketKey(endpointKey?: string): string {
+  const trimmed = endpointKey?.trim();
+  return trimmed ? trimmed : DEFAULT_ENDPOINT_KEY;
+}
+
 export function isLocalInferenceProvider(provider: string): boolean {
   const normalized = provider.trim().toLowerCase();
-  return normalized === 'ollama' || normalized === 'llamacpp' || normalized === 'comfyui';
+  return (
+    normalized === 'ollama' ||
+    normalized === 'llamacpp' ||
+    normalized === 'local_endpoint' ||
+    normalized === 'comfyui'
+  );
 }
 
 function resolveMaxSlots(req: InferenceAcquireRequest): number {
@@ -82,7 +103,11 @@ export class LocalInferenceScheduler {
       );
     }
 
-    if (this.canRunNow(req)) {
+    const bucket = normalizeBucketKey(req.endpointKey);
+    const hasQueuedAheadInBucket = this.queue.some(
+      (w) => normalizeBucketKey(w.req.endpointKey) === bucket,
+    );
+    if (!hasQueuedAheadInBucket && this.canRunNow(req)) {
       return Promise.resolve(this.grantPermit(req, 0, false));
     }
 
@@ -102,6 +127,9 @@ export class LocalInferenceScheduler {
           }
           waiter.cleanupAbort?.();
           reject(new Error('Aborted while waiting for local GPU slot'));
+          // Removing an aborted waiter from the head of its bucket may unblock
+          // subsequent waiters in the same bucket.
+          this.drainQueue();
         };
 
         req.signal.addEventListener('abort', onAbort, { once: true });
@@ -127,7 +155,11 @@ export class LocalInferenceScheduler {
     if (req.signal?.aborted) {
       return null;
     }
-    if (!this.canRunNow(req)) {
+    const bucket = normalizeBucketKey(req.endpointKey);
+    const hasQueuedAheadInBucket = this.queue.some(
+      (w) => normalizeBucketKey(w.req.endpointKey) === bucket,
+    );
+    if (hasQueuedAheadInBucket || !this.canRunNow(req)) {
       return null;
     }
     return this.grantPermit(req, 0, false);
@@ -141,31 +173,39 @@ export class LocalInferenceScheduler {
         slotId: a.slotId,
         provider: a.provider,
         model: a.model,
+        ...(a.endpointKey !== DEFAULT_ENDPOINT_KEY ? { endpointKey: a.endpointKey } : {}),
       })),
-      queuedSlots: this.queue.map((q) => ({
-        slotId: q.req.slotId,
-        provider: q.req.provider,
-        model: q.req.model,
-      })),
+      queuedSlots: this.queue.map((q) => {
+        const key = normalizeBucketKey(q.req.endpointKey);
+        return {
+          slotId: q.req.slotId,
+          provider: q.req.provider,
+          model: q.req.model,
+          ...(key !== DEFAULT_ENDPOINT_KEY ? { endpointKey: key } : {}),
+        };
+      }),
     };
   }
 
   private canRunNow(req: InferenceAcquireRequest): boolean {
+    const bucket = normalizeBucketKey(req.endpointKey);
+    const bucketActive = this.active.filter((a) => a.endpointKey === bucket);
+
     const maxSlots = resolveMaxSlots(req);
-    if (this.active.length >= maxSlots) {
+    if (bucketActive.length >= maxSlots) {
       return false;
     }
 
-    if (this.active.length === 0) {
+    if (bucketActive.length === 0) {
       return true;
     }
 
-    if (this.active.some((a) => a.model === req.model)) {
+    if (bucketActive.some((a) => a.model === req.model)) {
       return true;
     }
 
     const maxModels = resolveMaxModels(req);
-    const distinctActiveModels = new Set(this.active.map((a) => a.model));
+    const distinctActiveModels = new Set(bucketActive.map((a) => a.model));
     return distinctActiveModels.size < maxModels;
   }
 
@@ -179,6 +219,7 @@ export class LocalInferenceScheduler {
       slotId: req.slotId,
       provider: req.provider,
       model: req.model,
+      endpointKey: normalizeBucketKey(req.endpointKey),
     };
     this.active.push(entry);
 
@@ -213,20 +254,28 @@ export class LocalInferenceScheduler {
       }
     }
 
-    // Strict FIFO at the head of the queue: grant consecutive runnable waiters
-    // from index 0, and stop at the first blocked waiter so a model-switch waiter
-    // cannot be starved indefinitely by arriving same-model requests.
-    while (this.queue.length > 0) {
-      const waiter = this.queue[0];
+    // Strict FIFO *per endpoint bucket*: a blocked waiter on Device A must not
+    // head-of-line-block a runnable waiter targeting Device B, while waiters on
+    // the same bucket preserve strict FIFO so model-switch waiters are never starved.
+    const blockedBuckets = new Set<string>();
+    let i = 0;
+    while (i < this.queue.length) {
+      const waiter = this.queue[i];
       if (waiter.req.signal?.aborted) {
-        this.queue.shift();
+        this.queue.splice(i, 1);
         waiter.cleanupAbort?.();
         waiter.reject(new Error('Aborted while waiting for local GPU slot'));
         continue;
       }
 
+      const bucket = normalizeBucketKey(waiter.req.endpointKey);
+      if (blockedBuckets.has(bucket)) {
+        i++;
+        continue;
+      }
+
       if (this.canRunNow(waiter.req)) {
-        this.queue.shift();
+        this.queue.splice(i, 1);
         waiter.cleanupAbort?.();
         const waitedMs = Math.max(0, Date.now() - waiter.enqueuedAt);
         const permit = this.grantPermit(waiter.req, waitedMs, true);
@@ -234,7 +283,8 @@ export class LocalInferenceScheduler {
         continue;
       }
 
-      break;
+      blockedBuckets.add(bucket);
+      i++;
     }
   }
 }

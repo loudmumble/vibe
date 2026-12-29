@@ -100,6 +100,12 @@ import {
 } from './custom-personas';
 import { ProviderRegistry, createDefaultProviderSettings } from './providers/registry';
 import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } from './providers/endpoint-validation';
+import {
+  LocalEndpointsProvider,
+  mergeLocalEndpointsForSave,
+  normalizeLocalEndpointUrl,
+} from './providers/local-endpoints';
+import type { LocalEndpointConfig } from './providers/types';
 import { sanitizeLlamaCliArgs } from './providers/llama-cli-args';
 import { finishProviderImport } from './settings-import';
 import { IMPORT_PROVIDER_SETTINGS, loadProviderSettings, saveProviderSettings } from './settings-persistence';
@@ -1008,6 +1014,15 @@ export async function initializeOrchestrator(
   setLiveAskAllSource(() => permissionStore.getAskMode() === 'all');
   pathJailOverrideEnabled = provSettings.pathJailOverride ?? false;
   browserVerifyEnabled = provSettings.browserVerifyEnabled ?? false;
+
+  if (provSettings.tierModel1 || provSettings.tierModel2) {
+    mm.setTierModelOverrides(
+      provSettings.tierModel1 || null,
+      provSettings.tierModel2 || null,
+      provSettings.tierProvider1 ?? null,
+      provSettings.tierProvider2 ?? null,
+    );
+  }
 
   // 11. Persist provider settings (with any migrations applied)
   saveProviderSettings(provSettings);
@@ -1937,34 +1952,58 @@ function registerOrchestratorHandlers(): void {
   });
 
   // ── orchestrator:set-dual-model-config ───────────────────────────────────
-  ipcMain.handle('orchestrator:set-dual-model-config', async (_event, config: { tier1Model: string; tier2Model: string }) => {
-    try {
-      if (!modelManager) {
-        return { success: false, error: 'Model manager not initialized' };
+  ipcMain.handle(
+    'orchestrator:set-dual-model-config',
+    async (
+      _event,
+      config: {
+        tier1Model: string;
+        tier2Model: string;
+        tier1Provider?: ProviderId;
+        tier2Provider?: ProviderId;
+      },
+    ) => {
+      try {
+        if (!modelManager) {
+          return { success: false, error: 'Model manager not initialized' };
+        }
+        modelManager.setTierModelOverrides(
+          config.tier1Model || null,
+          config.tier2Model || null,
+          config.tier1Provider ?? null,
+          config.tier2Provider ?? null,
+        );
+        if (providerRegistry) {
+          const settings = providerRegistry.getSettings();
+          settings.tierModel1 = config.tier1Model || '';
+          settings.tierModel2 = config.tier2Model || '';
+          // Prefer explicit provider; fall back to model registry lookup
+          const allModels = modelManager.getModels();
+          const m1 = config.tier1Provider
+            ? allModels.find((m) => m.id === config.tier1Model && m.provider === config.tier1Provider)
+            : allModels.find((m) => m.id === config.tier1Model);
+          const m2 = config.tier2Provider
+            ? allModels.find((m) => m.id === config.tier2Model && m.provider === config.tier2Provider)
+            : allModels.find((m) => m.id === config.tier2Model);
+          settings.tierProvider1 = config.tier1Model ? (config.tier1Provider ?? m1?.provider) : undefined;
+          settings.tierProvider2 = config.tier2Model ? (config.tier2Provider ?? m2?.provider) : undefined;
+          saveProviderSettings(settings);
+        }
+        log.info(
+          '[orchestrator:set-dual-model-config] tier1=' +
+            (config.tier1Provider ? `${config.tier1Provider}/` : '') +
+            config.tier1Model +
+            ' tier2=' +
+            (config.tier2Provider ? `${config.tier2Provider}/` : '') +
+            config.tier2Model,
+        );
+        return { success: true };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { success: false, error: msg };
       }
-      modelManager.setTierModelOverrides(
-        config.tier1Model || null,
-        config.tier2Model || null,
-      );
-      if (providerRegistry) {
-        const settings = providerRegistry.getSettings();
-        settings.tierModel1 = config.tier1Model || '';
-        settings.tierModel2 = config.tier2Model || '';
-        // Resolve providers from model registry for persistence
-        const allModels = modelManager.getModels();
-        const m1 = allModels.find((m) => m.id === config.tier1Model);
-        const m2 = allModels.find((m) => m.id === config.tier2Model);
-        settings.tierProvider1 = m1?.provider;
-        settings.tierProvider2 = m2?.provider;
-        saveProviderSettings(settings);
-      }
-      log.info('[orchestrator:set-dual-model-config] tier1=' + config.tier1Model + ' tier2=' + config.tier2Model);
-      return { success: true };
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { success: false, error: msg };
-    }
-  });
+    },
+  );
 
   // ── orchestrator:set-single-gpu-parallel ─────────────────────────────────
   ipcMain.handle('orchestrator:set-single-gpu-parallel', async (_event, enabled: boolean) => {
@@ -3552,7 +3591,7 @@ function registerOrchestratorHandlers(): void {
     }
 
     const settings = pr.getSettings();
-    const providerIds: ProviderId[] = ['ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp'];
+    const providerIds: ProviderId[] = ['ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp', 'local_endpoint'];
     const providerList = providerIds.map((pid) => {
       const config = settings.providers[pid];
       const provider = pr.getProvider(pid);
@@ -3587,6 +3626,19 @@ function registerOrchestratorHandlers(): void {
         llamacppContextSize: pid === 'llamacpp' ? (config.llamacpp?.contextSize ?? 32768) : undefined,
         llamacppModelsDir: pid === 'llamacpp' ? (config.llamacpp?.modelsDir ?? '') : undefined,
         llamacppArgs: pid === 'llamacpp' ? [...(config.llamacpp?.args ?? [])] : undefined,
+        // Named multi-device local endpoints (secrets redacted to boolean hasApiKey)
+        localEndpoints: pid === 'local_endpoint'
+          ? (config.localEndpoints ?? []).map((ep) => ({
+              id: ep.id,
+              name: ep.name,
+              protocol: ep.protocol,
+              baseUrl: ep.baseUrl,
+              hasApiKey: Boolean(ep.apiKey?.trim()),
+              enabled: ep.enabled,
+              ...(ep.contextSize !== undefined ? { contextSize: ep.contextSize } : {}),
+              ...(ep.defaultModel ? { defaultModel: ep.defaultModel } : {}),
+            }))
+          : undefined,
       };
     });
 
@@ -3596,6 +3648,72 @@ function registerOrchestratorHandlers(): void {
       capabilities: { colabSafeConfigure: true },
     };
   });
+
+  // ── orchestrator:local-endpoints:test ──────────────────────────────────
+  ipcMain.handle(
+    'orchestrator:local-endpoints:test',
+    async (_event, rawEndpoint: Partial<LocalEndpointConfig>) => {
+      try {
+        if (!rawEndpoint || typeof rawEndpoint !== 'object') {
+          return { success: false, error: 'Endpoint configuration is required.' };
+        }
+        const protocol = rawEndpoint.protocol === 'ollama' ? 'ollama' : 'llamacpp';
+        const normalizedUrl = normalizeLocalEndpointUrl(protocol, rawEndpoint.baseUrl);
+        if (!normalizedUrl) {
+          return {
+            success: false,
+            online: false,
+            latencyMs: 0,
+            models: [],
+            error: `Invalid URL "${rawEndpoint.baseUrl ?? ''}". Enter a host or an HTTP(S) URL.`,
+          };
+        }
+
+        // Resolve masked/omitted API key ONLY when testing the exact same saved host URL
+        // so stored credentials can never be probed against an attacker-controlled host.
+        let resolvedApiKey = typeof rawEndpoint.apiKey === 'string' ? rawEndpoint.apiKey.trim() : '';
+        if (
+          (rawEndpoint.apiKey === undefined || resolvedApiKey === '(configured)') &&
+          rawEndpoint.id &&
+          providerRegistry
+        ) {
+          const savedList = providerRegistry.getProviderConfig('local_endpoint')?.localEndpoints ?? [];
+          const saved = savedList.find((e) => e.id === rawEndpoint.id);
+          const savedNorm = saved ? normalizeLocalEndpointUrl(saved.protocol, saved.baseUrl) : null;
+          if (saved?.apiKey?.trim()) {
+            if (savedNorm === normalizedUrl) {
+              resolvedApiKey = saved.apiKey.trim();
+            } else {
+              return {
+                success: false,
+                online: false,
+                latencyMs: 0,
+                models: [],
+                error: 'Enter an API key or clear the saved key before testing a different endpoint URL.',
+              };
+            }
+          } else {
+            resolvedApiKey = '';
+          }
+        }
+
+        const result = await LocalEndpointsProvider.testEndpoint({
+          id: rawEndpoint.id?.trim() || 'test-endpoint',
+          name: rawEndpoint.name?.trim() || rawEndpoint.id?.trim() || 'Test Endpoint',
+          protocol,
+          baseUrl: normalizedUrl,
+          apiKey: resolvedApiKey || undefined,
+          enabled: true,
+          contextSize: rawEndpoint.contextSize,
+          defaultModel: rawEndpoint.defaultModel,
+        });
+        return { success: true, ...result };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { success: false, online: false, latencyMs: 0, models: [], error: msg };
+      }
+    },
+  );
 
   // ── orchestrator:configure-provider ────────────────────────────────────
   let providerConfigRevision = 0;
@@ -3741,6 +3859,21 @@ function registerOrchestratorHandlers(): void {
         }
       }
 
+      if (pid === 'local_endpoint') {
+        const incomingEndpoints = Array.isArray(update.localEndpoints)
+          ? update.localEndpoints
+          : (current.localEndpoints ?? []);
+        const mergedResult = mergeLocalEndpointsForSave(current.localEndpoints, incomingEndpoints);
+        if (!mergedResult.ok) {
+          return { success: false, error: mergedResult.error };
+        }
+        merged.localEndpoints = mergedResult.endpoints;
+        // Enable automatically when update omits enabled and at least one endpoint is enabled.
+        if (update.enabled === undefined) {
+          merged.enabled = mergedResult.endpoints.some((e) => e.enabled);
+        }
+      }
+
       const endpointError = providerEndpointError(merged);
       if (endpointError) return { success: false, error: endpointError };
 
@@ -3858,6 +3991,13 @@ function registerOrchestratorHandlers(): void {
               pConf.google.geminiApiKey = '(configured)';
             }
           }
+          if (Array.isArray(pConf.localEndpoints)) {
+            for (const ep of pConf.localEndpoints) {
+              if (ep?.apiKey) {
+                ep.apiKey = '(configured)';
+              }
+            }
+          }
         }
         return { success: true, settings: redacted };
       }
@@ -3893,6 +4033,15 @@ function registerOrchestratorHandlers(): void {
                 }
               }
             }
+          }
+
+          if (pid === 'local_endpoint') {
+            const incomingEndpoints = Array.isArray(newConf.localEndpoints)
+              ? newConf.localEndpoints
+              : (oldConf?.localEndpoints ?? []);
+            const mergedResult = mergeLocalEndpointsForSave(oldConf?.localEndpoints, incomingEndpoints);
+            if (!mergedResult.ok) return { success: false, error: mergedResult.error };
+            newConf.localEndpoints = mergedResult.endpoints;
           }
 
           const endpointError = providerEndpointError(newConf);

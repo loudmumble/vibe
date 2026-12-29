@@ -439,7 +439,7 @@ const OrchestratorScopeDrawer: React.FC<{
         {/* Model Routing */}
         <div>
           <label className={labelCls}>Model Routing</label>
-          <p className="text-[9px] text-subtext0 mb-1">Sub-agents / Legacy only (not the Pi turn). Single GPU: needs Parallel mode; Ollama swaps, llama.cpp server keeps its loaded model.</p>
+          <p className="text-[9px] text-subtext0 mb-1">Routes Planning (Tier 1) and Building (Tier 2) across Pi, sub-agents, and Legacy. Models on separate local endpoints run with zero VRAM swap; single-GPU setups need Parallel mode.</p>
           <div className="space-y-1.5">
             <label className={toggleCls(dualModelEnabled, 'mauve')}>
               <input type="checkbox" checked={dualModelEnabled}

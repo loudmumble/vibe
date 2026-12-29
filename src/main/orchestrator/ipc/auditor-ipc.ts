@@ -25,6 +25,7 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from '../local-inference-scheduler';
+import { resolveLocalEndpointKey } from '../providers/local-endpoints';
 
 export interface AuditorIpcDeps {
   ipcMain: IpcMain;
@@ -162,6 +163,7 @@ export function registerAuditorIpc(deps: AuditorIpcDeps): void {
                   slotId: `auditor:manual:${Date.now()}`,
                   provider: req.provider,
                   model: req.model,
+                  endpointKey: resolveLocalEndpointKey(req.provider, req.model, settings),
                   singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
                   maxLocalParallelSlots: settings.ollamaParallelSlots,
                   maxLoadedModels:

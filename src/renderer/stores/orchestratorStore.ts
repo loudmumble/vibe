@@ -595,7 +595,7 @@ export interface OrchestratorState {
 
   // Scope drawer setters
   setDualModelEnabled: (enabled: boolean) => Promise<boolean>;
-  setDualModelConfig: (config: { tier1Model: string; tier2Model: string }) => Promise<boolean>;
+  setDualModelConfig: (config: { tier1Model: string; tier2Model: string; tier1Provider?: string; tier2Provider?: string }) => Promise<boolean>;
   setSingleGpuParallelEnabled: (enabled: boolean) => Promise<boolean>;
   setOllamaMaxLoadedModels: (count: number) => Promise<boolean>;
   setRalphLoopEnabled: (enabled: boolean) => Promise<boolean>;
@@ -2857,11 +2857,16 @@ export const useOrchestratorStore = create<OrchestratorState>()((set, get) => {
     }
   },
 
-  setDualModelConfig: async (config: { tier1Model: string; tier2Model: string }) => {
+  setDualModelConfig: async (config: { tier1Model: string; tier2Model: string; tier1Provider?: string; tier2Provider?: string }) => {
     try {
       const result = await window.electronAPI.orchestratorSetDualModelConfig(config);
       if (result.success) {
-        set({ tierModel1: config.tier1Model, tierModel2: config.tier2Model });
+        set((s) => ({
+          tierModel1: config.tier1Model,
+          tierModel2: config.tier2Model,
+          ...(config.tier1Provider !== undefined ? { tierProvider1: config.tier1Provider } : !config.tier1Model ? { tierProvider1: '' } : { tierProvider1: s.tierProvider1 }),
+          ...(config.tier2Provider !== undefined ? { tierProvider2: config.tier2Provider } : !config.tier2Model ? { tierProvider2: '' } : { tierProvider2: s.tierProvider2 }),
+        }));
         return true;
       }
       return false;

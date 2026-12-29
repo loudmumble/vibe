@@ -33,6 +33,7 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from './local-inference-scheduler';
+import { resolveLocalEndpointKey } from './providers/local-endpoints';
 import { isToolAllowedForAgent } from './tool-registry';
 import { isPlanModeAllowedTool } from './tool-pipeline';
 import { estimateCost } from './pricing-table';
@@ -532,6 +533,7 @@ export async function runSharedPostTurnAudit(
               slotId: `auditor:${requestId}`,
               provider: req.provider,
               model: req.model,
+              endpointKey: resolveLocalEndpointKey(req.provider, req.model, settings),
               singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
               maxLocalParallelSlots: settings.ollamaParallelSlots,
               maxLoadedModels:
@@ -703,6 +705,7 @@ export async function runSharedGoalVerificationGate(
                   slotId: `goal-gate:${requestId}`,
                   provider: authorProvider,
                   model: authorModel,
+                  endpointKey: resolveLocalEndpointKey(authorProvider, authorModel, settings),
                   singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
                   maxLocalParallelSlots: settings.ollamaParallelSlots,
                   maxLoadedModels:
