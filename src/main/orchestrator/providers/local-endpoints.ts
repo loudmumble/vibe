@@ -25,6 +25,8 @@ import { credentialTransportError } from './endpoint-validation';
 import {
   decodeLocalEndpointModel,
   encodeLocalEndpointModel,
+  inferFallbackProtocolFromUrl,
+  normalizeAutoEndpointUrl,
   normalizeLocalEndpointUrl,
   sanitizeEndpointSlug,
   sanitizeLocalEndpoints,
@@ -37,7 +39,9 @@ export {
   LOCAL_ENDPOINT_MODEL_PREFIX,
   decodeLocalEndpointModel,
   encodeLocalEndpointModel,
+  inferFallbackProtocolFromUrl,
   mergeLocalEndpointsForSave,
+  normalizeAutoEndpointUrl,
   normalizeEndpointHostPort,
   normalizeLocalEndpointUrl,
   resolveLocalEndpointKey,
@@ -51,7 +55,178 @@ export interface LocalEndpointTestResult {
   latencyMs: number;
   models: ProviderModelInfo[];
   normalizedUrl?: string;
+  /** Automatically detected runtime adapter (`ollama` or `llamacpp`). */
+  detectedProtocol?: LocalEndpointProtocol;
+  /** Human-friendly backend label (`Ollama`, `llama.cpp`, `OpenAI-compatible`). */
+  detectedBackendLabel?: string;
   error?: string;
+}
+
+export interface EndpointDetectionResult {
+  online: boolean;
+  protocol: LocalEndpointProtocol;
+  backendLabel: 'Ollama' | 'llama.cpp' | 'OpenAI-compatible';
+  latencyMs: number;
+  normalizedUrl: string;
+  authStatus?: 401 | 403;
+  error?: string;
+}
+
+/**
+ * Automatically detect whether a local/LAN inference URL is running Ollama,
+ * llama.cpp (`llama-server`), or a generic OpenAI-compatible server (LM Studio,
+ * vLLM, TabbyAPI, etc.) without asking the user to pick a protocol.
+ *
+ * Probe order:
+ *   1. `GET /api/tags` — Ollama uniquely responds 200 with `{ models: [...] }`.
+ *      (Ollama also serves `/v1/models`, so checking `/api/tags` first prevents
+ *      misclassifying Ollama as generic OpenAI-compatible.)
+ *   2. `GET /v1/models` — llama-server and OpenAI-compatible servers respond 200
+ *      with `{ data: [...] }`. Distinguishes `llama.cpp` via `Server` header or `/props`.
+ */
+export async function detectLocalEndpointBackend(
+  rawUrl: string,
+  apiKey?: string,
+): Promise<EndpointDetectionResult> {
+  const start = Date.now();
+  const normalizedUrl = normalizeAutoEndpointUrl(rawUrl);
+  const fallbackProtocol = inferFallbackProtocolFromUrl(rawUrl);
+  if (!normalizedUrl) {
+    return {
+      online: false,
+      protocol: fallbackProtocol,
+      backendLabel: fallbackProtocol === 'ollama' ? 'Ollama' : 'llama.cpp',
+      latencyMs: 0,
+      normalizedUrl: rawUrl,
+      error: `Invalid URL "${rawUrl}". Enter a host or HTTP(S) URL.`,
+    };
+  }
+
+  const trimmedKey = apiKey?.trim() || '';
+  const ollamaTransportBlocked = Boolean(trimmedKey && credentialTransportError(normalizedUrl));
+  const llamaHeaders = llamaCppAuthHeaders(trimmedKey || undefined);
+  const ollamaHeaders = ollamaTransportBlocked ? {} : llamaHeaders;
+  const llamaRedirect: 'error' | 'follow' = llamaHeaders.Authorization ? 'error' : 'follow';
+  const ollamaRedirect: 'error' | 'follow' = ollamaHeaders.Authorization ? 'error' : 'follow';
+
+  let lastErrorMsg = '';
+  let authStatus: 401 | 403 | undefined;
+
+  // 1. Probe Ollama native endpoint first (/api/tags)
+  try {
+    const res = await fetch(`${normalizedUrl}/api/tags`, {
+      headers: ollamaHeaders,
+      redirect: ollamaRedirect,
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      authStatus = res.status;
+    } else if (res.ok) {
+      const body = await res.json().catch(() => null) as { models?: unknown } | null;
+      if (body && Array.isArray(body.models)) {
+        const latencyMs = Math.max(0, Date.now() - start);
+        if (ollamaTransportBlocked) {
+          return {
+            online: false,
+            protocol: 'ollama',
+            backendLabel: 'Ollama',
+            latencyMs,
+            normalizedUrl,
+            error: credentialTransportError(normalizedUrl) ?? 'Ollama API key requires HTTPS or loopback.',
+          };
+        }
+        return {
+          online: true,
+          protocol: 'ollama',
+          backendLabel: 'Ollama',
+          latencyMs,
+          normalizedUrl,
+        };
+      }
+    }
+  } catch (err: unknown) {
+    lastErrorMsg = err instanceof Error ? err.message : String(err);
+  }
+
+  // 2. Probe OpenAI-compatible / llama-server endpoint (/v1/models)
+  try {
+    const res = await fetch(`${normalizedUrl}/v1/models`, {
+      headers: llamaHeaders,
+      redirect: llamaRedirect,
+      signal: AbortSignal.timeout(4000),
+    });
+    const latencyMs = Math.max(0, Date.now() - start);
+    if (res.status === 401 || res.status === 403) {
+      return {
+        online: false,
+        protocol: 'llamacpp',
+        backendLabel: 'llama.cpp',
+        latencyMs,
+        normalizedUrl,
+        authStatus: res.status,
+        error: trimmedKey
+          ? `Endpoint rejected the API key (HTTP ${res.status}).`
+          : `Endpoint requires an API key (HTTP ${res.status}).`,
+      };
+    }
+    if (res.ok) {
+      const serverHeader = (res.headers.get('server') || '').toLowerCase();
+      let backendLabel: 'llama.cpp' | 'OpenAI-compatible' =
+        serverHeader.includes('llama') ? 'llama.cpp' : 'OpenAI-compatible';
+
+      if (backendLabel !== 'llama.cpp') {
+        try {
+          const propsRes = await fetch(`${normalizedUrl}/props`, {
+            headers: llamaHeaders,
+            redirect: llamaRedirect,
+            signal: AbortSignal.timeout(1500),
+          });
+          if (propsRes.ok) {
+            const propsJson = await propsRes.json().catch(() => null) as Record<string, unknown> | null;
+            if (propsJson && ('default_generation_settings' in propsJson || 'total_slots' in propsJson || 'model_path' in propsJson)) {
+              backendLabel = 'llama.cpp';
+            }
+          }
+        } catch {
+          // Non-fatal: generic OpenAI-compatible servers don't expose /props
+        }
+      }
+
+      return {
+        online: true,
+        protocol: 'llamacpp',
+        backendLabel,
+        latencyMs,
+        normalizedUrl,
+      };
+    }
+    lastErrorMsg = `Endpoint returned HTTP ${res.status} from /v1/models.`;
+  } catch (err: unknown) {
+    lastErrorMsg = err instanceof Error ? err.message : String(err);
+  }
+
+  const latencyMs = Math.max(0, Date.now() - start);
+  if (authStatus) {
+    return {
+      online: false,
+      protocol: fallbackProtocol,
+      backendLabel: fallbackProtocol === 'ollama' ? 'Ollama' : 'llama.cpp',
+      latencyMs,
+      normalizedUrl,
+      authStatus,
+      error: trimmedKey
+        ? `Endpoint rejected the API key (HTTP ${authStatus}).`
+        : `Endpoint requires an API key (HTTP ${authStatus}).`,
+    };
+  }
+  return {
+    online: false,
+    protocol: fallbackProtocol,
+    backendLabel: fallbackProtocol === 'ollama' ? 'Ollama' : 'llama.cpp',
+    latencyMs,
+    normalizedUrl,
+    error: `Could not reach ${normalizedUrl}: ${lastErrorMsg || 'No Ollama or OpenAI-compatible API responded.'}`,
+  };
 }
 
 function buildChildProviderConfig(ep: LocalEndpointConfig): ProviderConfig {
@@ -217,104 +392,64 @@ export class LocalEndpointsProvider implements AIProvider {
   }
 
   /**
-   * Test connectivity and discover models for a single candidate LocalEndpointConfig
+   * Auto-detect backend protocol (Ollama vs llama.cpp vs OpenAI-compatible),
+   * test connectivity, and discover models for a candidate LocalEndpointConfig
    * without mutating the live registry.
    */
-  static async testEndpoint(ep: LocalEndpointConfig): Promise<LocalEndpointTestResult> {
-    const start = Date.now();
-    const protocol: LocalEndpointProtocol = ep.protocol === 'ollama' ? 'ollama' : 'llamacpp';
-    const normalizedUrl = normalizeLocalEndpointUrl(protocol, ep.baseUrl);
-    if (!normalizedUrl) {
+  static async testEndpoint(
+    ep: Omit<LocalEndpointConfig, 'protocol'> & { protocol?: LocalEndpointProtocol | 'auto' },
+  ): Promise<LocalEndpointTestResult> {
+    const detected = await detectLocalEndpointBackend(ep.baseUrl, ep.apiKey);
+    if (!detected.online) {
       return {
         online: false,
-        latencyMs: 0,
+        latencyMs: detected.latencyMs,
         models: [],
-        error: `Invalid ${protocol === 'ollama' ? 'Ollama' : 'llama.cpp'} URL "${ep.baseUrl}". Enter a host or HTTP(S) URL.`,
+        normalizedUrl: detected.normalizedUrl,
+        detectedProtocol: detected.protocol,
+        detectedBackendLabel: detected.backendLabel,
+        error: detected.error,
       };
     }
 
-    if (protocol === 'ollama' && ep.apiKey?.trim()) {
-      const transportErr = credentialTransportError(normalizedUrl);
-      if (transportErr) {
-        return { online: false, latencyMs: 0, models: [], normalizedUrl, error: transportErr };
-      }
-    }
-
-    const probePath = protocol === 'ollama' ? '/api/tags' : '/v1/models';
-    const probeUrl = `${normalizedUrl}${probePath}`;
-    const headers = llamaCppAuthHeaders(ep.apiKey);
-    const redirect: 'error' | 'follow' = headers.Authorization ? 'error' : 'follow';
-
+    const safeEp: LocalEndpointConfig = {
+      ...ep,
+      id: sanitizeEndpointSlug(ep.id || ep.name, 0),
+      name: ep.name?.trim() || sanitizeEndpointSlug(ep.id, 0),
+      protocol: detected.protocol,
+      baseUrl: detected.normalizedUrl,
+      enabled: true,
+    };
+    const child: LlamaCppProvider | OllamaProvider =
+      detected.protocol === 'ollama' ? new OllamaProvider() : new LlamaCppProvider();
     try {
-      const res = await fetch(probeUrl, {
-        headers,
-        redirect,
-        signal: AbortSignal.timeout(5000),
-      });
-      const latencyMs = Math.max(0, Date.now() - start);
-      if (res.status === 401 || res.status === 403) {
-        return {
-          online: false,
-          latencyMs,
-          models: [],
-          normalizedUrl,
-          error: ep.apiKey?.trim()
-            ? `Endpoint rejected the API key (HTTP ${res.status}).`
-            : `Endpoint requires an API key (HTTP ${res.status}).`,
-        };
-      }
-      if (!res.ok) {
-        return {
-          online: false,
-          latencyMs,
-          models: [],
-          normalizedUrl,
-          error: `Endpoint returned HTTP ${res.status} from ${probePath}.`,
-        };
-      }
-
-      const safeEp: LocalEndpointConfig = {
-        ...ep,
-        id: sanitizeEndpointSlug(ep.id || ep.name, 0),
-        name: ep.name?.trim() || sanitizeEndpointSlug(ep.id, 0),
-        protocol,
-        baseUrl: normalizedUrl,
-        enabled: true,
-      };
-      const child: LlamaCppProvider | OllamaProvider =
-        protocol === 'ollama' ? new OllamaProvider() : new LlamaCppProvider();
-      try {
-        child.configure(buildChildProviderConfig(safeEp));
-        const rawModels = await child.listModels();
-        const models: ProviderModelInfo[] = rawModels.map((m) => ({
-          ...m,
-          id: encodeLocalEndpointModel(safeEp.id, m.id),
-          displayName: `${safeEp.name} · ${m.displayName || m.id}`,
-          provider: 'local_endpoint',
+      child.configure(buildChildProviderConfig(safeEp));
+      const rawModels = await child.listModels();
+      const models: ProviderModelInfo[] = rawModels.map((m) => ({
+        ...m,
+        id: encodeLocalEndpointModel(safeEp.id, m.id),
+        displayName: `${safeEp.name} · ${m.displayName || m.id}`,
+        provider: 'local_endpoint',
+        endpointId: safeEp.id,
+        endpointName: safeEp.name,
+        metadata: {
+          ...m.metadata,
           endpointId: safeEp.id,
           endpointName: safeEp.name,
-          metadata: {
-            ...m.metadata,
-            endpointId: safeEp.id,
-            endpointName: safeEp.name,
-            endpointProtocol: safeEp.protocol,
-            endpointUrl: normalizedUrl,
-          },
-        }));
-        return { online: true, latencyMs, models, normalizedUrl };
-      } finally {
-        child.dispose();
-      }
-    } catch (err: unknown) {
-      const latencyMs = Math.max(0, Date.now() - start);
-      const msg = err instanceof Error ? err.message : String(err);
+          endpointProtocol: safeEp.protocol,
+          endpointUrl: detected.normalizedUrl,
+        },
+      }));
       return {
-        online: false,
-        latencyMs,
-        models: [],
-        normalizedUrl,
-        error: `Could not reach ${normalizedUrl}: ${msg}`,
+        online: true,
+        latencyMs: detected.latencyMs,
+        models,
+        normalizedUrl: detected.normalizedUrl,
+        detectedProtocol: detected.protocol,
+        detectedBackendLabel: detected.backendLabel,
       };
+    } finally {
+      child.dispose();
     }
   }
 }

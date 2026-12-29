@@ -49,6 +49,44 @@ export function decodeLocalEndpointModel(qualifiedModelId: string): DecodedLocal
   return { endpointId, modelId };
 }
 
+/** Normalize any local endpoint URL regardless of backend, stripping trailing `/v1` or `/api`. */
+export function normalizeAutoEndpointUrl(rawUrl: string | null | undefined): string | null {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.hostname) return null;
+  const pathPrefix = parsed.pathname.replace(/\/+$/, '').replace(/\/(?:v1|api)$/i, '');
+  const auth = parsed.username
+    ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+    : '';
+  return `${parsed.protocol}//${auth}${parsed.host}${pathPrefix}`;
+}
+
+/**
+ * Infer a sensible fallback backend protocol from a URL when live probing
+ * hasn't run yet or the server is currently offline (port 11434 or `/api` -> ollama).
+ */
+export function inferFallbackProtocolFromUrl(rawUrl: string | null | undefined): LocalEndpointProtocol {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return 'llamacpp';
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.port === '11434') return 'ollama';
+    if (/\/api\/?$/i.test(parsed.pathname)) return 'ollama';
+  } catch {
+    // Fall through to default
+  }
+  return 'llamacpp';
+}
+
 /** Normalize an endpoint URL according to its protocol; returns null if invalid. */
 export function normalizeLocalEndpointUrl(
   protocol: LocalEndpointProtocol,
@@ -80,8 +118,14 @@ export function sanitizeLocalEndpoints(rawList: unknown): LocalEndpointConfig[] 
   for (let i = 0; i < rawList.length; i++) {
     const item = rawList[i];
     if (!item || typeof item !== 'object') continue;
-    const raw = item as Partial<LocalEndpointConfig>;
-    const protocol: LocalEndpointProtocol = raw.protocol === 'ollama' ? 'ollama' : 'llamacpp';
+    const raw = item as Partial<LocalEndpointConfig> & { protocol?: string };
+    const trimmedUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '';
+    const protocol: LocalEndpointProtocol =
+      raw.protocol === 'ollama'
+        ? 'ollama'
+        : raw.protocol === 'llamacpp'
+          ? 'llamacpp'
+          : inferFallbackProtocolFromUrl(trimmedUrl);
 
     let id = sanitizeEndpointSlug(raw.id || raw.name, i);
     if (usedIds.has(id)) {
@@ -92,7 +136,6 @@ export function sanitizeLocalEndpoints(rawList: unknown): LocalEndpointConfig[] 
     usedIds.add(id);
 
     const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id;
-    const trimmedUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '';
     const normalizedUrl = normalizeLocalEndpointUrl(protocol, trimmedUrl);
     const contextSize =
       typeof raw.contextSize === 'number' && Number.isFinite(raw.contextSize) && raw.contextSize > 0
@@ -144,7 +187,7 @@ export function mergeLocalEndpointsForSave(
   const merged: LocalEndpointConfig[] = [];
 
   for (let i = 0; i < incomingList.length; i++) {
-    const raw = incomingList[i];
+    const raw = incomingList[i] as LocalEndpointConfig & { protocol?: string };
     if (!raw || typeof raw !== 'object') {
       return { ok: false, error: `Local endpoint at index ${i} is invalid.` };
     }
@@ -160,13 +203,18 @@ export function mergeLocalEndpointsForSave(
     }
     seenIds.add(id);
 
-    if (raw.protocol !== 'llamacpp' && raw.protocol !== 'ollama') {
+    let resolvedProtocol: LocalEndpointProtocol;
+    if (raw.protocol === 'llamacpp' || raw.protocol === 'ollama') {
+      resolvedProtocol = raw.protocol;
+    } else if (raw.protocol === undefined || raw.protocol === 'auto' || raw.protocol === '') {
+      resolvedProtocol = inferFallbackProtocolFromUrl(raw.baseUrl);
+    } else {
       return {
         ok: false,
         error: `Invalid protocol "${String(raw.protocol)}" for local endpoint "${raw.name || id}".`,
       };
     }
-    const normalizedUrl = normalizeLocalEndpointUrl(raw.protocol, raw.baseUrl);
+    const normalizedUrl = normalizeLocalEndpointUrl(resolvedProtocol, raw.baseUrl);
     if (!normalizedUrl) {
       return {
         ok: false,
@@ -192,7 +240,7 @@ export function mergeLocalEndpointsForSave(
       ? oldEp?.apiKey?.trim() || undefined
       : (raw.apiKey ?? '').trim() || undefined;
 
-    if (raw.protocol === 'ollama' && finalApiKey) {
+    if (resolvedProtocol === 'ollama' && finalApiKey) {
       const transportErr = credentialTransportError(normalizedUrl);
       if (transportErr) {
         return { ok: false, error: `${raw.name || id}: ${transportErr}` };
@@ -212,7 +260,7 @@ export function mergeLocalEndpointsForSave(
     merged.push({
       id,
       name,
-      protocol: raw.protocol,
+      protocol: resolvedProtocol,
       baseUrl: normalizedUrl,
       ...(finalApiKey !== undefined ? { apiKey: finalApiKey } : {}),
       enabled: raw.enabled !== false,

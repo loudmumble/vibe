@@ -1604,6 +1604,8 @@ export interface LocalEndpointTestResult {
   online?: boolean;
   latencyMs?: number;
   normalizedUrl?: string;
+  detectedProtocol?: LocalEndpointProtocol;
+  detectedBackendLabel?: string;
   models?: Array<{
     id: string;
     displayName: string;

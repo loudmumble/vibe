@@ -120,6 +120,13 @@ const ModelsPanel: React.FC = () => {
   const [ollamaEndpointBusy, setOllamaEndpointBusy] = useState(false);
   const [ollamaEndpointMsg, setOllamaEndpointMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Dual-Model Secondary Endpoint (auto-detects Ollama / llama.cpp / OpenAI-compatible)
+  const [secondaryEndpointUrl, setSecondaryEndpointUrl] = useState('');
+  const [secondaryEndpointKey, setSecondaryEndpointKey] = useState('');
+  const [showSecondaryKey, setShowSecondaryKey] = useState(false);
+  const [secondaryBusy, setSecondaryBusy] = useState(false);
+  const [secondaryStatus, setSecondaryStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
   // Best Fit
   const [bestFitOpen, setBestFitOpen] = useState(false);
   const [bestFitLoading, setBestFitLoading] = useState(false);
@@ -858,7 +865,176 @@ const ModelsPanel: React.FC = () => {
                   On a single GPU sharing one endpoint, enable Single-GPU Parallel below.
                 </p>
                 {dualModelEnabled && (
-                  <div className="pl-5 space-y-2">
+                  <div className="pl-5 space-y-2.5">
+                    {/* Inline Secondary Endpoint (auto-detects Ollama / llama.cpp / OpenAI-compat) */}
+                    <div className="rounded border border-surface1 bg-mantle/60 p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold text-subtext1 uppercase tracking-wide">
+                          Secondary Endpoint (Device 2 / Extra Server — auto-detected)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowSecondaryKey((v) => !v)}
+                          className="text-[10px] text-subtext0 hover:text-text"
+                        >
+                          {showSecondaryKey ? 'Hide API Key' : '+ API Key'}
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-subtext0">
+                        Paste any second server URL (even the same provider type on another GPU/machine) — Vibe automatically detects{' '}
+                        <span className="font-mono text-text">llama.cpp</span>, <span className="font-mono text-text">Ollama</span>, or OpenAI-compatible and discovers its models for Tier 1 / Tier 2.
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={secondaryEndpointUrl}
+                          onChange={(e) => {
+                            setSecondaryEndpointUrl(e.target.value);
+                            if (secondaryStatus) setSecondaryStatus(null);
+                          }}
+                          placeholder={
+                            activeLocalEndpoints[0]?.baseUrl
+                              ? `Add another URL (active: ${activeLocalEndpoints[0].baseUrl})`
+                              : 'http://192.168.1.50:9931 or http://192.168.1.50:11434'
+                          }
+                          spellCheck={false}
+                          className="input text-xs py-1 flex-1 font-mono"
+                        />
+                        <button
+                          type="button"
+                          disabled={secondaryBusy || !secondaryEndpointUrl.trim()}
+                          onClick={async () => {
+                            const trimmed = secondaryEndpointUrl.trim();
+                            if (!trimmed) return;
+                            setSecondaryBusy(true);
+                            setSecondaryStatus(null);
+                            try {
+                              const existingInfos =
+                                providers.find((p) => p.id === 'local_endpoint')?.localEndpoints ?? [];
+                              const existingMatch = existingInfos.find(
+                                (ep) => ep.baseUrl.replace(/\/+$/, '') === trimmed.replace(/\/+$/, ''),
+                              );
+                              const existingIds = new Set(existingInfos.map((ep) => ep.id));
+                              let epId = existingMatch?.id ?? 'secondary';
+                              if (!existingMatch && existingIds.has(epId)) {
+                                let n = 2;
+                                while (existingIds.has(`secondary-${n}`)) n++;
+                                epId = `secondary-${n}`;
+                              }
+                              const epName =
+                                existingMatch?.name ??
+                                (epId === 'secondary' ? 'Secondary Endpoint' : `Secondary ${epId.replace('secondary-', '')}`);
+
+                              const probe = await window.electronAPI.orchestratorTestLocalEndpoint({
+                                id: epId,
+                                name: epName,
+                                baseUrl: trimmed,
+                                ...(secondaryEndpointKey.trim() ? { apiKey: secondaryEndpointKey.trim() } : {}),
+                                enabled: true,
+                              });
+                              if (!probe.success || !probe.online || !probe.detectedProtocol) {
+                                setSecondaryStatus({
+                                  ok: false,
+                                  text: probe.error || 'Could not reach secondary endpoint.',
+                                });
+                                return;
+                              }
+
+                              const nextList = [
+                                ...existingInfos
+                                  .filter((ep) => ep.id !== epId)
+                                  .map((ep) => ({
+                                    id: ep.id,
+                                    name: ep.name,
+                                    protocol: ep.protocol,
+                                    baseUrl: ep.baseUrl,
+                                    enabled: ep.enabled,
+                                    contextSize: ep.contextSize,
+                                  })),
+                                {
+                                  id: epId,
+                                  name: epName,
+                                  protocol: probe.detectedProtocol,
+                                  baseUrl: probe.normalizedUrl || trimmed,
+                                  ...(secondaryEndpointKey.trim() ? { apiKey: secondaryEndpointKey.trim() } : {}),
+                                  enabled: true,
+                                  contextSize: existingMatch?.contextSize ?? 32768,
+                                },
+                              ];
+
+                              const saveRes = await window.electronAPI.orchestratorConfigureProvider(
+                                'local_endpoint',
+                                { enabled: true, localEndpoints: nextList },
+                              );
+                              if (!saveRes.success) {
+                                setSecondaryStatus({
+                                  ok: false,
+                                  text: saveRes.error || 'Failed to save secondary endpoint.',
+                                });
+                                return;
+                              }
+
+                              await loadProviders();
+                              await refreshModels();
+
+                              const firstModel = probe.models?.[0];
+                              if (firstModel && !tierModel2) {
+                                await setDualModelConfig({
+                                  tier1Model: tierModel1,
+                                  tier1Provider: tierProvider1 || undefined,
+                                  tier2Model: firstModel.id,
+                                  tier2Provider: 'local_endpoint',
+                                });
+                              }
+
+                              setSecondaryEndpointUrl('');
+                              setSecondaryEndpointKey('');
+                              setSecondaryStatus({
+                                ok: true,
+                                text: `Connected (${probe.detectedBackendLabel || probe.detectedProtocol} · ${probe.latencyMs ?? 0}ms · ${probe.models?.length ?? 0} model${(probe.models?.length ?? 0) === 1 ? '' : 's'})`,
+                              });
+                            } catch (err: unknown) {
+                              setSecondaryStatus({
+                                ok: false,
+                                text: err instanceof Error ? err.message : String(err),
+                              });
+                            } finally {
+                              setSecondaryBusy(false);
+                            }
+                          }}
+                          className="btn-primary text-xs px-2.5 py-1 shrink-0 disabled:opacity-40"
+                        >
+                          {secondaryBusy ? 'Detecting…' : 'Detect & Connect'}
+                        </button>
+                      </div>
+                      {showSecondaryKey && (
+                        <input
+                          type="password"
+                          value={secondaryEndpointKey}
+                          onChange={(e) => setSecondaryEndpointKey(e.target.value)}
+                          placeholder="Optional Bearer API key for secondary endpoint"
+                          className="input text-xs py-1 w-full font-mono"
+                        />
+                      )}
+                      {activeLocalEndpoints.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {activeLocalEndpoints.map((ep) => (
+                            <span
+                              key={ep.id}
+                              className="text-[10px] font-mono bg-surface0 border border-surface1 px-1.5 py-0.5 rounded text-subtext1"
+                            >
+                              {ep.name}: {ep.baseUrl} ({ep.protocol === 'ollama' ? 'Ollama' : 'llama.cpp/OAI'})
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {secondaryStatus && (
+                        <p className={`text-[10px] ${secondaryStatus.ok ? 'text-green' : 'text-red'}`}>
+                          {secondaryStatus.text}
+                        </p>
+                      )}
+                    </div>
+
                     <div>
                       <label className="text-[10px] text-subtext0 block mb-0.5">Tier 1 — Planning &amp; Review (Primary / Device 1)</label>
                       <select
