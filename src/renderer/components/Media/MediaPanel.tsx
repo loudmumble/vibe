@@ -27,6 +27,76 @@ const ASPECT_PRESETS = [
   { label: 'Fast (512)', w: 512, h: 512 },
 ];
 
+type ImageArch = 'checkpoint' | 'qwen-image' | 'qwen-image-edit' | 'flux' | 'sd35';
+
+const IMAGE_ARCH_PRESETS: Record<
+  ImageArch,
+  {
+    label: string;
+    shortLabel: string;
+    steps: number;
+    cfg: number;
+    sampler: string;
+    scheduler: string;
+    negativePrompt: string;
+    guidance?: number;
+    shift?: number;
+    dualClip?: boolean;
+  }
+> = {
+  checkpoint: {
+    label: 'Classic Checkpoint (SDXL / SD1.5)',
+    shortLabel: 'Checkpoint',
+    steps: 24,
+    cfg: 5.5,
+    sampler: 'euler',
+    scheduler: 'normal',
+    negativePrompt: 'blurry, low quality, distorted, watermark',
+  },
+  'qwen-image': {
+    label: 'Qwen-Image (Split UNET + Qwen2.5-VL + VAE)',
+    shortLabel: 'Qwen-Image',
+    steps: 20,
+    cfg: 4.0,
+    sampler: 'euler',
+    scheduler: 'simple',
+    shift: 3.1,
+    negativePrompt: '',
+  },
+  'qwen-image-edit': {
+    label: 'Qwen-Image-Edit (Instruction Edit)',
+    shortLabel: 'Qwen-Edit',
+    steps: 20,
+    cfg: 4.0,
+    sampler: 'euler',
+    scheduler: 'simple',
+    shift: 3.1,
+    negativePrompt: '',
+  },
+  flux: {
+    label: 'Flux.1 (Split UNET + Dual CLIP + ae VAE)',
+    shortLabel: 'Flux.1',
+    steps: 20,
+    cfg: 1.0,
+    sampler: 'euler',
+    scheduler: 'simple',
+    guidance: 3.5,
+    dualClip: true,
+    negativePrompt: '',
+  },
+  sd35: {
+    label: 'SD 3.5 (Split UNET + Dual CLIP + AuraFlow)',
+    shortLabel: 'SD 3.5',
+    steps: 28,
+    cfg: 4.5,
+    sampler: 'dpmpp_2m',
+    scheduler: 'sgm_uniform',
+    shift: 3.0,
+    dualClip: true,
+    negativePrompt: 'blurry, low quality, distorted',
+  },
+};
+
 const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEditor }) => {
   const orchestratorCwd = useOrchestratorStore((s) => s.cwd);
   const workspaceRoot = (currentPath || orchestratorCwd || '').trim();
@@ -80,6 +150,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   const [cfgOutputDir, setCfgOutputDir] = useState('.vibe/media');
   const [cfgLocalDir, setCfgLocalDir] = useState('');
   const [cfgAutoFreeVram, setCfgAutoFreeVram] = useState(true);
+  const [cfgUnloadOllama, setCfgUnloadOllama] = useState(false);
   const [cfgAutoStartLocal, setCfgAutoStartLocal] = useState(true);
   const [colabInput, setColabInput] = useState('');
   const [setupMsg, setSetupMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -91,7 +162,15 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
   // Image Studio state
   const [prompt, setPrompt] = useState('');
   const [negativePrompt, setNegativePrompt] = useState('blurry, low quality, distorted, watermark');
+  const [enhancingPrompt, setEnhancingPrompt] = useState(false);
+  const [imageArchitecture, setImageArchitecture] = useState<ImageArch>('checkpoint');
   const [checkpoint, setCheckpoint] = useState('');
+  const [unetName, setUnetName] = useState('');
+  const [clipName, setClipName] = useState('');
+  const [clipName2, setClipName2] = useState('');
+  const [vaeName, setVaeName] = useState('');
+  const [fluxGuidance, setFluxGuidance] = useState(3.5);
+  const [auraFlowShift, setAuraFlowShift] = useState(3.1);
   const [width, setWidth] = useState(1024);
   const [height, setHeight] = useState(1024);
   const [steps, setSteps] = useState(24);
@@ -421,8 +500,27 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     setCfgOutputDir(config.outputDir);
     setCfgLocalDir(config.localComfyDir || '');
     setCfgAutoFreeVram(config.autoFreeVram);
+    setCfgUnloadOllama(Boolean(config.unloadOllamaOnLocalRun));
     setCfgAutoStartLocal(config.autoStartLocal !== false);
   }, [config]);
+
+  const allAvailableUnets = useMemo(
+    () => Array.from(new Set([...(inventory?.unets ?? []), ...(inventory?.ggufUnets ?? [])])),
+    [inventory],
+  );
+  const allAvailableClips = useMemo(
+    () => Array.from(new Set([...(inventory?.clips ?? []), ...(inventory?.ggufClips ?? [])])),
+    [inventory],
+  );
+  const allAvailableVaes = useMemo(() => inventory?.vaes ?? [], [inventory]);
+
+  const pickBestModel = (list: string[], patterns: RegExp[], exclude?: string): string => {
+    for (const pat of patterns) {
+      const hit = list.find((n) => pat.test(n) && n !== exclude);
+      if (hit) return hit;
+    }
+    return list.find((n) => n !== exclude) ?? '';
+  };
 
   // Reconcile model & video-engine selections against the active ComfyUI inventory
   useEffect(() => {
@@ -456,6 +554,96 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       return 'animatediff';
     });
   }, [inventory]);
+
+  // Auto-select matching UNET / CLIP / VAE when switching to a split-loader architecture
+  useEffect(() => {
+    if (imageArchitecture === 'checkpoint') return;
+    if (imageArchitecture === 'qwen-image' || imageArchitecture === 'qwen-image-edit') {
+      const pats = imageArchitecture === 'qwen-image-edit'
+        ? [/qwen[-_ ]?image[-_ ]?edit/i, /qwen[-_ ]?image/i, /qwen/i]
+        : [/qwen[-_ ]?image(?!.*edit)/i, /qwen[-_ ]?image/i, /qwen/i];
+      setUnetName((prev) => (prev && allAvailableUnets.includes(prev) ? prev : pickBestModel(allAvailableUnets, pats)));
+      setClipName((prev) => (prev && allAvailableClips.includes(prev) ? prev : pickBestModel(allAvailableClips, [/qwen.*vl/i, /qwen/i])));
+      setClipName2('');
+      setVaeName((prev) => (prev && allAvailableVaes.includes(prev) ? prev : pickBestModel(allAvailableVaes, [/qwen/i, /ae\.safetensors/i])));
+    } else if (imageArchitecture === 'flux') {
+      setUnetName((prev) => (prev && allAvailableUnets.includes(prev) ? prev : pickBestModel(allAvailableUnets, [/flux/i])));
+      const nextC1 = clipName && allAvailableClips.includes(clipName)
+        ? clipName
+        : pickBestModel(allAvailableClips, [/t5xxl/i, /t5/i]);
+      setClipName(nextC1);
+      setClipName2((prev) =>
+        prev && allAvailableClips.includes(prev) && prev !== nextC1
+          ? prev
+          : pickBestModel(allAvailableClips, [/clip[-_ ]?l/i], nextC1),
+      );
+      setVaeName((prev) => (prev && allAvailableVaes.includes(prev) ? prev : pickBestModel(allAvailableVaes, [/\bae\b/i, /flux/i])));
+    } else if (imageArchitecture === 'sd35') {
+      setUnetName((prev) => (prev && allAvailableUnets.includes(prev) ? prev : pickBestModel(allAvailableUnets, [/sd3/i])));
+      const nextC1 = clipName && allAvailableClips.includes(clipName)
+        ? clipName
+        : pickBestModel(allAvailableClips, [/t5xxl/i, /clip[-_ ]?g/i, /t5/i]);
+      setClipName(nextC1);
+      setClipName2((prev) =>
+        prev && allAvailableClips.includes(prev) && prev !== nextC1
+          ? prev
+          : pickBestModel(allAvailableClips, [/clip[-_ ]?l/i], nextC1),
+      );
+      setVaeName((prev) => (prev && allAvailableVaes.includes(prev) ? prev : pickBestModel(allAvailableVaes, [/sd3/i, /\bae\b/i])));
+    }
+  }, [imageArchitecture, allAvailableUnets, allAvailableClips, allAvailableVaes]);
+
+  const handleSelectArchitecture = (arch: ImageArch) => {
+    setImageArchitecture(arch);
+    const preset = IMAGE_ARCH_PRESETS[arch];
+    setSteps(preset.steps);
+    setCfgScale(preset.cfg);
+    setSampler(preset.sampler);
+    setScheduler(preset.scheduler);
+    setNegativePrompt(preset.negativePrompt);
+    if (preset.guidance !== undefined) setFluxGuidance(preset.guidance);
+    if (preset.shift !== undefined) setAuraFlowShift(preset.shift);
+    if (arch === 'qwen-image-edit' && imageMode === 'txt2img') {
+      setImageMode('img2img');
+    }
+  };
+
+  const handleEnhancePrompt = async () => {
+    const raw = prompt.trim();
+    if (!raw || enhancingPrompt) return;
+    setEnhancingPrompt(true);
+    setBanner(null);
+    try {
+      const styleGuidance =
+        imageArchitecture === 'checkpoint'
+          ? 'Format as a rich visual prompt suitable for SDXL/SD1.5 with clear subject, composition, lighting, materials, camera angle, and style details.'
+          : `Format as natural, vivid, richly descriptive English prose tailored for ${IMAGE_ARCH_PRESETS[imageArchitecture].shortLabel} (no keyword spam, no markdown, no quotes, single paragraph under 120 words).`;
+      const chatId = `media-enhance-${Date.now()}`;
+      const res = await window.electronAPI.orchestratorChatOnce(
+        chatId,
+        `Expand this image generation idea into a detailed prompt:\n\n${raw}`,
+        'explore',
+        {
+          maxIterations: 1,
+          systemPromptOverride:
+            'You are an expert visual prompt engineer for local diffusion models. ' +
+            styleGuidance +
+            ' Return ONLY the improved prompt text with zero preamble or explanation.',
+        },
+      );
+      if (res?.success && typeof res.text === 'string' && res.text.trim()) {
+        const cleaned = res.text.trim().replace(/^["'`]+|["'`]+$/g, '');
+        setPrompt(cleaned);
+        setBanner({ ok: true, text: 'Enhanced prompt using active LLM.' });
+      } else {
+        setBanner({ ok: false, text: res?.error || 'Could not enhance prompt (verify an active LLM provider is online).' });
+      }
+    } catch (err) {
+      setBanner({ ok: false, text: err instanceof Error ? err.message : 'Prompt enhancement failed' });
+    } finally {
+      setEnhancingPrompt(false);
+    }
+  };
 
   // Sync Remix state from store via monotonic remixNonce so repeated clicks & empty strings always apply
   useEffect(() => {
@@ -723,6 +911,7 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
       outputDir: cfgOutputDir.trim() || '.vibe/media',
       localComfyDir: cfgLocalDir.trim(),
       autoFreeVram: cfgAutoFreeVram,
+      unloadOllamaOnLocalRun: cfgUnloadOllama,
       autoStartLocal: cfgAutoStartLocal,
     });
     if (!res.success) {
@@ -806,14 +995,34 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
     };
 
     const trimmedCkpt = checkpoint.trim();
+    const trimmedUnet = unetName.trim();
+    const trimmedClip = clipName.trim();
+    const trimmedClip2 = clipName2.trim();
+    const trimmedVae = vaeName.trim();
+
     if (imageMode === 'txt2img' || imageMode === 'img2img' || imageMode === 'inpaint') {
-      if (!trimmedCkpt) {
-        setBanner({ ok: false, text: 'Select or enter a ComfyUI checkpoint model.' });
-        return;
-      }
-      if (inventory && inventory.checkpoints.length > 0 && !inventory.checkpoints.includes(trimmedCkpt)) {
-        setBanner({ ok: false, text: `Selected checkpoint "${trimmedCkpt}" is not available on this ComfyUI server. Pick an installed model.` });
-        return;
+      if (imageArchitecture === 'checkpoint') {
+        if (!trimmedCkpt) {
+          setBanner({ ok: false, text: 'Select or enter a ComfyUI checkpoint model.' });
+          return;
+        }
+        if (inventory && inventory.checkpoints.length > 0 && !inventory.checkpoints.includes(trimmedCkpt)) {
+          setBanner({ ok: false, text: `Selected checkpoint "${trimmedCkpt}" is not available on this ComfyUI server. Pick an installed model.` });
+          return;
+        }
+      } else {
+        if (!trimmedUnet) {
+          setBanner({ ok: false, text: `Select or enter a diffusion UNET model for ${IMAGE_ARCH_PRESETS[imageArchitecture].shortLabel}.` });
+          return;
+        }
+        if (!trimmedClip) {
+          setBanner({ ok: false, text: `Select or enter a Text Encoder (CLIP) model for ${IMAGE_ARCH_PRESETS[imageArchitecture].shortLabel}.` });
+          return;
+        }
+        if (!trimmedVae) {
+          setBanner({ ok: false, text: `Select or enter a VAE model for ${IMAGE_ARCH_PRESETS[imageArchitecture].shortLabel}.` });
+          return;
+        }
       }
     }
     if (imageMode !== 'txt2img' && !selectedSourceImage) {
@@ -845,6 +1054,27 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
           prompt,
           negativePrompt,
           checkpoint: trimmedCkpt,
+          architecture: imageArchitecture,
+          ...(imageArchitecture !== 'checkpoint'
+            ? {
+                unetName: trimmedUnet,
+                clipName: trimmedClip,
+                clipName2: trimmedClip2 || undefined,
+                vaeName: trimmedVae,
+                guidance: imageArchitecture === 'flux' ? fluxGuidance : undefined,
+                shift:
+                  imageArchitecture === 'qwen-image' ||
+                  imageArchitecture === 'qwen-image-edit' ||
+                  imageArchitecture === 'sd35'
+                    ? auraFlowShift
+                    : undefined,
+                hasGgufLoader: inventory?.hasGgufLoader,
+                hasGgufClipLoader: inventory?.hasGgufClipLoader,
+                hasFluxGuidance: inventory?.hasFluxGuidance,
+                hasAuraFlowShift: inventory?.hasAuraFlowShift,
+                hasQwenImageEditNode: inventory?.hasQwenImageEdit,
+              }
+            : {}),
           width,
           height,
           steps,
@@ -1349,6 +1579,15 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
                 />
                 Auto-free ComfyUI VRAM after local renders (shares GPU cleanly with Ollama / llama.cpp)
               </label>
+              <label className="flex items-center gap-1.5 text-subtext1">
+                <input
+                  type="checkbox"
+                  checked={cfgUnloadOllama}
+                  onChange={(e) => setCfgUnloadOllama(e.target.checked)}
+                  className="accent-mauve"
+                />
+                Unload same-host local Ollama models before local ComfyUI runs (skipped for remote/LAN ComfyUI)
+              </label>
             </div>
             <button
               type="button"
@@ -1690,43 +1929,205 @@ const MediaPanel: React.FC<MediaPanelProps> = ({ currentPath, onOpenAssetInEdito
               </div>
             ) : (
               <>
-                <label className="block">
-                  <span className="text-[11px] text-subtext0">Prompt</span>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-subtext0">Prompt</span>
+                    <button
+                      type="button"
+                      disabled={!prompt.trim() || enhancingPrompt || busy}
+                      onClick={() => void handleEnhancePrompt()}
+                      className="px-2 py-0.5 rounded bg-mauve/20 text-mauve hover:bg-mauve/30 disabled:opacity-40 text-[10px] font-medium"
+                      title="Expand your prompt using Vibe's active LLM"
+                    >
+                      {enhancingPrompt ? '✨ Enhancing…' : '✨ Enhance Prompt'}
+                    </button>
+                  </div>
                   <textarea
                     rows={3}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     placeholder="Describe the image to generate or edit…"
-                    className="input text-xs w-full mt-0.5"
+                    className="input text-xs w-full"
                   />
-                </label>
+                </div>
 
                 <label className="block">
                   <span className="text-[11px] text-subtext0">Negative Prompt</span>
                   <input
                     value={negativePrompt}
                     onChange={(e) => setNegativePrompt(e.target.value)}
+                    placeholder={imageArchitecture === 'checkpoint' ? 'blurry, low quality…' : 'Optional (often left empty for Qwen-Image / Flux)'}
                     className="input text-xs w-full mt-0.5"
                   />
                 </label>
 
-                <label className="block">
-                  <span className="text-[11px] text-subtext0">Checkpoint Model</span>
-                  {inventory && inventory.checkpoints.length > 0 ? (
-                    <select value={checkpoint} onChange={(e) => setCheckpoint(e.target.value)} className="input text-xs w-full mt-0.5">
-                      {inventory.checkpoints.map((c) => (
-                        <option key={c} value={c}>{c}</option>
+                <div className="space-y-2 p-2 rounded border border-surface1 bg-mantle/50">
+                  <label className="block">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-subtext0">Pipeline / Architecture</span>
+                      {inventory?.hasGgufLoader && (
+                        <span className="text-[10px] text-green">GGUF loader detected</span>
+                      )}
+                    </div>
+                    <select
+                      value={imageArchitecture}
+                      onChange={(e) => handleSelectArchitecture(e.target.value as ImageArch)}
+                      className="input text-xs w-full mt-0.5"
+                    >
+                      {(Object.keys(IMAGE_ARCH_PRESETS) as ImageArch[]).map((archId) => (
+                        <option key={archId} value={archId}>
+                          {IMAGE_ARCH_PRESETS[archId].label}
+                        </option>
                       ))}
                     </select>
+                  </label>
+
+                  {imageArchitecture === 'checkpoint' ? (
+                    <label className="block">
+                      <span className="text-[11px] text-subtext0">Checkpoint Model</span>
+                      {inventory && inventory.checkpoints.length > 0 ? (
+                        <select value={checkpoint} onChange={(e) => setCheckpoint(e.target.value)} className="input text-xs w-full mt-0.5">
+                          {inventory.checkpoints.map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          value={checkpoint}
+                          onChange={(e) => setCheckpoint(e.target.value)}
+                          placeholder="e.g. sd_xl_base_1.0.safetensors"
+                          className="input text-xs w-full mt-0.5"
+                        />
+                      )}
+                    </label>
                   ) : (
-                    <input
-                      value={checkpoint}
-                      onChange={(e) => setCheckpoint(e.target.value)}
-                      placeholder="e.g. flux1-dev-fp8.safetensors or sd_xl_base_1.0.safetensors"
-                      className="input text-xs w-full mt-0.5"
-                    />
+                    <div className="space-y-1.5">
+                      <label className="block">
+                        <span className="text-[11px] text-subtext0">Diffusion Model (UNET / GGUF)</span>
+                        {allAvailableUnets.length > 0 ? (
+                          <select value={unetName} onChange={(e) => setUnetName(e.target.value)} className="input text-xs w-full mt-0.5 font-mono">
+                            <option value="">Select UNET / GGUF…</option>
+                            {allAvailableUnets.map((u) => (
+                              <option key={u} value={u}>{u}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            value={unetName}
+                            onChange={(e) => setUnetName(e.target.value)}
+                            placeholder={
+                              imageArchitecture.startsWith('qwen')
+                                ? 'e.g. qwen-image-Q4_K_M.gguf or qwen_image_fp8_e4m3fn.safetensors'
+                                : imageArchitecture === 'flux'
+                                  ? 'e.g. flux1-dev-fp8.safetensors or flux1-dev-Q4_K_S.gguf'
+                                  : 'e.g. sd3.5_large.safetensors'
+                            }
+                            className="input text-xs w-full mt-0.5 font-mono"
+                          />
+                        )}
+                      </label>
+
+                      <div className={`grid gap-1.5 ${IMAGE_ARCH_PRESETS[imageArchitecture].dualClip ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                        <label className="block">
+                          <span className="text-[11px] text-subtext0">
+                            {IMAGE_ARCH_PRESETS[imageArchitecture].dualClip ? 'Text Encoder 1 (T5 / CLIP-G)' : 'Text Encoder (CLIP / Qwen2.5-VL)'}
+                          </span>
+                          {allAvailableClips.length > 0 ? (
+                            <select value={clipName} onChange={(e) => setClipName(e.target.value)} className="input text-xs w-full mt-0.5 font-mono">
+                              <option value="">Select Text Encoder…</option>
+                              {allAvailableClips.map((c) => (
+                                <option key={c} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              value={clipName}
+                              onChange={(e) => setClipName(e.target.value)}
+                              placeholder={
+                                imageArchitecture.startsWith('qwen')
+                                  ? 'qwen_2.5_vl_7b_fp8_scaled.safetensors'
+                                  : 't5xxl_fp8_e4m3fn.safetensors'
+                              }
+                              className="input text-xs w-full mt-0.5 font-mono"
+                            />
+                          )}
+                        </label>
+
+                        {IMAGE_ARCH_PRESETS[imageArchitecture].dualClip && (
+                          <label className="block">
+                            <span className="text-[11px] text-subtext0">Text Encoder 2 (CLIP-L, optional)</span>
+                            {allAvailableClips.length > 0 ? (
+                              <select value={clipName2} onChange={(e) => setClipName2(e.target.value)} className="input text-xs w-full mt-0.5 font-mono">
+                                <option value="">None (single CLIP)</option>
+                                {allAvailableClips.map((c) => (
+                                  <option key={c} value={c}>{c}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                value={clipName2}
+                                onChange={(e) => setClipName2(e.target.value)}
+                                placeholder="clip_l.safetensors"
+                                className="input text-xs w-full mt-0.5 font-mono"
+                              />
+                            )}
+                          </label>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label className="block">
+                          <span className="text-[11px] text-subtext0">VAE</span>
+                          {allAvailableVaes.length > 0 ? (
+                            <select value={vaeName} onChange={(e) => setVaeName(e.target.value)} className="input text-xs w-full mt-0.5 font-mono">
+                              <option value="">Select VAE…</option>
+                              {allAvailableVaes.map((v) => (
+                                <option key={v} value={v}>{v}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              value={vaeName}
+                              onChange={(e) => setVaeName(e.target.value)}
+                              placeholder={imageArchitecture.startsWith('qwen') ? 'qwen_image_vae.safetensors' : 'ae.safetensors'}
+                              className="input text-xs w-full mt-0.5 font-mono"
+                            />
+                          )}
+                        </label>
+
+                        {imageArchitecture === 'flux' ? (
+                          <label className="block">
+                            <span className="text-[11px] text-subtext0">Flux Guidance</span>
+                            <input
+                              type="number"
+                              step="0.5"
+                              value={fluxGuidance}
+                              onChange={(e) => setFluxGuidance(Number(e.target.value))}
+                              className="input text-xs w-full mt-0.5"
+                            />
+                          </label>
+                        ) : (
+                          <label className="block">
+                            <span className="text-[11px] text-subtext0">AuraFlow Shift</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              value={auraFlowShift}
+                              onChange={(e) => setAuraFlowShift(Number(e.target.value))}
+                              className="input text-xs w-full mt-0.5"
+                            />
+                          </label>
+                        )}
+                      </div>
+
+                      {unetName.toLowerCase().endsWith('.gguf') && inventory && !inventory.hasGgufLoader && (
+                        <p className="text-[10px] text-yellow bg-yellow/10 border border-yellow/25 rounded px-2 py-1">
+                          ⚠ Selected UNET is a GGUF file, but ComfyUI-GGUF (<span className="font-mono">UnetLoaderGGUF</span>) was not detected on this server. Install <span className="font-mono">city96/ComfyUI-GGUF</span> or choose a <span className="font-mono">.safetensors</span> UNET.
+                        </p>
+                      )}
+                    </div>
                   )}
-                </label>
+                </div>
 
                 {imageMode === 'txt2img' && (
                   <div className="space-y-1">

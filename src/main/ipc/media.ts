@@ -279,6 +279,23 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
 
         if (payload.kind.startsWith('image-')) {
           const p = { ...(payload.imageParams ?? ({} as ImageGenerationParams)) };
+          if (
+            p.architecture &&
+            p.architecture !== 'checkpoint' &&
+            (p.hasGgufLoader === undefined || p.hasGgufClipLoader === undefined)
+          ) {
+            try {
+              await comfyUIClient.ensureLocalComfyReady({ allowAutoStart });
+              const inv = await comfyUIClient.getInventory();
+              if (p.hasGgufLoader === undefined) p.hasGgufLoader = inv.hasGgufLoader;
+              if (p.hasGgufClipLoader === undefined) p.hasGgufClipLoader = inv.hasGgufClipLoader;
+              if (p.hasFluxGuidance === undefined) p.hasFluxGuidance = inv.hasFluxGuidance;
+              if (p.hasAuraFlowShift === undefined) p.hasAuraFlowShift = inv.hasAuraFlowShift;
+              if (p.hasQwenImageEditNode === undefined) p.hasQwenImageEditNode = inv.hasQwenImageEdit;
+            } catch {
+              // Let runWorkflow surface offline / connectivity error cleanly
+            }
+          }
           if (payload.imageParams?.sourceImagePath) {
             const uploaded = await comfyUIClient.uploadWorkspaceImage(
               payload.imageParams.sourceImagePath,
@@ -648,9 +665,27 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
     ) => {
       try {
         let graph: Record<string, unknown>;
+        const splitExtras = payload.imageParams?.architecture && payload.imageParams.architecture !== 'checkpoint'
+          ? {
+              architecture: payload.imageParams.architecture,
+              unetName: payload.imageParams.unetName,
+              clipName: payload.imageParams.clipName,
+              clipName2: payload.imageParams.clipName2,
+              vaeName: payload.imageParams.vaeName,
+              weightDtype: payload.imageParams.weightDtype,
+              guidance: payload.imageParams.guidance,
+              shift: payload.imageParams.shift,
+              hasGgufLoader: payload.imageParams.hasGgufLoader,
+              hasGgufClipLoader: payload.imageParams.hasGgufClipLoader,
+              hasFluxGuidance: payload.imageParams.hasFluxGuidance,
+              hasAuraFlowShift: payload.imageParams.hasAuraFlowShift,
+              hasQwenImageEditNode: payload.imageParams.hasQwenImageEditNode,
+            }
+          : {};
         switch (payload.kind) {
           case 'image-txt2img':
             graph = buildTxt2ImgWorkflow({
+              ...splitExtras,
               prompt: payload.imageParams?.prompt || 'studio lighting, detailed concept art',
               negativePrompt: payload.imageParams?.negativePrompt,
               checkpoint: payload.imageParams?.checkpoint || 'sd_xl_base_1.0.safetensors',
@@ -671,6 +706,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
             break;
           case 'image-img2img':
             graph = buildImg2ImgWorkflow({
+              ...splitExtras,
               prompt: payload.imageParams?.prompt || 'refined high detail render',
               negativePrompt: payload.imageParams?.negativePrompt,
               checkpoint: payload.imageParams?.checkpoint || 'sd_xl_base_1.0.safetensors',
@@ -687,6 +723,7 @@ export function registerMediaHandlers(mainWindow: BrowserWindow): void {
             break;
           case 'image-inpaint':
             graph = buildInpaintWorkflow({
+              ...splitExtras,
               prompt: payload.imageParams?.prompt || 'seamless inpainted detail',
               negativePrompt: payload.imageParams?.negativePrompt,
               checkpoint: payload.imageParams?.checkpoint || 'sd_xl_base_1.0.safetensors',

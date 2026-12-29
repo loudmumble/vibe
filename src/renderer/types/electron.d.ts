@@ -2338,6 +2338,7 @@ export interface MediaComfyConfig {
   localComfyDir?: string;
   localPythonPath?: string;
   autoFreeVram: boolean;
+  unloadOllamaOnLocalRun?: boolean;
   autoStartLocal: boolean;
   allowLanHttp: boolean;
   hasApiKey: boolean;
@@ -2360,12 +2361,25 @@ export interface MediaComfyHealth {
 export interface MediaComfyInventory {
   checkpoints: string[];
   unets: string[];
+  ggufUnets?: string[];
+  clips?: string[];
+  ggufClips?: string[];
+  clipTypes?: string[];
   vaes: string[];
   loras: string[];
   controlnets: string[];
   upscalers: string[];
   samplers: string[];
   schedulers: string[];
+  hasGgufLoader?: boolean;
+  hasGgufClipLoader?: boolean;
+  hasDualClipLoader?: boolean;
+  hasFluxGuidance?: boolean;
+  hasAuraFlowShift?: boolean;
+  hasQwenImageEdit?: boolean;
+  hasQwenImageSupport?: boolean;
+  hasFluxSupport?: boolean;
+  hasSd35Support?: boolean;
   hasVhsVideoCombine: boolean;
   hasLtxVideo: boolean;
   hasWanVideo: boolean;

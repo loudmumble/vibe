@@ -53,12 +53,25 @@ export interface ComfyHealthResult {
 export interface ComfyInventory {
   checkpoints: string[];
   unets: string[];
+  ggufUnets: string[];
+  clips: string[];
+  ggufClips: string[];
+  clipTypes: string[];
   vaes: string[];
   loras: string[];
   controlnets: string[];
   upscalers: string[];
   samplers: string[];
   schedulers: string[];
+  hasGgufLoader: boolean;
+  hasGgufClipLoader: boolean;
+  hasDualClipLoader: boolean;
+  hasFluxGuidance: boolean;
+  hasAuraFlowShift: boolean;
+  hasQwenImageEdit: boolean;
+  hasQwenImageSupport: boolean;
+  hasFluxSupport: boolean;
+  hasSd35Support: boolean;
   hasVhsVideoCombine: boolean;
   hasLtxVideo: boolean;
   hasWanVideo: boolean;
@@ -450,17 +463,70 @@ export class ComfyUIClient {
     const rembgNodeClass = rembgCandidates.find((c) => nodeNames.has(c)) ?? null;
 
     const checkpoints = extractComboList(info, 'CheckpointLoaderSimple', 'ckpt_name');
+    const unets = extractComboList(info, 'UNETLoader', 'unet_name');
+    const ggufUnets = extractComboList(info, 'UnetLoaderGGUF', 'unet_name');
+    const clipSingle = extractComboList(info, 'CLIPLoader', 'clip_name');
+    const clipDual1 = extractComboList(info, 'DualCLIPLoader', 'clip_name1');
+    const clipDual2 = extractComboList(info, 'DualCLIPLoader', 'clip_name2');
+    const clips = Array.from(new Set([...clipSingle, ...clipDual1, ...clipDual2]));
+    const ggufClips = Array.from(
+      new Set([
+        ...extractComboList(info, 'CLIPLoaderGGUF', 'clip_name'),
+        ...extractComboList(info, 'DualCLIPLoaderGGUF', 'clip_name1'),
+        ...extractComboList(info, 'DualCLIPLoaderGGUF', 'clip_name2'),
+      ]),
+    );
+    const clipTypes = Array.from(
+      new Set([
+        ...extractComboList(info, 'CLIPLoader', 'type'),
+        ...extractComboList(info, 'DualCLIPLoader', 'type'),
+        ...extractComboList(info, 'CLIPLoaderGGUF', 'type'),
+      ]),
+    );
+    const allDiffusionUnets = [...unets, ...ggufUnets];
+    const hasGgufLoader = nodeNames.has('UnetLoaderGGUF');
+    const hasGgufClipLoader = nodeNames.has('CLIPLoaderGGUF') || nodeNames.has('DualCLIPLoaderGGUF');
+    const hasDualClipLoader = nodeNames.has('DualCLIPLoader') || nodeNames.has('DualCLIPLoaderGGUF');
+    const hasFluxGuidance = nodeNames.has('FluxGuidance');
+    const hasAuraFlowShift = nodeNames.has('ModelSamplingAuraFlow');
+    const hasQwenImageEdit =
+      nodeNames.has('TextEncodeQwenImageEdit') || nodeNames.has('TextEncodeQwenImageEditPlus');
+    const hasQwenImageSupport =
+      clipTypes.includes('qwen_image') ||
+      hasQwenImageEdit ||
+      allDiffusionUnets.some((u) => /qwen[-_ ]?image/i.test(u));
+    const hasFluxSupport =
+      clipTypes.includes('flux') ||
+      hasFluxGuidance ||
+      allDiffusionUnets.some((u) => /flux/i.test(u));
+    const hasSd35Support =
+      clipTypes.includes('sd3') ||
+      allDiffusionUnets.some((u) => /sd3/i.test(u));
+
     const hasCombinedWanCkpt = checkpoints.some((c) => /\bwan/i.test(c));
 
     return {
       checkpoints,
-      unets: extractComboList(info, 'UNETLoader', 'unet_name'),
+      unets,
+      ggufUnets,
+      clips,
+      ggufClips,
+      clipTypes,
       vaes: extractComboList(info, 'VAELoader', 'vae_name'),
       loras: extractComboList(info, 'LoraLoader', 'lora_name'),
       controlnets: extractComboList(info, 'ControlNetLoader', 'control_net_name'),
       upscalers: extractComboList(info, 'UpscaleModelLoader', 'model_name'),
       samplers: extractComboList(info, 'KSampler', 'sampler_name'),
       schedulers: extractComboList(info, 'KSampler', 'scheduler'),
+      hasGgufLoader,
+      hasGgufClipLoader,
+      hasDualClipLoader,
+      hasFluxGuidance,
+      hasAuraFlowShift,
+      hasQwenImageEdit,
+      hasQwenImageSupport,
+      hasFluxSupport,
+      hasSd35Support,
       hasVhsVideoCombine: nodeNames.has('VHS_VideoCombine'),
       hasLtxVideo: nodeNames.has('EmptyLTXVLatentVideo') || nodeNames.has('LTXVImgToVideo'),
       // Gate Wan on a compatible combined checkpoint aligned with CheckpointLoaderSimple
@@ -668,6 +734,52 @@ export class ComfyUIClient {
     }
   }
 
+  /**
+   * Best-effort VRAM handoff: when ComfyUI runs on loopback AND a local loopback
+   * Ollama instance has resident models, unload them (`keep_alive: 0`) so ComfyUI
+   * can claim GPU memory cleanly. Strictly skipped whenever ComfyUI or Ollama is
+   * non-loopback (multi-device / LAN / Colab setups never affect each other).
+   */
+  public async unloadSameHostOllamaModels(
+    comfyBaseUrl: string,
+    ollamaBaseUrlOverride?: string,
+  ): Promise<{ unloaded: string[]; skippedReason?: string }> {
+    if (!isLoopbackComfyUrl(comfyBaseUrl)) {
+      return { unloaded: [], skippedReason: 'remote-comfyui' };
+    }
+    const rawOllamaUrl = (ollamaBaseUrlOverride || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').trim();
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawOllamaUrl) ? rawOllamaUrl : `http://${rawOllamaUrl}`;
+    if (!isLoopbackComfyUrl(withScheme)) {
+      return { unloaded: [], skippedReason: 'remote-ollama' };
+    }
+    const base = withScheme.replace(/\/+$/, '');
+    const unloaded: string[] = [];
+    try {
+      const psRes = await fetch(`${base}/api/ps`, { signal: AbortSignal.timeout(2_500) });
+      if (!psRes.ok) return { unloaded };
+      const data = (await psRes.json()) as { models?: Array<{ name?: string; model?: string }> };
+      const models = Array.isArray(data.models) ? data.models : [];
+      for (const m of models) {
+        const modelName = (m?.name || m?.model || '').trim();
+        if (!modelName) continue;
+        try {
+          const res = await fetch(`${base}/api/generate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: modelName, keep_alive: 0 }),
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (res.ok) unloaded.push(modelName);
+        } catch {
+          // best-effort per model
+        }
+      }
+    } catch {
+      // Ollama not running locally — nothing to unload
+    }
+    return { unloaded };
+  }
+
   public async cancelJob(jobId: string): Promise<boolean> {
     const job = this.activeJobs.get(jobId);
     if (!job) return false;
@@ -769,6 +881,11 @@ export class ComfyUIClient {
         emit({ status: 'cancelled', message: 'Cancelled before queueing' });
         this.setJobStatus({ jobId, status: 'cancelled', error: 'Cancelled', updatedAt: Date.now() });
         return { ok: false, jobId, error: 'Cancelled', cancelled: true };
+      }
+
+      if (isLocal && cfg.unloadOllamaOnLocalRun) {
+        emit({ status: 'queued', message: 'Releasing local Ollama VRAM…' });
+        await this.unloadSameHostOllamaModels(cfg.baseUrl);
       }
 
       if (isLocal) {

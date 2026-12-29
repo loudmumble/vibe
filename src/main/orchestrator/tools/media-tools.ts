@@ -21,7 +21,9 @@ import {
   buildTxt2ImgWorkflow,
   buildUpscaleWorkflow,
   buildVideoWorkflow,
+  pickSplitLoaderDefaults,
   validateCustomWorkflowJson,
+  type ImageArchitecture,
 } from '../../media/workflow-registry';
 import {
   concatVideos,
@@ -73,10 +75,18 @@ function requireRunnerCompatibleForLocalExec(toolName: string): string | null {
   return null;
 }
 
+const VALID_IMAGE_ARCHITECTURES = new Set<ImageArchitecture>([
+  'checkpoint',
+  'qwen-image',
+  'qwen-image-edit',
+  'flux',
+  'sd35',
+]);
+
 export const comfyuiListModelsTool: ToolDefinition = {
   id: 'comfyui_list_models',
   description:
-    'Check ComfyUI Media Studio server health/VRAM and list installed checkpoints, LoRAs, ControlNets, upscalers, and detected video/background-removal capabilities.',
+    'Check ComfyUI Media Studio server health/VRAM and list installed checkpoints, split-loader UNETs (safetensors & GGUF), CLIP/text encoders, VAEs, LoRAs, ControlNets, upscalers, and detected Qwen-Image/Flux/SD3.5/video/background-removal capabilities.',
   parameters: [],
   async execute(_args, _ctx) {
     const health = await comfyUIClient.health();
@@ -97,9 +107,23 @@ export const comfyuiListModelsTool: ToolDefinition = {
           vramFreeGB: health.vramFreeBytes ? Number((health.vramFreeBytes / 1024 ** 3).toFixed(2)) : undefined,
           vramTotalGB: health.vramTotalBytes ? Number((health.vramTotalBytes / 1024 ** 3).toFixed(2)) : undefined,
           checkpoints: inv.checkpoints,
+          unets: inv.unets,
+          ggufUnets: inv.ggufUnets,
+          clips: inv.clips,
+          ggufClips: inv.ggufClips,
+          vaes: inv.vaes,
           loras: inv.loras,
           upscalers: inv.upscalers,
           controlnets: inv.controlnets,
+          imageArchitectures: {
+            qwenImage: inv.hasQwenImageSupport,
+            qwenImageEdit: inv.hasQwenImageEdit,
+            flux: inv.hasFluxSupport,
+            sd35: inv.hasSd35Support,
+            ggufLoader: inv.hasGgufLoader,
+            ggufClipLoader: inv.hasGgufClipLoader,
+            dualClipLoader: inv.hasDualClipLoader,
+          },
           videoSupport: {
             ltx: inv.hasLtxVideo,
             wan: inv.hasWanVideo,
@@ -118,17 +142,24 @@ export const comfyuiListModelsTool: ToolDefinition = {
 export const comfyuiGenerateImageTool: ToolDefinition = {
   id: 'comfyui_generate_image',
   description:
-    'Generate or edit an image using the configured ComfyUI server (modes: txt2img, img2img, upscale, rembg) and save the resulting image(s) inside the active workspace.',
+    'Generate or edit an image using the configured ComfyUI server (modes: txt2img, img2img, upscale, rembg; architectures: checkpoint, qwen-image, qwen-image-edit, flux, sd35) and save the resulting image(s) inside the active workspace.',
   parameters: [
     { name: 'mode', type: 'string', description: 'Operation mode: "txt2img" (default), "img2img", "upscale", or "rembg"', required: false, default: 'txt2img' },
+    { name: 'architecture', type: 'string', description: 'Model pipeline: "checkpoint" (default SDXL/SD1.5), "qwen-image", "qwen-image-edit", "flux", or "sd35"', required: false, default: 'checkpoint' },
     { name: 'prompt', type: 'string', description: 'Positive text prompt describing the image', required: false },
     { name: 'negativePrompt', type: 'string', description: 'Optional negative prompt', required: false },
-    { name: 'checkpoint', type: 'string', description: 'Checkpoint filename from comfyui_list_models (auto-picks first if omitted)', required: false },
-    { name: 'sourceImagePath', type: 'string', description: 'Workspace-relative source image path (required for img2img, upscale, rembg)', required: false },
+    { name: 'checkpoint', type: 'string', description: 'Checkpoint filename for "checkpoint" architecture (auto-picks first if omitted)', required: false },
+    { name: 'unet', type: 'string', description: 'Diffusion UNET (.safetensors or .gguf) for split-loader architectures (auto-picks matching model if omitted)', required: false },
+    { name: 'clip', type: 'string', description: 'Primary text encoder (CLIP / Qwen2.5-VL / T5-XXL) for split-loader architectures', required: false },
+    { name: 'clip2', type: 'string', description: 'Optional secondary CLIP encoder (e.g. clip_l.safetensors) for Flux / SD3.5 DualCLIPLoader', required: false },
+    { name: 'vae', type: 'string', description: 'VAE filename (e.g. qwen_image_vae.safetensors, ae.safetensors) for split-loader architectures', required: false },
+    { name: 'guidance', type: 'number', description: 'FluxGuidance scale for Flux (default 3.5)', required: false },
+    { name: 'shift', type: 'number', description: 'ModelSamplingAuraFlow shift for Qwen-Image/SD3.5 (default 3.1 / 3.0)', required: false },
+    { name: 'sourceImagePath', type: 'string', description: 'Workspace-relative source image path (required for img2img, qwen-image-edit, upscale, rembg)', required: false },
     { name: 'width', type: 'number', description: 'Output width in pixels (256-2048, default 1024)', required: false, default: 1024 },
     { name: 'height', type: 'number', description: 'Output height in pixels (256-2048, default 1024)', required: false, default: 1024 },
-    { name: 'steps', type: 'number', description: 'Sampling steps (default 24)', required: false, default: 24 },
-    { name: 'cfg', type: 'number', description: 'CFG guidance scale (default 5.5)', required: false, default: 5.5 },
+    { name: 'steps', type: 'number', description: 'Sampling steps (uses architecture default if omitted)', required: false },
+    { name: 'cfg', type: 'number', description: 'CFG guidance scale (uses architecture default if omitted)', required: false },
     { name: 'denoise', type: 'number', description: 'Denoise strength for img2img (0.05-1.0, default 0.65)', required: false, default: 0.65 },
     { name: 'seed', type: 'number', description: 'Optional fixed integer seed', required: false },
     { name: 'upscaleModel', type: 'string', description: 'Upscaler model filename for upscale mode', required: false },
@@ -136,7 +167,17 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
     { name: 'filenamePrefix', type: 'string', description: 'Optional output filename prefix', required: false },
   ],
   async execute(args, ctx) {
-    const mode = typeof args.mode === 'string' ? args.mode : 'txt2img';
+    const rawArch = typeof args.architecture === 'string' ? args.architecture.trim().toLowerCase() : 'checkpoint';
+    if (!VALID_IMAGE_ARCHITECTURES.has(rawArch as ImageArchitecture)) {
+      return {
+        success: false,
+        output: `Unsupported image architecture "${rawArch}". Use one of: checkpoint, qwen-image, qwen-image-edit, flux, sd35.`,
+      };
+    }
+    const architecture = rawArch as ImageArchitecture;
+    const mode = typeof args.mode === 'string'
+      ? args.mode
+      : (architecture === 'qwen-image-edit' ? 'img2img' : 'txt2img');
     const allowAutoStart = isDesktopMediaAutoStartAllowed(ctx.abort, ctx.messageId);
     const outputDir = sanitizeRelativeOutputDir(
       typeof args.outputDir === 'string' ? args.outputDir : loadComfyUIConfig().outputDir,
@@ -150,6 +191,11 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
     const inv = await comfyUIClient.getInventory();
     const checkpoint =
       (typeof args.checkpoint === 'string' && args.checkpoint.trim()) || inv.checkpoints[0] || '';
+    const splitDefaults = pickSplitLoaderDefaults(architecture, inv);
+    const unetName = (typeof args.unet === 'string' && args.unet.trim()) || splitDefaults.unetName;
+    const clipName = (typeof args.clip === 'string' && args.clip.trim()) || splitDefaults.clipName;
+    const clipName2 = (typeof args.clip2 === 'string' && args.clip2.trim()) || splitDefaults.clipName2;
+    const vaeName = (typeof args.vae === 'string' && args.vae.trim()) || splitDefaults.vaeName;
 
     let uploadedName: string | undefined;
     if (typeof args.sourceImagePath === 'string' && args.sourceImagePath.trim()) {
@@ -164,62 +210,86 @@ export const comfyuiGenerateImageTool: ToolDefinition = {
       uploadedName = up.name;
     }
 
+    const commonModelParams = {
+      checkpoint,
+      architecture,
+      unetName: architecture !== 'checkpoint' ? unetName : undefined,
+      clipName: architecture !== 'checkpoint' ? clipName : undefined,
+      clipName2: architecture !== 'checkpoint' && clipName2 ? clipName2 : undefined,
+      vaeName: architecture !== 'checkpoint' ? vaeName : undefined,
+      guidance: typeof args.guidance === 'number' ? args.guidance : undefined,
+      shift: typeof args.shift === 'number' ? args.shift : undefined,
+      hasGgufLoader: inv.hasGgufLoader,
+      hasGgufClipLoader: inv.hasGgufClipLoader,
+      hasFluxGuidance: inv.hasFluxGuidance,
+      hasAuraFlowShift: inv.hasAuraFlowShift,
+      hasQwenImageEditNode: inv.hasQwenImageEdit,
+    };
+
     let graph;
-    if (mode === 'txt2img') {
-      if (!checkpoint) return { success: false, output: 'No ComfyUI checkpoint installed or specified.' };
-      graph = buildTxt2ImgWorkflow({
-        prompt: String(args.prompt ?? ''),
-        negativePrompt: typeof args.negativePrompt === 'string' ? args.negativePrompt : undefined,
-        checkpoint,
-        width: typeof args.width === 'number' ? args.width : undefined,
-        height: typeof args.height === 'number' ? args.height : undefined,
-        steps: typeof args.steps === 'number' ? args.steps : undefined,
-        cfg: typeof args.cfg === 'number' ? args.cfg : undefined,
-        seed: typeof args.seed === 'number' ? args.seed : undefined,
-        filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
-      });
-    } else if (mode === 'img2img') {
-      if (!checkpoint) return { success: false, output: 'No ComfyUI checkpoint installed or specified.' };
-      if (!uploadedName) return { success: false, output: 'sourceImagePath is required for img2img mode.' };
-      graph = buildImg2ImgWorkflow({
-        prompt: String(args.prompt ?? ''),
-        negativePrompt: typeof args.negativePrompt === 'string' ? args.negativePrompt : undefined,
-        checkpoint,
-        inputImageName: uploadedName,
-        steps: typeof args.steps === 'number' ? args.steps : undefined,
-        cfg: typeof args.cfg === 'number' ? args.cfg : undefined,
-        denoise: typeof args.denoise === 'number' ? args.denoise : undefined,
-        seed: typeof args.seed === 'number' ? args.seed : undefined,
-        filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
-      });
-    } else if (mode === 'upscale') {
-      const upscaleModel =
-        (typeof args.upscaleModel === 'string' && args.upscaleModel.trim()) || inv.upscalers[0] || '';
-      if (!uploadedName) return { success: false, output: 'sourceImagePath is required for upscale mode.' };
-      if (!upscaleModel) return { success: false, output: 'No ComfyUI upscale model installed or specified.' };
-      graph = buildUpscaleWorkflow({
-        inputImageName: uploadedName,
-        upscaleModel,
-        filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
-      });
-    } else if (mode === 'rembg') {
-      if (!uploadedName) return { success: false, output: 'sourceImagePath is required for rembg mode.' };
-      if (!inv.rembgNodeClass) {
-        return { success: false, output: 'No background-removal node (RMBG/BiRefNet) detected on ComfyUI.' };
+    try {
+      if (mode === 'txt2img') {
+        if (architecture === 'checkpoint' && !checkpoint) {
+          return { success: false, output: 'No ComfyUI checkpoint installed or specified.' };
+        }
+        graph = buildTxt2ImgWorkflow({
+          ...commonModelParams,
+          prompt: String(args.prompt ?? ''),
+          negativePrompt: typeof args.negativePrompt === 'string' ? args.negativePrompt : undefined,
+          width: typeof args.width === 'number' ? args.width : undefined,
+          height: typeof args.height === 'number' ? args.height : undefined,
+          steps: typeof args.steps === 'number' ? args.steps : undefined,
+          cfg: typeof args.cfg === 'number' ? args.cfg : undefined,
+          seed: typeof args.seed === 'number' ? args.seed : undefined,
+          filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
+        });
+      } else if (mode === 'img2img') {
+        if (architecture === 'checkpoint' && !checkpoint) {
+          return { success: false, output: 'No ComfyUI checkpoint installed or specified.' };
+        }
+        if (!uploadedName) return { success: false, output: 'sourceImagePath is required for img2img mode.' };
+        graph = buildImg2ImgWorkflow({
+          ...commonModelParams,
+          prompt: String(args.prompt ?? ''),
+          negativePrompt: typeof args.negativePrompt === 'string' ? args.negativePrompt : undefined,
+          inputImageName: uploadedName,
+          steps: typeof args.steps === 'number' ? args.steps : undefined,
+          cfg: typeof args.cfg === 'number' ? args.cfg : undefined,
+          denoise: typeof args.denoise === 'number' ? args.denoise : undefined,
+          seed: typeof args.seed === 'number' ? args.seed : undefined,
+          filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
+        });
+      } else if (mode === 'upscale') {
+        const upscaleModel =
+          (typeof args.upscaleModel === 'string' && args.upscaleModel.trim()) || inv.upscalers[0] || '';
+        if (!uploadedName) return { success: false, output: 'sourceImagePath is required for upscale mode.' };
+        if (!upscaleModel) return { success: false, output: 'No ComfyUI upscale model installed or specified.' };
+        graph = buildUpscaleWorkflow({
+          inputImageName: uploadedName,
+          upscaleModel,
+          filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
+        });
+      } else if (mode === 'rembg') {
+        if (!uploadedName) return { success: false, output: 'sourceImagePath is required for rembg mode.' };
+        if (!inv.rembgNodeClass) {
+          return { success: false, output: 'No background-removal node (RMBG/BiRefNet) detected on ComfyUI.' };
+        }
+        graph = buildRembgWorkflow({
+          inputImageName: uploadedName,
+          rembgNodeClass: inv.rembgNodeClass,
+          filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
+        });
+      } else {
+        return { success: false, output: `Unsupported image mode: ${mode}` };
       }
-      graph = buildRembgWorkflow({
-        inputImageName: uploadedName,
-        rembgNodeClass: inv.rembgNodeClass,
-        filenamePrefix: typeof args.filenamePrefix === 'string' ? args.filenamePrefix : undefined,
-      });
-    } else {
-      return { success: false, output: `Unsupported image mode: ${mode}` };
+    } catch (buildErr: unknown) {
+      return { success: false, output: buildErr instanceof Error ? buildErr.message : String(buildErr) };
     }
 
     const res = await comfyUIClient.runWorkflow(graph, {
       workspaceRoot: ctx.cwd,
       outputSubdir: outputDir,
-      label: `Agent ComfyUI ${mode}`,
+      label: `Agent ComfyUI ${mode}${architecture !== 'checkpoint' ? ` (${architecture})` : ''}`,
       signal: ctx.abort,
       allowAutoStart,
     });
