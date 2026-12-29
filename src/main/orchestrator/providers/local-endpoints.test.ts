@@ -324,6 +324,99 @@ describe('LocalEndpointsProvider & Multi-Device Local Endpoints', () => {
       expect(invalid.online).toBe(false);
       expect(invalid.error).toMatch(/Invalid/i);
     });
+
+    it('auto-detects Ollama vs llama.cpp vs generic OpenAI-compatible backends from URL alone', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        // 1. Ollama node (serves BOTH /api/tags and /v1/models — must detect as Ollama!)
+        if (url === 'http://192.168.1.10:11434/api/tags') {
+          return new Response(
+            JSON.stringify({ models: [{ name: 'qwen3:14b' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === 'http://192.168.1.10:11434/api/show') {
+          return new Response(JSON.stringify({ model_info: {} }), { status: 200 });
+        }
+        // 2. llama-server node (/api/tags 404, /v1/models 200 with llama.cpp /props)
+        if (url === 'http://192.168.1.20:9931/api/tags') {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (url === 'http://192.168.1.20:9931/v1/models') {
+          return new Response(
+            JSON.stringify({ data: [{ id: 'Qwen4-35B-A3B' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json', server: 'llama.cpp' } },
+          );
+        }
+        if (url === 'http://192.168.1.20:9931/props') {
+          return new Response(JSON.stringify({ default_generation_settings: { n_ctx: 65536 } }), { status: 200 });
+        }
+        // 3. Generic OpenAI-compatible server (e.g. LM Studio / vLLM — no /api/tags, no /props)
+        if (url === 'http://192.168.1.30:1234/api/tags' || url === 'http://192.168.1.30:1234/props') {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (url === 'http://192.168.1.30:1234/v1/models') {
+          return new Response(
+            JSON.stringify({ data: [{ id: 'deepseek-r1-distill' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error('ECONNREFUSED');
+      });
+
+      const ollamaRes = await LocalEndpointsProvider.testEndpoint({
+        id: 'node-ollama',
+        name: 'Ollama Node',
+        baseUrl: 'http://192.168.1.10:11434',
+        enabled: true,
+      });
+      expect(ollamaRes.online).toBe(true);
+      expect(ollamaRes.detectedProtocol).toBe('ollama');
+      expect(ollamaRes.detectedBackendLabel).toBe('Ollama');
+      expect(ollamaRes.models.map((m) => m.id)).toEqual(['ep:node-ollama/qwen3:14b']);
+
+      const llamaRes = await LocalEndpointsProvider.testEndpoint({
+        id: 'node-llama',
+        name: 'Llama Node',
+        baseUrl: 'http://192.168.1.20:9931',
+        enabled: true,
+      });
+      expect(llamaRes.online).toBe(true);
+      expect(llamaRes.detectedProtocol).toBe('llamacpp');
+      expect(llamaRes.detectedBackendLabel).toBe('llama.cpp');
+      expect(llamaRes.models.map((m) => m.id)).toEqual(['ep:node-llama/Qwen4-35B-A3B']);
+
+      const oaiRes = await LocalEndpointsProvider.testEndpoint({
+        id: 'node-vllm',
+        name: 'vLLM Node',
+        baseUrl: 'http://192.168.1.30:1234/v1',
+        enabled: true,
+      });
+      expect(oaiRes.online).toBe(true);
+      expect(oaiRes.detectedProtocol).toBe('llamacpp');
+      expect(oaiRes.detectedBackendLabel).toBe('OpenAI-compatible');
+      expect(oaiRes.normalizedUrl).toBe('http://192.168.1.30:1234');
+      expect(oaiRes.models.map((m) => m.id)).toEqual(['ep:node-vllm/deepseek-r1-distill']);
+
+      // Offline URL fallback infers protocol cleanly without requiring manual selection
+      const offlineOllama = await LocalEndpointsProvider.testEndpoint({
+        id: 'off-1',
+        name: 'Offline Ollama',
+        baseUrl: 'http://192.168.1.99:11434',
+        enabled: true,
+      });
+      expect(offlineOllama.online).toBe(false);
+      expect(offlineOllama.detectedProtocol).toBe('ollama');
+
+      const mergeAuto = mergeLocalEndpointsForSave([], [
+        { id: 'auto-1', name: 'Auto 1', baseUrl: 'http://192.168.1.10:11434', enabled: true } as LocalEndpointConfig,
+        { id: 'auto-2', name: 'Auto 2', baseUrl: 'http://192.168.1.20:9931', enabled: true } as LocalEndpointConfig,
+      ]);
+      expect(mergeAuto.ok).toBe(true);
+      if (mergeAuto.ok) {
+        expect(mergeAuto.endpoints.map((e) => e.protocol)).toEqual(['ollama', 'llamacpp']);
+      }
+    });
   });
 
   describe('settings-persistence secret sealing for localEndpoints', () => {

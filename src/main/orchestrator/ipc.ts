@@ -103,6 +103,7 @@ import { bestFitOllamaUrl, providerEndpointError, retainsEndpointCredentials } f
 import {
   LocalEndpointsProvider,
   mergeLocalEndpointsForSave,
+  normalizeAutoEndpointUrl,
   normalizeLocalEndpointUrl,
 } from './providers/local-endpoints';
 import type { LocalEndpointConfig } from './providers/types';
@@ -3657,8 +3658,7 @@ function registerOrchestratorHandlers(): void {
         if (!rawEndpoint || typeof rawEndpoint !== 'object') {
           return { success: false, error: 'Endpoint configuration is required.' };
         }
-        const protocol = rawEndpoint.protocol === 'ollama' ? 'ollama' : 'llamacpp';
-        const normalizedUrl = normalizeLocalEndpointUrl(protocol, rawEndpoint.baseUrl);
+        const normalizedUrl = normalizeAutoEndpointUrl(rawEndpoint.baseUrl);
         if (!normalizedUrl) {
           return {
             success: false,
@@ -3679,7 +3679,9 @@ function registerOrchestratorHandlers(): void {
         ) {
           const savedList = providerRegistry.getProviderConfig('local_endpoint')?.localEndpoints ?? [];
           const saved = savedList.find((e) => e.id === rawEndpoint.id);
-          const savedNorm = saved ? normalizeLocalEndpointUrl(saved.protocol, saved.baseUrl) : null;
+          const savedNorm = saved
+            ? (normalizeAutoEndpointUrl(saved.baseUrl) ?? normalizeLocalEndpointUrl(saved.protocol, saved.baseUrl))
+            : null;
           if (saved?.apiKey?.trim()) {
             if (savedNorm === normalizedUrl) {
               resolvedApiKey = saved.apiKey.trim();
@@ -3700,7 +3702,7 @@ function registerOrchestratorHandlers(): void {
         const result = await LocalEndpointsProvider.testEndpoint({
           id: rawEndpoint.id?.trim() || 'test-endpoint',
           name: rawEndpoint.name?.trim() || rawEndpoint.id?.trim() || 'Test Endpoint',
-          protocol,
+          protocol: rawEndpoint.protocol,
           baseUrl: normalizedUrl,
           apiKey: resolvedApiKey || undefined,
           enabled: true,

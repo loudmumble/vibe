@@ -114,7 +114,6 @@ const PROVIDER_ICONS: Record<ProviderId, string> = {
 const SettingsPanel: React.FC = () => {
   const [activeTab, setActiveTab] = useState<LegacySettingsTab>('provider');
   const [searchQuery, setSearchQuery] = useState('');
-  const [showCloudProviders, setShowCloudProviders] = useState(false);
   const [savingProviderId, setSavingProviderId] = useState<ProviderId | null>(null);
   const [providerCardStatus, setProviderCardStatus] = useState<Partial<Record<ProviderId, { ok: boolean; text: string }>>>({});
   const [apiKeys, setApiKeys] = useState({ ollamaUrl: '', ghidraHome: '' });
@@ -1406,16 +1405,12 @@ const SettingsPanel: React.FC = () => {
             {/* ── Additional Local Endpoints (Parallel Author & Auditor Fleet) ── */}
             <LocalEndpointsSettingsSection />
 
-            {/* ── Optional Cloud Providers (collapsed by default) ────────── */}
+            {/* ── Cloud Providers (always visible as first-class options) ─── */}
             <div className="panel p-3 space-y-2.5">
-              <button
-                type="button"
-                onClick={() => setShowCloudProviders((v) => !v)}
-                className="flex items-center justify-between w-full text-left"
-              >
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-semibold text-subtext0 uppercase tracking-widest">
-                    Optional Cloud Providers
+                    Cloud Providers
                   </span>
                   {configuredCloudCount > 0 && (
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-green/15 text-green">
@@ -1423,15 +1418,13 @@ const SettingsPanel: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <span className="text-xs text-subtext0">
-                  {showCloudProviders ? '▲ Hide' : '▼ Show (Anthropic, OpenAI, Google, OpenRouter)'}
+                <span className="text-[10px] text-subtext0">
+                  Anthropic, OpenAI, Google, OpenRouter
                 </span>
-              </button>
-              {showCloudProviders && (
-                <div className="space-y-2 pt-1">
-                  {CLOUD_PROVIDER_IDS.map(renderProviderCard)}
-                </div>
-              )}
+              </div>
+              <div className="space-y-2">
+                {CLOUD_PROVIDER_IDS.map(renderProviderCard)}
+              </div>
             </div>
 
           {/* ── Ollama Server Reference ─────────────────────────────────────── */}

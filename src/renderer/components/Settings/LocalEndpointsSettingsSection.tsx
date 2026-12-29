@@ -18,6 +18,9 @@ interface EditableEndpoint {
   enabled: boolean;
   contextSize: number;
   isNew?: boolean;
+  /** Tracks which URL was last auto-detected so URL edits trigger fresh detection on save. */
+  detectedForUrl?: string;
+  detectedBackendLabel?: string;
 }
 
 function slugifyName(name: string, index: number, existingIds: Set<string>): string {
@@ -46,6 +49,8 @@ function toEditableList(infos: LocalEndpointInfo[] | undefined): EditableEndpoin
     enabled: ep.enabled,
     contextSize: ep.contextSize ?? 32768,
     isNew: false,
+    detectedForUrl: ep.baseUrl,
+    detectedBackendLabel: ep.protocol === 'ollama' ? 'Ollama' : 'llama.cpp / OpenAI-compat',
   }));
 }
 
@@ -111,6 +116,10 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
         const otherIds = new Set(prev.filter((_, i) => i !== index).map((e) => e.id));
         current.id = slugifyName(String(value), index, otherIds);
       }
+      if (field === 'baseUrl') {
+        current.detectedForUrl = undefined;
+        current.detectedBackendLabel = undefined;
+      }
       if (field === 'apiKey' && String(value) && current.clearApiKey) {
         current.clearApiKey = false;
       }
@@ -135,7 +144,10 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
     setSaveMessage(null);
   };
 
-  const buildPayloadEntry = (ep: EditableEndpoint): LocalEndpointConfig => {
+  const buildPayloadEntry = (
+    ep: EditableEndpoint,
+    protocolOverride?: LocalEndpointProtocol,
+  ): LocalEndpointConfig => {
     let apiKey: string | undefined;
     if (ep.clearApiKey) {
       apiKey = '';
@@ -149,7 +161,7 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
     return {
       id: ep.id,
       name: ep.name.trim() || ep.id,
-      protocol: ep.protocol,
+      protocol: protocolOverride ?? ep.protocol,
       baseUrl: ep.baseUrl.trim(),
       ...(apiKey !== undefined ? { apiKey } : {}),
       enabled: ep.enabled,
@@ -157,13 +169,27 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
     };
   };
 
-  const handleTest = async (ep: EditableEndpoint) => {
+  const handleTest = async (index: number, ep: EditableEndpoint) => {
     setTestingId(ep.id);
     try {
       const res = await window.electronAPI.orchestratorTestLocalEndpoint(
         buildPayloadEntry(ep),
       );
       setTestResults((prev) => ({ ...prev, [ep.id]: res }));
+      if (res.online && res.detectedProtocol) {
+        setEndpoints((prev) =>
+          prev.map((item, idx) =>
+            idx === index
+              ? {
+                  ...item,
+                  protocol: res.detectedProtocol!,
+                  detectedForUrl: item.baseUrl.trim(),
+                  detectedBackendLabel: res.detectedBackendLabel,
+                }
+              : item,
+          ),
+        );
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setTestResults((prev) => ({
@@ -179,11 +205,32 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
     setSaving(true);
     setSaveMessage(null);
     try {
-      const payload = endpoints.map(buildPayloadEntry);
-      const anyEnabled = payload.some((e) => e.enabled);
+      // Auto-detect backend protocol for any enabled endpoint whose URL is new or changed.
+      const resolvedEndpoints: LocalEndpointConfig[] = await Promise.all(
+        endpoints.map(async (ep) => {
+          const trimmedUrl = ep.baseUrl.trim();
+          let resolvedProtocol = ep.protocol;
+          if (ep.enabled && trimmedUrl && ep.detectedForUrl !== trimmedUrl) {
+            try {
+              const probe = await window.electronAPI.orchestratorTestLocalEndpoint(
+                buildPayloadEntry(ep),
+              );
+              setTestResults((prev) => ({ ...prev, [ep.id]: probe }));
+              if (probe.detectedProtocol) {
+                resolvedProtocol = probe.detectedProtocol;
+              }
+            } catch {
+              // Offline fallback protocol will be inferred server-side from URL
+            }
+          }
+          return buildPayloadEntry(ep, resolvedProtocol);
+        }),
+      );
+
+      const anyEnabled = resolvedEndpoints.some((e) => e.enabled);
       const res = await window.electronAPI.orchestratorConfigureProvider('local_endpoint', {
         enabled: anyEnabled,
-        localEndpoints: payload,
+        localEndpoints: resolvedEndpoints,
       });
       if (!res.success) {
         setSaveMessage({ ok: false, text: res.error || 'Failed to save local endpoints.' });
@@ -196,7 +243,7 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
       setSaveMessage({
         ok: true,
         text: anyEnabled
-          ? `Saved ${payload.length} endpoint${payload.length === 1 ? '' : 's'} (${count} model${count === 1 ? '' : 's'} discovered).`
+          ? `Saved ${resolvedEndpoints.length} endpoint${resolvedEndpoints.length === 1 ? '' : 's'} (${count} model${count === 1 ? '' : 's'} discovered).`
           : 'Saved local endpoints.',
       });
     } catch (err: unknown) {
@@ -215,7 +262,7 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
         <div>
           <h3 className="text-xs font-semibold text-subtext0 uppercase tracking-widest flex items-center gap-1.5">
             <span>🖥️</span>
-            <span>Additional Local Endpoints (Parallel Author &amp; Auditor Fleet)</span>
+            <span>Additional Local Endpoints (Dual-Model &amp; Parallel Fleet)</span>
             {activeCount > 0 && (
               <span className="text-[10px] font-normal normal-case tracking-normal bg-green/15 text-green px-1.5 py-0.5 rounded">
                 {activeCount} active
@@ -223,9 +270,9 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
             )}
           </h3>
           <p className="text-[10px] text-subtext0 mt-0.5">
-            Add <span className="font-mono">llama-server</span> or <span className="font-mono">Ollama</span>{' '}
-            instances on other GPUs or LAN devices so Author and multiple Auditor models run{' '}
-            <span className="text-text font-medium">at the same time</span> without VRAM swapping.
+            Add secondary GPUs or LAN servers by URL — Vibe{' '}
+            <span className="text-text font-medium">automatically detects</span>{' '}
+            <span className="font-mono">llama.cpp</span>, <span className="font-mono">Ollama</span>, or OpenAI-compatible backends so dual-model tiers and parallel auditors run concurrently.
           </p>
         </div>
         <button
@@ -241,8 +288,7 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
         <div className="rounded border border-dashed border-surface1 bg-surface0/30 p-3 text-center space-y-1">
           <p className="text-xs text-subtext0">No additional local endpoints configured yet.</p>
           <p className="text-[10px] text-overlay1">
-            Example: Run your Author model on this machine while one or more LAN GPUs run parallel code auditors in{' '}
-            <span className="text-text">Models &amp; Routing</span>.
+            Paste any local or LAN URL here (or directly in <span className="text-text">Models &amp; Parallel Auditors → Dual Model</span>) — backend type is detected automatically.
           </p>
         </div>
       ) : (
@@ -250,6 +296,10 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
           {endpoints.map((ep, idx) => {
             const test = testResults[ep.id];
             const isTesting = testingId === ep.id;
+            const backendBadge =
+              test?.detectedBackendLabel ||
+              ep.detectedBackendLabel ||
+              (ep.detectedForUrl ? (ep.protocol === 'ollama' ? 'Ollama' : 'llama.cpp') : 'Auto-detect');
             return (
               <div
                 key={ep.id + '-' + idx}
@@ -276,6 +326,12 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
                       className="input text-xs py-0.5 flex-1 min-w-[120px] font-medium"
                     />
                     <span
+                      className="text-[10px] font-mono text-mauve bg-mauve/10 border border-mauve/25 px-1.5 py-0.5 rounded shrink-0"
+                      title="Backend is automatically recognized when testing or saving"
+                    >
+                      {backendBadge}
+                    </span>
+                    <span
                       className="text-[10px] font-mono text-overlay1 bg-mantle px-1.5 py-0.5 rounded shrink-0"
                       title="Endpoint slug used in qualified model IDs (ep:<id>/<model>)"
                     >
@@ -286,10 +342,10 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
                     <button
                       type="button"
                       disabled={isTesting || !ep.baseUrl.trim()}
-                      onClick={() => void handleTest(ep)}
+                      onClick={() => void handleTest(idx, ep)}
                       className="btn-secondary text-[11px] px-2 py-0.5 disabled:opacity-40"
                     >
-                      {isTesting ? 'Testing…' : 'Test'}
+                      {isTesting ? 'Detecting…' : 'Detect & Test'}
                     </button>
                     <button
                       type="button"
@@ -304,36 +360,34 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pl-5">
-                  <label className="block">
-                    <span className="text-[10px] text-subtext0 block mb-0.5">Protocol</span>
-                    <select
-                      value={ep.protocol}
-                      onChange={(e) =>
-                        handleUpdate(idx, 'protocol', e.target.value as LocalEndpointProtocol)
-                      }
-                      className="input text-xs py-0.5 w-full"
-                    >
-                      <option value="llamacpp">llama.cpp / OpenAI-compat</option>
-                      <option value="ollama">Ollama</option>
-                    </select>
-                  </label>
-
                   <label className="block sm:col-span-2">
-                    <span className="text-[10px] text-subtext0 block mb-0.5">Base URL</span>
+                    <span className="text-[10px] text-subtext0 block mb-0.5">
+                      Endpoint URL <span className="text-overlay1">(backend auto-detected)</span>
+                    </span>
                     <input
                       value={ep.baseUrl}
                       onChange={(e) => handleUpdate(idx, 'baseUrl', e.target.value)}
-                      placeholder={
-                        ep.protocol === 'ollama'
-                          ? 'http://192.168.1.50:11434'
-                          : 'http://192.168.1.50:9931'
-                      }
+                      placeholder="http://192.168.1.50:9931 or http://192.168.1.50:11434"
                       spellCheck={false}
                       className="input text-xs py-0.5 w-full font-mono"
                     />
                   </label>
 
-                  <label className="block sm:col-span-2">
+                  <label className="block">
+                    <span className="text-[10px] text-subtext0 block mb-0.5">Context Size</span>
+                    <input
+                      type="number"
+                      min={1024}
+                      step={1024}
+                      value={ep.contextSize}
+                      onChange={(e) =>
+                        handleUpdate(idx, 'contextSize', Number(e.target.value) || 32768)
+                      }
+                      className="input text-xs py-0.5 w-full font-mono"
+                    />
+                  </label>
+
+                  <label className="block sm:col-span-3">
                     <div className="flex items-center justify-between mb-0.5">
                       <span className="text-[10px] text-subtext0">API Key (optional)</span>
                       {ep.hasApiKey && !ep.clearApiKey && !ep.apiKey && (
@@ -373,20 +427,6 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
                       className="input text-xs py-0.5 w-full font-mono"
                     />
                   </label>
-
-                  <label className="block">
-                    <span className="text-[10px] text-subtext0 block mb-0.5">Context Size</span>
-                    <input
-                      type="number"
-                      min={1024}
-                      step={1024}
-                      value={ep.contextSize}
-                      onChange={(e) =>
-                        handleUpdate(idx, 'contextSize', Number(e.target.value) || 32768)
-                      }
-                      className="input text-xs py-0.5 w-full font-mono"
-                    />
-                  </label>
                 </div>
 
                 {test && (
@@ -399,7 +439,7 @@ export const LocalEndpointsSettingsSection: React.FC = () => {
                   >
                     {test.online ? (
                       <span>
-                        ● Online · {test.latencyMs ?? 0}ms ·{' '}
+                        ● Online ({test.detectedBackendLabel || 'Detected'}) · {test.latencyMs ?? 0}ms ·{' '}
                         {(test.models?.length ?? 0)} model{(test.models?.length ?? 0) === 1 ? '' : 's'}
                         {test.models && test.models.length > 0
                           ? ` (${test.models.slice(0, 3).map((m) => m.displayName.replace(/^[^·]+·\s*/, '')).join(', ')}${test.models.length > 3 ? '…' : ''})`
