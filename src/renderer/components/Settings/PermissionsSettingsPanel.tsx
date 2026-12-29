@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useOrchestratorStore } from '../../stores/orchestratorStore';
 import type {
   PermissionsMode,
@@ -8,24 +8,24 @@ import type {
   ToolRunnerState,
   UnifiedAuditEntryView,
 } from '../../types/electron';
+import {
+  buildGroupedPermissionTools,
+  setToolsInRiskySet,
+} from './permissionToolGroups';
 
 /**
- * Settings ▸ Permissions — how the agent asks before it acts.
+ * Settings ▸ Permissions & Sandbox — granular tool approval & execution isolation controls.
  *
- *   - Mode: auto-approve (no cards), ask for risky tools, or ask for every tool.
- *     "Auto-approve" is the same switch as the chat's "Auto-approve tools" box.
- *   - Risky tools: which tools need approval in "ask for risky tools" mode.
- *   - Saved rules: what "Always allow" on an approval card saved — revoke any.
- *
- * Folder cards (paths outside the working directory and /tmp) and data-leak
- * cards are shown in every mode; hard-blocked locations such as ~/.ssh stay
- * blocked whatever is set here.
+ *   - Approval mode: Standard (approve mutating tools), Auto-approve (autonomous), or Strict (every tool).
+ *   - Approval-gated tools: logically grouped granular toggles (checked = asks approval in Standard mode;
+ *     unchecked = runs automatically).
+ *   - Execution isolation: Unified Bash Sandbox (bwrap/Podman/Docker), saved rules, hooks & browser computer-use.
  */
 
 const MODES: Array<{ id: PermissionsMode; label: string; detail: string }> = [
-  { id: 'risky', label: 'Ask for risky tools', detail: 'Shell commands, file writes and edits, git commits and the other tools ticked below ask first.' },
-  { id: 'all',   label: 'Ask for every tool',  detail: 'Every tool call shows an approval card, including reads and searches.' },
-  { id: 'auto',  label: 'Auto-approve',        detail: 'Tools run without asking (same as "Auto-approve tools" in the chat). Folder access and possible data leaks still ask.' },
+  { id: 'risky', label: 'Standard (Approve edits & bash)', detail: 'Read-only tools run automatically; shell commands (bash), file edits, git commits, and any tools checked below pause for approval.' },
+  { id: 'auto',  label: 'Auto-approve (Autonomous)',       detail: 'Tools run without approval cards (synced with "Auto-approve tools" in the composer). Hard-blocked paths and data-leak checks still apply.' },
+  { id: 'all',   label: 'Strict (Approve every tool)',     detail: 'Shows an approval card for every tool call, including reads and searches.' },
 ];
 
 const RUNNER_MODES: Array<{ id: ToolRunnerMode; label: string; detail: string }> = [
@@ -86,6 +86,9 @@ export const PermissionsSettingsPanel: React.FC = () => {
   const [sandbox, setSandbox] = useState<SandboxStatusView | null>(null);
   const [auditEntries, setAuditEntries] = useState<UnifiedAuditEntryView[]>([]);
   const [auditExpanded, setAuditExpanded] = useState(false);
+  const [toolFilter, setToolFilter] = useState('');
+  const [showReadOnlyTools, setShowReadOnlyTools] = useState(false);
+  const [showLegacyRunner, setShowLegacyRunner] = useState(false);
   const [hooksStatus, setHooksStatus] = useState<{
     userHooksPath: string;
     userHooksTrusted: boolean;
@@ -235,6 +238,23 @@ export const PermissionsSettingsPanel: React.FC = () => {
     }
   }, [apply]);
 
+  const risky = useMemo(() => new Set(state?.riskyTools ?? []), [state?.riskyTools]);
+  const defaultRiskySet = useMemo(
+    () => new Set(state?.defaultRiskyTools ?? []),
+    [state?.defaultRiskyTools],
+  );
+  const groupedTools = useMemo(
+    () =>
+      buildGroupedPermissionTools({
+        allTools: state?.allTools ?? [],
+        riskyTools: risky,
+        defaultRiskyTools: defaultRiskySet,
+        showReadOnly: showReadOnlyTools,
+        query: toolFilter,
+      }),
+    [state?.allTools, risky, defaultRiskySet, showReadOnlyTools, toolFilter],
+  );
+
   if (!state) {
     return (
       <div className="panel p-3 text-xs text-subtext0">
@@ -243,19 +263,26 @@ export const PermissionsSettingsPanel: React.FC = () => {
     );
   }
 
-  const risky = new Set(state.riskyTools);
   const toggleRisky = (tool: string) => {
     const next = new Set(risky);
     if (next.has(tool)) next.delete(tool); else next.add(tool);
     void run(() => window.electronAPI.permissionsSetRiskyTools([...next]));
   };
 
+  const toggleGroup = (tools: readonly string[], gated: boolean) => {
+    const next = setToolsInRiskySet(risky, tools, gated);
+    void run(() => window.electronAPI.permissionsSetRiskyTools(next));
+  };
+
+  const totalHiddenReadOnly = groupedTools.reduce((acc, g) => acc + g.hiddenReadOnlyCount, 0);
+
   return (
     <>
       {error && <div className="text-red text-xs" role="alert">{error}</div>}
 
+      {/* ── 1. Approval Policy & Logically Grouped Granular Tool Controls ─── */}
       <div className="panel p-3 space-y-2">
-        <h3 className="text-sm font-semibold text-blue">Approval mode</h3>
+        <h3 className="text-sm font-semibold text-blue">Approval Mode</h3>
         {MODES.map(m => (
           <label key={m.id} className="flex items-start gap-2 cursor-pointer">
             <input
@@ -277,6 +304,109 @@ export const PermissionsSettingsPanel: React.FC = () => {
         </p>
       </div>
 
+      <div className="panel p-3 space-y-2.5">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div>
+            <h3 className="text-sm font-semibold text-blue">Approval-Gated Tools</h3>
+            <p className="text-[11px] text-subtext0">
+              Checked tools pause for your approval in <span className="text-text font-medium">Standard</span> mode. Unchecked tools run automatically.
+            </p>
+          </div>
+          {state.customRiskyTools && (
+            <button
+              type="button"
+              className="ml-auto text-[11px] text-blue hover:underline disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void run(() => window.electronAPI.permissionsSetRiskyTools(null))}
+            >
+              Restore defaults
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <input
+            type="text"
+            value={toolFilter}
+            onChange={(e) => setToolFilter(e.target.value)}
+            placeholder="Filter tools…"
+            aria-label="Filter tools"
+            className="input text-xs py-1 px-2 flex-1 min-w-[160px]"
+          />
+          <label className="flex items-center gap-1.5 text-[11px] text-subtext0 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={showReadOnlyTools}
+              onChange={(e) => setShowReadOnlyTools(e.target.checked)}
+            />
+            Show read-only tools{totalHiddenReadOnly > 0 && !showReadOnlyTools ? ` (+${totalHiddenReadOnly})` : ''}
+          </label>
+        </div>
+
+        {groupedTools.length === 0 ? (
+          <p className="text-[11px] text-overlay0 py-2">No tools match &ldquo;{toolFilter}&rdquo;.</p>
+        ) : (
+          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+            {groupedTools.map((group) => {
+              const allVisibleGated = group.tools.length > 0 && group.tools.every((t) => risky.has(t));
+              return (
+                <div key={group.id} className="rounded border border-surface1 bg-surface0/40 p-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-text">{group.label}</span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-surface1 text-subtext0">
+                          {group.gatedCount} gated
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-subtext0">{group.description}</p>
+                    </div>
+                    {group.tools.length > 1 && (
+                      <div className="flex items-center gap-1.5 shrink-0 text-[10px]">
+                        <button
+                          type="button"
+                          disabled={busy || allVisibleGated}
+                          onClick={() => toggleGroup(group.tools, true)}
+                          className="text-blue hover:underline disabled:opacity-40"
+                        >
+                          Gate all
+                        </button>
+                        <span className="text-surface2">·</span>
+                        <button
+                          type="button"
+                          disabled={busy || group.gatedCount === 0}
+                          onClick={() => toggleGroup(group.tools, false)}
+                          className="text-subtext0 hover:text-text hover:underline disabled:opacity-40"
+                        >
+                          Allow all
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 md:grid-cols-3 gap-x-3 gap-y-1 pt-0.5">
+                    {group.tools.map((tool) => (
+                      <label key={tool} className="flex items-center gap-1.5 text-[11px] font-mono text-subtext1 cursor-pointer hover:text-text">
+                        <input
+                          type="checkbox"
+                          checked={risky.has(tool)}
+                          disabled={busy}
+                          onChange={() => toggleRisky(tool)}
+                        />
+                        <span className="truncate">{tool}</span>
+                        {defaultRiskySet.has(tool) && (
+                          <span className="text-[9px] text-overlay0 font-sans shrink-0">(default)</span>
+                        )}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* ── 2. Unified Bash Sandbox & Audit ───────────────────────────────── */}
       {state.unifiedRunner && (
         <div className="panel p-3 space-y-2">
           <div className="flex items-center gap-2 flex-wrap">
@@ -396,68 +526,50 @@ export const PermissionsSettingsPanel: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* Collapsible legacy vibe-agent service account disclosure */}
+          <div className="pt-2 border-t border-surface1/60">
+            <button
+              type="button"
+              onClick={() => setShowLegacyRunner((v) => !v)}
+              className="flex items-center justify-between w-full text-left text-[11px] text-subtext0 hover:text-text"
+            >
+              <span>Advanced: Legacy <span className="font-mono">vibe-agent</span> service account ({state.toolRunner.mode})</span>
+              <span>{showLegacyRunner ? '▲ Hide' : '▼ Show'}</span>
+            </button>
+            {showLegacyRunner && (
+              <div className="mt-2 space-y-2 pl-2 border-l border-surface1">
+                <div className="flex items-center gap-2">
+                  {(() => {
+                    const s = runnerSummary(state.toolRunner, state.unifiedRunner?.resolvedBackend);
+                    const cls = s.tone === 'ok' ? 'text-green' : s.tone === 'bad' ? 'text-red' : 'text-yellow';
+                    return <p className={'text-[11px] flex-1 ' + cls} role={s.tone === 'bad' ? 'alert' : undefined}>{s.text}</p>;
+                  })()}
+                  <button type="button" className="text-[11px] text-blue hover:underline shrink-0" onClick={() => void refresh()}>
+                    Check again
+                  </button>
+                </div>
+                {RUNNER_MODES.map(m => (
+                  <label key={m.id} className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="tool-runner-mode"
+                      className="mt-0.5"
+                      checked={state.toolRunner.mode === m.id}
+                      disabled={busy}
+                      onChange={() => void run(() => window.electronAPI.permissionsSetRunnerMode(m.id))}
+                    />
+                    <span>
+                      <span className={'text-xs font-medium ' + (m.id === 'off' ? 'text-red' : 'text-text')}>{m.label}</span>
+                      <span className="block text-[11px] text-subtext0">{m.detail}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
-
-      <div className="panel p-3 space-y-2">
-        <div className="flex items-center gap-2">
-          <h3 className="text-sm font-semibold text-blue">Tool runner (optional service account)</h3>
-          <button className="ml-auto text-[11px] text-blue hover:underline" onClick={() => void refresh()}>Check again</button>
-        </div>
-        {(() => {
-          const s = runnerSummary(state.toolRunner, state.unifiedRunner?.resolvedBackend);
-          const cls = s.tone === 'ok' ? 'text-green' : s.tone === 'bad' ? 'text-red' : 'text-yellow';
-          return <p className={'text-[11px] ' + cls} role={s.tone === 'bad' ? 'alert' : undefined}>{s.text}</p>;
-        })()}
-        <p className="text-[11px] text-subtext0">
-          Optionally run shell, file and git tools as a separate <span className="font-mono">vibe-agent</span> system account
-          (requires <span className="font-mono">./install.sh --service-account</span> and{' '}
-          <span className="font-mono text-text">vibe-agent-grant /path/to/project</span>).
-        </p>
-        {RUNNER_MODES.map(m => (
-          <label key={m.id} className="flex items-start gap-2 cursor-pointer">
-            <input
-              type="radio"
-              name="tool-runner-mode"
-              className="mt-0.5"
-              checked={state.toolRunner.mode === m.id}
-              disabled={busy}
-              onChange={() => void run(() => window.electronAPI.permissionsSetRunnerMode(m.id))}
-            />
-            <span>
-              <span className={'text-xs font-medium ' + (m.id === 'off' ? 'text-red' : 'text-text')}>{m.label}</span>
-              <span className="block text-[11px] text-subtext0">{m.detail}</span>
-            </span>
-          </label>
-        ))}
-      </div>
-
-      <div className="panel p-3 space-y-2">
-        <div className="flex items-center gap-2">
-          <h3 className="text-sm font-semibold text-blue">Risky tools</h3>
-          <span className="text-[11px] text-subtext0">
-            {state.customRiskyTools ? 'custom list' : 'default list'} — used in “Ask for risky tools” mode
-          </span>
-          {state.customRiskyTools && (
-            <button
-              className="ml-auto text-[11px] text-blue hover:underline disabled:opacity-50"
-              disabled={busy}
-              onClick={() => void run(() => window.electronAPI.permissionsSetRiskyTools(null))}
-            >
-              Restore default
-            </button>
-          )}
-        </div>
-        <div className="grid grid-cols-2 md:grid-cols-3 gap-x-3 gap-y-1 max-h-64 overflow-y-auto">
-          {state.allTools.map(tool => (
-            <label key={tool} className="flex items-center gap-1.5 text-[11px] font-mono text-subtext1 cursor-pointer">
-              <input type="checkbox" checked={risky.has(tool)} disabled={busy} onChange={() => toggleRisky(tool)} />
-              {tool}
-              {state.defaultRiskyTools.includes(tool) && <span className="text-overlay0 font-sans">(default)</span>}
-            </label>
-          ))}
-        </div>
-      </div>
 
       <div className="panel p-3 space-y-2">
         <div className="flex items-center gap-2">
