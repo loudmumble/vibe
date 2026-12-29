@@ -274,10 +274,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
   gitPublishImport:     (cwd: string, githubRepo: string)             => ipcRenderer.invoke('git:publish-import', cwd, githubRepo),
   gitPublishEject:      (cwd: string)                                  => ipcRenderer.invoke('git:publish-eject', cwd),
 
-  // Mobile API server config (Settings → Mobile)
+  // Mobile API server config (legacy)
   mobileGetConfig:      ()                                             => ipcRenderer.invoke('mobile:get-config'),
   mobileSetConfig:      (partial: unknown)                            => ipcRenderer.invoke('mobile:set-config', partial),
   mobileGenerateToken:  ()                                             => ipcRenderer.invoke('mobile:generate-token'),
+
+  // Unified Remote Access (t3code-style pairing, scoped sessions & Tailscale)
+  remoteGetState:         ()                                                                                         => ipcRenderer.invoke('remote:get-state'),
+  remoteSetEnabled:       (opts: { enabled: boolean; exposeLan?: boolean; apiPort?: number; wsPort?: number })        => ipcRenderer.invoke('remote:set-enabled', opts),
+  remoteCreatePairing:    (opts?: { scope?: 'full' | 'standard' | 'read_only'; baseUrl?: string })                    => ipcRenderer.invoke('remote:create-pairing', opts),
+  remoteRevokeSession:    (sessionId: string)                                                                         => ipcRenderer.invoke('remote:revoke-session', sessionId),
+  remoteRevokeAllOthers:  (exceptSessionId?: string)                                                                  => ipcRenderer.invoke('remote:revoke-all-others', exceptSessionId),
+  remotePairEnvironment:  (input: string)                                                                             => ipcRenderer.invoke('remote:pair-environment', input),
+  remoteRemoveEnvironment:(id: string)                                                                                => ipcRenderer.invoke('remote:remove-environment', id),
+  remoteProbeEnvironment: (id: string)                                                                                => ipcRenderer.invoke('remote:probe-environment', id),
+  remoteInvokeEnvironment:(id: string, channel: string, args?: unknown[])                                             => ipcRenderer.invoke('remote:invoke-environment', id, channel, args),
 
   // Heap + Call Graph
   heapAnalyze:       (pid: number)                   => ipcRenderer.invoke('heap:analyze',     pid),

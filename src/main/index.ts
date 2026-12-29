@@ -14,6 +14,7 @@ import { setupLibraryIPC } from './library-ipc';
 import { teardownTMuxManager } from './tmux-manager';
 import { startApiServer, stopApiServer } from './api-server';
 import { loadMobileServerConfig, resolveBindHost } from './mobile-server-config';
+import { ensureTailscaleServe, disableTailscaleServe } from './remote/tailscale-serve';
 import { installIpcCapture, installEmitTap } from './ipc-bridge';
 import { processRegistry } from './process-registry';
 import { getEmailService } from './email/email-service';
@@ -347,8 +348,11 @@ app.whenReady().then(async () => {
   const mobileCfg = loadMobileServerConfig();
   if (mobileCfg.enabled) {
     startApiServer({ host: resolveBindHost(mobileCfg), apiPort: mobileCfg.apiPort, wsPort: mobileCfg.wsPort, token: mobileCfg.token });
+    void ensureTailscaleServe(mobileCfg.apiPort).catch((err) => {
+      log.debug('[index] Tailscale Serve auto-setup skipped:', err instanceof Error ? err.message : String(err));
+    });
   } else {
-    log.info('[index] Mobile API server disabled in Settings → Mobile');
+    log.info('[index] Remote Access server disabled in Settings → Remote Access');
   }
 
   app.on('activate', () => {
@@ -401,6 +405,7 @@ app.on('will-quit', () => {
   try { void getEmailService().dispose().catch(() => { /* ignore */ }); } catch { /* ignore */ }
   try { void getCalendarService().dispose().catch(() => { /* ignore */ }); } catch { /* ignore */ }
   fleetManager?.shutdown();
+  void disableTailscaleServe();
   void stopApiServer();
   // Catch-all: kill any child process still registered after the graceful
   // per-feature teardowns above, so nothing orphans (FIX_PLAN §X1).

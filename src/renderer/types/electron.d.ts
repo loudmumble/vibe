@@ -10,12 +10,55 @@ import type {
   IcmStageDiffIpcResult,
 } from '../../main/orchestrator/icm-types';
 
+import type {
+  RemoteSessionScope,
+  RemoteSessionView,
+  PendingPairingView,
+  CreatedPairingResult,
+  SavedRemoteEnvironmentView,
+} from '../../main/remote/remote-auth';
+import type { TailscaleStatusInfo } from '../../main/remote/tailscale-serve';
+
 export interface MobileConfigResult {
   success: boolean;
   error?: string;
   config?: MobileServerConfig;
   status?: { running: boolean; host: string; apiPort: number; wsPort: number; hasToken: boolean };
   lanUrls?: string[];
+}
+
+export interface RemoteStateResult {
+  success: boolean;
+  error?: string;
+  enabled?: boolean;
+  exposeLan?: boolean;
+  apiPort?: number;
+  wsPort?: number;
+  running?: boolean;
+  identity?: { environmentId: string; machineName: string };
+  tailscale?: TailscaleStatusInfo;
+  lanUrls?: string[];
+  recommendedUrl?: string;
+  sessions?: RemoteSessionView[];
+  pendingPairings?: PendingPairingView[];
+  savedEnvironments?: SavedRemoteEnvironmentView[];
+}
+
+export interface RemotePairingResult {
+  success: boolean;
+  error?: string;
+  pairing?: CreatedPairingResult;
+  state?: RemoteStateResult;
+}
+
+export interface RemoteProbeResult {
+  success: boolean;
+  online: boolean;
+  latencyMs?: number;
+  environmentId?: string;
+  machineName?: string;
+  scope?: RemoteSessionScope;
+  error?: string;
 }
 
 export interface IpcResult {
@@ -732,6 +775,15 @@ export interface ElectronAPI {
   mobileGetConfig:      ()                                                    => Promise<MobileConfigResult>;
   mobileSetConfig:      (partial: Partial<MobileServerConfig>)               => Promise<MobileConfigResult>;
   mobileGenerateToken:  ()                                                    => Promise<{ success: boolean; error?: string; token?: string }>;
+  remoteGetState:         ()                                                                                  => Promise<RemoteStateResult>;
+  remoteSetEnabled:       (opts: { enabled: boolean; exposeLan?: boolean; apiPort?: number; wsPort?: number }) => Promise<RemoteStateResult>;
+  remoteCreatePairing:    (opts?: { scope?: RemoteSessionScope; baseUrl?: string })                           => Promise<RemotePairingResult>;
+  remoteRevokeSession:    (sessionId: string)                                                                 => Promise<{ success: boolean; revoked?: boolean; sessions?: RemoteSessionView[]; error?: string }>;
+  remoteRevokeAllOthers:  (exceptSessionId?: string)                                                          => Promise<{ success: boolean; revokedCount?: number; sessions?: RemoteSessionView[]; error?: string }>;
+  remotePairEnvironment:  (input: string)                                                                     => Promise<{ success: boolean; environment?: SavedRemoteEnvironmentView; savedEnvironments?: SavedRemoteEnvironmentView[]; error?: string }>;
+  remoteRemoveEnvironment:(id: string)                                                                        => Promise<{ success: boolean; removed?: boolean; savedEnvironments?: SavedRemoteEnvironmentView[]; error?: string }>;
+  remoteProbeEnvironment: (id: string)                                                                        => Promise<RemoteProbeResult>;
+  remoteInvokeEnvironment:(id: string, channel: string, args?: unknown[])                                     => Promise<{ success: boolean; result?: unknown; error?: string }>;
 
   // ─── Orchestrator ────────────────────────────────────────────────────────
   orchestratorPrompt:              (message: string, agentId?: string, timeoutMs?: number, maxIterOverride?: number, systemPromptOverride?: string, autoApprove?: boolean, engine?: string, useFullSystemPrompt?: boolean, images?: Array<{ media_type: string; data: string }>, extraOptions?: { skydive?: { id: string; speech: string }; enableWebSearch?: boolean; planMode?: boolean; autoAudit?: boolean; attachments?: Array<Record<string, unknown>>; expectedSessionId?: string }) => Promise<IpcResult & { busy?: boolean; sessionMismatch?: boolean }>;
