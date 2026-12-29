@@ -34,6 +34,8 @@ export interface ComfyUIConfig {
   localPythonPath?: string;
   /** Free ComfyUI VRAM after local generation jobs finish so local LLM inference reclaims GPU memory. */
   autoFreeVram: boolean;
+  /** Unload models from a same-host loopback Ollama instance before running a local ComfyUI job (skipped for remote ComfyUI). */
+  unloadOllamaOnLocalRun?: boolean;
   /** Automatically launch local ComfyUI on demand when generating (keeps VRAM free while idle). */
   autoStartLocal?: boolean;
   /** Allow plaintext http:// on RFC1918 LAN hosts (10.x, 172.16-31.x, 192.168.x). */
@@ -49,6 +51,7 @@ export const DEFAULT_COMFYUI_CONFIG: ComfyUIConfig = {
   authScheme: 'none',
   outputDir: '.vibe/media',
   autoFreeVram: true,
+  unloadOllamaOnLocalRun: false,
   autoStartLocal: true,
   allowLanHttp: false,
 };
@@ -488,6 +491,10 @@ export function loadComfyUIConfig(): ComfyUIConfig {
         ...(localComfyDir ? { localComfyDir } : {}),
         ...(localPythonPath ? { localPythonPath } : {}),
         autoFreeVram: typeof raw.autoFreeVram === 'boolean' ? raw.autoFreeVram : DEFAULT_COMFYUI_CONFIG.autoFreeVram,
+        unloadOllamaOnLocalRun:
+          typeof raw.unloadOllamaOnLocalRun === 'boolean'
+            ? raw.unloadOllamaOnLocalRun
+            : DEFAULT_COMFYUI_CONFIG.unloadOllamaOnLocalRun,
         autoStartLocal: typeof raw.autoStartLocal === 'boolean' ? raw.autoStartLocal : DEFAULT_COMFYUI_CONFIG.autoStartLocal,
         allowLanHttp,
       };
@@ -582,6 +589,10 @@ export function saveComfyUIConfig(
     ...(nextLocalDir ? { localComfyDir: nextLocalDir } : {}),
     ...(nextPythonPath ? { localPythonPath: nextPythonPath } : {}),
     autoFreeVram: typeof patch.autoFreeVram === 'boolean' ? patch.autoFreeVram : current.autoFreeVram,
+    unloadOllamaOnLocalRun:
+      typeof patch.unloadOllamaOnLocalRun === 'boolean'
+        ? patch.unloadOllamaOnLocalRun
+        : (current.unloadOllamaOnLocalRun ?? false),
     autoStartLocal: typeof patch.autoStartLocal === 'boolean' ? patch.autoStartLocal : current.autoStartLocal,
     allowLanHttp,
   };

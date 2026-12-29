@@ -21,6 +21,7 @@ import {
   buildUpscaleWorkflow,
   buildVideoWorkflow,
   inspectCustomWorkflow,
+  pickSplitLoaderDefaults,
   validateCustomWorkflowJson,
 } from './workflow-registry';
 import {
@@ -1152,5 +1153,258 @@ describe('PR #23 & PR #22 Hardening Regressions (positive & negative)', () => {
       localComfyProcess.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('ComfyUI Split-Loader Workflows, GGUF Auto-Routing & VRAM Handoff (positive & negative)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('POSITIVE: discovers UNET, GGUF, CLIP, DualCLIP, VAE, and Qwen-Image/Flux/SD3.5 capabilities from /object_info', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          CheckpointLoaderSimple: { input: { required: { ckpt_name: [['sd_xl_base_1.0.safetensors']] } } },
+          UNETLoader: { input: { required: { unet_name: [['qwen_image_fp8_e4m3fn.safetensors', 'flux1-dev-fp8.safetensors']] } } },
+          UnetLoaderGGUF: { input: { required: { unet_name: [['qwen-image-Q4_K_M.gguf']] } } },
+          CLIPLoader: {
+            input: {
+              required: {
+                clip_name: [['qwen_2.5_vl_7b_fp8_scaled.safetensors']],
+                type: [['stable_diffusion', 'qwen_image', 'sd3']],
+              },
+            },
+          },
+          DualCLIPLoader: {
+            input: {
+              required: {
+                clip_name1: [['t5xxl_fp8_e4m3fn.safetensors']],
+                clip_name2: [['clip_l.safetensors']],
+                type: [['flux', 'sd3']],
+              },
+            },
+          },
+          CLIPLoaderGGUF: { input: { required: { clip_name: [['Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf']], type: [['qwen_image']] } } },
+          VAELoader: { input: { required: { vae_name: [['qwen_image_vae.safetensors', 'ae.safetensors']] } } },
+          FluxGuidance: { input: { required: {} } },
+          ModelSamplingAuraFlow: { input: { required: {} } },
+          TextEncodeQwenImageEdit: { input: { required: {} } },
+          KSampler: { input: { required: { sampler_name: [['euler']], scheduler: [['simple']] } } },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const client = new ComfyUIClient();
+    const inv = await client.getInventory({
+      ...DEFAULT_COMFYUI_CONFIG,
+      baseUrl: 'http://127.0.0.1:8188',
+    });
+
+    expect(inv.unets).toEqual(['qwen_image_fp8_e4m3fn.safetensors', 'flux1-dev-fp8.safetensors']);
+    expect(inv.ggufUnets).toEqual(['qwen-image-Q4_K_M.gguf']);
+    expect(inv.clips).toContain('qwen_2.5_vl_7b_fp8_scaled.safetensors');
+    expect(inv.clips).toContain('t5xxl_fp8_e4m3fn.safetensors');
+    expect(inv.clips).toContain('clip_l.safetensors');
+    expect(inv.ggufClips).toEqual(['Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf']);
+    expect(inv.hasGgufLoader).toBe(true);
+    expect(inv.hasGgufClipLoader).toBe(true);
+    expect(inv.hasDualClipLoader).toBe(true);
+    expect(inv.hasFluxGuidance).toBe(true);
+    expect(inv.hasAuraFlowShift).toBe(true);
+    expect(inv.hasQwenImageEdit).toBe(true);
+    expect(inv.hasQwenImageSupport).toBe(true);
+    expect(inv.hasFluxSupport).toBe(true);
+    expect(inv.hasSd35Support).toBe(true);
+
+    const qwenDefaults = pickSplitLoaderDefaults('qwen-image', inv);
+    expect(qwenDefaults.unetName).toBe('qwen_image_fp8_e4m3fn.safetensors');
+    expect(qwenDefaults.clipName).toBe('qwen_2.5_vl_7b_fp8_scaled.safetensors');
+    expect(qwenDefaults.vaeName).toBe('qwen_image_vae.safetensors');
+
+    const fluxDefaults = pickSplitLoaderDefaults('flux', inv);
+    expect(fluxDefaults.unetName).toBe('flux1-dev-fp8.safetensors');
+    expect(fluxDefaults.clipName).toBe('t5xxl_fp8_e4m3fn.safetensors');
+    expect(fluxDefaults.clipName2).toBe('clip_l.safetensors');
+    expect(fluxDefaults.vaeName).toBe('ae.safetensors');
+  });
+
+  it('POSITIVE: builds valid Qwen-Image (safetensors + GGUF), Qwen-Image-Edit, Flux DualCLIP, and SD3.5 split-loader graphs', () => {
+    // 1. Qwen-Image with GGUF UNET + GGUF CLIP
+    const qwenGguf = buildTxt2ImgWorkflow({
+      prompt: 'A neon-lit Tokyo alley in the rain with crisp Japanese signage',
+      checkpoint: '',
+      architecture: 'qwen-image',
+      unetName: 'qwen-image-Q4_K_M.gguf',
+      clipName: 'Qwen2.5-VL-7B-Q4_K_M.gguf',
+      vaeName: 'qwen_image_vae.safetensors',
+      hasGgufLoader: true,
+      hasGgufClipLoader: true,
+      hasAuraFlowShift: true,
+      seed: 42,
+    });
+    expect(validateCustomWorkflowJson(qwenGguf).ok).toBe(true);
+    expect(qwenGguf['10'].class_type).toBe('UnetLoaderGGUF');
+    expect(qwenGguf['11'].class_type).toBe('CLIPLoaderGGUF');
+    expect(qwenGguf['11'].inputs.type).toBe('qwen_image');
+    expect(qwenGguf['12'].class_type).toBe('VAELoader');
+    expect(qwenGguf['13'].class_type).toBe('ModelSamplingAuraFlow');
+    expect(qwenGguf['4'].class_type).toBe('EmptySD3LatentImage');
+    expect(qwenGguf['5'].inputs.model).toEqual(['13', 0]);
+    expect(qwenGguf['6'].inputs.vae).toEqual(['12', 0]);
+
+    // 2. Qwen-Image-Edit with TextEncodeQwenImageEdit node present
+    const qwenEdit = buildImg2ImgWorkflow({
+      prompt: 'Change the car paint color to matte forest green',
+      checkpoint: '',
+      architecture: 'qwen-image-edit',
+      unetName: 'qwen_image_edit_fp8.safetensors',
+      clipName: 'qwen_2.5_vl_7b_fp8_scaled.safetensors',
+      vaeName: 'qwen_image_vae.safetensors',
+      inputImageName: 'car.png',
+      hasQwenImageEditNode: true,
+      hasAuraFlowShift: true,
+    });
+    expect(validateCustomWorkflowJson(qwenEdit).ok).toBe(true);
+    expect(qwenEdit['10'].class_type).toBe('UNETLoader');
+    expect(qwenEdit['2'].class_type).toBe('TextEncodeQwenImageEdit');
+    expect(qwenEdit['2'].inputs.image).toEqual(['4', 0]);
+
+    // 3. Flux with DualCLIPLoader + FluxGuidance
+    const fluxGraph = buildTxt2ImgWorkflow({
+      prompt: 'Architectural photograph of a glass cabin in snowy pines',
+      checkpoint: '',
+      architecture: 'flux',
+      unetName: 'flux1-dev-fp8.safetensors',
+      clipName: 't5xxl_fp8_e4m3fn.safetensors',
+      clipName2: 'clip_l.safetensors',
+      vaeName: 'ae.safetensors',
+      guidance: 4.0,
+      hasFluxGuidance: true,
+    });
+    expect(validateCustomWorkflowJson(fluxGraph).ok).toBe(true);
+    expect(fluxGraph['11'].class_type).toBe('DualCLIPLoader');
+    expect(fluxGraph['11'].inputs.type).toBe('flux');
+    expect(fluxGraph['14'].class_type).toBe('FluxGuidance');
+    expect(fluxGraph['14'].inputs.guidance).toBe(4.0);
+    expect(fluxGraph['5'].inputs.positive).toEqual(['14', 0]);
+    expect(fluxGraph['4'].class_type).toBe('EmptySD3LatentImage');
+
+    // 4. SD 3.5 inpaint with split loaders
+    const sd35Inpaint = buildInpaintWorkflow({
+      prompt: 'Replace sky with golden sunset clouds',
+      checkpoint: '',
+      architecture: 'sd35',
+      unetName: 'sd3.5_large.safetensors',
+      clipName: 't5xxl_fp8_e4m3fn.safetensors',
+      clipName2: 'clip_l.safetensors',
+      vaeName: 'sd3_vae.safetensors',
+      inputImageName: 'landscape.png',
+      maskImageName: 'sky_mask.png',
+    });
+    expect(validateCustomWorkflowJson(sd35Inpaint).ok).toBe(true);
+    expect(sd35Inpaint['11'].class_type).toBe('DualCLIPLoader');
+    expect(sd35Inpaint['11'].inputs.type).toBe('sd3');
+    expect(sd35Inpaint['6'].inputs.vae).toEqual(['12', 0]);
+  });
+
+  it('NEGATIVE: fails closed when split-loader models are missing or GGUF loader nodes are unavailable', async () => {
+    // Missing UNET
+    expect(() =>
+      buildTxt2ImgWorkflow({
+        prompt: 'test',
+        checkpoint: '',
+        architecture: 'qwen-image',
+        clipName: 'qwen_2.5_vl_7b.safetensors',
+        vaeName: 'qwen_image_vae.safetensors',
+      }),
+    ).toThrow(/UNET model is required/i);
+
+    // Missing CLIP
+    expect(() =>
+      buildTxt2ImgWorkflow({
+        prompt: 'test',
+        checkpoint: '',
+        architecture: 'flux',
+        unetName: 'flux1-dev.safetensors',
+        vaeName: 'ae.safetensors',
+      }),
+    ).toThrow(/Text Encoder \(CLIP\) model is required/i);
+
+    // GGUF UNET without UnetLoaderGGUF installed
+    expect(() =>
+      buildTxt2ImgWorkflow({
+        prompt: 'test',
+        checkpoint: '',
+        architecture: 'qwen-image',
+        unetName: 'qwen-image-Q4_K_M.gguf',
+        clipName: 'qwen_2.5_vl_7b.safetensors',
+        vaeName: 'qwen_image_vae.safetensors',
+        hasGgufLoader: false,
+      }),
+    ).toThrow(/ComfyUI-GGUF.*UnetLoaderGGUF/i);
+
+    // GGUF CLIP without CLIPLoaderGGUF installed
+    expect(() =>
+      buildTxt2ImgWorkflow({
+        prompt: 'test',
+        checkpoint: '',
+        architecture: 'qwen-image',
+        unetName: 'qwen_image_fp8.safetensors',
+        clipName: 'Qwen2.5-VL-7B-Q4_K_M.gguf',
+        vaeName: 'qwen_image_vae.safetensors',
+        hasGgufClipLoader: false,
+      }),
+    ).toThrow(/ComfyUI-GGUF.*CLIPLoaderGGUF/i);
+
+    // Agent tool rejects invalid architecture before touching ComfyUI
+    const badArch = await comfyuiGenerateImageTool.execute(
+      { architecture: 'not-a-real-arch', prompt: 'hello' },
+      { cwd: os.tmpdir(), messageId: 'test-msg' } as never,
+    );
+    expect(badArch.success).toBe(false);
+    expect(badArch.output).toMatch(/Unsupported image architecture/i);
+  });
+
+  it('POSITIVE & NEGATIVE: unloads same-host loopback Ollama models and skips remote ComfyUI / remote Ollama hosts', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/ps')) {
+        return new Response(JSON.stringify({ models: [{ name: 'qwen3:32b' }] }), { status: 200 });
+      }
+      if (url.endsWith('/api/generate')) {
+        return new Response(JSON.stringify({ done: true }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const client = new ComfyUIClient();
+
+    // NEGATIVE: remote ComfyUI host MUST skip Ollama unload completely (zero network calls)
+    const remoteComfy = await client.unloadSameHostOllamaModels(
+      'https://colab-gpu.example.com',
+      'http://127.0.0.1:11434',
+    );
+    expect(remoteComfy).toEqual({ unloaded: [], skippedReason: 'remote-comfyui' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // NEGATIVE: remote Ollama host MUST also be skipped
+    const remoteOllama = await client.unloadSameHostOllamaModels(
+      'http://127.0.0.1:8188',
+      'http://192.168.1.50:11434',
+    );
+    expect(remoteOllama).toEqual({ unloaded: [], skippedReason: 'remote-ollama' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // POSITIVE: same-host loopback ComfyUI + loopback Ollama unloads resident model with keep_alive: 0
+    const localHandoff = await client.unloadSameHostOllamaModels(
+      'http://127.0.0.1:8188',
+      'http://127.0.0.1:11434',
+    );
+    expect(localHandoff.unloaded).toEqual(['qwen3:32b']);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const secondCallInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(JSON.parse(String(secondCallInit.body))).toEqual({ model: 'qwen3:32b', keep_alive: 0 });
   });
 });
