@@ -1,8 +1,39 @@
 import React, { useState, useEffect, useCallback } from 'react';
 
-interface ToolStatus {
+export interface ToolStatus {
   found: boolean;
   path: string | null;
+}
+
+export function normalizeDetectedTools(raw: unknown): Record<string, ToolStatus> {
+  const toolMap: Record<string, ToolStatus> = {};
+  if (!raw || typeof raw !== 'object') return toolMap;
+
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (entry && typeof entry === 'object' && 'name' in entry && typeof (entry as { name?: unknown }).name === 'string') {
+        const rec = entry as { name: string; found?: unknown; path?: unknown };
+        toolMap[rec.name] = {
+          found: rec.found !== undefined ? Boolean(rec.found) : true,
+          path: typeof rec.path === 'string' ? rec.path : null,
+        };
+      }
+    }
+    return toolMap;
+  }
+
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value && typeof value === 'object') {
+      const rec = value as { found?: unknown; path?: unknown };
+      toolMap[name] = {
+        found: Boolean(rec.found),
+        path: typeof rec.path === 'string' && rec.path.trim() ? rec.path : null,
+      };
+    } else if (typeof value === 'boolean') {
+      toolMap[name] = { found: value, path: null };
+    }
+  }
+  return toolMap;
 }
 
 const TOOL_DESCRIPTIONS: Record<string, { label: string; category: string; installHint: string }> = {
@@ -13,7 +44,7 @@ const TOOL_DESCRIPTIONS: Record<string, { label: string; category: string; insta
   checksec: { label: 'Checksec',   category: 'Binary Analysis',     installHint: 'pip install checksec' },
   strace:   { label: 'strace',     category: 'Debugging',           installHint: 'sudo apt install strace' },
   ltrace:   { label: 'ltrace',     category: 'Debugging',           installHint: 'sudo apt install ltrace' },
-  pwndbg:   { label: 'pwndbg',     category: 'Exploitation',        installHint: 'github.com/pwndbg/pwndbg' },
+  pwndbg:   { label: 'pwndbg',     category: 'Exploitation',        installHint: 'https://github.com/pwndbg/pwndbg' },
   pwntools: { label: 'pwntools',   category: 'Exploitation',        installHint: 'pip install pwntools' },
   objdump:  { label: 'objdump',    category: 'Binary Analysis',     installHint: 'sudo apt install binutils' },
   nm:       { label: 'nm',         category: 'Binary Analysis',     installHint: 'sudo apt install binutils' },
@@ -25,6 +56,7 @@ const ToolDetector: React.FC = () => {
   const [tools, setTools] = useState<Record<string, ToolStatus> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const runDetection = useCallback(async () => {
     setLoading(true);
@@ -32,13 +64,7 @@ const ToolDetector: React.FC = () => {
     try {
       const result = await window.electronAPI.detectTools();
       if (result.success && result.tools) {
-        const toolMap: Record<string, ToolStatus> = {};
-        for (const t of result.tools) {
-          if (typeof t === 'object' && 'name' in t) {
-            toolMap[(t as { name: string }).name] = { found: true, path: null };
-          }
-        }
-        setTools(toolMap);
+        setTools(normalizeDetectedTools(result.tools));
       } else {
         setError(result.error ?? 'Detection failed');
       }
@@ -52,6 +78,19 @@ const ToolDetector: React.FC = () => {
   useEffect(() => {
     void runDetection();
   }, [runDetection]);
+
+  const handleInstallHintClick = useCallback((id: string, hint: string) => {
+    if (/^https?:\/\//i.test(hint)) {
+      void window.electronAPI.openExternal(hint);
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(hint).then(() => {
+        setCopiedId(id);
+        setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
+      }).catch(() => {});
+    }
+  }, []);
 
   const categories = Array.from(
     new Set(Object.values(TOOL_DESCRIPTIONS).map(d => d.category))
@@ -69,6 +108,7 @@ const ToolDetector: React.FC = () => {
             <span className="text-xs text-subtext0">{foundCount}/{totalCount} found</span>
           )}
           <button
+            type="button"
             onClick={() => { void runDetection(); }}
             disabled={loading}
             className="text-xs px-2 py-1 bg-surface0 hover:bg-surface1 text-text rounded transition-colors disabled:opacity-50"
@@ -79,7 +119,7 @@ const ToolDetector: React.FC = () => {
       </div>
 
       {error && (
-        <div className="text-xs text-red bg-red/10 border border-red/30 rounded px-3 py-2">{error}</div>
+        <div className="text-xs text-red bg-red/10 border border-red/30 rounded px-3 py-2" role="alert">{error}</div>
       )}
 
       {loading && !tools && (
@@ -103,6 +143,7 @@ const ToolDetector: React.FC = () => {
             <div className="space-y-1">
               {categoryTools.map(([id, desc]) => {
                 const status = tools[id];
+                const isUrl = /^https?:\/\//i.test(desc.installHint);
                 return (
                   <div key={id} className="flex items-center justify-between bg-surface0/50 rounded px-3 py-1.5">
                     <div className="flex items-center gap-2">
@@ -119,13 +160,14 @@ const ToolDetector: React.FC = () => {
                           {status.path}
                         </span>
                       ) : (
-                        <span
+                        <button
+                          type="button"
                           className="text-[10px] text-subtext0 hover:text-text cursor-pointer transition-colors"
-                          title={`Install: ${desc.installHint}`}
-                          onClick={() => { void window.electronAPI.openExternal(desc.installHint); }}
+                          title={isUrl ? `Open ${desc.installHint}` : `Click to copy: ${desc.installHint}`}
+                          onClick={() => handleInstallHintClick(id, desc.installHint)}
                         >
-                          {desc.installHint}
-                        </span>
+                          {copiedId === id ? 'Copied!' : desc.installHint}
+                        </button>
                       )}
                     </div>
                   </div>

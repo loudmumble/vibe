@@ -204,8 +204,8 @@ it('drops a late final Whisper result after switching sessions', async () => {
   expect(actions.map(a => a.action)).toEqual(['prefill']);
 });
 
-it('places Skydive to the right of Dictate and orders Check compatibility before secondaryTrailing controls', () => {
-  render(
+it('places Dictate, Skydive, Check compatibility, and secondaryTrailing controls in one compact row', () => {
+  const { container } = render(
     <Skydive
       provider="llamacpp"
       model="test"
@@ -221,21 +221,20 @@ it('places Skydive to the right of Dictate and orders Check compatibility before
       }
     />,
   );
+  const root = container.firstElementChild;
   const dictateBtn = screen.getByLabelText('Dictate prompt');
   const skydiveLabel = screen.getByLabelText('Skydive');
   const checkBtn = screen.getByText('Check compatibility');
   const workflowsBtn = screen.getByText('/ Workflows');
   const templatesBtn = screen.getByText('Templates');
 
-  // Row 1: Dictate followed by Skydive in the same row container
-  const row1 = dictateBtn.closest('div')?.parentElement;
-  expect(row1?.contains(skydiveLabel)).toBe(true);
+  expect(root?.contains(dictateBtn)).toBe(true);
+  expect(root?.contains(skydiveLabel)).toBe(true);
+  expect(root?.contains(checkBtn)).toBe(true);
+  expect(root?.contains(workflowsBtn)).toBe(true);
+  expect(root?.contains(templatesBtn)).toBe(true);
   expect(Boolean(dictateBtn.compareDocumentPosition(skydiveLabel) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
-
-  // Row 2: Check compatibility -> Workflows -> Templates in the same secondary row
-  const row2 = checkBtn.parentElement;
-  expect(row2?.contains(workflowsBtn)).toBe(true);
-  expect(row2?.contains(templatesBtn)).toBe(true);
+  expect(Boolean(skydiveLabel.compareDocumentPosition(checkBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
   expect(Boolean(checkBtn.compareDocumentPosition(workflowsBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
   expect(Boolean(workflowsBtn.compareDocumentPosition(templatesBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 });

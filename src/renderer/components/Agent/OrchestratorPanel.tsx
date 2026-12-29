@@ -43,7 +43,7 @@ import { Skydive } from './Skydive';
 import {
   groupModelsForQuickPicker,
   getComposerRunOptionBadges,
-} from '../../utils/workspacePinnedTabs';
+} from '../../utils/orchestratorComposerUtils';
 
 // ─── Knowledge Graph Section ────────────────────────────────────────────────────
 const KnowledgeGraphSection: React.FC = React.memo(() => {
@@ -3926,8 +3926,8 @@ useEffect(() => {
               );
             })()}
 
-            {/* Input controls row */}
-            <div ref={composerBoxRef} className="relative flex gap-2">
+            {/* Unified compact composer card: full-width textarea + single integrated bottom toolbar */}
+            <div ref={composerBoxRef} className="relative">
               {slashPaletteOpen && (
                 <SlashCommandPalette
                   items={effectiveSlashItems}
@@ -3937,7 +3937,7 @@ useEffect(() => {
                 />
               )}
               <div
-                className={`flex-1 flex flex-col bg-surface0 border rounded-lg transition-colors focus-within:ring-1 ${
+                className={`flex flex-col bg-surface0 border rounded-lg transition-colors focus-within:ring-1 ${
                   orchIsRunning
                     ? 'border-yellow/40 focus-within:border-yellow focus-within:ring-yellow/30'
                     : 'border-surface1 focus-within:border-mauve focus-within:ring-mauve/30'
@@ -4014,234 +4014,417 @@ useEffect(() => {
                     ? `Agent running… type to queue a follow-up`
                     : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
                   }
-                  className="w-full bg-transparent px-3 py-2 text-sm text-text placeholder-subtext0 resize-none outline-none"
-                  rows={3}
+                  className="w-full bg-transparent px-2.5 pt-2 pb-1 text-sm text-text placeholder-subtext0 resize-none outline-none"
+                  rows={2}
                 />
-              </div>
-              {(() => {
-                const workflowsAndTemplates = (
-                  <>
-                    {composerQuickButtons.length > 0 && (
-                      <div ref={workflowMenuRef} className="relative flex items-center gap-0.5">
-                        <button
-                          ref={workflowTriggerRef}
-                          type="button"
-                          disabled={orchIsRunning}
-                          onClick={() => {
-                            setShowWorkflowMenu((v) => !v);
-                            setShowTemplates(false);
-                            setSlashBrowseOpen(false);
-                          }}
-                          aria-haspopup="menu"
-                          aria-expanded={showWorkflowMenu}
-                          data-testid="composer-workflows-trigger"
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-mono border whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                            activeWorkflowPrefix
-                              ? 'bg-mauve/15 border-mauve/40 text-mauve font-medium'
-                              : showWorkflowMenu
-                                ? 'bg-surface1 border-mauve/50 text-mauve'
-                                : 'bg-surface1 border-transparent text-subtext0 hover:text-mauve hover:border-mauve/40'
-                          }`}
-                          title="Choose a workflow mode (/plan, /goal, /review, /simplify)"
-                        >
-                          <span>{activeWorkflowPrefix ? `/${activeWorkflowPrefix}` : '/ Workflows'}</span>
-                          <span className="text-[9px] opacity-75">▾</span>
-                        </button>
-                        {activeWorkflowPrefix && !orchIsRunning && (
+
+                {/* Single compact integrated bottom bar */}
+                {(() => {
+                  const defaultMaxIter = agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500;
+                  const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
+                  const activeBadges = getComposerRunOptionBadges({
+                    pathJailOverride,
+                    secretRedactionEnabled,
+                    autoApprove,
+                    autoGitCommit,
+                    browserVerify,
+                    maxIterOverride,
+                    defaultMaxIter,
+                  });
+                  const hasDangerOverride = activeBadges.some((b) => b.tone === 'danger');
+
+                  const workflowsAndTemplates = (
+                    <>
+                      {composerQuickButtons.length > 0 && (
+                        <div ref={workflowMenuRef} className="relative inline-flex items-center gap-0.5">
                           <button
+                            ref={workflowTriggerRef}
                             type="button"
+                            disabled={orchIsRunning}
                             onClick={() => {
-                              setOrchInput(stripWorkflowPrefix(orchInput, composerQuickButtons));
-                              orchInputRef.current?.focus();
+                              setShowWorkflowMenu((v) => !v);
+                              setShowTemplates(false);
+                              setShowRunOptions(false);
+                              setSlashBrowseOpen(false);
                             }}
-                            className="px-1 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
-                            title={`Clear /${activeWorkflowPrefix} prefix`}
-                            aria-label={`Clear /${activeWorkflowPrefix} prefix`}
+                            aria-haspopup="menu"
+                            aria-expanded={showWorkflowMenu}
+                            data-testid="composer-workflows-trigger"
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                              activeWorkflowPrefix
+                                ? 'bg-mauve/15 border-mauve/40 text-mauve font-medium'
+                                : showWorkflowMenu
+                                  ? 'bg-surface1 border-mauve/50 text-mauve'
+                                  : 'bg-surface1 border-transparent text-subtext0 hover:text-mauve hover:border-mauve/40'
+                            }`}
+                            title="Choose a workflow mode (/plan, /goal, /review, /simplify)"
                           >
-                            ✕
+                            <span>{activeWorkflowPrefix ? `/${activeWorkflowPrefix}` : '/ Workflows'}</span>
+                            <span className="text-[8px] opacity-75">▾</span>
                           </button>
-                        )}
-                        {showWorkflowMenu && !orchIsRunning && (
-                          <div
-                            role="menu"
-                            aria-label="Quick workflows"
-                            className="absolute right-0 bottom-full mb-1.5 w-80 bg-surface0 border border-surface2 rounded-lg shadow-xl z-50 overflow-hidden"
-                          >
-                            <div className="flex items-center justify-between px-3 py-1.5 bg-mantle border-b border-surface1 text-[10px] text-subtext0">
-                              <span className="font-semibold text-mauve">Workflows</span>
-                              <span>prefixes your prompt</span>
-                            </div>
-                            <div className="max-h-64 overflow-y-auto divide-y divide-surface1/40">
-                              {composerQuickButtons.map((item) => {
-                                const isActive = activeWorkflowPrefix?.toLowerCase() === item.name.toLowerCase();
-                                return (
-                                  <button
-                                    key={`${item.kind}:${item.name}`}
-                                    type="button"
-                                    role="menuitem"
-                                    onClick={() => {
-                                      setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickButtons));
-                                      setShowWorkflowMenu(false);
-                                      setSlashBrowseOpen(false);
-                                      setSlashDismissed(true);
-                                      orchInputRef.current?.focus();
-                                    }}
-                                    className={`w-full text-left px-3 py-2 transition-colors ${
-                                      isActive ? 'bg-mauve/15' : 'hover:bg-surface1'
-                                    }`}
-                                  >
-                                    <div className="flex items-center gap-1.5">
-                                      <span className="font-mono text-[11px] font-semibold text-mauve">
-                                        /{item.name}
-                                      </span>
-                                      {item.kind === 'template' && item.source === 'builtin' && item.name.toLowerCase() === 'plan' && (
-                                        <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
-                                          read-only
-                                        </span>
-                                      )}
-                                      {item.hotkey && (
-                                        <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-surface1 text-subtext0 border border-surface2">
-                                          {item.hotkey}
-                                        </span>
-                                      )}
-                                      {isActive && (
-                                        <span className="ml-auto text-[10px] text-mauve font-semibold">✓</span>
-                                      )}
-                                    </div>
-                                    <div className="text-[10px] text-subtext0 mt-0.5 line-clamp-2">
-                                      {item.description}
-                                    </div>
-                                  </button>
-                                );
-                              })}
-                            </div>
+                          {activeWorkflowPrefix && !orchIsRunning && (
                             <button
                               type="button"
                               onClick={() => {
-                                setShowWorkflowMenu(false);
-                                setSlashBrowseOpen(true);
-                                setSlashDismissed(false);
-                                setSlashSelectedIdx(0);
+                                setOrchInput(stripWorkflowPrefix(orchInput, composerQuickButtons));
                                 orchInputRef.current?.focus();
                               }}
-                              className="w-full text-left px-3 py-1.5 bg-mantle border-t border-surface1 text-[10px] text-subtext0 hover:text-mauve transition-colors flex items-center justify-between"
+                              className="px-0.5 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
+                              title={`Clear /${activeWorkflowPrefix} prefix`}
+                              aria-label={`Clear /${activeWorkflowPrefix} prefix`}
                             >
-                              <span>Browse all slash commands…</span>
-                              <span className="font-mono text-overlay0">{allSlashCommands.length}</span>
+                              ✕
                             </button>
+                          )}
+                          {showWorkflowMenu && !orchIsRunning && (
+                            <div
+                              role="menu"
+                              aria-label="Quick workflows"
+                              className="absolute left-0 bottom-full mb-1.5 w-80 bg-surface0 border border-surface2 rounded-lg shadow-xl z-50 overflow-hidden"
+                            >
+                              <div className="flex items-center justify-between px-3 py-1.5 bg-mantle border-b border-surface1 text-[10px] text-subtext0">
+                                <span className="font-semibold text-mauve">Workflows</span>
+                                <span>prefixes your prompt</span>
+                              </div>
+                              <div className="max-h-64 overflow-y-auto divide-y divide-surface1/40">
+                                {composerQuickButtons.map((item) => {
+                                  const isActive = activeWorkflowPrefix?.toLowerCase() === item.name.toLowerCase();
+                                  return (
+                                    <button
+                                      key={`${item.kind}:${item.name}`}
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickButtons));
+                                        setShowWorkflowMenu(false);
+                                        setSlashBrowseOpen(false);
+                                        setSlashDismissed(true);
+                                        orchInputRef.current?.focus();
+                                      }}
+                                      className={`w-full text-left px-3 py-2 transition-colors ${
+                                        isActive ? 'bg-mauve/15' : 'hover:bg-surface1'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="font-mono text-[11px] font-semibold text-mauve">
+                                          /{item.name}
+                                        </span>
+                                        {item.kind === 'template' && item.source === 'builtin' && item.name.toLowerCase() === 'plan' && (
+                                          <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
+                                            read-only
+                                          </span>
+                                        )}
+                                        {item.hotkey && (
+                                          <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-surface1 text-subtext0 border border-surface2">
+                                            {item.hotkey}
+                                          </span>
+                                        )}
+                                        {isActive && (
+                                          <span className="ml-auto text-[10px] text-mauve font-semibold">✓</span>
+                                        )}
+                                      </div>
+                                      <div className="text-[10px] text-subtext0 mt-0.5 line-clamp-2">
+                                        {item.description}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowWorkflowMenu(false);
+                                  setSlashBrowseOpen(true);
+                                  setSlashDismissed(false);
+                                  setSlashSelectedIdx(0);
+                                  orchInputRef.current?.focus();
+                                }}
+                                className="w-full text-left px-3 py-1.5 bg-mantle border-t border-surface1 text-[10px] text-subtext0 hover:text-mauve transition-colors flex items-center justify-between"
+                              >
+                                <span>Browse all slash commands…</span>
+                                <span className="font-mono text-overlay0">{allSlashCommands.length}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {/* Templates dropdown */}
+                      <div ref={templatesRef} className="relative">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowTemplates(!showTemplates);
+                            setShowWorkflowMenu(false);
+                            setShowRunOptions(false);
+                          }}
+                          className="px-1.5 py-0.5 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text hover:bg-surface2 whitespace-nowrap transition-colors"
+                          title="Quick templates"
+                        >
+                          Templates
+                        </button>
+                        {showTemplates && (
+                          <div className="absolute left-0 bottom-full mb-1.5 w-72 bg-surface0 border border-surface2 rounded-lg shadow-lg z-50 overflow-hidden">
+                            <div className="p-2 text-[10px] text-subtext0 font-semibold border-b border-surface1">Quick Templates</div>
+                            <div className="max-h-64 overflow-y-auto">
+                              {QUICK_TEMPLATES.map((t, idx) => (
+                                <button
+                                  key={idx}
+                                  onClick={() => { setOrchInput(t.prompt); setShowTemplates(false); }}
+                                  className="w-full text-left px-3 py-2 text-[11px] text-text hover:bg-surface1 transition-colors border-b border-surface1/50 last:border-0"
+                                >
+                                  <div className="font-semibold">{t.name}</div>
+                                  <div className="text-[9px] text-subtext0 truncate mt-0.5">{t.prompt.slice(0, 60)}...</div>
+                                </button>
+                              ))}
+                            </div>
                           </div>
                         )}
                       </div>
-                    )}
-                    {/* Templates dropdown */}
-                    <div ref={templatesRef} className="relative">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowTemplates(!showTemplates);
-                          setShowWorkflowMenu(false);
-                        }}
-                        className="px-2 py-1 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text hover:bg-surface2 whitespace-nowrap transition-colors"
-                        title="Quick templates"
-                      >
-                        📋 Templates
-                      </button>
-                      {showTemplates && (
-                        <div className="absolute right-0 bottom-full mb-1 w-72 bg-surface0 border border-surface2 rounded-lg shadow-lg z-50 overflow-hidden">
-                          <div className="p-2 text-[10px] text-subtext0 font-semibold border-b border-surface1">Quick Templates</div>
-                          <div className="max-h-64 overflow-y-auto">
-                            {QUICK_TEMPLATES.map((t, idx) => (
-                              <button
-                                key={idx}
-                                onClick={() => { setOrchInput(t.prompt); setShowTemplates(false); }}
-                                className="w-full text-left px-3 py-2 text-[11px] text-text hover:bg-surface1 transition-colors border-b border-surface1/50 last:border-0"
-                              >
-                                <div className="font-semibold">{t.name}</div>
-                                <div className="text-[9px] text-subtext0 truncate mt-0.5">{t.prompt.slice(0, 60)}...</div>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </>
-                );
+                    </>
+                  );
 
-                return (
-                  <div className="flex flex-col items-stretch gap-1.5 self-end shrink-0">
-                    {activeEngine === 'pi' ? (
-                      <Skydive
-                        key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
-                        model={activeModelName}
-                        provider={activeModelProvider}
-                        draft={orchInput}
-                        blocked={orchIsRunning || activeEngine !== 'pi' || Boolean(orchImages.length || orchAttachments.length)}
-                        secondaryTrailing={workflowsAndTemplates}
-                        fill={text => {
-                          setOrchInput(text);
-                          setSlashDismissed(true);
-                          orchInputRef.current?.focus();
-                        }}
-                        submit={async (text, id, speech) => {
-                          const state = useOrchestratorStore.getState();
-                          if (state.activeSessionId !== activeSessionId) return false;
-                          if (state.isRunning || state.activeEngine !== 'pi') {
-                            setOrchInput(text);
-                            return false;
-                          }
-                          setSlashDismissed(true);
-                          setOrchInput('');
-                          userScrolledRef.current = false;
-                          const sent = await sendMessageToAgent(text.trim(), undefined, undefined, { id, speech })
-                            .catch(() => false);
-                          if (sent) promptHistory.addToHistory(text.trim());
-                          else if (useOrchestratorStore.getState().activeSessionId === activeSessionId) {
-                            setOrchInput(current => current ? text + '\n\n' + current : text);
-                          }
-                          return sent;
-                        }}
-                      />
-                    ) : (
-                      <div className="flex items-center justify-end gap-1.5">
-                        {workflowsAndTemplates}
-                      </div>
-                    )}
-                    <div className="flex items-center justify-end gap-1.5">
-                      {/* Session Quality Badge */}
-                      {sessionQuality && (
-                        <div className={`px-2 py-1 rounded text-[10px] font-mono ${
-                          sessionQuality.avg >= 75 ? 'bg-emerald-500/20 text-emerald-400' :
-                          sessionQuality.avg >= 50 ? 'bg-yellow-500/20 text-yellow-400' :
-                          'bg-red-500/20 text-red-400'
-                        }`} title={`Average prompt quality across ${sessionQuality.count} prompts`}>
-                          {sessionQuality.trend === 'up' ? '↑' : sessionQuality.trend === 'down' ? '↓' : '→'} {sessionQuality.avg}
+                  return (
+                    <div className="flex items-center justify-between gap-2 px-2 py-1 border-t border-surface1/60">
+                      {/* Left compact controls cluster */}
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                        {activeEngine === 'pi' ? (
+                          <Skydive
+                            key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
+                            model={activeModelName}
+                            provider={activeModelProvider}
+                            draft={orchInput}
+                            blocked={orchIsRunning || activeEngine !== 'pi' || Boolean(orchImages.length || orchAttachments.length)}
+                            secondaryTrailing={workflowsAndTemplates}
+                            fill={text => {
+                              setOrchInput(text);
+                              setSlashDismissed(true);
+                              orchInputRef.current?.focus();
+                            }}
+                            submit={async (text, id, speech) => {
+                              const state = useOrchestratorStore.getState();
+                              if (state.activeSessionId !== activeSessionId) return false;
+                              if (state.isRunning || state.activeEngine !== 'pi') {
+                                setOrchInput(text);
+                                return false;
+                              }
+                              setSlashDismissed(true);
+                              setOrchInput('');
+                              userScrolledRef.current = false;
+                              const sent = await sendMessageToAgent(text.trim(), undefined, undefined, { id, speech })
+                                .catch(() => false);
+                              if (sent) promptHistory.addToHistory(text.trim());
+                              else if (useOrchestratorStore.getState().activeSessionId === activeSessionId) {
+                                setOrchInput(current => current ? text + '\n\n' + current : text);
+                              }
+                              return sent;
+                            }}
+                          />
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5 flex-wrap">
+                            {workflowsAndTemplates}
+                          </div>
+                        )}
+
+                        {/* Compact Run Options popover trigger + inline danger/override pills */}
+                        <div className="relative inline-flex items-center gap-1 flex-wrap">
+                          <button
+                            ref={runOptionsTriggerRef}
+                            type="button"
+                            onClick={() => {
+                              setShowRunOptions((prev) => !prev);
+                              setShowWorkflowMenu(false);
+                              setShowTemplates(false);
+                            }}
+                            aria-haspopup="dialog"
+                            aria-expanded={showRunOptions}
+                            className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap transition-colors ${
+                              showRunOptions
+                                ? 'bg-mauve/15 border-mauve/50 text-mauve'
+                                : hasDangerOverride
+                                  ? 'bg-red/10 border-red/40 text-red hover:bg-red/15'
+                                  : 'bg-surface1/80 border-transparent text-subtext0 hover:text-text hover:border-surface2'
+                            }`}
+                            title="Run options (auto-approve, git commit, browser verify, path jail, secret redaction, max iterations)"
+                          >
+                            <span>⚙</span>
+                            <span>Options</span>
+                            <span className="text-[8px] opacity-70">{showRunOptions ? '▴' : '▾'}</span>
+                          </button>
+
+                          {activeBadges.map((badge) => (
+                            <button
+                              key={badge.id}
+                              type="button"
+                              onClick={() => setShowRunOptions(true)}
+                              title={badge.title}
+                              className={`text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap transition-colors ${
+                                badge.tone === 'danger'
+                                  ? 'bg-red/15 border-red/50 text-red font-semibold hover:bg-red/25'
+                                  : badge.tone === 'warn'
+                                    ? 'bg-yellow/15 border-yellow/40 text-yellow hover:bg-yellow/25'
+                                    : 'bg-surface1 border-surface2 text-subtext1 hover:text-text'
+                              }`}
+                            >
+                              {badge.label}
+                            </button>
+                          ))}
+
+                          {showRunOptions && (
+                            <div
+                              ref={runOptionsPopoverRef}
+                              role="dialog"
+                              aria-label="Run Options"
+                              className="absolute bottom-full left-0 mb-1.5 z-40 w-72 bg-mantle border border-surface1 rounded-lg shadow-2xl p-2.5 space-y-2"
+                            >
+                              <div className="flex items-center justify-between border-b border-surface0 pb-1">
+                                <span className="text-[10px] font-semibold uppercase tracking-wider text-subtext0">
+                                  Run Options
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowRunOptions(false)}
+                                  className="text-[11px] text-subtext0 hover:text-text px-1"
+                                  aria-label="Close run options"
+                                >
+                                  ×
+                                </button>
+                              </div>
+
+                              <div className="space-y-1.5">
+                                <label className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors">
+                                  <input
+                                    type="checkbox"
+                                    checked={autoGitCommit}
+                                    onChange={e => setAutoGitCommit(e.target.checked)}
+                                    className="accent-mauve"
+                                  />
+                                  Auto git commit &amp; push
+                                </label>
+                                <label className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors">
+                                  <input
+                                    type="checkbox"
+                                    checked={browserVerify}
+                                    onChange={e => setBrowserVerify(e.target.checked)}
+                                    className="accent-mauve"
+                                  />
+                                  Verify with Browser
+                                </label>
+                                <label
+                                  className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                                  title="Bypass all tool approval gates — use with trusted agents only. Takes effect immediately, including for an agent that is already running."
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={autoApprove}
+                                    onChange={e => {
+                                      const enabled = e.target.checked;
+                                      setAutoApprove(enabled);
+                                      if (enabled && pendingApprovals.length > 0) {
+                                        for (const req of pendingApprovals) {
+                                          if (req.autoReleasable) {
+                                            respondApproval(req.approvalId, true);
+                                          }
+                                        }
+                                      }
+                                    }}
+                                    className="accent-red"
+                                  />
+                                  Auto-approve tools
+                                </label>
+                                <label
+                                  className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                                  title="⚠️ SECURITY RISK: Allow file tools to access paths outside working directory. Only enable for trusted environments."
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={pathJailOverride}
+                                    onChange={async e => {
+                                      await setPathJailOverride(e.target.checked);
+                                    }}
+                                    className="accent-red"
+                                  />
+                                  <span><span className="text-red">⚠️</span> Path Jail Override</span>
+                                </label>
+                                <label
+                                  className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
+                                  title="Mask API keys, tokens, and private keys in tool output, spill files, and stream events (recommended ON; toggle off only for local security/RE sessions — exports remain redacted)."
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={secretRedactionEnabled}
+                                    onChange={async e => {
+                                      await setSecretRedactionEnabled(e.target.checked);
+                                    }}
+                                    className="accent-green"
+                                  />
+                                  Redact secrets
+                                </label>
+                              </div>
+
+                              <div className="pt-1.5 border-t border-surface0 flex items-center justify-between gap-2 text-[11px] text-subtext0">
+                                <span>Max iterations</span>
+                                <div className="flex items-center gap-1.5">
+                                  <NumberInput
+                                    min={0}
+                                    defaultValue={defaultMaxIter}
+                                    value={effectiveMaxIter}
+                                    onChange={v => {
+                                      if (v === effectiveMaxIter) return;
+                                      setMaxIterOverride(v);
+                                    }}
+                                    title="Max agent iterations (0 = unlimited)"
+                                    className="w-20 bg-surface0 border border-surface1 rounded px-1.5 py-0.5 text-text outline-none focus:border-mauve text-[11px] text-center"
+                                  />
+                                  <span className="text-[10px] text-surface2" title="Set to 0 for unlimited steps">
+                                    {effectiveMaxIter === 0 ? '∞' : '(0=∞)'}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      )}
-                      {(orchIsRunning || streamingText.length > 0) && (
+                      </div>
+
+                      {/* Right compact action cluster: Quality + Stop + compact Send button */}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {sessionQuality && (
+                          <div className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                            sessionQuality.avg >= 75 ? 'bg-emerald-500/20 text-emerald-400' :
+                            sessionQuality.avg >= 50 ? 'bg-yellow-500/20 text-yellow-400' :
+                            'bg-red-500/20 text-red-400'
+                          }`} title={`Average prompt quality across ${sessionQuality.count} prompts`}>
+                            {sessionQuality.trend === 'up' ? '↑' : sessionQuality.trend === 'down' ? '↓' : '→'} {sessionQuality.avg}
+                          </div>
+                        )}
+                        {(orchIsRunning || streamingText.length > 0) && (
+                          <button
+                            type="button"
+                            onClick={handleStop}
+                            className="h-6 px-2 rounded font-medium text-[11px] bg-red/20 text-red border border-red/30 hover:bg-red/40 animate-pulse transition-colors whitespace-nowrap"
+                            title="Abort running agent"
+                          >
+                            ■ Stop
+                          </button>
+                        )}
                         <button
-                          onClick={handleStop}
-                          className="px-4 py-2 rounded font-medium text-sm bg-red/20 text-red border border-red/30 hover:bg-red/40 animate-pulse transition-colors"
-                          title="Abort running agent"
+                          type="button"
+                          onClick={orchSubmit}
+                          disabled={!orchInput.trim()}
+                          aria-label={orchIsRunning ? 'Queue message' : 'Send prompt'}
+                          className={`h-6 px-2.5 min-w-[32px] rounded font-semibold text-xs inline-flex items-center justify-center transition-colors shrink-0 ${
+                            orchIsRunning
+                              ? 'bg-yellow/85 text-base hover:bg-yellow disabled:opacity-40 disabled:cursor-not-allowed'
+                              : 'bg-mauve text-base hover:bg-mauve/85 disabled:opacity-40 disabled:cursor-not-allowed'
+                          }`}
+                          title={orchIsRunning ? 'Queue message (Enter)' : 'Send prompt (Enter)'}
                         >
-                          ■ Stop
+                          {orchIsRunning ? '⏎ Queue' : '▶'}
                         </button>
-                      )}
-                      <button
-                        onClick={orchSubmit}
-                        disabled={!orchInput.trim()}
-                        className={`flex-1 px-4 rounded font-medium text-sm transition-colors py-2 ${
-                          orchIsRunning
-                            ? 'bg-yellow/80 text-base hover:bg-yellow disabled:opacity-40 disabled:cursor-not-allowed'
-                            : 'bg-mauve text-base hover:bg-mauve/80 disabled:opacity-40 disabled:cursor-not-allowed'
-                        }`}
-                        title={orchIsRunning ? 'Queue message (agent is running)' : 'Send'}
-                      >
-                        {orchIsRunning ? '⏎ Queue' : '▶'}
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })()}
+                  );
+                })()}
+              </div>
             </div>
 
             {/* Inline Prompt Quality Indicator */}
@@ -4267,181 +4450,6 @@ useEffect(() => {
                 )}
               </div>
             )}
-
-            {/* Compact Run Options row — always surfaces danger overrides inline */}
-            {(() => {
-              const defaultMaxIter = agents.find((a) => a.id === activeAgent)?.maxIterations ?? 500;
-              const effectiveMaxIter = maxIterOverride !== null ? maxIterOverride : maxIterations;
-              const activeBadges = getComposerRunOptionBadges({
-                pathJailOverride,
-                secretRedactionEnabled,
-                autoApprove,
-                autoGitCommit,
-                browserVerify,
-                maxIterOverride,
-                defaultMaxIter,
-              });
-              const hasDangerOverride = activeBadges.some((b) => b.tone === 'danger');
-              return (
-                <div className="relative flex items-center gap-1.5 mt-1.5 flex-wrap">
-                  <button
-                    ref={runOptionsTriggerRef}
-                    type="button"
-                    onClick={() => setShowRunOptions((prev) => !prev)}
-                    aria-haspopup="dialog"
-                    aria-expanded={showRunOptions}
-                    className={`flex items-center gap-1 text-[10px] px-2 py-0.5 rounded border transition-colors ${
-                      showRunOptions
-                        ? 'bg-mauve/15 border-mauve/50 text-mauve'
-                        : hasDangerOverride
-                          ? 'bg-red/10 border-red/40 text-red hover:bg-red/15'
-                          : 'bg-surface0/60 border-surface1 text-subtext0 hover:text-text hover:border-surface2'
-                    }`}
-                    title="Configure run options (auto-approve, git commit, browser verify, path jail, secret redaction, max iterations)"
-                  >
-                    <span>⚙</span>
-                    <span>Run Options</span>
-                    <span className="text-[8px] opacity-70">{showRunOptions ? '▴' : '▾'}</span>
-                  </button>
-
-                  {activeBadges.map((badge) => (
-                    <button
-                      key={badge.id}
-                      type="button"
-                      onClick={() => setShowRunOptions(true)}
-                      title={badge.title}
-                      className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors ${
-                        badge.tone === 'danger'
-                          ? 'bg-red/15 border-red/50 text-red font-semibold hover:bg-red/25'
-                          : badge.tone === 'warn'
-                            ? 'bg-yellow/15 border-yellow/40 text-yellow hover:bg-yellow/25'
-                            : 'bg-surface0 border-surface1 text-subtext1 hover:border-surface2'
-                      }`}
-                    >
-                      {badge.label}
-                    </button>
-                  ))}
-
-                  {showRunOptions && (
-                    <div
-                      ref={runOptionsPopoverRef}
-                      role="dialog"
-                      aria-label="Run Options"
-                      className="absolute bottom-full left-0 mb-1.5 z-40 w-72 bg-mantle border border-surface1 rounded-lg shadow-2xl p-2.5 space-y-2"
-                    >
-                      <div className="flex items-center justify-between border-b border-surface0 pb-1">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-subtext0">
-                          Run Options
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowRunOptions(false)}
-                          className="text-[11px] text-subtext0 hover:text-text px-1"
-                          aria-label="Close run options"
-                        >
-                          ×
-                        </button>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <label className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors">
-                          <input
-                            type="checkbox"
-                            checked={autoGitCommit}
-                            onChange={e => setAutoGitCommit(e.target.checked)}
-                            className="accent-mauve"
-                          />
-                          Auto git commit &amp; push
-                        </label>
-                        <label className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors">
-                          <input
-                            type="checkbox"
-                            checked={browserVerify}
-                            onChange={e => setBrowserVerify(e.target.checked)}
-                            className="accent-mauve"
-                          />
-                          Verify with Browser
-                        </label>
-                        <label
-                          className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
-                          title="Bypass all tool approval gates — use with trusted agents only. Takes effect immediately, including for an agent that is already running."
-                        >
-                          <input
-                            type="checkbox"
-                            checked={autoApprove}
-                            onChange={e => {
-                              const enabled = e.target.checked;
-                              // setAutoApprove updates store state and calls orchestratorSetAutoApprove(enabled).
-                              setAutoApprove(enabled);
-                              // Switched on while a tool is waiting for approval: approve it, as the
-                              // toggle now says. (The running agent also re-reads the toggle for
-                              // its later tool calls.)
-                              if (enabled && pendingApprovals.length > 0) {
-                                for (const req of pendingApprovals) {
-                                  if (req.autoReleasable) {
-                                    respondApproval(req.approvalId, true);
-                                  }
-                                }
-                              }
-                            }}
-                            className="accent-red"
-                          />
-                          Auto-approve tools
-                        </label>
-                        <label
-                          className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
-                          title="⚠️ SECURITY RISK: Allow file tools to access paths outside working directory. Only enable for trusted environments."
-                        >
-                          <input
-                            type="checkbox"
-                            checked={pathJailOverride}
-                            onChange={async e => {
-                              await setPathJailOverride(e.target.checked);
-                            }}
-                            className="accent-red"
-                          />
-                          <span><span className="text-red">⚠️</span> Path Jail Override</span>
-                        </label>
-                        <label
-                          className="flex items-center gap-2 text-[11px] text-subtext0 cursor-pointer hover:text-text transition-colors"
-                          title="Mask API keys, tokens, and private keys in tool output, spill files, and stream events (recommended ON; toggle off only for local security/RE sessions — exports remain redacted)."
-                        >
-                          <input
-                            type="checkbox"
-                            checked={secretRedactionEnabled}
-                            onChange={async e => {
-                              await setSecretRedactionEnabled(e.target.checked);
-                            }}
-                            className="accent-green"
-                          />
-                          Redact secrets
-                        </label>
-                      </div>
-
-                      <div className="pt-1.5 border-t border-surface0 flex items-center justify-between gap-2 text-[11px] text-subtext0">
-                        <span>Max iterations</span>
-                        <div className="flex items-center gap-1.5">
-                          <NumberInput
-                            min={0}
-                            defaultValue={defaultMaxIter}
-                            value={effectiveMaxIter}
-                            onChange={v => {
-                              if (v === effectiveMaxIter) return;
-                              setMaxIterOverride(v);
-                            }}
-                            title="Max agent iterations (0 = unlimited)"
-                            className="w-20 bg-surface0 border border-surface1 rounded px-1.5 py-0.5 text-text outline-none focus:border-mauve text-[11px] text-center"
-                          />
-                          <span className="text-[10px] text-surface2" title="Set to 0 for unlimited steps">
-                            {effectiveMaxIter === 0 ? '∞' : '(0=∞)'}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
           </div>
 
           {/* Status bar */}
