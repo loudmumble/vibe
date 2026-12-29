@@ -3817,222 +3817,234 @@ useEffect(() => {
                     ? `Agent running… type to queue a follow-up`
                     : `Give the ${activeAgentInfo?.name ?? 'orchestrator'} a task, or type / for workflows\u2026`
                   }
-                  className="w-full bg-transparent px-3 pt-2 pb-1 text-sm text-text placeholder-subtext0 resize-none outline-none"
+                  className="w-full bg-transparent px-3 py-2 text-sm text-text placeholder-subtext0 resize-none outline-none"
                   rows={3}
                 />
-                {composerQuickButtons.length > 0 && (
-                  <div className="flex items-center justify-between gap-2 px-2 pb-1.5 pt-0.5">
-                    <div ref={workflowMenuRef} className="relative flex items-center gap-1">
-                      <button
-                        ref={workflowTriggerRef}
-                        type="button"
-                        disabled={orchIsRunning}
-                        onClick={() => {
-                          setShowWorkflowMenu((v) => !v);
-                          setShowTemplates(false);
-                          setSlashBrowseOpen(false);
-                        }}
-                        aria-haspopup="menu"
-                        aria-expanded={showWorkflowMenu}
-                        data-testid="composer-workflows-trigger"
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                          activeWorkflowPrefix
-                            ? 'bg-mauve/15 border-mauve/40 text-mauve font-medium'
-                            : showWorkflowMenu
-                              ? 'bg-surface1 border-mauve/50 text-mauve'
-                              : 'bg-mantle/80 border-surface1 text-subtext0 hover:text-mauve hover:border-mauve/50'
-                        }`}
-                        title="Choose a workflow mode (/plan, /goal, /review, /simplify)"
-                      >
-                        <span>{activeWorkflowPrefix ? `/${activeWorkflowPrefix}` : '/ Workflows'}</span>
-                        <span className="text-[9px] opacity-75">▾</span>
-                      </button>
-                      {activeWorkflowPrefix && !orchIsRunning && (
+              </div>
+              {(() => {
+                const workflowsAndTemplates = (
+                  <>
+                    {composerQuickButtons.length > 0 && (
+                      <div ref={workflowMenuRef} className="relative flex items-center gap-0.5">
                         <button
+                          ref={workflowTriggerRef}
                           type="button"
+                          disabled={orchIsRunning}
                           onClick={() => {
-                            setOrchInput(stripWorkflowPrefix(orchInput, composerQuickButtons));
-                            orchInputRef.current?.focus();
+                            setShowWorkflowMenu((v) => !v);
+                            setShowTemplates(false);
+                            setSlashBrowseOpen(false);
                           }}
-                          className="px-1 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
-                          title={`Clear /${activeWorkflowPrefix} prefix`}
-                          aria-label={`Clear /${activeWorkflowPrefix} prefix`}
+                          aria-haspopup="menu"
+                          aria-expanded={showWorkflowMenu}
+                          data-testid="composer-workflows-trigger"
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-mono border whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                            activeWorkflowPrefix
+                              ? 'bg-mauve/15 border-mauve/40 text-mauve font-medium'
+                              : showWorkflowMenu
+                                ? 'bg-surface1 border-mauve/50 text-mauve'
+                                : 'bg-surface1 border-transparent text-subtext0 hover:text-mauve hover:border-mauve/40'
+                          }`}
+                          title="Choose a workflow mode (/plan, /goal, /review, /simplify)"
                         >
-                          ✕
+                          <span>{activeWorkflowPrefix ? `/${activeWorkflowPrefix}` : '/ Workflows'}</span>
+                          <span className="text-[9px] opacity-75">▾</span>
                         </button>
-                      )}
-                      {showWorkflowMenu && !orchIsRunning && (
-                        <div
-                          role="menu"
-                          aria-label="Quick workflows"
-                          className="absolute left-0 bottom-full mb-1.5 w-80 bg-surface0 border border-surface2 rounded-lg shadow-xl z-50 overflow-hidden"
-                        >
-                          <div className="flex items-center justify-between px-3 py-1.5 bg-mantle border-b border-surface1 text-[10px] text-subtext0">
-                            <span className="font-semibold text-mauve">Workflows</span>
-                            <span>prefixes your prompt</span>
-                          </div>
-                          <div className="max-h-64 overflow-y-auto divide-y divide-surface1/40">
-                            {composerQuickButtons.map((item) => {
-                              const isActive = activeWorkflowPrefix?.toLowerCase() === item.name.toLowerCase();
-                              return (
-                                <button
-                                  key={`${item.kind}:${item.name}`}
-                                  type="button"
-                                  role="menuitem"
-                                  onClick={() => {
-                                    setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickButtons));
-                                    setShowWorkflowMenu(false);
-                                    setSlashBrowseOpen(false);
-                                    setSlashDismissed(true);
-                                    orchInputRef.current?.focus();
-                                  }}
-                                  className={`w-full text-left px-3 py-2 transition-colors ${
-                                    isActive ? 'bg-mauve/15' : 'hover:bg-surface1'
-                                  }`}
-                                >
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="font-mono text-[11px] font-semibold text-mauve">
-                                      /{item.name}
-                                    </span>
-                                    {item.kind === 'template' && item.source === 'builtin' && item.name.toLowerCase() === 'plan' && (
-                                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
-                                        read-only
-                                      </span>
-                                    )}
-                                    {item.hotkey && (
-                                      <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-surface1 text-subtext0 border border-surface2">
-                                        {item.hotkey}
-                                      </span>
-                                    )}
-                                    {isActive && (
-                                      <span className="ml-auto text-[10px] text-mauve font-semibold">✓</span>
-                                    )}
-                                  </div>
-                                  <div className="text-[10px] text-subtext0 mt-0.5 line-clamp-2">
-                                    {item.description}
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
+                        {activeWorkflowPrefix && !orchIsRunning && (
                           <button
                             type="button"
                             onClick={() => {
-                              setShowWorkflowMenu(false);
-                              setSlashBrowseOpen(true);
-                              setSlashDismissed(false);
-                              setSlashSelectedIdx(0);
+                              setOrchInput(stripWorkflowPrefix(orchInput, composerQuickButtons));
                               orchInputRef.current?.focus();
                             }}
-                            className="w-full text-left px-3 py-1.5 bg-mantle border-t border-surface1 text-[10px] text-subtext0 hover:text-mauve transition-colors flex items-center justify-between"
+                            className="px-1 py-0.5 rounded text-[10px] text-subtext0 hover:text-red transition-colors"
+                            title={`Clear /${activeWorkflowPrefix} prefix`}
+                            aria-label={`Clear /${activeWorkflowPrefix} prefix`}
                           >
-                            <span>Browse all slash commands…</span>
-                            <span className="font-mono text-overlay0">{allSlashCommands.length}</span>
+                            ✕
                           </button>
+                        )}
+                        {showWorkflowMenu && !orchIsRunning && (
+                          <div
+                            role="menu"
+                            aria-label="Quick workflows"
+                            className="absolute right-0 bottom-full mb-1.5 w-80 bg-surface0 border border-surface2 rounded-lg shadow-xl z-50 overflow-hidden"
+                          >
+                            <div className="flex items-center justify-between px-3 py-1.5 bg-mantle border-b border-surface1 text-[10px] text-subtext0">
+                              <span className="font-semibold text-mauve">Workflows</span>
+                              <span>prefixes your prompt</span>
+                            </div>
+                            <div className="max-h-64 overflow-y-auto divide-y divide-surface1/40">
+                              {composerQuickButtons.map((item) => {
+                                const isActive = activeWorkflowPrefix?.toLowerCase() === item.name.toLowerCase();
+                                return (
+                                  <button
+                                    key={`${item.kind}:${item.name}`}
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setOrchInput(applyWorkflowPrefix(orchInput, item.name, composerQuickButtons));
+                                      setShowWorkflowMenu(false);
+                                      setSlashBrowseOpen(false);
+                                      setSlashDismissed(true);
+                                      orchInputRef.current?.focus();
+                                    }}
+                                    className={`w-full text-left px-3 py-2 transition-colors ${
+                                      isActive ? 'bg-mauve/15' : 'hover:bg-surface1'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="font-mono text-[11px] font-semibold text-mauve">
+                                        /{item.name}
+                                      </span>
+                                      {item.kind === 'template' && item.source === 'builtin' && item.name.toLowerCase() === 'plan' && (
+                                        <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-yellow/15 text-yellow border border-yellow/30">
+                                          read-only
+                                        </span>
+                                      )}
+                                      {item.hotkey && (
+                                        <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-surface1 text-subtext0 border border-surface2">
+                                          {item.hotkey}
+                                        </span>
+                                      )}
+                                      {isActive && (
+                                        <span className="ml-auto text-[10px] text-mauve font-semibold">✓</span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] text-subtext0 mt-0.5 line-clamp-2">
+                                      {item.description}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowWorkflowMenu(false);
+                                setSlashBrowseOpen(true);
+                                setSlashDismissed(false);
+                                setSlashSelectedIdx(0);
+                                orchInputRef.current?.focus();
+                              }}
+                              className="w-full text-left px-3 py-1.5 bg-mantle border-t border-surface1 text-[10px] text-subtext0 hover:text-mauve transition-colors flex items-center justify-between"
+                            >
+                              <span>Browse all slash commands…</span>
+                              <span className="font-mono text-overlay0">{allSlashCommands.length}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {/* Templates dropdown */}
+                    <div ref={templatesRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowTemplates(!showTemplates);
+                          setShowWorkflowMenu(false);
+                        }}
+                        className="px-2 py-1 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text hover:bg-surface2 whitespace-nowrap transition-colors"
+                        title="Quick templates"
+                      >
+                        📋 Templates
+                      </button>
+                      {showTemplates && (
+                        <div className="absolute right-0 bottom-full mb-1 w-72 bg-surface0 border border-surface2 rounded-lg shadow-lg z-50 overflow-hidden">
+                          <div className="p-2 text-[10px] text-subtext0 font-semibold border-b border-surface1">Quick Templates</div>
+                          <div className="max-h-64 overflow-y-auto">
+                            {QUICK_TEMPLATES.map((t, idx) => (
+                              <button
+                                key={idx}
+                                onClick={() => { setOrchInput(t.prompt); setShowTemplates(false); }}
+                                className="w-full text-left px-3 py-2 text-[11px] text-text hover:bg-surface1 transition-colors border-b border-surface1/50 last:border-0"
+                              >
+                                <div className="font-semibold">{t.name}</div>
+                                <div className="text-[9px] text-subtext0 truncate mt-0.5">{t.prompt.slice(0, 60)}...</div>
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </div>
-                    <span className="hidden sm:inline text-[10px] text-overlay0 select-none">
-                      Type <span className="font-mono">/</span> for all commands · <span className="font-mono">Enter</span> to send
-                    </span>
-                  </div>
-                )}
-              </div>
-              <div className="flex flex-col gap-1 self-end">
-                {activeEngine === 'pi' && (
-                  <Skydive
-                    key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
-                    model={activeModelName}
-                    provider={activeModelProvider}
-                    draft={orchInput}
-                    blocked={orchIsRunning || activeEngine !== 'pi' || Boolean(orchImages.length || orchAttachments.length)}
-                    fill={text => {
-                      setOrchInput(text);
-                      setSlashDismissed(true);
-                      orchInputRef.current?.focus();
-                    }}
-                    submit={async (text, id, speech) => {
-                      const state = useOrchestratorStore.getState();
-                      if (state.activeSessionId !== activeSessionId) return false;
-                      if (state.isRunning || state.activeEngine !== 'pi') {
-                        setOrchInput(text);
-                        return false;
-                      }
-                      setSlashDismissed(true);
-                      setOrchInput('');
-                      userScrolledRef.current = false;
-                      const sent = await sendMessageToAgent(text.trim(), undefined, undefined, { id, speech })
-                        .catch(() => false);
-                      if (sent) promptHistory.addToHistory(text.trim());
-                      else if (useOrchestratorStore.getState().activeSessionId === activeSessionId) {
-                        setOrchInput(current => current ? text + '\n\n' + current : text);
-                      }
-                      return sent;
-                    }}
-                  />
-                )}
-                {/* Session Quality Badge */}
-                {sessionQuality && (
-                  <div className={`px-2 py-1 rounded text-[10px] font-mono ${
-                    sessionQuality.avg >= 75 ? 'bg-emerald-500/20 text-emerald-400' :
-                    sessionQuality.avg >= 50 ? 'bg-yellow-500/20 text-yellow-400' :
-                    'bg-red-500/20 text-red-400'
-                  }`} title={`Average prompt quality across ${sessionQuality.count} prompts`}>
-                    {sessionQuality.trend === 'up' ? '↑' : sessionQuality.trend === 'down' ? '↓' : '→'} {sessionQuality.avg}
-                  </div>
-                )}
-                {/* Templates dropdown */}
-                <div ref={templatesRef} className="relative">
-                  <button
-                    onClick={() => {
-                      setShowTemplates(!showTemplates);
-                      setShowWorkflowMenu(false);
-                    }}
-                    className="px-2 py-1 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text hover:bg-surface2 transition-colors"
-                    title="Quick templates"
-                  >
-                    📋 Templates
-                  </button>
-                  {showTemplates && (
-                    <div className="absolute right-0 bottom-full mb-1 w-72 bg-surface0 border border-surface2 rounded-lg shadow-lg z-50 overflow-hidden">
-                      <div className="p-2 text-[10px] text-subtext0 font-semibold border-b border-surface1">Quick Templates</div>
-                      <div className="max-h-64 overflow-y-auto">
-                        {QUICK_TEMPLATES.map((t, idx) => (
-                          <button
-                            key={idx}
-                            onClick={() => { setOrchInput(t.prompt); setShowTemplates(false); }}
-                            className="w-full text-left px-3 py-2 text-[11px] text-text hover:bg-surface1 transition-colors border-b border-surface1/50 last:border-0"
-                          >
-                            <div className="font-semibold">{t.name}</div>
-                            <div className="text-[9px] text-subtext0 truncate mt-0.5">{t.prompt.slice(0, 60)}...</div>
-                          </button>
-                        ))}
+                  </>
+                );
+
+                return (
+                  <div className="flex flex-col items-stretch gap-1.5 self-end shrink-0">
+                    {activeEngine === 'pi' ? (
+                      <Skydive
+                        key={JSON.stringify([activeSessionId, activeAgent, activeModelProvider, activeModelName])}
+                        model={activeModelName}
+                        provider={activeModelProvider}
+                        draft={orchInput}
+                        blocked={orchIsRunning || activeEngine !== 'pi' || Boolean(orchImages.length || orchAttachments.length)}
+                        secondaryTrailing={workflowsAndTemplates}
+                        fill={text => {
+                          setOrchInput(text);
+                          setSlashDismissed(true);
+                          orchInputRef.current?.focus();
+                        }}
+                        submit={async (text, id, speech) => {
+                          const state = useOrchestratorStore.getState();
+                          if (state.activeSessionId !== activeSessionId) return false;
+                          if (state.isRunning || state.activeEngine !== 'pi') {
+                            setOrchInput(text);
+                            return false;
+                          }
+                          setSlashDismissed(true);
+                          setOrchInput('');
+                          userScrolledRef.current = false;
+                          const sent = await sendMessageToAgent(text.trim(), undefined, undefined, { id, speech })
+                            .catch(() => false);
+                          if (sent) promptHistory.addToHistory(text.trim());
+                          else if (useOrchestratorStore.getState().activeSessionId === activeSessionId) {
+                            setOrchInput(current => current ? text + '\n\n' + current : text);
+                          }
+                          return sent;
+                        }}
+                      />
+                    ) : (
+                      <div className="flex items-center justify-end gap-1.5">
+                        {workflowsAndTemplates}
                       </div>
+                    )}
+                    <div className="flex items-center justify-end gap-1.5">
+                      {/* Session Quality Badge */}
+                      {sessionQuality && (
+                        <div className={`px-2 py-1 rounded text-[10px] font-mono ${
+                          sessionQuality.avg >= 75 ? 'bg-emerald-500/20 text-emerald-400' :
+                          sessionQuality.avg >= 50 ? 'bg-yellow-500/20 text-yellow-400' :
+                          'bg-red-500/20 text-red-400'
+                        }`} title={`Average prompt quality across ${sessionQuality.count} prompts`}>
+                          {sessionQuality.trend === 'up' ? '↑' : sessionQuality.trend === 'down' ? '↓' : '→'} {sessionQuality.avg}
+                        </div>
+                      )}
+                      {(orchIsRunning || streamingText.length > 0) && (
+                        <button
+                          onClick={handleStop}
+                          className="px-4 py-2 rounded font-medium text-sm bg-red/20 text-red border border-red/30 hover:bg-red/40 animate-pulse transition-colors"
+                          title="Abort running agent"
+                        >
+                          ■ Stop
+                        </button>
+                      )}
+                      <button
+                        onClick={orchSubmit}
+                        disabled={!orchInput.trim()}
+                        className={`flex-1 px-4 rounded font-medium text-sm transition-colors py-2 ${
+                          orchIsRunning
+                            ? 'bg-yellow/80 text-base hover:bg-yellow disabled:opacity-40 disabled:cursor-not-allowed'
+                            : 'bg-mauve text-base hover:bg-mauve/80 disabled:opacity-40 disabled:cursor-not-allowed'
+                        }`}
+                        title={orchIsRunning ? 'Queue message (agent is running)' : 'Send'}
+                      >
+                        {orchIsRunning ? '⏎ Queue' : '▶'}
+                      </button>
                     </div>
-                  )}
-                </div>
-                {(orchIsRunning || streamingText.length > 0) && (
-                  <button
-                    onClick={handleStop}
-                    className="px-4 py-2 rounded font-medium text-sm bg-red/20 text-red border border-red/30 hover:bg-red/40 animate-pulse transition-colors"
-                    title="Abort running agent"
-                  >
-                    ■ Stop
-                  </button>
-                )}
-                <button
-                  onClick={orchSubmit}
-                  disabled={!orchInput.trim()}
-                  className={`px-4 rounded font-medium text-sm transition-colors py-2 ${
-                    orchIsRunning
-                      ? 'bg-yellow/80 text-base hover:bg-yellow disabled:opacity-40 disabled:cursor-not-allowed'
-                      : 'bg-mauve text-base hover:bg-mauve/80 disabled:opacity-40 disabled:cursor-not-allowed'
-                  }`}
-                  title={orchIsRunning ? 'Queue message (agent is running)' : 'Send'}
-                >
-                  {orchIsRunning ? '⏎ Queue' : '▶'}
-                </button>
-              </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Inline Prompt Quality Indicator */}

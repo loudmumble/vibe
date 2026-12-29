@@ -7,6 +7,7 @@ interface Props {
   model: string;
   draft: string;
   blocked: boolean;
+  secondaryTrailing?: React.ReactNode;
   fill: (text: string) => void;
   submit: (text: string, id: string, speech: string) => Promise<boolean>;
 }
@@ -187,34 +188,43 @@ export function Skydive(props: Props) {
     } catch (err) { fail(c, err); }
   }
 
+  const showCheckCompatibility = local && !checked && !available;
+
   return (
-    <div className="flex flex-col items-end gap-1 text-[10px] text-subtext0">
-      {!checked && <PromptDictation onTranscript={speech =>
-        latest.current.fill(appendDictation(latest.current.draft, speech))} />}
-      {checked && <button type="button" className="rounded bg-surface1 px-2 py-1 text-text"
-        disabled={blocked || phase === 'starting' || phase === 'finishing'}
-        onClick={() => active.current ? void finish(active.current) : void start(false)}>
-        {phase === 'recording' ? 'Stop mic' : busy ? 'Processing…' : 'Dictate'}
-      </button>}
-      {busy && <button type="button" onClick={() => { cancel(); setPhase('idle'); }}>Cancel</button>}
-      <div className="group/skydive relative" tabIndex={available && !blocked ? -1 : 0}
-        aria-describedby={tipId} title={tip}>
-        <label className="flex items-center gap-1">
-          <input type="checkbox" className="accent-mauve" aria-describedby={tipId}
-            disabled={busy || !available || (blocked && !checked)} checked={checked}
-            onChange={e => setChecked(e.target.checked)} />Skydive
-        </label>
-        <span role="tooltip" id={tipId}
-          className="pointer-events-none absolute right-0 bottom-full z-30 mb-1 hidden w-56 rounded border border-surface1 bg-mantle p-2 text-text group-hover/skydive:block group-focus-within/skydive:block">
-          {tip}
-        </span>
+    <div className="flex flex-col items-start gap-1 text-[10px] text-subtext0">
+      <div className="flex items-center gap-2">
+        {!checked && <PromptDictation onTranscript={speech =>
+          latest.current.fill(appendDictation(latest.current.draft, speech))} />}
+        {checked && <button type="button" className="rounded bg-surface1 px-2 py-1 text-text whitespace-nowrap"
+          disabled={blocked || phase === 'starting' || phase === 'finishing'}
+          onClick={() => active.current ? void finish(active.current) : void start(false)}>
+          {phase === 'recording' ? 'Stop mic' : busy ? 'Processing…' : 'Dictate'}
+        </button>}
+        <div className="group/skydive relative" tabIndex={available && !blocked ? -1 : 0}
+          aria-describedby={tipId} title={tip}>
+          <label className="flex items-center gap-1 whitespace-nowrap cursor-pointer">
+            <input type="checkbox" className="accent-mauve" aria-describedby={tipId}
+              disabled={busy || !available || (blocked && !checked)} checked={checked}
+              onChange={e => setChecked(e.target.checked)} />Skydive
+          </label>
+          <span role="tooltip" id={tipId}
+            className="pointer-events-none absolute right-0 bottom-full z-30 mb-1 hidden w-56 rounded border border-surface1 bg-mantle p-2 text-text group-hover/skydive:block group-focus-within/skydive:block">
+            {tip}
+          </span>
+        </div>
+        {busy && <button type="button" className="hover:text-text whitespace-nowrap" onClick={() => { cancel(); setPhase('idle'); }}>Cancel</button>}
       </div>
-      {local && !checked && !available && (
-        <button type="button" disabled={busy || blocked} className="text-mauve" onClick={() => void start(true)}>
-          {phase === 'checking' ? 'Checking…' : 'Check compatibility'}
-        </button>
+      {(showCheckCompatibility || props.secondaryTrailing) && (
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {showCheckCompatibility && (
+            <button type="button" disabled={busy || blocked} className="text-mauve hover:underline whitespace-nowrap" onClick={() => void start(true)}>
+              {phase === 'checking' ? 'Checking…' : 'Check compatibility'}
+            </button>
+          )}
+          {props.secondaryTrailing}
+        </div>
       )}
-      {error && <div role="alert" className="max-w-48 text-red break-words">{error}</div>}
+      {error && <div role="alert" className="max-w-56 text-red break-words">{error}</div>}
     </div>
   );
 }
