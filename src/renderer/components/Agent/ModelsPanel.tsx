@@ -85,7 +85,9 @@ const ModelsPanel: React.FC = () => {
     dualModelEnabled,
     setDualModelEnabled,
     tierModel1,
+    tierProvider1,
     tierModel2,
+    tierProvider2,
     setDualModelConfig,
     singleGpuParallelEnabled,
     setSingleGpuParallelEnabled,
@@ -779,16 +781,62 @@ const ModelsPanel: React.FC = () => {
             <span className="text-xs text-subtext0">{gpuRoutingOpen ? '\u25B2' : '\u25BC'}</span>
           </button>
 
-          {gpuRoutingOpen && (
+          {gpuRoutingOpen && (() => {
+            const activeLocalEndpoints =
+              providers.find((p) => p.id === 'local_endpoint')?.localEndpoints?.filter((e) => e.enabled) ?? [];
+            const encodeTierValue = (provider: string, model: string): string => {
+              if (!model) return '';
+              const matched = provider
+                ? providerModels.find((m) => m.id === model && m.provider === provider)
+                : providerModels.find((m) => m.id === model);
+              const resolvedProv = matched?.provider || provider;
+              return resolvedProv ? `${resolvedProv}::${model}` : model;
+            };
+            const decodeTierValue = (raw: string): { provider?: string; model: string } => {
+              if (!raw) return { provider: undefined, model: '' };
+              const sep = raw.indexOf('::');
+              if (sep > 0) {
+                return { provider: raw.slice(0, sep), model: raw.slice(sep + 2) };
+              }
+              return { provider: undefined, model: raw };
+            };
+            const renderTierOptions = () =>
+              Object.entries(
+                providerModels.reduce<Record<string, typeof providerModels>>((acc, m) => {
+                  const groupLabel =
+                    m.provider === 'local_endpoint' && m.metadata?.endpointName
+                      ? `Local Endpoint · ${m.metadata.endpointName}`
+                      : m.provider;
+                  (acc[groupLabel] ??= []).push(m);
+                  return acc;
+                }, {}),
+              ).map(([group, models]) => (
+                <optgroup key={group} label={group}>
+                  {models.map((m) => (
+                    <option key={`${m.provider}::${m.id}`} value={`${m.provider}::${m.id}`}>
+                      {m.displayName || m.id}
+                    </option>
+                  ))}
+                </optgroup>
+              ));
+            const tier1Val = encodeTierValue(tierProvider1, tierModel1);
+            const tier2Val = encodeTierValue(tierProvider2, tierModel2);
+
+            return (
             <div className="space-y-4">
               <p className="text-[10px] text-subtext0">
-                Route different model tiers to different GPUs, or load two models simultaneously on a single GPU.
+                Route different model tiers across multiple local devices, separate GPUs, or two models simultaneously on a single GPU.
                 {detectedGpuCount > 0 && (
                   <span className="ml-1 text-green font-medium">Detected: {detectedGpuCount} GPU{detectedGpuCount > 1 ? 's' : ''}</span>
                 )}
+                {activeLocalEndpoints.length > 0 && (
+                  <span className="ml-1.5 text-mauve font-medium">
+                    · +{activeLocalEndpoints.length} local endpoint{activeLocalEndpoints.length === 1 ? '' : 's'}
+                  </span>
+                )}
               </p>
 
-              {/* ── Dual-GPU Mode ──────────────────────────────────────────── */}
+              {/* ── Dual-GPU / Multi-Device Mode ───────────────────────────── */}
               <div className={`rounded border p-3 space-y-2 ${dualModelEnabled ? 'border-mauve/40 bg-mauve/5' : 'border-surface1 bg-surface0/30'}`}>
                 <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
@@ -797,52 +845,56 @@ const ModelsPanel: React.FC = () => {
                     onChange={() => {
                       const next = !dualModelEnabled;
                       setDualModelEnabled(next);
-                      // Disabling dual-GPU also disables single-GPU parallel (it depends on tier routing)
+                      // Disabling dual-model also disables single-GPU parallel (it depends on tier routing)
                       if (!next && singleGpuParallelEnabled) setSingleGpuParallelEnabled(false);
                     }}
                     className="accent-mauve"
                   />
-                  <span className="text-xs font-semibold text-text">Dual Model Tier Routing</span>
+                  <span className="text-xs font-semibold text-text">Dual Model Tier Routing (Multi-Device / Dual-GPU)</span>
                 </label>
                 <p className="text-[10px] text-subtext0 pl-5">
-                  Routes heavy/light model tiers per phase for delegated sub-agents and the Legacy engine only — NOT the default Pi orchestrator turn (single-model by design).
-                  On a single GPU it is suppressed by default to avoid VRAM eviction; enable Single-GPU Parallel below to actually route.
-                  Provider behavior: Ollama swaps models on demand; llama.cpp server mode keeps its one loaded model (no hot-swap); llama.cpp binary mode loads per request.
+                  Routes Planning &amp; Review (Tier 1) and Building &amp; Execution (Tier 2) across Pi, delegated sub-agents, and Legacy.
+                  When Tier 1 and Tier 2 reside on different local endpoints (e.g. primary <span className="font-mono">llama-server</span> + a second device in Settings → Providers → Local Endpoints), both run concurrently with zero VRAM swap.
+                  On a single GPU sharing one endpoint, enable Single-GPU Parallel below.
                 </p>
                 {dualModelEnabled && (
                   <div className="pl-5 space-y-2">
                     <div>
-                      <label className="text-[10px] text-subtext0 block mb-0.5">GPU 1 -- Planning &amp; Review (Tier 1)</label>
+                      <label className="text-[10px] text-subtext0 block mb-0.5">Tier 1 — Planning &amp; Review (Primary / Device 1)</label>
                       <select
-                        value={tierModel1}
-                        onChange={(e) => setDualModelConfig({ tier1Model: e.target.value, tier2Model: tierModel2 })}
+                        value={tier1Val}
+                        onChange={(e) => {
+                          const next = decodeTierValue(e.target.value);
+                          setDualModelConfig({
+                            tier1Model: next.model,
+                            tier1Provider: next.provider,
+                            tier2Model: tierModel2,
+                            tier2Provider: tierProvider2 || undefined,
+                          });
+                        }}
                         className="input text-xs py-0.5 w-full"
                       >
                         <option value="">Auto (best available)</option>
-                        {Object.entries(providerModels.reduce<Record<string, typeof providerModels>>((acc, m) => {
-                          (acc[m.provider] ??= []).push(m); return acc;
-                        }, {})).map(([prov, models]) => (
-                          <optgroup key={prov} label={prov}>
-                            {models.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}</option>)}
-                          </optgroup>
-                        ))}
+                        {renderTierOptions()}
                       </select>
                     </div>
                     <div>
-                      <label className="text-[10px] text-subtext0 block mb-0.5">GPU 2 -- Building &amp; Execution (Tier 2)</label>
+                      <label className="text-[10px] text-subtext0 block mb-0.5">Tier 2 — Building &amp; Execution (Secondary / Device 2)</label>
                       <select
-                        value={tierModel2}
-                        onChange={(e) => setDualModelConfig({ tier1Model: tierModel1, tier2Model: e.target.value })}
+                        value={tier2Val}
+                        onChange={(e) => {
+                          const next = decodeTierValue(e.target.value);
+                          setDualModelConfig({
+                            tier1Model: tierModel1,
+                            tier1Provider: tierProvider1 || undefined,
+                            tier2Model: next.model,
+                            tier2Provider: next.provider,
+                          });
+                        }}
                         className="input text-xs py-0.5 w-full"
                       >
                         <option value="">Auto (best available)</option>
-                        {Object.entries(providerModels.reduce<Record<string, typeof providerModels>>((acc, m) => {
-                          (acc[m.provider] ??= []).push(m); return acc;
-                        }, {})).map(([prov, models]) => (
-                          <optgroup key={prov} label={prov}>
-                            {models.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}</option>)}
-                          </optgroup>
-                        ))}
+                        {renderTierOptions()}
                       </select>
                     </div>
                   </div>
@@ -868,42 +920,46 @@ const ModelsPanel: React.FC = () => {
                 </label>
                 <p className="text-[10px] text-subtext0 pl-5">
                   Loads two models on ONE GPU (KV-cache quantization + OLLAMA_MAX_LOADED_MODELS=2) — VRAM-dependent; on 24 GB only viable for small enough model pairs.
-                  Bypasses the single-GPU swap guard and auto-enables Dual Model tier routing (above). Effective for Ollama and llama.cpp binary mode; llama.cpp server mode still serves its single loaded model.
+                  Not needed when Tier 1 and Tier 2 live on separate local endpoints.
                 </p>
                 {singleGpuParallelEnabled && (
                   <div className="pl-5 space-y-3">
                     <div>
                       <label className="text-[10px] text-subtext0 block mb-0.5">Primary Model (Planning &amp; Review)</label>
                       <select
-                        value={tierModel1}
-                        onChange={(e) => setDualModelConfig({ tier1Model: e.target.value, tier2Model: tierModel2 })}
+                        value={tier1Val}
+                        onChange={(e) => {
+                          const next = decodeTierValue(e.target.value);
+                          setDualModelConfig({
+                            tier1Model: next.model,
+                            tier1Provider: next.provider,
+                            tier2Model: tierModel2,
+                            tier2Provider: tierProvider2 || undefined,
+                          });
+                        }}
                         className="input text-xs py-0.5 w-full"
                       >
                         <option value="">Auto (best available)</option>
-                        {Object.entries(providerModels.reduce<Record<string, typeof providerModels>>((acc, m) => {
-                          (acc[m.provider] ??= []).push(m); return acc;
-                        }, {})).map(([prov, models]) => (
-                          <optgroup key={prov} label={prov}>
-                            {models.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}</option>)}
-                          </optgroup>
-                        ))}
+                        {renderTierOptions()}
                       </select>
                     </div>
                     <div>
                       <label className="text-[10px] text-subtext0 block mb-0.5">Secondary Model (Building &amp; Execution)</label>
                       <select
-                        value={tierModel2}
-                        onChange={(e) => setDualModelConfig({ tier1Model: tierModel1, tier2Model: e.target.value })}
+                        value={tier2Val}
+                        onChange={(e) => {
+                          const next = decodeTierValue(e.target.value);
+                          setDualModelConfig({
+                            tier1Model: tierModel1,
+                            tier1Provider: tierProvider1 || undefined,
+                            tier2Model: next.model,
+                            tier2Provider: next.provider,
+                          });
+                        }}
                         className="input text-xs py-0.5 w-full"
                       >
                         <option value="">Auto (best available)</option>
-                        {Object.entries(providerModels.reduce<Record<string, typeof providerModels>>((acc, m) => {
-                          (acc[m.provider] ??= []).push(m); return acc;
-                        }, {})).map(([prov, models]) => (
-                          <optgroup key={prov} label={prov}>
-                            {models.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}</option>)}
-                          </optgroup>
-                        ))}
+                        {renderTierOptions()}
                       </select>
                     </div>
 
@@ -1006,7 +1062,8 @@ const ModelsPanel: React.FC = () => {
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
 
 {/* ── 4. Local — Advanced ───────────────────────────────────────────── */}

@@ -112,6 +112,7 @@ import { checkpointManager } from '../checkpoint-manager';
 import type { UndoManager } from '../undo-manager';
 import type { PassiveOptimizer, PassiveToolCall } from '../passive-optimizer';
 import { localInferenceScheduler } from '../local-inference-scheduler';
+import { resolveLocalEndpointKey } from '../providers/local-endpoints';
 import { SessionSpendTracker } from '../pricing-table';
 
 
@@ -1785,6 +1786,7 @@ export class PiAgentLoop {
       slotId: this.parallelSlotId ?? this.sessionManager.getSessionId(),
       provider: provider.id,
       model,
+      endpointKey: resolveLocalEndpointKey(provider.id, model, settings),
       singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
       maxLocalParallelSlots: settings.ollamaParallelSlots,
       maxLoadedModels:

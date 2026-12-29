@@ -83,6 +83,7 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from '../local-inference-scheduler';
+import { resolveLocalEndpointKey } from '../providers/local-endpoints';
 import { getGstackDirective, detectModelTier } from '../gstack-directives';
 import type { UndoManager } from '../undo-manager';
 import type { PassiveOptimizer } from '../passive-optimizer';
@@ -1059,6 +1060,7 @@ export class LegacyAgentLoop {
           slotId: this.parallelSlotId ?? this.sessionManager.getSessionId(),
           provider: providerId,
           model,
+          endpointKey: resolveLocalEndpointKey(providerId, model, settings),
           singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
           maxLocalParallelSlots: settings.ollamaParallelSlots,
           maxLoadedModels:

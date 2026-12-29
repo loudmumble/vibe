@@ -16,6 +16,7 @@ import { basename } from 'path';
 import { Readable } from 'stream';
 import type { AgentId, ModelAssignment, ExecutionPhase, ModelTier, TierRoutingConfig, PhaseCalibration, RoutingCalibrationData, CalibrationStatus } from './types';
 import type { ProviderModelInfo, ProviderId } from './providers/types';
+import { resolveLocalEndpointKey } from './providers/local-endpoint-utils';
 import { ProviderRegistry } from './providers/registry';
 import { getCustomAgentDefinitions } from './custom-personas';
 import type { MojoDojoBridge } from './mojodojo-bridge';
@@ -341,27 +342,57 @@ export class ModelManager {
     return [...this.customModels];
   }
 
-  setTierModelOverrides(tier1Model: string | null, tier2Model: string | null): void {
+  setTierModelOverrides(
+    tier1Model: string | null,
+    tier2Model: string | null,
+    tier1Provider?: ProviderId | null,
+    tier2Provider?: ProviderId | null,
+  ): void {
     const allModels = this.registry.getAllModels();
     if (tier1Model) {
-      const m = allModels.find((x) => x.id === tier1Model);
-      if (m) this.tierModelOverrides.tier1 = { provider: m.provider, model: m.id };
+      const m = tier1Provider
+        ? allModels.find((x) => x.id === tier1Model && x.provider === tier1Provider)
+        : allModels.find((x) => x.id === tier1Model);
+      if (m) {
+        this.tierModelOverrides.tier1 = { provider: m.provider, model: m.id };
+      } else if (tier1Provider) {
+        // Persist explicit provider/model override even if endpoint catalog hasn't finished probing yet.
+        this.tierModelOverrides.tier1 = { provider: tier1Provider, model: tier1Model };
+      }
     } else {
       delete this.tierModelOverrides.tier1;
     }
     if (tier2Model) {
-      const m = allModels.find((x) => x.id === tier2Model);
-      if (m) this.tierModelOverrides.tier2 = { provider: m.provider, model: m.id };
+      const m = tier2Provider
+        ? allModels.find((x) => x.id === tier2Model && x.provider === tier2Provider)
+        : allModels.find((x) => x.id === tier2Model);
+      if (m) {
+        this.tierModelOverrides.tier2 = { provider: m.provider, model: m.id };
+      } else if (tier2Provider) {
+        this.tierModelOverrides.tier2 = { provider: tier2Provider, model: tier2Model };
+      }
     } else {
       delete this.tierModelOverrides.tier2;
     }
-    log.info('[ModelManager] Tier overrides set: tier1=' + (tier1Model ?? 'auto') + ' tier2=' + (tier2Model ?? 'auto'));
+    log.info(
+      '[ModelManager] Tier overrides set: tier1=' +
+        (this.tierModelOverrides.tier1 ? `${this.tierModelOverrides.tier1.provider}/${this.tierModelOverrides.tier1.model}` : 'auto') +
+        ' tier2=' +
+        (this.tierModelOverrides.tier2 ? `${this.tierModelOverrides.tier2.provider}/${this.tierModelOverrides.tier2.model}` : 'auto'),
+    );
   }
 
-  getTierModelOverrides(): { tier1Model: string; tier2Model: string } {
+  getTierModelOverrides(): {
+    tier1Model: string;
+    tier2Model: string;
+    tier1Provider?: ProviderId;
+    tier2Provider?: ProviderId;
+  } {
     return {
       tier1Model: this.tierModelOverrides.tier1?.model ?? '',
       tier2Model: this.tierModelOverrides.tier2?.model ?? '',
+      ...(this.tierModelOverrides.tier1?.provider ? { tier1Provider: this.tierModelOverrides.tier1.provider } : {}),
+      ...(this.tierModelOverrides.tier2?.provider ? { tier2Provider: this.tierModelOverrides.tier2.provider } : {}),
     };
   }
 
@@ -1141,23 +1172,42 @@ export class ModelManager {
     const resolved = this.resolveModelForTier(tier, agentId, phase);
     if (!resolved) return null;
 
-    // Single-GPU guard: if tier routing would switch to a DIFFERENT local model (Ollama or LlamaCpp),
-    // fall back to the agent's primary model to avoid a full VRAM eviction cycle.
-    // On a single GPU, loading model B evicts model A — costing 1-3 minutes per swap.
-    // On multi-GPU systems, allow the switch — different models can run concurrently.
-    // Allow tier 2 model swap if single-GPU parallel mode is enabled
+    // Single-GPU guard: if tier routing would switch to a DIFFERENT local model on the SAME
+    // local endpoint/GPU, fall back to the agent's primary model to avoid a full VRAM eviction
+    // cycle (1-3 minutes per swap).
+    // Allowed when:
+    //  - Multi-GPU detected (detectedGpuCount > 1), OR
+    //  - Single-GPU parallel mode is enabled, OR
+    //  - Primary and Tier 2 reside on DIFFERENT local device endpoints (e.g. primary localhost:9931
+    //    vs second device 192.168.1.50:9931 or second local port 127.0.0.1:9932) — zero VRAM swap!
     const settings = this.registry.getSettings();
-    const isLocalProvider = resolved.provider === 'ollama' || resolved.provider === 'llamacpp';
+    const isLocalProvider =
+      resolved.provider === 'ollama' ||
+      resolved.provider === 'llamacpp' ||
+      resolved.provider === 'local_endpoint';
     if (isLocalProvider && tier === 2 && this.detectedGpuCount <= 1 && !settings.singleGpuParallelEnabled) {
       const primaryAssignment = this.getAssignment(agentId);
-      const primaryIsLocal = primaryAssignment && (primaryAssignment.provider === 'ollama' || primaryAssignment.provider === 'llamacpp');
+      const primaryIsLocal =
+        primaryAssignment &&
+        (primaryAssignment.provider === 'ollama' ||
+          primaryAssignment.provider === 'llamacpp' ||
+          primaryAssignment.provider === 'local_endpoint');
       if (primaryIsLocal) {
-        // Compare FULL model names — Ollama treats different tags as different
-        // models (qwen3.5:latest vs qwen3.5:9b each require full VRAM reload)
-        if (primaryAssignment.modelName !== resolved.model) {
+        const primaryBucket = resolveLocalEndpointKey(
+          primaryAssignment.provider,
+          primaryAssignment.modelName,
+          settings,
+        );
+        const resolvedBucket = resolveLocalEndpointKey(
+          resolved.provider,
+          resolved.model,
+          settings,
+        );
+        // Compare FULL model names only when both live on the same endpoint bucket.
+        if (primaryBucket === resolvedBucket && primaryAssignment.modelName !== resolved.model) {
           log.info(
             '[ModelManager] Single-GPU guard: tier 2 resolved to "' + resolved.model +
-            '" but primary is "' + primaryAssignment.modelName +
+            '" on same endpoint (' + resolvedBucket + ') as primary "' + primaryAssignment.modelName +
             '" — staying on primary to avoid VRAM model swap',
           );
           return {

@@ -784,7 +784,7 @@ export interface ElectronAPI {
   memoryMcpStop:                   ()                                   => Promise<{ success: boolean; running: boolean }>;
   memoryMcpStatus:                 ()                                   => Promise<{ success: boolean; running: boolean; pid?: number | null }>;
   orchestratorSetDualModel:        (enabled: boolean)                    => Promise<IpcResult>;
-  orchestratorSetDualModelConfig:  (config: { tier1Model: string; tier2Model: string }) => Promise<IpcResult>;
+  orchestratorSetDualModelConfig:  (config: { tier1Model: string; tier2Model: string; tier1Provider?: string; tier2Provider?: string }) => Promise<IpcResult>;
   orchestratorSetSingleGpuParallel: (enabled: boolean)                  => Promise<IpcResult>;
   orchestratorSetMaxLoadedModels:  (count: number)                       => Promise<IpcResult>;
   orchestratorSetRalphLoop:        (enabled: boolean)                    => Promise<IpcResult>;
@@ -954,6 +954,7 @@ export interface ElectronAPI {
   orchestratorProviders:          ()                                                    => Promise<IpcResult>;
   orchestratorConfigureProvider:  (providerId: string, update: Record<string, unknown>) => Promise<IpcResult & { baseUrl?: string; modelCount?: number; persisted?: boolean; authError?: string; discoveryError?: string; superseded?: boolean }>;
   orchestratorProviderSettings:   (action: string, settings?: ProviderSettingsData | Record<string, unknown>) => Promise<IpcResult>;
+  orchestratorTestLocalEndpoint:  (endpoint: LocalEndpointConfig | Record<string, unknown>) => Promise<LocalEndpointTestResult>;
   orchestratorSetAgentOverride:   (agentId: string, providerId: string, modelId: string) => Promise<IpcResult>;
   orchestratorRemoveAgentOverride: (agentId: string)                                    => Promise<IpcResult>;
   orchestratorSetDefaultProvider: (providerId: string, modelId: string)                  => Promise<IpcResult>;
@@ -1513,7 +1514,56 @@ export interface OrchestratorStreamData {
 
 // ─── Provider Types ──────────────────────────────────────────────────────────
 
-export type ProviderId = 'ollama' | 'anthropic' | 'openai' | 'google' | 'openrouter' | 'llamacpp';
+export type ProviderId =
+  | 'ollama'
+  | 'anthropic'
+  | 'openai'
+  | 'google'
+  | 'openrouter'
+  | 'llamacpp'
+  | 'local_endpoint';
+
+export type LocalEndpointProtocol = 'llamacpp' | 'ollama';
+
+export interface LocalEndpointConfig {
+  id: string;
+  name: string;
+  protocol: LocalEndpointProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  enabled: boolean;
+  contextSize?: number;
+  defaultModel?: string;
+}
+
+export interface LocalEndpointInfo {
+  id: string;
+  name: string;
+  protocol: LocalEndpointProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  enabled: boolean;
+  contextSize?: number;
+  defaultModel?: string;
+}
+
+export interface LocalEndpointTestResult {
+  success: boolean;
+  online?: boolean;
+  latencyMs?: number;
+  normalizedUrl?: string;
+  models?: Array<{
+    id: string;
+    displayName: string;
+    provider: string;
+    contextLength: number;
+    supportsTools: boolean;
+    supportsThinking: boolean;
+    endpointId?: string;
+    endpointName?: string;
+  }>;
+  error?: string;
+}
 
 export interface ProviderInfo {
   id: ProviderId;
@@ -1531,6 +1581,8 @@ export interface ProviderInfo {
   llamacppContextSize?: number;
   llamacppModelsDir?: string;
   llamacppArgs?: string[];
+  /** Named multi-device local endpoints returned when pid === 'local_endpoint' */
+  localEndpoints?: LocalEndpointInfo[];
 }
 
 export interface OrchestratorProvidersResponse {
@@ -1560,6 +1612,7 @@ export interface ProviderConfigUpdate {
     modelsDir?: string;
     flashAttention?: boolean;
   };
+  localEndpoints?: LocalEndpointConfig[];
 }
 
 export interface ProviderSettingsData {

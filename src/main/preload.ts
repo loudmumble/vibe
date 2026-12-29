@@ -338,7 +338,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   memoryMcpStop:                ()                               => ipcRenderer.invoke('orchestrator:memory-mcp-stop'),
   memoryMcpStatus:              ()                               => ipcRenderer.invoke('orchestrator:memory-mcp-status'),
   orchestratorSetDualModel:    (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-dual-model', enabled),
-  orchestratorSetDualModelConfig: (config: { tier1Model: string; tier2Model: string }) => ipcRenderer.invoke('orchestrator:set-dual-model-config', config),
+  orchestratorSetDualModelConfig: (config: { tier1Model: string; tier2Model: string; tier1Provider?: string; tier2Provider?: string }) => ipcRenderer.invoke('orchestrator:set-dual-model-config', config),
   orchestratorSetSingleGpuParallel: (enabled: boolean)         => ipcRenderer.invoke('orchestrator:set-single-gpu-parallel', enabled),
   orchestratorSetMaxLoadedModels:   (count: number)            => ipcRenderer.invoke('orchestrator:set-max-loaded-models', count),
   orchestratorSetRalphLoop:   (enabled: boolean)               => ipcRenderer.invoke('orchestrator:set-ralph-loop', enabled),
@@ -438,6 +438,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   orchestratorProviders:          ()                                              => ipcRenderer.invoke('orchestrator:providers'),
   orchestratorConfigureProvider:  (providerId: string, update: Record<string, unknown>) => ipcRenderer.invoke('orchestrator:configure-provider', providerId, update),
   orchestratorProviderSettings:   (action: string, settings?: Record<string, unknown>) => ipcRenderer.invoke('orchestrator:provider-settings', action, settings),
+  orchestratorTestLocalEndpoint:  (endpoint: Record<string, unknown>)                  => ipcRenderer.invoke('orchestrator:local-endpoints:test', endpoint),
 
   // ─── Provider/Persona Management (HardwareOptimizationPanel / PersonaEditorModal) ──
   providersList:        ()                                                              => ipcRenderer.invoke('providers:list'),

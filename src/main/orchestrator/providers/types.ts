@@ -11,10 +11,17 @@
 
 // ─── Provider Identity ──────────────────────────────────────────────────────
 
-export type ProviderId = 'ollama' | 'anthropic' | 'openai' | 'google' | 'openrouter' | 'llamacpp';
+export type ProviderId =
+  | 'ollama'
+  | 'anthropic'
+  | 'openai'
+  | 'google'
+  | 'openrouter'
+  | 'llamacpp'
+  | 'local_endpoint';
 
 export const ALL_PROVIDER_IDS: readonly ProviderId[] = [
-  'ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp',
+  'ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp', 'local_endpoint',
 ] as const;
 
 export const PROVIDER_DISPLAY_NAMES: Record<ProviderId, string> = {
@@ -24,7 +31,38 @@ export const PROVIDER_DISPLAY_NAMES: Record<ProviderId, string> = {
   google: 'Google (Gemini / Antigravity)',
   openrouter: 'OpenRouter (Multi-Model)',
   llamacpp: 'llama.cpp (Local)',
+  local_endpoint: 'Local Endpoints (Multi-Device)',
 };
+
+// ─── Named Multi-Device Local Endpoints ─────────────────────────────────────
+
+export type LocalEndpointProtocol = 'llamacpp' | 'ollama';
+
+export interface LocalEndpointConfig {
+  /** Stable unique identifier (lowercase slug, e.g. "mac-studio", "gpu-rig-2") */
+  id: string;
+
+  /** Human-friendly label shown in model pickers (e.g. "Mac Studio M4", "RTX 5090 Box") */
+  name: string;
+
+  /** Wire protocol: 'llamacpp' (llama-server / OpenAI-compatible) or 'ollama' */
+  protocol: LocalEndpointProtocol;
+
+  /** Server base URL (e.g. "http://192.168.1.50:9931" or "http://127.0.0.1:8081") */
+  baseUrl: string;
+
+  /** Optional API key / Bearer token */
+  apiKey?: string;
+
+  /** Whether this endpoint is active */
+  enabled: boolean;
+
+  /** Optional context window override in tokens */
+  contextSize?: number;
+
+  /** Optional default model ID on this endpoint */
+  defaultModel?: string;
+}
 
 // ─── Provider Configuration ─────────────────────────────────────────────────
 
@@ -46,6 +84,9 @@ export interface ProviderConfig {
 
   /** llama.cpp specific configuration */
   llamacpp?: LlamaCppConfig;
+
+  /** Additional named local endpoints (stored on providers.local_endpoint) */
+  localEndpoints?: LocalEndpointConfig[];
 }
 
 export interface GoogleProviderConfig {
@@ -417,6 +458,12 @@ export interface ProviderModelInfo {
 
   /** Additional metadata (parameter size, quantization, etc.) */
   metadata: Record<string, string>;
+
+  /** Named local endpoint ID when served by the `local_endpoint` provider */
+  endpointId?: string;
+
+  /** Named local endpoint display label when served by the `local_endpoint` provider */
+  endpointName?: string;
 }
 
 // ─── Unified Tool Definition ────────────────────────────────────────────────

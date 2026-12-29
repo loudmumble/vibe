@@ -23,6 +23,32 @@ export function providerEndpointError(config: ProviderConfig): string | undefine
   if ((config.id === 'anthropic' || config.id === 'google' || config.id === 'openrouter') && config.baseUrl?.trim()) {
     return credentialTransportError(config.baseUrl);
   }
+  if (config.id === 'local_endpoint' && Array.isArray(config.localEndpoints)) {
+    const seenIds = new Set<string>();
+    for (const ep of config.localEndpoints) {
+      const id = (ep?.id ?? '').trim();
+      if (!id || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(id)) {
+        return `Invalid local endpoint ID "${id || '(empty)'}". Use lowercase letters, digits, hyphens, or underscores.`;
+      }
+      if (seenIds.has(id)) {
+        return `Duplicate local endpoint ID "${id}".`;
+      }
+      seenIds.add(id);
+      if (ep.protocol !== 'llamacpp' && ep.protocol !== 'ollama') {
+        return `Invalid protocol "${String(ep.protocol)}" for local endpoint "${ep.name || id}".`;
+      }
+      const normalized = ep.protocol === 'ollama'
+        ? normalizeOllamaEndpoint(ep.baseUrl)
+        : normalizeLlamaCppUrl(ep.baseUrl);
+      if (!normalized) {
+        return `Invalid URL "${ep.baseUrl}" for local endpoint "${ep.name || id}". Enter a host or an HTTP(S) URL.`;
+      }
+      if (ep.protocol === 'ollama' && ep.apiKey?.trim()) {
+        const transportErr = credentialTransportError(normalized);
+        if (transportErr) return `${ep.name || id}: ${transportErr}`;
+      }
+    }
+  }
 }
 
 export function bestFitOllamaUrl(current: ProviderConfig, requested: string): string {

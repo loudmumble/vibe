@@ -28,6 +28,7 @@ import { OpenAIProvider } from './openai';
 import { GoogleProvider } from './google';
 import { OpenRouterProvider } from './openrouter';
 import { LlamaCppProvider } from './llamacpp';
+import { LocalEndpointsProvider } from './local-endpoints';
 import { GPUPoolRouter } from './gpu-pool-router';
 
 // ─── Default Settings ───────────────────────────────────────────────────────
@@ -59,6 +60,11 @@ export function createDefaultProviderSettings(): ProviderSettings {
           args: [],
           contextSize: 32768,
         },
+      },
+      local_endpoint: {
+        id: 'local_endpoint',
+        enabled: false,
+        localEndpoints: [],
       },
     },
     agentModelOverrides: {},
@@ -205,6 +211,13 @@ export class ProviderRegistry {
             if (acct?.accessToken) secrets.push(acct.accessToken);
           }
         }
+        if (Array.isArray(conf.localEndpoints)) {
+          for (const ep of conf.localEndpoints) {
+            if (typeof ep?.apiKey === 'string' && ep.apiKey.trim()) {
+              secrets.push(ep.apiKey.trim());
+            }
+          }
+        }
       }
     }
     setRuntimeSecretValues(secrets);
@@ -217,6 +230,7 @@ export class ProviderRegistry {
     this.providers.set('google', new GoogleProvider());
     this.providers.set('openrouter', new OpenRouterProvider());
     this.providers.set('llamacpp', new LlamaCppProvider());
+    this.providers.set('local_endpoint', new LocalEndpointsProvider());
 
     for (const providerId of ALL_PROVIDER_IDS) {
       const config = this.settings.providers[providerId];

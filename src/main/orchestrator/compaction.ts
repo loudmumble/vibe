@@ -22,6 +22,7 @@ import log from 'electron-log';
 import { getAgent } from './agents';
 import { hooksEngine } from './hooks-engine';
 import { isLocalInferenceProvider, localInferenceScheduler } from './local-inference-scheduler';
+import { resolveLocalEndpointKey } from './providers/local-endpoint-utils';
 import type { SessionManager } from './session-manager';
 import type { ModelManager } from './model-manager';
 import type { ProviderRegistry } from './providers/registry';
@@ -905,6 +906,7 @@ export class ContextCompactor {
           slotId: `compaction:${requestId}`,
           provider: assignment.provider,
           model: assignment.modelName,
+          endpointKey: resolveLocalEndpointKey(assignment.provider, assignment.modelName, settings),
           singleGpuParallelEnabled: settings?.singleGpuParallelEnabled,
           maxLocalParallelSlots: settings?.ollamaParallelSlots,
           maxLoadedModels: settings?.ollamaMaxLoadedModels,

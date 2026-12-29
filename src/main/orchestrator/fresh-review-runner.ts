@@ -20,6 +20,7 @@ import type { ProviderRegistry } from './providers/registry';
 import type { AutoAuditorConfig } from './auditor-types';
 import { normalizeAutoAuditorConfig } from './auto-auditor';
 import { isLocalInferenceProvider, localInferenceScheduler } from './local-inference-scheduler';
+import { resolveLocalEndpointKey } from './providers/local-endpoints';
 import { redactSecrets } from './secret-redactor';
 
 const execFileAsync = promisify(execFile);
@@ -701,6 +702,7 @@ export async function runFreshReview(
           slotId: `fresh-review:${Date.now()}`,
           provider: providerId,
           model,
+          endpointKey: resolveLocalEndpointKey(providerId, model, settings),
           singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
           maxLocalParallelSlots: settings.ollamaParallelSlots,
           maxLoadedModels:

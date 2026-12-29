@@ -69,6 +69,7 @@ import {
   isLocalInferenceProvider,
   localInferenceScheduler,
 } from '../local-inference-scheduler';
+import { resolveLocalEndpointKey } from '../providers/local-endpoints';
 import { getGstackDirective, detectModelTier } from '../gstack-directives';
 import type { UndoManager } from '../undo-manager';
 import type { PassiveOptimizer } from '../passive-optimizer';
@@ -927,6 +928,7 @@ export class MythosAgentLoop {
           slotId: this.parallelSlotId ?? this.sessionManager.getSessionId(),
           provider: reasoningProviderId,
           model,
+          endpointKey: resolveLocalEndpointKey(reasoningProviderId, model, settings),
           singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
           maxLocalParallelSlots: settings.ollamaParallelSlots,
           maxLoadedModels:
@@ -1175,6 +1177,7 @@ export class MythosAgentLoop {
           slotId: this.parallelSlotId ?? this.sessionManager.getSessionId(),
           provider: finalProviderId,
           model,
+          endpointKey: resolveLocalEndpointKey(finalProviderId, model, settings),
           singleGpuParallelEnabled: settings.singleGpuParallelEnabled,
           maxLocalParallelSlots: settings.ollamaParallelSlots,
           maxLoadedModels:

@@ -18,6 +18,7 @@ import { McpSettingsPanel } from './McpSettingsPanel';
 import { RemoteSshPanel } from './RemoteSshPanel';
 import { ComfyUISettingsSection, type ComfyUISettingsHandle } from './ComfyUISettingsSection';
 import { GoalWorkflowSettingsSection } from './GoalWorkflowSettingsSection';
+import { LocalEndpointsSettingsSection } from './LocalEndpointsSettingsSection';
 import {
   CATPPUCCIN_THEMES,
   PRESET_ACCENT_COLORS,
@@ -87,6 +88,7 @@ const DEFAULT_PROVIDER_STATE: Record<ProviderId, ProviderLocalState> = {
   google: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: true, geminiApiKey: '' },
   openrouter: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: false, geminiApiKey: '' },
   llamacpp: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: 'http://localhost:11435', googleUseAntigravity: false, geminiApiKey: '', mode: 'server', argsText: '', contextSize: 32768, modelsDir: '', flashAttention: true },
+  local_endpoint: { enabled: false, apiKey: '', hasApiKey: false, clearApiKey: false, baseUrl: '', googleUseAntigravity: false, geminiApiKey: '' },
 };
 
 const PROVIDER_IDS: ProviderId[] = ['ollama', 'anthropic', 'openai', 'google', 'openrouter', 'llamacpp'];
@@ -98,6 +100,7 @@ const PROVIDER_ICONS: Record<ProviderId, string> = {
   google: '\u{1F310}',
   openrouter: '\u{1F504}',
   llamacpp: '\u{1F4BB}',
+  local_endpoint: '\u{1F5A5}\u{FE0F}',
 };
 
 const SettingsPanel: React.FC = () => {
@@ -1173,6 +1176,9 @@ const SettingsPanel: React.FC = () => {
               );
             })}
           </div>
+
+          {/* ── Named Multi-Device Local Endpoints ──────────────────────────── */}
+          <LocalEndpointsSettingsSection />
 
           {/* ── Ollama Server Reference ─────────────────────────────────────── */}
           {providerState.ollama.enabled && (
