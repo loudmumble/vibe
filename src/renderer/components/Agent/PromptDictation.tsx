@@ -153,10 +153,10 @@ export function PromptDictation({ onTranscript }: { onTranscript: (text: string)
 
   const label = phase === 'recording' ? 'Stop recording' : 'Dictate prompt';
   return (
-    <div className="flex flex-col items-end gap-1">
+    <div className="relative inline-flex items-center gap-1">
       <button
         type="button"
-        className="px-2 py-1 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text disabled:opacity-50"
+        className="px-1.5 py-0.5 rounded text-[10px] bg-surface1 text-subtext0 hover:text-text disabled:opacity-50 whitespace-nowrap"
         title={label}
         aria-label={label}
         aria-pressed={phase === 'recording'}
@@ -166,12 +166,12 @@ export function PromptDictation({ onTranscript }: { onTranscript: (text: string)
         {phase === 'recording' ? 'Stop mic' : 'Dictate'}
       </button>
       {phase !== 'idle' && (
-        <span className="text-[10px] text-subtext0" role="status">
-          {phase === 'starting' ? 'Opening microphone…' : phase === 'recording' ? 'Recording…' : 'Transcribing…'}
+        <span className="text-[10px] text-subtext0 whitespace-nowrap" role="status">
+          {phase === 'starting' ? 'Opening…' : phase === 'recording' ? 'Recording…' : 'Transcribing…'}
         </span>
       )}
       {error && (
-        <div className="absolute right-0 bottom-full mb-1 max-w-72 rounded border border-surface2 bg-surface0 px-2 py-1 text-xs text-subtext0" role="alert">
+        <div className="absolute left-0 bottom-full mb-1 w-64 rounded border border-surface2 bg-surface0 px-2 py-1 text-xs text-subtext0 z-50 shadow-lg" role="alert">
           {error}
         </div>
       )}

@@ -1,7 +1,3 @@
-export const PINNED_RIGHT_TABS_STORAGE_KEY = 'vibe_pinned_right_tabs_v1';
-export const MAX_PINNED_RIGHT_TABS = 6;
-export const DEFAULT_PINNED_RIGHT_TABS: readonly string[] = ['agent', 'media', 'git', 'settings'];
-
 export interface QuickPickerModelInput {
   id: string;
   name?: string;
@@ -40,95 +36,9 @@ export interface ComposerRunOptionBadge {
 }
 
 /**
- * Filter, deduplicate, and cap a raw list of pinned right-panel tab IDs.
- */
-export function sanitizePinnedTabs(
-  raw: unknown,
-  validIds: ReadonlySet<string>,
-  max: number = MAX_PINNED_RIGHT_TABS,
-): string[] {
-  if (!Array.isArray(raw) || max <= 0) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    if (!validIds.has(item) || seen.has(item)) continue;
-    seen.add(item);
-    out.push(item);
-    if (out.length >= max) break;
-  }
-  return out;
-}
-
-/**
- * Load persisted pinned right-panel tab IDs from storage.
- * - Missing key -> returns sanitized defaults.
- * - Explicit empty array ("[]") -> respects the user's choice and returns [].
- * - Corrupt JSON or storage error -> safely falls back to sanitized defaults.
- */
-export function loadPinnedRightTabs(
-  storage: Pick<Storage, 'getItem'> | null | undefined,
-  validIds: ReadonlySet<string>,
-  defaults: readonly string[] = DEFAULT_PINNED_RIGHT_TABS,
-  max: number = MAX_PINNED_RIGHT_TABS,
-): string[] {
-  const fallback = sanitizePinnedTabs([...defaults], validIds, max);
-  if (!storage) return fallback;
-  try {
-    const raw = storage.getItem(PINNED_RIGHT_TABS_STORAGE_KEY);
-    if (raw === null) return fallback;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return fallback;
-    return sanitizePinnedTabs(parsed, validIds, max);
-  } catch {
-    return fallback;
-  }
-}
-
-export function savePinnedRightTabs(
-  storage: Pick<Storage, 'setItem'> | null | undefined,
-  tabs: readonly string[],
-): void {
-  if (!storage) return;
-  try {
-    storage.setItem(PINNED_RIGHT_TABS_STORAGE_KEY, JSON.stringify(tabs));
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
-}
-
-/**
- * Toggle a right-panel tab in the pinned list while enforcing validity and cap.
- */
-export function togglePinnedRightTab(
-  current: readonly string[],
-  tabId: string,
-  validIds: ReadonlySet<string>,
-  max: number = MAX_PINNED_RIGHT_TABS,
-): { next: string[]; action: 'pinned' | 'unpinned' | 'ignored' } {
-  const sanitized = sanitizePinnedTabs([...current], validIds, max);
-  if (!validIds.has(tabId)) {
-    return { next: sanitized, action: 'ignored' };
-  }
-  if (sanitized.includes(tabId)) {
-    return {
-      next: sanitized.filter((id) => id !== tabId),
-      action: 'unpinned',
-    };
-  }
-  if (sanitized.length >= max) {
-    return { next: sanitized, action: 'ignored' };
-  }
-  return {
-    next: [...sanitized, tabId],
-    action: 'pinned',
-  };
-}
-
-/**
  * Group available provider models for the 1-click Orchestrator header model picker.
- * Supports optional multi-token search filtering and endpoint sub-grouping when
- * `metadata.endpointName` is present (e.g. named local endpoints).
+ * Supports multi-token search filtering and endpoint sub-grouping when
+ * `metadata.endpointName` is present (named local endpoints).
  */
 export function groupModelsForQuickPicker<T extends QuickPickerModelInput>(
   models: readonly T[],
@@ -176,8 +86,8 @@ export function groupModelsForQuickPicker<T extends QuickPickerModelInput>(
 }
 
 /**
- * Derive always-visible footer badges for the compacted Composer Run Options control.
- * Security-critical overrides (Path Jail Override ON, Secret Redaction OFF) are ALWAYS
+ * Derive always-visible inline badges for active non-default Composer Run Options.
+ * Security-critical overrides (Path Jail Override ON, Secret Redaction OFF) are always
  * surfaced as prominent danger badges so unsafe states are never hidden inside a popover.
  */
 export function getComposerRunOptionBadges(opts: ComposerRunOptionInput): ComposerRunOptionBadge[] {

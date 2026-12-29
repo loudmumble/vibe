@@ -994,7 +994,7 @@ export interface ElectronAPI {
   orchestratorBenchmarkDelete:   (runId: string)                                           => Promise<IpcResult>;
   orchestratorBenchmarkExportTraining: (runId: string)                                      => Promise<IpcResult>;
   orchestratorBenchmarkExportMojodojo: (runId: string, mojoUrl?: string)                    => Promise<IpcResult>;
-  detectTools:                   ()                                                        => Promise<IpcResult>;
+  detectTools:                   ()                                                        => Promise<Omit<IpcResult, 'tools'> & { tools?: Record<string, { found: boolean; path: string | null }> }>;
 
   // ─── Meta-Harness ────────────────────────────────────────────────────────
   metaHarnessStart:   (config: Record<string, unknown>)                    => Promise<IpcResult>;

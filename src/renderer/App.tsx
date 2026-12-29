@@ -27,12 +27,6 @@ import { useOrchestratorStore, selectIsOrchestratorActive } from './stores/orche
 import WalkthroughOverlay from './components/Walkthrough/WalkthroughOverlay';
 import { FirstRunSetup } from './components/Setup/FirstRunSetup';
 import { applyThemeToDocument } from './utils/theme';
-import {
-  loadPinnedRightTabs,
-  savePinnedRightTabs,
-  togglePinnedRightTab,
-  MAX_PINNED_RIGHT_TABS,
-} from './utils/workspacePinnedTabs';
 // Lazy panel imports — only loaded when first activated
 const CodeEditor         = lazy(() => import('./components/Editor/CodeEditor'));
 const AIPanel            = lazy(() => import('./components/AI/AIPanel'));
@@ -148,8 +142,6 @@ const RIGHT_TABS: { id: RightPanel; label: string; icon: string }[] = [
   { id: 'calendar',   label: 'Calendar',   icon: '📅' },
   { id: 'archmentor', label: 'Arch Mentor', icon: '🏛️' },
 ];
-
-const VALID_RIGHT_TAB_IDS = new Set<string>(RIGHT_TABS.map(t => t.id));
 
 // Grouped tab layout for the right panel header — 4 independent groups, no dropdowns
 const RIGHT_TAB_GROUPS: { label: string; ids: RightPanel[] }[] = [
@@ -369,20 +361,6 @@ const App: React.FC = () => {
     setRightPanel(panel);
     rightPanelRef.current = panel;
     setShowRight(true);
-  }, []);
-
-  // Pinned favorite right-panel tabs for 1-click access from the titlebar
-  const [pinnedRightTabs, setPinnedRightTabs] = useState<RightPanel[]>(() =>
-    loadPinnedRightTabs(window.localStorage, VALID_RIGHT_TAB_IDS) as RightPanel[],
-  );
-
-  const handleTogglePinRightTab = useCallback((panel: RightPanel) => {
-    setPinnedRightTabs((prev) => {
-      const { next, action } = togglePinnedRightTab(prev, panel, VALID_RIGHT_TAB_IDS);
-      if (action === 'ignored') return prev;
-      savePinnedRightTabs(window.localStorage, next);
-      return next as RightPanel[];
-    });
   }, []);
 
   // Remember the last child tab visited per parent group, so clicking a parent
@@ -911,40 +889,10 @@ const App: React.FC = () => {
           )}
         </div>
 
-        {/* Pin active tab & Close button */}
-        <div className="flex items-center gap-1 ml-auto flex-shrink-0">
-          {tab && (() => {
-            const isPinned = pinnedRightTabs.includes(tab.id);
-            const atCap = !isPinned && pinnedRightTabs.length >= MAX_PINNED_RIGHT_TABS;
-            return (
-              <button
-                type="button"
-                onClick={() => handleTogglePinRightTab(tab.id)}
-                disabled={atCap}
-                aria-pressed={isPinned}
-                className={`px-1.5 py-0.5 text-xs rounded transition-colors ${
-                  isPinned
-                    ? 'text-mauve bg-mauve/10 hover:bg-mauve/20'
-                    : atCap
-                      ? 'text-overlay0/50 cursor-not-allowed'
-                      : 'text-subtext0 hover:text-text hover:bg-surface0/40'
-                }`}
-                title={
-                  isPinned
-                    ? `Unpin "${tab.label}" from quick-access bar`
-                    : atCap
-                      ? `Up to ${MAX_PINNED_RIGHT_TABS} pinned tabs — unpin one first`
-                      : `Pin "${tab.label}" to quick-access bar`
-                }
-              >
-                {isPinned ? '★' : '☆'}
-              </button>
-            );
-          })()}
-          {onClose && (
-            <button onClick={onClose} className="text-subtext0 hover:text-text text-sm px-2" title="Hide panel">×</button>
-          )}
-        </div>
+        {/* Close button */}
+        {onClose && (
+          <button onClick={onClose} className="text-subtext0 hover:text-text text-sm px-2 ml-auto">×</button>
+        )}
       </div>
     );
   };
@@ -1387,40 +1335,6 @@ const App: React.FC = () => {
                 </button>
               );
             })}
-
-            {/* Pinned favorite right-panel tabs — 1-click cross-group shortcuts */}
-            {pinnedRightTabs.length > 0 && (
-              <div
-                className="hidden md:flex items-center gap-0.5 pl-2 ml-1 border-l border-surface1/60 self-center flex-shrink-0"
-                style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
-                aria-label="Pinned quick-access panels"
-              >
-                {pinnedRightTabs.map((id) => {
-                  const pinnedTab = RIGHT_TABS.find((t) => t.id === id);
-                  if (!pinnedTab) return null;
-                  const isActive = showRight && rightPanel === pinnedTab.id;
-                  return (
-                    <button
-                      key={pinnedTab.id}
-                      type="button"
-                      onClick={() => switchRightPanel(pinnedTab.id)}
-                      title={`Open ${pinnedTab.label} (pinned)`}
-                      className={`relative flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                        isActive
-                          ? 'bg-mauve/15 text-mauve border border-mauve/30'
-                          : 'text-subtext0 hover:text-text hover:bg-surface0/40 border border-transparent'
-                      }`}
-                    >
-                      <PanelIcon id={pinnedTab.id} fallback={pinnedTab.icon} size={13} />
-                      <span className="hidden xl:inline">{pinnedTab.label}</span>
-                      {pinnedTab.id === 'agent' && isOrchestratorActive && !isActive && (
-                        <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--vibe-accent)' }} />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
 
             <div className="flex-1 min-w-4" style={{ WebkitAppRegion: 'drag' } as React.CSSProperties} />
 
