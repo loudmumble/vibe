@@ -2,7 +2,6 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { VibeIcon } from '../VibeIcon';
 import { APP_VERSION } from '../../version';
-import type { MobileServerConfig } from '../../../main/mobile-server-config';
 import NumberInput from '../common/NumberInput';
 import { useEditorStore, type UserSnippet } from '../../stores/editorStore';
 import { useAIStore, type PromptCategory } from '../../stores/aiStore';
@@ -15,7 +14,7 @@ import TerminalSettingsPanel from './TerminalSettingsPanel';
 import { AccountsSettingsPanel } from './AccountsSettingsPanel';
 import { PermissionsSettingsPanel } from './PermissionsSettingsPanel';
 import { McpSettingsPanel } from './McpSettingsPanel';
-import { RemoteSshPanel } from './RemoteSshPanel';
+import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { ComfyUISettingsSection, type ComfyUISettingsHandle } from './ComfyUISettingsSection';
 import { GoalWorkflowSettingsSection } from './GoalWorkflowSettingsSection';
 import { LocalEndpointsSettingsSection } from './LocalEndpointsSettingsSection';
@@ -643,43 +642,12 @@ const SettingsPanel: React.FC = () => {
     }));
   };
 
-  // ── Mobile bridge config (Settings → Mobile) ────────────────────────────────
-  const [mobileCfg, setMobileCfg] = useState<MobileServerConfig | null>(null);
-  const [mobileApiPort, setMobileApiPort] = useState('3101');
-  const [mobileWsPort, setMobileWsPort] = useState('3100');
-  const [mobileStatus, setMobileStatus] = useState<{ running: boolean; host: string; apiPort: number; wsPort: number; hasToken: boolean } | null>(null);
-  const [mobileLanUrls, setMobileLanUrls] = useState<string[]>([]);
-  const [mobileBusy, setMobileBusy] = useState(false);
-
+  const [remoteRunning, setRemoteRunning] = useState(false);
   useEffect(() => {
-    window.electronAPI.mobileGetConfig().then((r) => {
-      if (r.success) {
-        setMobileCfg(r.config ?? null);
-        if (r.config) {
-          setMobileApiPort(String(r.config.apiPort));
-          setMobileWsPort(String(r.config.wsPort));
-        }
-        setMobileStatus(r.status ?? null);
-        setMobileLanUrls(r.lanUrls ?? []);
-      }
+    window.electronAPI.remoteGetState?.().then((r) => {
+      if (r?.success) setRemoteRunning(Boolean(r.running && r.enabled));
     }).catch(() => { /* ignore */ });
-  }, []);
-
-  const applyMobile = async (partial: Partial<MobileServerConfig>) => {
-    setMobileBusy(true);
-    try {
-      const r = await window.electronAPI.mobileSetConfig(partial);
-      if (r.success) {
-        setMobileCfg(r.config ?? null);
-        if (r.config) {
-          setMobileApiPort(String(r.config.apiPort));
-          setMobileWsPort(String(r.config.wsPort));
-        }
-        setMobileStatus(r.status ?? null);
-        setMobileLanUrls(r.lanUrls ?? []);
-      }
-    } finally { setMobileBusy(false); }
-  };
+  }, [activeTab]);
 
   const activeCategoryId: SettingsCategoryId = LEGACY_TAB_TO_CATEGORY[activeTab] ?? 'ai';
   const activeCategory =
@@ -789,10 +757,10 @@ const SettingsPanel: React.FC = () => {
                           {configuredProviderCount}
                         </span>
                       )}
-                      {cat.id === 'integrations' && mobileStatus?.running && (
+                      {cat.id === 'integrations' && remoteRunning && (
                         <span
                           className="w-2 h-2 rounded-full bg-green shrink-0"
-                          title="Mobile companion server running"
+                          title="Remote Access active"
                         />
                       )}
                     </div>
@@ -2156,8 +2124,8 @@ const SettingsPanel: React.FC = () => {
         {activeTab === 'mcp' && (
           <McpSettingsPanel />
         )}
-        {activeTab === 'remote' && (
-          <RemoteSshPanel />
+        {(activeTab === 'remote' || activeTab === 'mobile') && (
+          <RemoteAccessPanel />
         )}
 
         {activeTab === 'security' && <>
@@ -2216,51 +2184,6 @@ const SettingsPanel: React.FC = () => {
             </div>
           </div>
         </>}
-
-        {activeTab === 'mobile' && (
-          <div className="panel p-4 space-y-4 text-sm">
-            <div>
-              <h2 className="text-base font-bold text-mauve mb-1">Vibe Mobile</h2>
-              <p className="text-xs text-subtext0">Connect the Vibe Mobile app to this desktop. Everything is configured here -- no terminal or launch flags needed.</p>
-            </div>
-            {!mobileCfg ? <p className="text-xs text-subtext0">Loading...</p> : (<>
-              <label className="flex items-center justify-between gap-3">
-                <span><span className="font-medium text-text">Enable mobile bridge</span><br /><span className="text-xs text-subtext0">Runs the local API the mobile app connects to.</span></span>
-                <input type="checkbox" checked={mobileCfg.enabled} disabled={mobileBusy} onChange={(e) => applyMobile({ enabled: e.target.checked })} />
-              </label>
-              <label className="flex items-center justify-between gap-3">
-                <span><span className="font-medium text-text">Expose on local network (LAN)</span><br /><span className="text-xs text-subtext0">Required for your phone to reach it. Off = localhost only.</span></span>
-                <input type="checkbox" checked={mobileCfg.exposeLan} disabled={mobileBusy || !mobileCfg.enabled} onChange={(e) => applyMobile({ exposeLan: e.target.checked })} />
-              </label>
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="font-medium text-text">Access token</span>
-                  <button className="btn-secondary text-xs px-2 py-0.5" disabled={mobileBusy} onClick={async () => { const r = await window.electronAPI.mobileGenerateToken(); if (r.success && r.token) applyMobile({ token: r.token }); }}>Generate</button>
-                </div>
-                <input type="text" readOnly value={mobileCfg.token || '(none -- auto-generated when LAN is enabled)'} onFocus={(e) => e.currentTarget.select()} className="w-full bg-surface0 text-text text-xs font-mono rounded p-2 border border-surface1" />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="text-xs"><span className="text-subtext0">API port</span><input type="number" value={mobileApiPort} disabled={mobileBusy} onChange={(e) => setMobileApiPort(e.target.value)} onBlur={() => { const p = parseInt(mobileApiPort, 10) || 3101; if (p !== mobileCfg.apiPort) void applyMobile({ apiPort: p }); }} className="w-full bg-surface0 text-text rounded p-1.5 border border-surface1 mt-0.5" /></label>
-                <label className="text-xs"><span className="text-subtext0">WS port</span><input type="number" value={mobileWsPort} disabled={mobileBusy} onChange={(e) => setMobileWsPort(e.target.value)} onBlur={() => { const p = parseInt(mobileWsPort, 10) || 3100; if (p !== mobileCfg.wsPort) void applyMobile({ wsPort: p }); }} className="w-full bg-surface0 text-text rounded p-1.5 border border-surface1 mt-0.5" /></label>
-              </div>
-              <div className="rounded border border-surface1 bg-surface0/40 p-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className={'w-2 h-2 rounded-full ' + (mobileStatus?.running ? 'bg-green' : 'bg-overlay0')} />
-                  <span className="text-text">{mobileStatus?.running ? `Running on ${mobileStatus.host}:${mobileStatus.apiPort}` : 'Stopped'}</span>
-                </div>
-                {mobileCfg.enabled && mobileCfg.exposeLan && mobileLanUrls.length > 0 && (
-                  <div className="mt-2">
-                    <p className="text-subtext0 mb-1">On your phone (Vibe Mobile {'>'} Connection), enter:</p>
-                    {mobileLanUrls.map((u) => <p key={u} className="font-mono text-mauve">{u}</p>)}
-                    <p className="text-subtext0 mt-1">...with the access token above.</p>
-                  </div>
-                )}
-                {mobileCfg.enabled && !mobileCfg.exposeLan && <p className="text-subtext0 mt-1">Localhost only -- turn on "Expose on LAN" for your phone to connect.</p>}
-              </div>
-              <p className="text-xs text-overlay0">Fleet / agent remote-control is planned for v1.2.0.</p>
-            </>)}
-          </div>
-        )}
 
         {activeTab === 'about' && (
           <div className="panel p-4 text-center space-y-3">

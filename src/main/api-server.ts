@@ -24,12 +24,18 @@ import { dispatchInvoke, dispatchSend, hasChannel, hasSendChannel, listChannels,
 import { resolveOllamaUrl } from './ollama-client';
 import { realpathOfTarget } from './orchestrator/tools/path-jail';
 import { workspaceManager } from './workspace-manager';
+import {
+  remoteAuthManager,
+  RemoteAuthManager,
+  isChannelAllowedForScope,
+  type RemoteSessionScope,
+  type RemoteClientType,
+} from './remote/remote-auth';
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
 // Runtime config — defaults here, overridden by startApiServer(config) from the
-// saved in-app Mobile settings (Settings → Mobile). VIBE_* env vars are optional
-// advanced overrides. No separate launch command is needed to enable mobile access.
+// saved in-app Remote Access settings. VIBE_* env vars are optional advanced overrides.
 export interface ApiServerRuntimeConfig {
   host: string;
   apiPort: number;
@@ -44,10 +50,39 @@ const cfg: ApiServerRuntimeConfig = {
 };
 let serverRunning = false;
 
+/** Active RemoteAuthManager (swappable in tests for isolated temp storage). */
+let activeRemoteAuth: RemoteAuthManager = remoteAuthManager;
+export function setRemoteAuthManager(mgr: RemoteAuthManager): void {
+  activeRemoteAuth = mgr;
+}
+
 // ─── Shared State ───────────────────────────────────────────────────────────
 
 /** PTY sessions keyed by connection (one per WebSocket client) */
 const wsPtyMap = new Map<WebSocket, pty.IPty>();
+
+/** Authenticated /ws/rpc clients with their session scope & optional sessionId */
+interface RpcWsClientMeta {
+  scope: RemoteSessionScope;
+  sessionId: string | null;
+}
+const rpcWsClients = new Map<WebSocket, RpcWsClientMeta>();
+let rpcWsServer: WebSocketServer | null = null;
+
+/** Bounded ring buffer of recent IPC push events for /ws/rpc reconnect replay. */
+const EVENT_RING_CAPACITY = 200;
+interface BufferedPushEvent {
+  seq: number;
+  channel: string;
+  args: unknown[];
+}
+let eventSeq = 0;
+const eventRing: BufferedPushEvent[] = [];
+
+/** Per-IP sliding window rate limiter for POST /api/remote/pair (10 attempts / 60s). */
+const PAIR_RATE_WINDOW_MS = 60_000;
+const PAIR_RATE_MAX_ATTEMPTS = 10;
+const pairAttemptsByIp = new Map<string, number[]>();
 
 /** SSE clients subscribed to orchestrator stream events */
 const sseClients = new Set<http.ServerResponse>();
@@ -543,6 +578,7 @@ export function isBlockedRpcChannel(channel: string): boolean {
     channel.startsWith('library:') ||
     channel.startsWith('publish:') ||
     channel.startsWith('git:publish-') ||
+    channel.startsWith('remote:') ||
     BLOCKED_RPC_EXACT.has(channel)
   );
 }
@@ -749,84 +785,194 @@ function validateMediaRpcArgs(channel: string, args: unknown[]): string | null {
   return null;
 }
 
-/** POST /api/rpc { channel, args? } → invoke any captured ipcMain.handle (or ipcMain.on) handler. */
-async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  const body = await parseJsonBody(req);
-  const channel = typeof body.channel === 'string' ? body.channel : '';
-  const args = Array.isArray(body.args) ? (body.args as unknown[]) : [];
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function isHttpsRequest(req: http.IncomingMessage): boolean {
+  const sock = req.socket as tls.TLSSocket | undefined;
+  if (tlsEnabled || Boolean(sock?.encrypted)) return true;
+  const fwd = req.headers['x-forwarded-proto'];
+  const proto = Array.isArray(fwd) ? fwd[0] : fwd;
+  if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
+    // Only trust X-Forwarded-Proto from a local reverse proxy (e.g. tailscale serve)
+    return isLoopbackRemoteAddress(req.socket?.remoteAddress);
+  }
+  return false;
+}
+
+interface AuthResult {
+  ok: true;
+  scope: RemoteSessionScope;
+  sessionId: string | null;
+}
+
+function authenticateToken(
+  token: string,
+  req: http.IncomingMessage,
+): AuthResult | { ok: false; error: string } {
+  if (!token) {
+    return { ok: false, error: 'Unauthorized — pass a valid Bearer token (or present a client certificate for mTLS)' };
+  }
+  if (cfg.token && safeTokenCompare(token, cfg.token)) {
+    return { ok: true, scope: 'full', sessionId: null };
+  }
+  const verified = activeRemoteAuth.verifySessionToken(token, { isHttps: isHttpsRequest(req) });
+  if (verified.ok) {
+    return { ok: true, scope: verified.session.scope, sessionId: verified.session.id };
+  }
+  if (verified.reason === 'https_required') {
+    return { ok: false, error: 'Session was paired over HTTPS and cannot be used over plain HTTP' };
+  }
+  if (verified.reason === 'revoked') {
+    return { ok: false, error: 'Session has been revoked' };
+  }
+  if (verified.reason === 'expired') {
+    return { ok: false, error: 'Session expired due to inactivity — pair again' };
+  }
+  return { ok: false, error: 'Unauthorized — pass a valid Bearer token (or present a client certificate for mTLS)' };
+}
+
+function checkPairRateLimit(remoteIp: string): boolean {
+  const now = Date.now();
+  const key = remoteIp || 'unknown';
+  const prev = pairAttemptsByIp.get(key) ?? [];
+  const recent = prev.filter((ts) => now - ts < PAIR_RATE_WINDOW_MS);
+  if (recent.length >= PAIR_RATE_MAX_ATTEMPTS) {
+    pairAttemptsByIp.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  pairAttemptsByIp.set(key, recent);
+  return true;
+}
+
+/** Close any live /ws/rpc sockets belonging to a revoked session (or all paired sessions). */
+export function disconnectRemoteSession(sessionId?: string): void {
+  for (const [ws, meta] of rpcWsClients.entries()) {
+    if (!meta.sessionId) continue;
+    if (!sessionId || meta.sessionId === sessionId) {
+      rpcWsClients.delete(ws);
+      try { ws.close(4401, 'Session revoked'); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Shared validation for both POST /api/rpc and multiplexed /ws/rpc frames. */
+function validateRpcInvocation(
+  channel: string,
+  args: unknown[],
+  scope: RemoteSessionScope,
+): { status: number; error: string } | null {
   if (!channel) {
-    jsonResponse(res, 400, { success: false, error: 'Missing "channel"' });
-    return;
+    return { status: 400, error: 'Missing "channel"' };
   }
   if (isBlockedRpcChannel(channel)) {
-    jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is restricted to the desktop app` });
-    return;
+    return { status: 403, error: `Channel "${channel}" is restricted to the desktop app` };
+  }
+  if (!isChannelAllowedForScope(channel, scope)) {
+    return { status: 403, error: `Channel "${channel}" is not permitted for "${scope}" scope` };
   }
   if (channel.startsWith('media:')) {
     const mediaErr = validateMediaRpcArgs(channel, args);
-    if (mediaErr) {
-      jsonResponse(res, 403, { success: false, error: mediaErr });
-      return;
-    }
+    if (mediaErr) return { status: 403, error: mediaErr };
   }
   if (RPC_FILE_PATH_CHANNELS.has(channel) && !MEDIA_ASSET_CHANNELS.has(channel)) {
     const deniedReason = validateRpcFilePath(args[0]);
-    if (deniedReason) {
-      jsonResponse(res, 403, { success: false, error: deniedReason });
-      return;
-    }
+    if (deniedReason) return { status: 403, error: deniedReason };
     if (channel === 'file:rename') {
       const deniedDest = validateRpcFilePath(args[1]);
-      if (deniedDest) {
-        jsonResponse(res, 403, { success: false, error: deniedDest });
-        return;
-      }
+      if (deniedDest) return { status: 403, error: deniedDest };
     }
   }
   if (channel === 'orchestrator:export-training') {
     const outPath = args[1];
     if (outPath !== undefined && outPath !== null && outPath !== '') {
       const deniedDest = validateRpcFilePath(outPath);
-      if (deniedDest) {
-        jsonResponse(res, 403, { success: false, error: deniedDest });
-        return;
-      }
+      if (deniedDest) return { status: 403, error: deniedDest };
     }
   } else if (channel === 'orchestrator:export-dir-jsonl') {
     const opts = args[0];
     if (opts !== undefined && opts !== null) {
       if (typeof opts !== 'object' || Array.isArray(opts)) {
-        jsonResponse(res, 400, { success: false, error: 'Invalid export options' });
-        return;
+        return { status: 400, error: 'Invalid export options' };
       }
       const o = opts as Record<string, unknown>;
       if (o.outputPath !== undefined && o.outputPath !== null && o.outputPath !== '') {
         const deniedDest = validateRpcFilePath(o.outputPath);
-        if (deniedDest) {
-          jsonResponse(res, 403, { success: false, error: deniedDest });
-          return;
-        }
+        if (deniedDest) return { status: 403, error: deniedDest };
       }
       if (o.directories !== undefined) {
         if (!Array.isArray(o.directories)) {
-          jsonResponse(res, 400, { success: false, error: 'directories must be an array of paths' });
-          return;
+          return { status: 400, error: 'directories must be an array of paths' };
         }
         for (const dir of o.directories) {
           const deniedRoot = validateRpcFilePath(dir);
-          if (deniedRoot) {
-            jsonResponse(res, 403, { success: false, error: deniedRoot });
-            return;
-          }
+          if (deniedRoot) return { status: 403, error: deniedRoot };
         }
       }
     }
   } else if (channel === 'orchestrator:pinned-context:add' || channel === 'orchestrator:pinned-context:remove') {
     const deniedPin = validateRpcFilePath(args[0]);
-    if (deniedPin) {
-      jsonResponse(res, 403, { success: false, error: deniedPin });
-      return;
-    }
+    if (deniedPin) return { status: 403, error: deniedPin };
+  }
+  return null;
+}
+
+/** POST /api/remote/pair { code, deviceName?, clientType? } → exchange one-time pairing code for a scoped session token. */
+async function handleRemotePair(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  if (!checkPairRateLimit(req.socket?.remoteAddress || '')) {
+    jsonResponse(res, 429, { success: false, error: 'Too many pairing attempts — try again in a minute' });
+    return;
+  }
+  const body = await parseJsonBody(req);
+  const code = typeof body.code === 'string' ? body.code : '';
+  const deviceName = typeof body.deviceName === 'string' ? body.deviceName : undefined;
+  const clientType = typeof body.clientType === 'string' ? (body.clientType as RemoteClientType) : undefined;
+  const result = activeRemoteAuth.redeemPairingCode({
+    code,
+    deviceName,
+    clientType,
+    viaHttps: isHttpsRequest(req),
+  });
+  if (!result.ok) {
+    jsonResponse(res, 401, { success: false, error: result.error });
+    return;
+  }
+  jsonResponse(res, 200, {
+    success: true,
+    environmentId: result.environmentId,
+    machineName: result.machineName,
+    session: result.session,
+    token: result.token,
+    apiPort: cfg.apiPort,
+    wsPort: cfg.wsPort,
+  });
+}
+
+/** GET /api/remote/info → authenticated host identity, active session scope & capabilities. */
+function handleRemoteInfo(res: http.ServerResponse, scope: RemoteSessionScope, sessionId: string | null): void {
+  const identity = activeRemoteAuth.getIdentity();
+  jsonResponse(res, 200, {
+    success: true,
+    environmentId: identity.environmentId,
+    machineName: identity.machineName,
+    scope,
+    sessionId,
+    capabilities: ['rpc', 'ws-rpc', 'events', 'pairing'],
+  });
+}
+
+/** POST /api/rpc { channel, args? } → invoke any captured ipcMain.handle (or ipcMain.on) handler. */
+async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse, scope: RemoteSessionScope): Promise<void> {
+  const body = await parseJsonBody(req);
+  const channel = typeof body.channel === 'string' ? body.channel : '';
+  const args = Array.isArray(body.args) ? (body.args as unknown[]) : [];
+  const validationErr = validateRpcInvocation(channel, args, scope);
+  if (validationErr) {
+    jsonResponse(res, validationErr.status, { success: false, error: validationErr.error });
+    return;
   }
   try {
     if (!hasChannel(channel) && hasSendChannel(channel)) {
@@ -845,7 +991,7 @@ async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse): P
 }
 
 /** POST /api/send { channel, args? } → dispatch a fire-and-forget ipcMain.on channel (e.g. orchestrator:approval_response). */
-async function handleSend(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+async function handleSend(req: http.IncomingMessage, res: http.ServerResponse, scope: RemoteSessionScope): Promise<void> {
   const body = await parseJsonBody(req);
   const channel = typeof body.channel === 'string' ? body.channel : '';
   const args = Array.isArray(body.args) ? (body.args as unknown[]) : [];
@@ -855,6 +1001,10 @@ async function handleSend(req: http.IncomingMessage, res: http.ServerResponse): 
   }
   if (isBlockedRpcChannel(channel)) {
     jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is restricted to the desktop app` });
+    return;
+  }
+  if (!isChannelAllowedForScope(channel, scope)) {
+    jsonResponse(res, 403, { success: false, error: `Channel "${channel}" is not permitted for "${scope}" scope` });
     return;
   }
   const delivered = dispatchSend(channel, args);
@@ -878,21 +1028,188 @@ function handleEventStream(req: http.IncomingMessage, res: http.ServerResponse):
   res.on('close', () => eventClients.delete(res));
 }
 
-/** Subscribe the generic event stream to the IPC emit bus (once). */
+/** Subscribe the generic event stream & /ws/rpc push bus to IPC emits (once). */
 function wireEventBus(): void {
   if (eventBusWired) return;
   eventBusWired = true;
   eventBusUnsubscribe = onClientEmit((channel, args) => {
-    if (eventClients.size === 0) return;
-    const payload = `data: ${JSON.stringify({ channel, args })}\n\n`;
-    for (const client of eventClients) {
-      try {
-        client.write(payload);
-      } catch (err: unknown) {
-        log.debug('[api-server] event client write failed, removing:', err instanceof Error ? err.message : String(err));
-        eventClients.delete(client);
+    const seq = ++eventSeq;
+    eventRing.push({ seq, channel, args });
+    if (eventRing.length > EVENT_RING_CAPACITY) {
+      eventRing.splice(0, eventRing.length - EVENT_RING_CAPACITY);
+    }
+
+    if (eventClients.size > 0) {
+      const payload = `data: ${JSON.stringify({ seq, channel, args })}\n\n`;
+      for (const client of eventClients) {
+        try {
+          client.write(payload);
+        } catch (err: unknown) {
+          log.debug('[api-server] event client write failed, removing:', err instanceof Error ? err.message : String(err));
+          eventClients.delete(client);
+        }
       }
     }
+
+    if (rpcWsClients.size > 0) {
+      const wsPayload = JSON.stringify({ type: 'event', seq, channel, args });
+      for (const ws of rpcWsClients.keys()) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(wsPayload);
+          } catch {
+            rpcWsClients.delete(ws);
+          }
+        }
+      }
+    }
+  });
+}
+
+// ─── Multiplexed /ws/rpc WebSocket Handler ──────────────────────────────────
+
+function attachRpcWebSocket(ws: WebSocket, req: http.IncomingMessage): void {
+  let authedMeta: RpcWsClientMeta | null = null;
+  const authTimer = setTimeout(() => {
+    if (!authedMeta) {
+      try { ws.send(JSON.stringify({ type: 'auth_error', error: 'Authentication timeout' })); } catch { /* ignore */ }
+      try { ws.close(4401, 'Auth timeout'); } catch { /* ignore */ }
+    }
+  }, 5_000);
+
+  const completeAuth = (meta: RpcWsClientMeta, lastSeq?: number): void => {
+    clearTimeout(authTimer);
+    authedMeta = meta;
+    rpcWsClients.set(ws, meta);
+    const identity = activeRemoteAuth.getIdentity();
+    try {
+      ws.send(JSON.stringify({
+        type: 'auth_ok',
+        sessionId: meta.sessionId,
+        scope: meta.scope,
+        environmentId: identity.environmentId,
+        machineName: identity.machineName,
+        latestSeq: eventSeq,
+      }));
+      if (typeof lastSeq === 'number' && Number.isFinite(lastSeq) && lastSeq >= 0) {
+        for (const ev of eventRing) {
+          if (ev.seq > lastSeq && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'event', seq: ev.seq, channel: ev.channel, args: ev.args }));
+          }
+        }
+      }
+    } catch {
+      rpcWsClients.delete(ws);
+    }
+  };
+
+  // Support mTLS or Authorization: Bearer header immediately on handshake
+  const mtlsCaller = peerIdentity(req);
+  if (mtlsCaller) {
+    completeAuth({ scope: 'full', sessionId: null });
+  } else {
+    const authHeader = req.headers.authorization || '';
+    if (authHeader.startsWith('Bearer ')) {
+      const authRes = authenticateToken(authHeader.slice(7), req);
+      if (authRes.ok) {
+        let lastSeq: number | undefined;
+        try {
+          const rawSeq = new URL(req.url || '/', 'http://localhost').searchParams.get('lastSeq');
+          if (rawSeq !== null && rawSeq !== '') {
+            const parsed = Number(rawSeq);
+            if (Number.isFinite(parsed) && parsed >= 0) lastSeq = parsed;
+          }
+        } catch { /* ignore */ }
+        completeAuth({ scope: authRes.scope, sessionId: authRes.sessionId }, lastSeq);
+      } else {
+        clearTimeout(authTimer);
+        try { ws.send(JSON.stringify({ type: 'auth_error', error: authRes.error })); } catch { /* ignore */ }
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
+    }
+  }
+
+  ws.on('message', async (raw) => {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+    } catch {
+      ws.send(JSON.stringify({ type: 'error', error: 'Invalid JSON frame' }));
+      return;
+    }
+
+    if (!authedMeta) {
+      if (msg.type !== 'auth' || typeof msg.token !== 'string') {
+        clearTimeout(authTimer);
+        ws.send(JSON.stringify({ type: 'auth_error', error: 'First message must be { type: "auth", token }' }));
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
+      const authRes = authenticateToken(msg.token, req);
+      if (!authRes.ok) {
+        clearTimeout(authTimer);
+        ws.send(JSON.stringify({ type: 'auth_error', error: authRes.error }));
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
+      const lastSeq = typeof msg.lastSeq === 'number' && Number.isFinite(msg.lastSeq) && msg.lastSeq >= 0
+        ? msg.lastSeq
+        : undefined;
+      completeAuth({ scope: authRes.scope, sessionId: authRes.sessionId }, lastSeq);
+      return;
+    }
+
+    if (msg.type === 'ping') {
+      ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+      return;
+    }
+
+    if (msg.type === 'rpc') {
+      const id = msg.id ?? null;
+      const channel = typeof msg.channel === 'string' ? msg.channel : '';
+      const args = Array.isArray(msg.args) ? (msg.args as unknown[]) : [];
+      const validationErr = validateRpcInvocation(channel, args, authedMeta.scope);
+      if (validationErr) {
+        ws.send(JSON.stringify({ type: 'rpc_result', id, ok: false, status: validationErr.status, error: validationErr.error }));
+        return;
+      }
+      try {
+        if (!hasChannel(channel) && hasSendChannel(channel)) {
+          const delivered = dispatchSend(channel, args);
+          ws.send(JSON.stringify({ type: 'rpc_result', id, ok: true, result: { delivered } }));
+          return;
+        }
+        const result = await dispatchInvoke(channel, args);
+        ws.send(JSON.stringify({ type: 'rpc_result', id, ok: true, result }));
+      } catch (err: unknown) {
+        const errText = err instanceof Error ? err.message : String(err);
+        const status = errText.startsWith('No IPC handler registered') ? 404 : 500;
+        ws.send(JSON.stringify({ type: 'rpc_result', id, ok: false, status, error: errText }));
+      }
+      return;
+    }
+
+    if (msg.type === 'send') {
+      const channel = typeof msg.channel === 'string' ? msg.channel : '';
+      const args = Array.isArray(msg.args) ? (msg.args as unknown[]) : [];
+      if (!channel || isBlockedRpcChannel(channel) || !isChannelAllowedForScope(channel, authedMeta.scope)) {
+        ws.send(JSON.stringify({ type: 'error', error: `Channel "${channel}" is not permitted` }));
+        return;
+      }
+      dispatchSend(channel, args);
+      return;
+    }
+  });
+
+  ws.on('close', () => {
+    clearTimeout(authTimer);
+    rpcWsClients.delete(ws);
+  });
+
+  ws.on('error', () => {
+    clearTimeout(authTimer);
+    rpcWsClients.delete(ws);
   });
 }
 
@@ -923,18 +1240,34 @@ function startHTTPServer(): void {
       return;
     }
 
+    // Public pairing redemption endpoint (rate-limited; one-time code is the credential)
+    if (pathname === '/api/remote/pair' && method === 'POST') {
+      try {
+        await handleRemotePair(req, res);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!res.headersSent) jsonResponse(res, 400, { success: false, error: msg });
+      }
+      return;
+    }
+
     // Channel-bound identity: a CA-verified client certificate authenticates the
-    // caller (mutual TLS). Otherwise a valid bearer token is mandatory on all
-    // endpoints except HEAD /api/health.
+    // caller (mutual TLS). Otherwise a valid Bearer token (legacy static token OR
+    // per-device paired session token) is mandatory on all endpoints except HEAD /api/health.
     const caller = peerIdentity(req);
     const isUnauthenticatedHealthProbe = pathname === '/api/health' && method === 'HEAD';
+    let callerScope: RemoteSessionScope = 'full';
+    let callerSessionId: string | null = null;
     if (!caller && !isUnauthenticatedHealthProbe) {
       const authHeader = req.headers.authorization || '';
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-      if (!cfg.token || !safeTokenCompare(token, cfg.token)) {
-        jsonResponse(res, 401, { success: false, error: 'Unauthorized — pass a valid Bearer token (or present a client certificate for mTLS)' });
+      const authRes = authenticateToken(token, req);
+      if (!authRes.ok) {
+        jsonResponse(res, 401, { success: false, error: authRes.error });
         return;
       }
+      callerScope = authRes.scope;
+      callerSessionId = authRes.sessionId;
     }
 
     try {
@@ -949,8 +1282,18 @@ function startHTTPServer(): void {
         return;
       }
 
+      // Remote environment info
+      if (pathname === '/api/remote/info' && method === 'GET') {
+        handleRemoteInfo(res, callerScope, callerSessionId);
+        return;
+      }
+
       // Git
       if (pathname === '/api/git' && method === 'POST') {
+        if (callerScope === 'read_only') {
+          jsonResponse(res, 403, { success: false, error: 'Git mutations are not permitted for read_only sessions' });
+          return;
+        }
         await handleGit(req, res);
         return;
       }
@@ -958,12 +1301,20 @@ function startHTTPServer(): void {
       // Processes
       if (pathname.startsWith('/api/processes/') && method === 'POST') {
         const action = pathname.replace('/api/processes/', '');
+        if (action !== 'list' && callerScope === 'read_only') {
+          jsonResponse(res, 403, { success: false, error: 'Process control is not permitted for read_only sessions' });
+          return;
+        }
         await handleProcesses(action, req, res);
         return;
       }
 
       // Orchestrator run
       if (pathname === '/api/orchestrator/run' && method === 'POST') {
+        if (callerScope === 'read_only') {
+          jsonResponse(res, 403, { success: false, error: 'Starting agent runs is not permitted for read_only sessions' });
+          return;
+        }
         await handleOrchestrator(req, res);
         return;
       }
@@ -987,11 +1338,11 @@ function startHTTPServer(): void {
         return;
       }
       if (pathname === '/api/rpc' && method === 'POST') {
-        await handleRpc(req, res);
+        await handleRpc(req, res, callerScope);
         return;
       }
       if (pathname === '/api/send' && method === 'POST') {
-        await handleSend(req, res);
+        await handleSend(req, res, callerScope);
         return;
       }
       if (pathname === '/api/events' && method === 'GET') {
@@ -1044,7 +1395,37 @@ function startHTTPServer(): void {
     tlsEnabled = false;
   }
 
+  // Attach multiplexed /ws/rpc WebSocket server directly onto the HTTP/HTTPS port
+  // so Tailscale Serve (`https://<host>.ts.net` -> `127.0.0.1:<apiPort>`) proxies
+  // both HTTP RPC and WSS multiplexed RPC + live event replay over a single port.
+  rpcWsServer = new WebSocketServer({ noServer: true });
+  rpcWsServer.on('connection', (ws, req) => attachRpcWebSocket(ws, req));
+
   const srv = httpServer;
+  srv.on('upgrade', (req, socket, head) => {
+    let upgradePath = '/';
+    try {
+      upgradePath = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (upgradePath === '/ws/rpc' && rpcWsServer) {
+      rpcWsServer.handleUpgrade(req, socket, head, (ws) => {
+        rpcWsServer?.emit('connection', ws, req);
+      });
+      return;
+    }
+    if (tlsEnabled && wsServer) {
+      wsServer.handleUpgrade(req, socket, head, (ws) => {
+        wsServer?.emit('connection', ws, req);
+      });
+      return;
+    }
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    socket.destroy();
+  });
+
   srv.listen(cfg.apiPort, cfg.host, () => {
     if (httpServer === srv) {
       serverRunning = true;
@@ -1084,11 +1465,6 @@ let wsServer: WebSocketServer | null = null;
 function startWSServer(): void {
   if (tlsEnabled && httpServer) {
     wsServer = new WebSocketServer({ noServer: true });
-    httpServer.on('upgrade', (req, socket, head) => {
-      wsServer?.handleUpgrade(req, socket, head, (ws) => {
-        wsServer?.emit('connection', ws, req);
-      });
-    });
     log.info(`[api-server] WebSocket terminal relay attached to HTTPS (wss://) on ${cfg.host}:${cfg.apiPort}`);
   } else {
     wsServer = new WebSocketServer({ port: cfg.wsPort, host: cfg.host });
@@ -1115,9 +1491,15 @@ function startWSServer(): void {
         return;
       }
       const token = headerToken || queryToken;
-      if (!cfg.token || !safeTokenCompare(token, cfg.token)) {
-        ws.send(JSON.stringify({ type: 'error', data: 'Unauthorized — pass token via Authorization: Bearer header or ?token= query param' }));
+      const authRes = authenticateToken(token, req);
+      if (!authRes.ok) {
+        ws.send(JSON.stringify({ type: 'error', data: authRes.error }));
         ws.close(4001, 'Unauthorized');
+        return;
+      }
+      if (authRes.scope === 'read_only') {
+        ws.send(JSON.stringify({ type: 'error', data: 'Interactive terminal is not permitted for read_only sessions' }));
+        ws.close(4003, 'Forbidden');
         return;
       }
     }
@@ -1318,7 +1700,29 @@ export async function stopApiServer(): Promise<void> {
   }
   wsPtyMap.clear();
 
+  // Close all multiplexed /ws/rpc WebSocket clients
+  for (const ws of rpcWsClients.keys()) {
+    try { ws.terminate(); } catch { /* ignore */ }
+  }
+  rpcWsClients.clear();
+  pairAttemptsByIp.clear();
+
   const closeTasks: Promise<void>[] = [];
+
+  if (rpcWsServer) {
+    const rpcSrv = rpcWsServer;
+    rpcWsServer = null;
+    for (const client of rpcSrv.clients) {
+      try { client.terminate(); } catch { /* ignore */ }
+    }
+    closeTasks.push(new Promise<void>((resolve) => {
+      try {
+        rpcSrv.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    }));
+  }
 
   if (wsServer) {
     const wsSrv = wsServer;

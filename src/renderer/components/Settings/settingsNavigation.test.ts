@@ -7,7 +7,7 @@ import {
   type LegacySettingsTab,
 } from './settingsNavigation';
 
-const ALL_LEGACY_TABS: LegacySettingsTab[] = [
+const VISIBLE_SECTION_IDS: LegacySettingsTab[] = [
   'provider',
   'models',
   'prompts',
@@ -18,13 +18,12 @@ const ALL_LEGACY_TABS: LegacySettingsTab[] = [
   'mcp',
   'remote',
   'security',
-  'mobile',
   'game',
   'about',
 ];
 
 describe('settingsNavigation', () => {
-  it('maps every legacy settings tab into exactly one of the 6 categories without orphans or duplicates', () => {
+  it('maps every visible settings section into exactly one of the 6 categories without orphans or duplicates', () => {
     expect(SETTINGS_CATEGORIES).toHaveLength(6);
 
     const seen = new Map<string, string>();
@@ -37,18 +36,19 @@ describe('settingsNavigation', () => {
       }
     }
 
-    for (const legacyTab of ALL_LEGACY_TABS) {
-      expect(seen.has(legacyTab)).toBe(true);
+    for (const sectionId of VISIBLE_SECTION_IDS) {
+      expect(seen.has(sectionId)).toBe(true);
     }
-    expect(seen.size).toBe(ALL_LEGACY_TABS.length);
+    expect(seen.size).toBe(VISIBLE_SECTION_IDS.length);
   });
 
-  it('resolves both new category IDs and legacy tab IDs accurately', () => {
+  it('resolves both new category IDs and legacy tab IDs accurately (including mobile -> unified remote)', () => {
     expect(resolveSettingsRoute('ai')).toEqual({ category: 'ai', subTab: 'provider' });
     expect(resolveSettingsRoute('safety')).toEqual({ category: 'safety', subTab: 'permissions' });
     expect(resolveSettingsRoute('models')).toEqual({ category: 'ai', subTab: 'models' });
     expect(resolveSettingsRoute('security')).toEqual({ category: 'safety', subTab: 'security' });
-    expect(resolveSettingsRoute('mobile')).toEqual({ category: 'integrations', subTab: 'mobile' });
+    expect(resolveSettingsRoute('mobile')).toEqual({ category: 'integrations', subTab: 'remote' });
+    expect(resolveSettingsRoute('remote')).toEqual({ category: 'integrations', subTab: 'remote' });
     expect(resolveSettingsRoute('about')).toEqual({ category: 'app', subTab: 'about' });
   });
 
@@ -82,6 +82,11 @@ describe('settingsNavigation', () => {
     const parallelAuditor = filterSettingsSearch('parallel auditor');
     expect(parallelAuditor.length).toBeGreaterThan(0);
     expect(['models', 'provider']).toContain(parallelAuditor[0].section.id);
+
+    const tailscale = filterSettingsSearch('tailscale');
+    expect(tailscale.length).toBeGreaterThan(0);
+    expect(tailscale[0].section.id).toBe('remote');
+    expect(tailscale[0].section.label).toBe('Remote Access');
 
     const appCat = SETTINGS_CATEGORIES.find((c) => c.id === 'app');
     const aboutSec = appCat?.sections.find((s) => s.id === 'about');

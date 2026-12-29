@@ -154,7 +154,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryDef[] = [
     id: 'integrations',
     label: 'Integrations',
     icon: '🔗',
-    subtitle: 'Email, calendar, SSH & mobile companion',
+    subtitle: 'Email, calendar & remote access (Tailscale / LAN)',
     sections: [
       {
         id: 'accounts',
@@ -165,17 +165,13 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryDef[] = [
       },
       {
         id: 'remote',
-        label: 'Remote SSH',
-        icon: '🖥️',
-        description: 'Remote SSH hosts and workspace tunnels',
-        keywords: ['ssh', 'remote', 'host', 'tunnel', 'server', 'linux'],
-      },
-      {
-        id: 'mobile',
-        label: 'Mobile Companion',
-        icon: '📱',
-        description: 'Mobile companion API/WebSocket server, LAN access & access token',
-        keywords: ['mobile', 'phone', 'lan', 'companion', 'token', 'websocket', 'api port', 'qr'],
+        label: 'Remote Access',
+        icon: '🌐',
+        description: 'Pair desktop & mobile devices via Tailscale HTTPS or LAN with one-time links & scoped sessions',
+        keywords: [
+          'remote', 'tailscale', 'https', 'lan', 'mobile', 'phone', 'companion', 'pair',
+          'pairing', 'websocket', 'rpc', 'device', 'session', 'environment', 'host', 'token',
+        ],
       },
     ],
   },
@@ -225,7 +221,7 @@ export interface SettingsRoute {
 }
 
 /**
- * Resolve either a new 6-category ID or any of the 13 legacy tab IDs into a
+ * Resolve either a new 6-category ID or any of the legacy tab IDs into a
  * normalized `{ category, subTab }` route. Unknown inputs safely fall back to
  * `{ category: 'ai', subTab: 'provider' }`.
  */
@@ -237,6 +233,9 @@ export function resolveSettingsRoute(input: string | null | undefined): Settings
       category: matchedCategory.id,
       subTab: matchedCategory.sections[0].id,
     };
+  }
+  if (key === 'mobile') {
+    return { category: 'integrations', subTab: 'remote' };
   }
   if (key in LEGACY_TAB_TO_CATEGORY) {
     const subTab = key as LegacySettingsTab;
