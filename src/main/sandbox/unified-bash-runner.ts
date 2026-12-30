@@ -307,12 +307,47 @@ function recordAuditEntry(entry: UnifiedAuditEntry, options?: Pick<UnifiedRunOpt
 
   if (options?.skipAuditFile) return;
 
+  if (!options?.auditLogPath) {
+    // Mirror into the tamper-evident unified audit ledger (throws if hardened fail-closed fails)
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { auditLedger } = require('../security/audit-ledger') as typeof import('../security/audit-ledger');
+      auditLedger.record({
+        category: 'bash_exec',
+        action: safeEntry.toolId,
+        outcome: safeEntry.aborted
+          ? 'aborted'
+          : safeEntry.started && safeEntry.exitCode === 0
+            ? 'ok'
+            : 'error',
+        summary: `${safeEntry.toolId} (${safeEntry.backend}${safeEntry.isolated ? '·iso' : ''}, exit=${safeEntry.exitCode ?? 'null'}, ${safeEntry.durationMs}ms): ${safeEntry.command.slice(0, 200)}`,
+        actor: {
+          uid: safeEntry.uid,
+          user: safeEntry.user,
+          backend: safeEntry.backend,
+          isolated: safeEntry.isolated,
+        },
+        details: {
+          cwd: safeEntry.cwd,
+          exitCode: safeEntry.exitCode,
+          durationMs: safeEntry.durationMs,
+          systemdScoped: safeEntry.systemdScoped,
+          ...(safeEntry.unit ? { unit: safeEntry.unit } : {}),
+          ...(safeEntry.error ? { error: safeEntry.error } : {}),
+        },
+      });
+    } catch {
+      // Do not crash post-execution telemetry; pre-execution fail-closed gate runs in tool-pipeline
+    }
+  }
+
   const targetPath = options?.auditLogPath ?? getAuditLogPath();
   try {
     const dir = path.dirname(targetPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
-      const st = fs.statSync(targetPath);
+      const st = fs.lstatSync(targetPath);
+      if (st.isSymbolicLink() || !st.isFile()) return;
       if (st.size >= AUDIT_MAX_BYTES) {
         const rotated = `${targetPath}.1`;
         try {
@@ -325,7 +360,8 @@ function recordAuditEntry(entry: UnifiedAuditEntry, options?: Pick<UnifiedRunOpt
       // file does not exist yet
     }
     const line = JSON.stringify(safeEntry) + '\n';
-    const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, 0o600);
+    const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | noFollow, 0o600);
     try {
       fs.writeSync(fd, line, undefined, 'utf8');
     } finally {

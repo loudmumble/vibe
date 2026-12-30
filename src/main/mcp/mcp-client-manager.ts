@@ -1004,6 +1004,26 @@ export class McpClientManager {
     if (this.auditLog.length > MAX_AUDIT_ENTRIES) {
       this.auditLog.splice(0, this.auditLog.length - MAX_AUDIT_ENTRIES);
     }
+    try {
+      // Lazy require avoids circular init while persisting every MCP call to the signed ledger
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { auditLedger } = require('../security/audit-ledger') as typeof import('../security/audit-ledger');
+      auditLedger.record({
+        category: 'mcp_call',
+        action: `${entry.serverId}:${entry.toolName}`,
+        outcome: entry.allowed ? 'ok' : 'denied',
+        summary: `MCP ${entry.serverId}/${entry.toolName} (${entry.durationMs}ms)${entry.reason ? `: ${entry.reason}` : ''}`,
+        details: {
+          serverId: entry.serverId,
+          toolName: entry.toolName,
+          registeredId: entry.registeredId,
+          durationMs: entry.durationMs,
+          ...(entry.reason ? { reason: entry.reason } : {}),
+        },
+      });
+    } catch {
+      // Non-fatal in isolated MCP unit tests
+    }
   }
 
   private registerTool(

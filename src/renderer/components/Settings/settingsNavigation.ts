@@ -110,10 +110,11 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategoryDef[] = [
         id: 'permissions',
         label: 'Permissions & Sandbox',
         icon: '🛡️',
-        description: 'Approval modes, path jail, secret redaction, bubblewrap/Docker sandbox',
+        description: 'Approval modes, hardened separate-UID mode, tamper-evident audit ledger, ACL grants & sandbox',
         keywords: [
           'permission', 'approval', 'yolo', 'auto approve', 'sandbox', 'bubblewrap', 'bwrap',
           'docker', 'path jail', 'redact', 'secrets', 'network', 'allowlist',
+          'audit', 'ledger', 'tamper', 'hmac', 'retention', 'hardened', 'acl', 'setfacl', 'vibe-agent', 'pin',
         ],
       },
       {

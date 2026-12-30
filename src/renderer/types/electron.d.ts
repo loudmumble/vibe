@@ -18,6 +18,28 @@ import type {
   SavedRemoteEnvironmentView,
 } from '../../main/remote/remote-auth';
 import type { TailscaleStatusInfo } from '../../main/remote/tailscale-serve';
+import type {
+  AuditCategory,
+  AuditLedgerConfig,
+  AuditLedgerEntry,
+  AuditStorageStats,
+  AuditVerificationResult,
+} from '../../main/security/audit-ledger';
+import type { WorkspaceAclGrant } from '../../main/security/workspace-acl';
+
+export interface AuditStateResult {
+  success: boolean;
+  error?: string;
+  warning?: string;
+  platform?: string;
+  config?: AuditLedgerConfig;
+  stats?: AuditStorageStats;
+  toolRunner?: ToolRunnerState;
+  setfaclAvailable?: boolean;
+  activeWorkspace?: string;
+  activeWorkspaceGrant?: WorkspaceAclGrant | null;
+  aclGrants?: WorkspaceAclGrant[];
+}
 
 export interface MobileConfigResult {
   success: boolean;
@@ -978,6 +1000,15 @@ export interface ElectronAPI {
   permissionsSetRunnerMode:        (mode: ToolRunnerMode) => Promise<PermissionsState & { success: boolean; error?: string }>;
   permissionsSetComputerUse:       (enabled: boolean) => Promise<PermissionsState & { success: boolean; error?: string }>;
   permissionsRunnerAudit:          (limit?: number) => Promise<{ entries: UnifiedAuditEntryView[]; auditLogPath: string; status: UnifiedRunnerStatus }>;
+  auditGetState:                   () => Promise<AuditStateResult>;
+  auditSetConfig:                  (partial: Partial<AuditLedgerConfig>) => Promise<AuditStateResult>;
+  auditSetHardenedMode:            (enabled: boolean, opts?: { grantActiveWorkspace?: boolean }) => Promise<AuditStateResult>;
+  auditVerifyIntegrity:            () => Promise<{ success: boolean; result?: AuditVerificationResult; error?: string }>;
+  auditQuery:                      (opts?: { limit?: number; category?: AuditCategory | 'all' }) => Promise<{ success: boolean; entries?: AuditLedgerEntry[]; stats?: AuditStorageStats; error?: string }>;
+  auditPruneNow:                   () => Promise<AuditStateResult & { pruned?: { prunedSegments: number; freedBytes: number; prunedUpToSeq: number } }>;
+  auditGrantWorkspaceAcl:          (dirPath: string, opts?: { readOnly?: boolean; pinned?: boolean }) => Promise<{ success: boolean; grant?: WorkspaceAclGrant; warning?: string; error?: string; state?: AuditStateResult }>;
+  auditSetWorkspaceAclPinned:      (dirPath: string, pinned: boolean) => Promise<{ success: boolean; grant?: WorkspaceAclGrant; error?: string; state?: AuditStateResult }>;
+  auditRevokeWorkspaceAcl:         (dirPath: string) => Promise<{ success: boolean; error?: string; state?: AuditStateResult }>;
   hooksList:                       (cwd?: string) => Promise<{ success: boolean; userHooksPath: string; userHooksTrusted: boolean; userHooksReason?: string; userHooksCount: number; workspaceHooksPath: string; workspaceHooksPresent: boolean; workspaceHooksSha256?: string; workspaceHooksApproved: boolean; workspaceHooksCount: number; error?: string }>;
   hooksApproveWorkspace:           (cwd?: string) => Promise<{ success: boolean; userHooksPath: string; userHooksTrusted: boolean; userHooksReason?: string; userHooksCount: number; workspaceHooksPath: string; workspaceHooksPresent: boolean; workspaceHooksSha256?: string; workspaceHooksApproved: boolean; workspaceHooksCount: number; error?: string }>;
   hooksRevokeWorkspace:            (cwd?: string) => Promise<{ success: boolean; userHooksPath: string; userHooksTrusted: boolean; userHooksReason?: string; userHooksCount: number; workspaceHooksPath: string; workspaceHooksPresent: boolean; workspaceHooksSha256?: string; workspaceHooksApproved: boolean; workspaceHooksCount: number; error?: string }>;

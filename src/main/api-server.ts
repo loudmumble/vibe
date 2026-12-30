@@ -579,6 +579,7 @@ export function isBlockedRpcChannel(channel: string): boolean {
     channel.startsWith('publish:') ||
     channel.startsWith('git:publish-') ||
     channel.startsWith('remote:') ||
+    channel.startsWith('audit:') ||
     BLOCKED_RPC_EXACT.has(channel)
   );
 }

@@ -127,6 +127,24 @@ async function handle(req: RunnerRequest, socket: net.Socket, abort: AbortContro
       reqEnv[name] = v;
     }
   }
+  // Scope Git safe.directory strictly to the verified workspace directory (never '*')
+  // so git operations succeed in human-owned folders granted via POSIX ACLs.
+  if (req.toolId === 'bash' || req.toolId.startsWith('git_')) {
+    let realCwd = c.cwd;
+    try {
+      realCwd = fs.realpathSync(c.cwd);
+    } catch {
+      // keep c.cwd
+    }
+    const existingCount = Number.parseInt(process.env.GIT_CONFIG_COUNT || '0', 10);
+    const baseCount = Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0;
+    const dirs = realCwd !== c.cwd ? [c.cwd, realCwd] : [c.cwd];
+    reqEnv.GIT_CONFIG_COUNT = String(baseCount + dirs.length);
+    dirs.forEach((dir, idx) => {
+      reqEnv[`GIT_CONFIG_KEY_${baseCount + idx}`] = 'safe.directory';
+      reqEnv[`GIT_CONFIG_VALUE_${baseCount + idx}`] = dir;
+    });
+  }
   const ctx: ToolContext = {
     sessionId: String(c.sessionId ?? ''),
     messageId: String(c.messageId ?? ''),
