@@ -127,6 +127,15 @@ interface PruneCheckpointFile {
   mac: string;
 }
 
+interface PruneIntentFile {
+  v: 1;
+  segments: string[];
+  anchorSeq: number;
+  anchorHash: string;
+  createdAt: string;
+  mac: string;
+}
+
 export class AuditWriteError extends Error {
   constructor(message: string) {
     super(message);
@@ -147,9 +156,17 @@ export const DEFAULT_AUDIT_CONFIG: AuditLedgerConfig = {
   autoRevokeOnWorkspaceSwitch: false,
 };
 
-const SEGMENT_NAME_RE = /^audit-(\d{4}-\d{2}-\d{2})-(\d{3})\.jsonl$/;
+const SEGMENT_NAME_RE = /^audit-(\d{4}-\d{2}-\d{2})-(\d{3,})\.jsonl$/;
 const RING_LIMIT = 500;
 const O_NOFOLLOW_FLAG = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+
+function compareSegmentNames(a: string, b: string): number {
+  const ma = SEGMENT_NAME_RE.exec(a);
+  const mb = SEGMENT_NAME_RE.exec(b);
+  if (!ma || !mb) return a.localeCompare(b);
+  if (ma[1] !== mb[1]) return ma[1] < mb[1] ? -1 : 1;
+  return parseInt(ma[2], 10) - parseInt(mb[2], 10);
+}
 
 function sha256Hex(data: string): string {
   return crypto.createHash('sha256').update(data, 'utf8').digest('hex');
@@ -236,6 +253,16 @@ function canonicalCheckpointPayload(cp: Omit<PruneCheckpointFile, 'mac'>): strin
   });
 }
 
+function canonicalPruneIntentPayload(intent: Omit<PruneIntentFile, 'mac'>): string {
+  return JSON.stringify({
+    v: intent.v,
+    segments: intent.segments,
+    anchorSeq: intent.anchorSeq,
+    anchorHash: intent.anchorHash,
+    createdAt: intent.createdAt,
+  });
+}
+
 function currentOsUser(): { uid: number; user: string } {
   try {
     const info = os.userInfo();
@@ -289,6 +316,7 @@ export class AuditLedger {
   private readonly keyPath: string;
   private readonly configPath: string;
   private readonly checkpointPath: string;
+  private readonly pruneIntentPath: string;
 
   private config: AuditLedgerConfig | null = null;
   private hmacKey: Buffer | null = null;
@@ -296,6 +324,7 @@ export class AuditLedger {
   private lastSeq = 0;
   private lastHash = GENESIS_HASH;
   private lastPruneAt = 0;
+  private pendingTruncateRecovery: { path: string; size: number } | null = null;
   private readonly recentRing: AuditLedgerEntry[] = [];
 
   constructor(baseDir?: string) {
@@ -304,6 +333,7 @@ export class AuditLedger {
     this.keyPath = path.join(this.baseDir, 'hmac.key');
     this.configPath = path.join(this.baseDir, 'audit-config.json');
     this.checkpointPath = path.join(this.baseDir, 'prune-checkpoint.json');
+    this.pruneIntentPath = path.join(this.baseDir, 'prune-intent.json');
   }
 
   getBaseDir(): string {
@@ -392,7 +422,7 @@ export class AuditLedger {
     return fs
       .readdirSync(this.segmentsDir)
       .filter((name) => SEGMENT_NAME_RE.test(name))
-      .sort();
+      .sort(compareSegmentNames);
   }
 
   private readCheckpoint(): PruneCheckpointFile | null {
@@ -431,13 +461,173 @@ export class AuditLedger {
     fs.renameSync(tmpPath, this.checkpointPath);
   }
 
+  private readPruneIntent(): PruneIntentFile | null {
+    if (!fs.existsSync(this.pruneIntentPath)) return null;
+    assertNotSymlinkIfExists(this.pruneIntentPath, false);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.pruneIntentPath, 'utf8')) as PruneIntentFile;
+      if (
+        parsed &&
+        parsed.v === 1 &&
+        Array.isArray(parsed.segments) &&
+        parsed.segments.every((s) => typeof s === 'string' && SEGMENT_NAME_RE.test(s)) &&
+        typeof parsed.anchorSeq === 'number' &&
+        typeof parsed.anchorHash === 'string' &&
+        typeof parsed.createdAt === 'string' &&
+        typeof parsed.mac === 'string'
+      ) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  private writePruneIntent(segments: string[], anchorSeq: number, anchorHash: string, key: Buffer): void {
+    assertNotSymlinkIfExists(this.pruneIntentPath, false);
+    const base: Omit<PruneIntentFile, 'mac'> = {
+      v: 1,
+      segments,
+      anchorSeq,
+      anchorHash,
+      createdAt: new Date().toISOString(),
+    };
+    const mac = hmacSha256Hex(key, canonicalPruneIntentPayload(base));
+    const full: PruneIntentFile = { ...base, mac };
+    const tmpPath = `${this.pruneIntentPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(full, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, this.pruneIntentPath);
+  }
+
+  private removePruneIntent(): void {
+    try {
+      if (fs.existsSync(this.pruneIntentPath)) {
+        assertNotSymlinkIfExists(this.pruneIntentPath, false);
+        fs.unlinkSync(this.pruneIntentPath);
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * Complete any interrupted prune recorded in `prune-intent.json` before
+   * reading, appending, pruning, or verifying segments.
+   */
+  private reconcilePendingPrune(existingKey?: Buffer): boolean {
+    if (!fs.existsSync(this.pruneIntentPath)) return false;
+    const intent = this.readPruneIntent();
+    if (!intent) {
+      throw new AuditWriteError('Corrupted prune intent file');
+    }
+    const key = existingKey ?? this.ensureHmacKey();
+    const expectedMac = hmacSha256Hex(
+      key,
+      canonicalPruneIntentPayload({
+        v: intent.v,
+        segments: intent.segments,
+        anchorSeq: intent.anchorSeq,
+        anchorHash: intent.anchorHash,
+        createdAt: intent.createdAt,
+      }),
+    );
+    if (!safeHexEqual(expectedMac, intent.mac)) {
+      throw new AuditWriteError('Prune intent HMAC mismatch (tampered intent)');
+    }
+
+    for (const segName of intent.segments) {
+      const fullPath = path.join(this.segmentsDir, segName);
+      try {
+        if (fs.existsSync(fullPath)) {
+          assertNotSymlinkIfExists(fullPath, false);
+          fs.unlinkSync(fullPath);
+        }
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+    }
+
+    const existingCp = this.readCheckpoint();
+    const existingCpValid =
+      existingCp &&
+      safeHexEqual(
+        hmacSha256Hex(
+          key,
+          canonicalCheckpointPayload({
+            v: existingCp.v,
+            prunedUpToSeq: existingCp.prunedUpToSeq,
+            prunedLastHash: existingCp.prunedLastHash,
+            updatedAt: existingCp.updatedAt,
+          }),
+        ),
+        existingCp.mac,
+      );
+    if (!existingCpValid || existingCp.prunedUpToSeq < intent.anchorSeq) {
+      this.writeCheckpoint(intent.anchorSeq, intent.anchorHash, key);
+    }
+    this.removePruneIntent();
+    return true;
+  }
+
+  /**
+   * Recover an unterminated, unparseable trailing partial line left at EOF of
+   * a segment after an interrupted write, without touching newline-terminated lines.
+   */
+  private recoverUnterminatedTrailingLine(segPath: string): void {
+    if (!fs.existsSync(segPath)) return;
+    assertNotSymlinkIfExists(segPath, false);
+    const st = fs.statSync(segPath);
+    if (st.size === 0) return;
+
+    const rfd = fs.openSync(segPath, fs.constants.O_RDONLY | O_NOFOLLOW_FLAG);
+    let lastByte = 0x0a;
+    try {
+      const tail = Buffer.alloc(1);
+      if (fs.readSync(rfd, tail, 0, 1, st.size - 1) === 1) {
+        lastByte = tail[0];
+      }
+    } finally {
+      fs.closeSync(rfd);
+    }
+    if (lastByte === 0x0a) return;
+
+    const buf = fs.readFileSync(segPath);
+    const lastNl = buf.lastIndexOf(0x0a);
+    const trailing = buf.subarray(lastNl + 1).toString('utf8').trim();
+    if (!trailing) return;
+    try {
+      JSON.parse(trailing);
+      // Complete JSON object missing only trailing newline: append newline cleanly
+      const wfd = fs.openSync(segPath, fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NOFOLLOW_FLAG);
+      try {
+        fs.writeSync(wfd, Buffer.from('\n', 'utf8'), 0, 1);
+      } finally {
+        fs.closeSync(wfd);
+      }
+    } catch {
+      // Partial trailing JSON fragment: truncate back to the last complete line
+      fs.truncateSync(segPath, lastNl + 1);
+    }
+  }
+
   private loadHeadFromDisk(): void {
     if (this.initializedHead) return;
     this.ensureDirs();
+    if (fs.existsSync(this.pruneIntentPath) && fs.existsSync(this.keyPath)) {
+      this.reconcilePendingPrune();
+    }
     const files = this.listSegmentFiles();
     for (let i = files.length - 1; i >= 0; i--) {
       const fullPath = path.join(this.segmentsDir, files[i]);
       assertNotSymlinkIfExists(fullPath, false);
+      if (i === files.length - 1) {
+        this.recoverUnterminatedTrailingLine(fullPath);
+      }
       const raw = fs.readFileSync(fullPath, 'utf8').trim();
       if (!raw) continue;
       const lines = raw.split('\n').filter((l) => l.trim().length > 0);
@@ -485,6 +675,13 @@ export class AuditLedger {
   }
 
   private appendEntryRaw(input: AuditEntryInput, now = new Date()): AuditLedgerEntry {
+    if (this.pendingTruncateRecovery) {
+      const rec = this.pendingTruncateRecovery;
+      assertNotSymlinkIfExists(rec.path, false);
+      fs.truncateSync(rec.path, rec.size);
+      this.pendingTruncateRecovery = null;
+    }
+
     const key = this.ensureHmacKey();
     this.loadHeadFromDisk();
     const cfg = this.getConfig();
@@ -525,14 +722,40 @@ export class AuditLedger {
 
     const segPath = this.selectTargetSegmentPath(now, cfg.segmentMaxMB * 1024 * 1024);
     assertNotSymlinkIfExists(segPath, false);
+    this.recoverUnterminatedTrailingLine(segPath);
 
+    const payloadBuf = Buffer.from(JSON.stringify(entry) + '\n', 'utf8');
     const fd = fs.openSync(
       segPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | O_NOFOLLOW_FLAG,
       0o600,
     );
     try {
-      fs.writeSync(fd, JSON.stringify(entry) + '\n', undefined, 'utf8');
+      const prevSize = fs.fstatSync(fd).size;
+      let written = 0;
+      try {
+        while (written < payloadBuf.length) {
+          const n = fs.writeSync(fd, payloadBuf, written, payloadBuf.length - written);
+          if (n <= 0) {
+            throw new AuditWriteError('Incomplete audit ledger write (0 bytes written)');
+          }
+          written += n;
+        }
+      } catch (writeErr: unknown) {
+        try {
+          const currentSize = fs.fstatSync(fd).size;
+          if (written > 0 || currentSize > prevSize) {
+            fs.ftruncateSync(fd, prevSize);
+          }
+        } catch {
+          this.pendingTruncateRecovery = { path: segPath, size: prevSize };
+        }
+        throw writeErr instanceof AuditWriteError
+          ? writeErr
+          : new AuditWriteError(
+              `Audit ledger write failed: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`,
+            );
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -580,12 +803,15 @@ export class AuditLedger {
     const cfg = this.getConfig();
     try {
       const entry = this.appendEntryRaw(input, now);
-      if (now.getTime() - this.lastPruneAt > 10 * 60_000) {
-        this.lastPruneAt = now.getTime();
+      if (now.getTime() - this.lastPruneAt > 10 * 60_000 || fs.existsSync(this.pruneIntentPath)) {
         try {
           this.prune(now);
-        } catch {
-          // Retention pruning is non-fatal on individual append
+          this.lastPruneAt = now.getTime();
+        } catch (pruneErr: unknown) {
+          if (cfg.hardenedMode && cfg.failClosed) {
+            throw pruneErr;
+          }
+          // Leave lastPruneAt unadvanced so subsequent operations retry reconciliation
         }
       }
       return entry;
@@ -606,6 +832,11 @@ export class AuditLedger {
    * stays intact.
    */
   prune(now = new Date()): { prunedSegments: number; freedBytes: number; prunedUpToSeq: number } {
+    this.ensureDirs();
+    if (fs.existsSync(this.pruneIntentPath)) {
+      this.reconcilePendingPrune();
+    }
+
     const cfg = this.getConfig();
     const files = this.listSegmentFiles();
     if (files.length <= 1) {
@@ -625,7 +856,7 @@ export class AuditLedger {
     let totalBytes = metas.reduce((acc, m) => acc + m.size, 0);
     const toPrune: typeof metas = [];
 
-    // Keep at least the newest segment intact
+    // Prune strictly a contiguous oldest prefix; keep at least the newest segment intact
     for (let i = 0; i < metas.length - 1; i++) {
       const seg = metas[i];
       const expired = cfg.retentionDays > 0 && seg.mtimeMs < cutoffMs;
@@ -633,6 +864,8 @@ export class AuditLedger {
       if (expired || overBudget) {
         toPrune.push(seg);
         totalBytes -= seg.size;
+      } else {
+        break;
       }
     }
 
@@ -662,13 +895,30 @@ export class AuditLedger {
     }
 
     const key = this.ensureHmacKey();
+    // Persist signed prune intent BEFORE deleting any segment so interruption or
+    // checkpoint replacement failure can be cleanly reconciled on next startup.
+    this.writePruneIntent(
+      toPrune.map((s) => s.name),
+      anchorSeq,
+      anchorHash,
+      key,
+    );
+
     let freedBytes = 0;
     for (const seg of toPrune) {
-      fs.unlinkSync(seg.fullPath);
-      freedBytes += seg.size;
+      try {
+        fs.unlinkSync(seg.fullPath);
+        freedBytes += seg.size;
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
     }
 
     this.writeCheckpoint(anchorSeq, anchorHash, key);
+    this.removePruneIntent();
+
     this.appendEntryRaw(
       {
         category: 'ledger_prune',
@@ -729,6 +979,18 @@ export class AuditLedger {
         violations: [{ segment: 'hmac.key', line: 0, reason: err instanceof Error ? err.message : String(err) }],
         checkedAt,
       };
+    }
+
+    if (fs.existsSync(this.pruneIntentPath)) {
+      try {
+        this.reconcilePendingPrune(key);
+      } catch (err: unknown) {
+        violations.push({
+          segment: 'prune-intent.json',
+          line: 0,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     let expectedSeq = 1;

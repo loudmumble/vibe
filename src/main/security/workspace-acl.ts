@@ -30,6 +30,8 @@ export interface WorkspaceAclGrant {
   pinned: boolean;
   grantedAt: string;
   updatedAt: string;
+  revokePending?: boolean;
+  lastError?: string;
 }
 
 export type ExecAclFn = (
@@ -83,9 +85,64 @@ function isSameOrInside(candidate: string, root: string): boolean {
   return normCand.startsWith(normRoot + path.sep);
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface ParsedGroupAcl {
+  rawPerms: string;
+  effectivePerms: string;
+}
+
+function parseGroupAclOutput(stdout: string, groupName: string): ParsedGroupAcl | null {
+  if (!stdout) return null;
+  const lines = stdout.split(/\r?\n/);
+  const namedRe = new RegExp(`^group:${escapeRegExp(groupName)}:([rwx-]{3})(?:\\s+#effective:([rwx-]{3}))?`);
+  const owningGroupHeaderRe = new RegExp(`^#\\s*group:\\s*${escapeRegExp(groupName)}\\s*$`);
+  const owningPermsRe = /^group::([rwx-]{3})(?:\s+#effective:([rwx-]{3}))?/;
+
+  let isOwningGroup = false;
+  let owningMatch: ParsedGroupAcl | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const named = namedRe.exec(trimmed);
+    if (named) {
+      return {
+        rawPerms: named[1],
+        effectivePerms: named[2] ?? named[1],
+      };
+    }
+    if (owningGroupHeaderRe.test(trimmed)) {
+      isOwningGroup = true;
+    }
+    const owning = owningPermsRe.exec(trimmed);
+    if (owning) {
+      owningMatch = {
+        rawPerms: owning[1],
+        effectivePerms: owning[2] ?? owning[1],
+      };
+    }
+  }
+  return isOwningGroup ? owningMatch : null;
+}
+
+function listPathPrefixes(target: string): string[] {
+  const norm = target.replace(/\/+$/, '') || '/';
+  if (norm === '/') return ['/'];
+  const parts = norm.split('/').filter(Boolean);
+  const prefixes = ['/'];
+  let cur = '';
+  for (const part of parts) {
+    cur += '/' + part;
+    prefixes.push(cur);
+  }
+  return prefixes;
+}
+
 /**
  * Validate a candidate directory for `vibe-agent` POSIX ACL granting.
- * Resolves symlinks via `realpathSync` and strictly refuses sensitive system/home directories.
+ * Resolves symlinks via `realpathSync` and strictly refuses sensitive system/home
+ * directories as well as any ancestor directory that contains a protected directory.
  */
 export function validateAclTargetDir(
   rawPath: string,
@@ -123,16 +180,24 @@ export function validateAclTargetDir(
     } catch {
       return path.resolve(homeDir);
     }
-  })().replace(/\/+$/, '');
+  })().replace(/\/+$/, '') || '/';
 
-  if (normReal === realHome) {
-    return { ok: false, error: `Refusing to grant entire home directory (${realHome}). Select a specific project folder.` };
+  if (isSameOrInside(realHome, normReal)) {
+    return { ok: false, error: `Refusing to grant home directory or its ancestor (${realHome}). Select a specific project folder.` };
   }
 
   for (const sub of HOME_SENSITIVE_SUBDIRS) {
     const blocked = path.join(realHome, sub);
-    if (isSameOrInside(normReal, blocked)) {
-      return { ok: false, error: `Refusing to grant sensitive directory: ${blocked}` };
+    if (isSameOrInside(normReal, blocked) || isSameOrInside(blocked, normReal)) {
+      return { ok: false, error: `Refusing to grant directory overlapping sensitive path: ${blocked}` };
+    }
+    try {
+      const realBlocked = fs.realpathSync(blocked).replace(/\/+$/, '') || '/';
+      if (realBlocked !== blocked && (isSameOrInside(normReal, realBlocked) || isSameOrInside(realBlocked, normReal))) {
+        return { ok: false, error: `Refusing to grant directory overlapping sensitive path: ${realBlocked}` };
+      }
+    } catch {
+      // Protected subdir may not exist yet; literal path check above still blocks it
     }
   }
 
@@ -186,6 +251,8 @@ export class WorkspaceAclManager {
           pinned: Boolean(g.pinned),
           grantedAt: typeof g.grantedAt === 'string' ? g.grantedAt : new Date().toISOString(),
           updatedAt: typeof g.updatedAt === 'string' ? g.updatedAt : new Date().toISOString(),
+          ...(g.revokePending ? { revokePending: true } : {}),
+          ...(typeof g.lastError === 'string' && g.lastError ? { lastError: g.lastError } : {}),
         }));
     } catch {
       return [];
@@ -222,6 +289,104 @@ export class WorkspaceAclManager {
     }
   }
 
+  private async readGroupAclPerms(
+    dirPath: string,
+  ): Promise<{ ok: true; acl: ParsedGroupAcl | null } | { ok: false; code?: string; error: string }> {
+    try {
+      const { stdout } = await this.execFn('getfacl', ['-p', dirPath], 5_000);
+      return { ok: true, acl: parseGroupAclOutput(stdout, this.groupName) };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        code: (err as NodeJS.ErrnoException)?.code,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Verify every path component leading to `target` is a real directory that
+   * cannot be swapped/redirected by the separate `vibe-agent` UID between
+   * validation and `setfacl`.
+   */
+  private async verifyPathComponentsSafe(
+    target: string,
+    existingGrants: WorkspaceAclGrant[],
+  ): Promise<{ ok: true; dev: number; ino: number } | { ok: false; error: string }> {
+    const prefixes = listPathPrefixes(target);
+    const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+
+    for (let i = 0; i < prefixes.length - 1; i++) {
+      const anc = prefixes[i];
+      let lst: fs.Stats;
+      try {
+        lst = fs.lstatSync(anc);
+      } catch {
+        return { ok: false, error: `Cannot inspect ancestor directory: ${anc}` };
+      }
+      if (lst.isSymbolicLink() || !lst.isDirectory()) {
+        return { ok: false, error: `Refusing ACL grant: ancestor "${anc}" is a symlink or not a directory.` };
+      }
+      const sticky = (lst.mode & 0o1000) !== 0;
+      if (myUid > 0 && lst.uid !== 0 && lst.uid !== myUid) {
+        return {
+          ok: false,
+          error: `Refusing ACL grant: ancestor "${anc}" is owned by uid ${lst.uid} and could redirect the target.`,
+        };
+      }
+      if ((lst.mode & 0o002) !== 0 && !sticky) {
+        return {
+          ok: false,
+          error: `Refusing ACL grant: ancestor "${anc}" is world-writable without sticky bit and could redirect the target.`,
+        };
+      }
+      if (!sticky) {
+        const coveredByRwGrant = existingGrants.some(
+          (g) => g.access === 'rw' && isSameOrInside(anc, g.path),
+        );
+        if (coveredByRwGrant) {
+          return {
+            ok: false,
+            error: `Refusing ACL grant: ancestor "${anc}" is already writable by group "${this.groupName}" and could redirect "${target}".`,
+          };
+        }
+        if (this.platform === 'linux' && anc !== '/') {
+          const aclCheck = await this.readGroupAclPerms(anc);
+          if (aclCheck.ok && aclCheck.acl && (aclCheck.acl.effectivePerms.includes('w') || aclCheck.acl.rawPerms.includes('w'))) {
+            return {
+              ok: false,
+              error: `Refusing ACL grant: ancestor "${anc}" grants write access to group "${this.groupName}" and could redirect "${target}".`,
+            };
+          }
+          if (!aclCheck.ok && aclCheck.code !== 'ENOENT') {
+            return {
+              ok: false,
+              error: `Refusing ACL grant: could not verify ACL safety on ancestor "${anc}": ${aclCheck.error}`,
+            };
+          }
+        }
+      }
+    }
+
+    let targetStat: fs.Stats;
+    try {
+      targetStat = fs.lstatSync(target);
+    } catch {
+      return { ok: false, error: `Target directory no longer exists: ${target}` };
+    }
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+      return { ok: false, error: `Refusing ACL grant: target "${target}" is a symlink or not a directory.` };
+    }
+    if (myUid > 0 && targetStat.uid !== myUid) {
+      return {
+        ok: false,
+        error: `Refusing ACL grant: target "${target}" is not owned by the current user.`,
+      };
+    }
+
+    return { ok: true, dev: targetStat.dev, ino: targetStat.ino };
+  }
+
   /**
    * Apply recursive POSIX ACL grants (`g:vibe:rwX` or `rX` + default inherited ACLs)
    * and traverse-only `--x` on parent folders so `vibe-agent` can reach the workspace
@@ -250,13 +415,31 @@ export class WorkspaceAclManager {
     const access: AclAccessMode = opts?.readOnly ? 'r' : 'rw';
     const perm = access === 'r' ? 'rX' : 'rwX';
     const target = check.realPath;
+    const existing = this.listGrants();
+    const prev = existing.find((g) => g.path === target);
+
+    const pathSafety = await this.verifyPathComponentsSafe(target, existing);
+    if (!pathSafety.ok) {
+      this.ledger.record({
+        category: 'acl_grant',
+        action: 'grant_refused',
+        outcome: 'denied',
+        summary: `Refused ACL grant for ${target}: ${pathSafety.error}`,
+        details: { path: target, reason: pathSafety.error },
+      });
+      return { success: false, error: pathSafety.error };
+    }
 
     try {
       await this.execFn(
         'setfacl',
-        ['-R', '-m', `g:${this.groupName}:${perm}`, '-m', `d:g:${this.groupName}:${perm}`, target],
+        ['-R', '-P', '-m', `g:${this.groupName}:${perm}`, '-m', `d:g:${this.groupName}:${perm}`, target],
         20_000,
       );
+      const postStat = fs.lstatSync(target);
+      if (postStat.isSymbolicLink() || postStat.dev !== pathSafety.dev || postStat.ino !== pathSafety.ino) {
+        throw new Error(`Target "${target}" changed identity during ACL application`);
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -264,26 +447,80 @@ export class WorkspaceAclManager {
         code === 'ENOENT'
           ? 'setfacl not found — install the `acl` package (e.g. `sudo apt install acl`).'
           : `Failed to apply recursive ACL to ${target}: ${msg}`;
+
+      let trackedForCleanup = false;
+      let rolledBack = false;
+      if (code !== 'ENOENT') {
+        if (!prev) {
+          // Attempt best-effort rollback of any partially applied ACL entries
+          try {
+            await this.execFn(
+              'setfacl',
+              ['-R', '-P', '-x', `g:${this.groupName}`, '-x', `d:g:${this.groupName}`, target],
+              20_000,
+            );
+            rolledBack = true;
+          } catch {
+            // Rollback failed: track target as pending cleanup so Settings and auto-revoke can reach it
+            const now = new Date().toISOString();
+            const partialGrant: WorkspaceAclGrant = {
+              path: target,
+              access,
+              pinned: false,
+              grantedAt: now,
+              updatedAt: now,
+              revokePending: true,
+              lastError: friendly,
+            };
+            this.saveGrants([partialGrant, ...existing.filter((g) => g.path !== target)]);
+            trackedForCleanup = true;
+          }
+        } else {
+          // Keep existing grant tracked with the failure recorded
+          const updatedPrev: WorkspaceAclGrant = {
+            ...prev,
+            updatedAt: new Date().toISOString(),
+            lastError: friendly,
+          };
+          this.saveGrants([updatedPrev, ...existing.filter((g) => g.path !== target)]);
+          trackedForCleanup = true;
+        }
+      }
+
       this.ledger.record({
         category: 'acl_grant',
         action: 'grant_failed',
         outcome: 'error',
         summary: friendly,
-        details: { path: target, access },
+        details: { path: target, access, rolledBack, trackedForCleanup },
       });
-      return { success: false, error: friendly };
+      return {
+        success: false,
+        error: trackedForCleanup && !prev ? `${friendly} (partial ACL entries tracked for cleanup)` : friendly,
+      };
     }
 
-    // Add traverse-only (--x) on parent folders so vibe-agent can walk to target
-    // without listing or reading parent directories.
+    // Add traverse (--x) on parent folders only when effective permissions lack execute,
+    // preserving any existing read/write bits already granted to the group.
     let parentWarning: string | undefined;
     let p = path.dirname(target);
     while (p && p !== '/' && p !== path.dirname(p)) {
       try {
-        const st = fs.statSync(p);
+        const st = fs.lstatSync(p);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          parentWarning = `Note: skipped parent "${p}" (symlink or non-directory).`;
+          break;
+        }
         const otherExec = (st.mode & 0o001) !== 0;
         if (!otherExec) {
-          await this.execFn('setfacl', ['-m', `g:${this.groupName}:--x`, p], 5_000);
+          const existingAcl = await this.readGroupAclPerms(p);
+          if (!existingAcl.ok) {
+            parentWarning = `Note: could not inspect existing ACL on parent "${p}" (${existingAcl.error}).`;
+          } else if (!existingAcl.acl?.effectivePerms.includes('x')) {
+            const raw = existingAcl.acl?.rawPerms ?? '---';
+            const nextPerm = `${raw.includes('r') ? 'r' : '-'}${raw.includes('w') ? 'w' : '-'}x`;
+            await this.execFn('setfacl', ['-P', '-m', `g:${this.groupName}:${nextPerm}`, p], 5_000);
+          }
         }
       } catch {
         parentWarning = `Note: could not set traverse (--x) ACL on parent "${p}" (not owned by you).`;
@@ -292,16 +529,16 @@ export class WorkspaceAclManager {
     }
 
     const now = new Date().toISOString();
-    const existing = this.listGrants();
-    const prev = existing.find((g) => g.path === target);
+    const latestExisting = this.listGrants();
+    const latestPrev = latestExisting.find((g) => g.path === target);
     const nextGrant: WorkspaceAclGrant = {
       path: target,
       access,
-      pinned: typeof opts?.pinned === 'boolean' ? opts.pinned : (prev?.pinned ?? false),
-      grantedAt: prev?.grantedAt ?? now,
+      pinned: typeof opts?.pinned === 'boolean' ? opts.pinned : (latestPrev?.pinned ?? false),
+      grantedAt: latestPrev?.grantedAt ?? now,
       updatedAt: now,
     };
-    const nextList = [nextGrant, ...existing.filter((g) => g.path !== target)];
+    const nextList = [nextGrant, ...latestExisting.filter((g) => g.path !== target)];
     this.saveGrants(nextList);
 
     this.ledger.record({
@@ -354,7 +591,10 @@ export class WorkspaceAclManager {
     return { success: true, grant: updated };
   }
 
-  /** Recursively revoke `g:vibe` ACL entries on a folder and remove it from the grant registry. */
+  /**
+   * Recursively revoke `g:vibe` ACL entries on a folder and remove it from the grant registry
+   * only once revocation succeeds (retaining the entry with `revokePending` on failure for retry).
+   */
   async revokeWorkspaceAcl(rawPath: string): Promise<{ success: boolean; error?: string }> {
     const trimmed = (rawPath ?? '').trim();
     if (!trimmed) return { success: false, error: 'Directory path is required.' };
@@ -371,7 +611,7 @@ export class WorkspaceAclManager {
       try {
         await this.execFn(
           'setfacl',
-          ['-R', '-x', `g:${this.groupName}`, '-x', `d:g:${this.groupName}`, norm],
+          ['-R', '-P', '-x', `g:${this.groupName}`, '-x', `d:g:${this.groupName}`, norm],
           20_000,
         );
       } catch (err: unknown) {
@@ -380,17 +620,41 @@ export class WorkspaceAclManager {
     }
 
     const existing = this.listGrants();
-    const filtered = existing.filter((g) => g.path !== norm);
-    if (filtered.length !== existing.length) {
-      this.saveGrants(filtered);
+    if (!revokeErr) {
+      const filtered = existing.filter((g) => g.path !== norm);
+      if (filtered.length !== existing.length) {
+        this.saveGrants(filtered);
+      }
+    } else {
+      const now = new Date().toISOString();
+      const idx = existing.findIndex((g) => g.path === norm);
+      if (idx >= 0) {
+        existing[idx] = {
+          ...existing[idx],
+          revokePending: true,
+          lastError: revokeErr,
+          updatedAt: now,
+        };
+      } else {
+        existing.unshift({
+          path: norm,
+          access: 'rw',
+          pinned: false,
+          grantedAt: now,
+          updatedAt: now,
+          revokePending: true,
+          lastError: revokeErr,
+        });
+      }
+      this.saveGrants(existing);
     }
 
     this.ledger.record({
       category: 'acl_grant',
       action: 'revoke',
       outcome: revokeErr ? 'error' : 'ok',
-      summary: revokeErr ? `Revoke ACL warning for ${norm}: ${revokeErr}` : `Revoked recursive ACL on ${norm}`,
-      details: { path: norm, ...(revokeErr ? { error: revokeErr } : {}) },
+      summary: revokeErr ? `Revoke ACL failed for ${norm}: ${revokeErr}` : `Revoked recursive ACL on ${norm}`,
+      details: { path: norm, ...(revokeErr ? { error: revokeErr, revokePending: true } : {}) },
     });
 
     return revokeErr ? { success: false, error: revokeErr } : { success: true };
@@ -398,7 +662,7 @@ export class WorkspaceAclManager {
 
   /** Re-apply ACLs on all Pinned persistent directories (e.g. when Hardened Mode is toggled ON). */
   async ensureAllPinnedAcls(): Promise<{ ensured: string[]; errors: Array<{ path: string; error: string }> }> {
-    const pinned = this.listGrants().filter((g) => g.pinned);
+    const pinned = this.listGrants().filter((g) => g.pinned && !g.revokePending);
     const ensured: string[] = [];
     const errors: Array<{ path: string; error: string }> = [];
     for (const g of pinned) {
@@ -412,7 +676,7 @@ export class WorkspaceAclManager {
   /**
    * Handle a workspace switch while Hardened Mode is active:
    * - Auto-revokes `previousCwd` if `autoRevokeUnpinned` is true AND it is NOT pinned
-   *   (and does not cover any pinned directory or the newly selected directory).
+   *   (and does not overlap any pinned directory in either containment direction or cover `nextCwd`).
    * - Auto-grants `nextCwd` if `autoGrant` is true.
    */
   async handleWorkspaceSwitch(
@@ -435,8 +699,10 @@ export class WorkspaceAclManager {
     if (opts.autoRevokeUnpinned && previousCwd) {
       const prevGrant = this.getGrantForPath(previousCwd);
       if (prevGrant && !prevGrant.pinned && prevGrant.path !== normNext) {
-        const pinnedGrants = this.listGrants().filter((g) => g.pinned);
-        const protectsPinned = pinnedGrants.some((pg) => isSameOrInside(pg.path, prevGrant.path));
+        const pinnedGrants = this.listGrants().filter((g) => g.pinned && !g.revokePending);
+        const protectsPinned = pinnedGrants.some(
+          (pg) => isSameOrInside(pg.path, prevGrant.path) || isSameOrInside(prevGrant.path, pg.path),
+        );
         const coversNext = isSameOrInside(normNext, prevGrant.path);
         if (!protectsPinned && !coversNext) {
           const rev = await this.revokeWorkspaceAcl(prevGrant.path);

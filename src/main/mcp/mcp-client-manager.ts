@@ -63,6 +63,7 @@ export interface McpAuditEntry {
   toolName: string;
   registeredId: string;
   allowed: boolean;
+  success?: boolean;
   durationMs: number;
   reason?: string;
 }
@@ -1011,7 +1012,7 @@ export class McpClientManager {
       auditLedger.record({
         category: 'mcp_call',
         action: `${entry.serverId}:${entry.toolName}`,
-        outcome: entry.allowed ? 'ok' : 'denied',
+        outcome: !entry.allowed ? 'denied' : entry.success === false ? 'error' : 'ok',
         summary: `MCP ${entry.serverId}/${entry.toolName} (${entry.durationMs}ms)${entry.reason ? `: ${entry.reason}` : ''}`,
         details: {
           serverId: entry.serverId,
@@ -1090,6 +1091,7 @@ export class McpClientManager {
             toolName: tool.name,
             registeredId,
             allowed: false,
+            success: false,
             durationMs: Date.now() - startedAt,
             reason,
           });
@@ -1155,6 +1157,7 @@ export class McpClientManager {
             toolName: tool.name,
             registeredId,
             allowed: true,
+            success: !isError,
             durationMs: Date.now() - startedAt,
             ...(isError ? { reason: 'tool_error' } : {}),
           });
@@ -1171,6 +1174,7 @@ export class McpClientManager {
             toolName: tool.name,
             registeredId,
             allowed: true,
+            success: false,
             durationMs: Date.now() - startedAt,
             reason: message,
           });

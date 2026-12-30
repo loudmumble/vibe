@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useOrchestratorStore } from '../../stores/orchestratorStore';
 import type { AuditStateResult } from '../../types/electron';
 import type {
   AuditCategory,
@@ -33,10 +34,17 @@ function formatBytes(bytes: number): string {
 }
 
 export interface HardenedAuditSectionProps {
+  activeWorkspace?: string;
   onRunnerChanged?: () => void;
 }
 
-export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRunnerChanged }) => {
+export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({
+  activeWorkspace,
+  onRunnerChanged,
+}) => {
+  const storeCwd = useOrchestratorStore((s) => s.cwd);
+  const observedWorkspace = (activeWorkspace ?? storeCwd) || undefined;
+
   const [state, setState] = useState<AuditStateResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -59,25 +67,26 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
   const [entries, setEntries] = useState<AuditLedgerEntry[]>([]);
 
   const syncFromState = useCallback((res: AuditStateResult) => {
+    if (!res?.config) return;
     setState(res);
-    if (res.config) {
-      setRetentionDraft(String(res.config.retentionDays));
-      setMaxMbDraft(String(res.config.maxStorageMB));
-    }
+    setRetentionDraft(String(res.config.retentionDays));
+    setMaxMbDraft(String(res.config.maxStorageMB));
   }, []);
 
   const loadState = useCallback(async () => {
     if (typeof window.electronAPI?.auditGetState !== 'function') {
+      setError('Audit IPC API is unavailable in this environment.');
       setLoading(false);
       return;
     }
     setLoading(true);
+    setError(null);
     try {
       const res = await window.electronAPI.auditGetState();
-      if (res?.success) {
+      if (res?.success && res.config) {
         syncFromState(res);
-      } else if (res?.error) {
-        setError(res.error);
+      } else {
+        setError(res?.error || 'Could not load audit configuration');
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -100,7 +109,7 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
 
   useEffect(() => {
     void loadState();
-  }, [loadState]);
+  }, [loadState, observedWorkspace]);
 
   useEffect(() => {
     if (eventsExpanded) {
@@ -194,6 +203,8 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
       const res = await window.electronAPI.auditSetWorkspaceAclPinned(dirPath, pinned);
       if (res.state) syncFromState(res.state);
       if (!res.success) setError(res.error || 'Could not update pin state');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -212,6 +223,8 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
       } else {
         setError(res.error || 'Could not revoke ACL');
       }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -228,6 +241,8 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
       } else {
         setError(res.error || 'Integrity verification failed');
       }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setVerifying(false);
     }
@@ -251,6 +266,8 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
       } else {
         setError(res.error || 'Pruning failed');
       }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -263,15 +280,39 @@ export const HardenedAuditSection: React.FC<HardenedAuditSectionProps> = ({ onRu
       </div>
     );
   }
-  if (!state?.config) return null;
+  if (!state?.config) {
+    return (
+      <div className="panel p-3.5 space-y-2" data-testid="hardened-audit-section">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-mauve">
+            Hardened Separate-UID Mode &amp; Tamper-Evident Audit
+          </h3>
+          <button
+            type="button"
+            onClick={() => void loadState()}
+            disabled={busy || loading}
+            className="text-[11px] text-blue hover:underline shrink-0"
+          >
+            Refresh
+          </button>
+        </div>
+        <div className="rounded border border-red/40 bg-red/10 px-2.5 py-1.5 text-[11px] text-red" role="alert">
+          {error || 'Audit configuration is currently unavailable.'}
+        </div>
+      </div>
+    );
+  }
 
   const cfg = state.config;
   const stats = state.stats;
   const runner = state.toolRunner;
   const isHardenedActive = Boolean(cfg.hardenedMode && runner?.available);
   const grants = state.aclGrants ?? [];
-  const activeWs = state.activeWorkspace;
-  const activeGrant = state.activeWorkspaceGrant;
+  const activeWs = observedWorkspace || state.activeWorkspace;
+  const activeGrant =
+    state.activeWorkspace === activeWs
+      ? state.activeWorkspaceGrant
+      : (grants.find((g) => g.path === activeWs) ?? null);
 
   return (
     <div className="panel p-3.5 space-y-3" data-testid="hardened-audit-section">

@@ -324,6 +324,8 @@ function recordAuditEntry(entry: UnifiedAuditEntry, options?: Pick<UnifiedRunOpt
         actor: {
           uid: safeEntry.uid,
           user: safeEntry.user,
+          ...(safeEntry.sessionId ? { sessionId: safeEntry.sessionId } : {}),
+          ...(safeEntry.agentId ? { agentId: safeEntry.agentId } : {}),
           backend: safeEntry.backend,
           isolated: safeEntry.isolated,
         },

@@ -37,6 +37,8 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     expect(validateAclTargetDir(fakeHome, fakeHome).ok).toBe(false);
     expect(validateAclTargetDir(path.join(fakeHome, '.ssh'), fakeHome).ok).toBe(false);
     expect(validateAclTargetDir(path.join(fakeHome, '.config', 'vibe'), fakeHome).ok).toBe(false);
+    // Parent directory containing a sensitive directory (~/.config contains ~/.config/vibe) MUST be rejected
+    expect(validateAclTargetDir(path.join(fakeHome, '.config'), fakeHome).ok).toBe(false);
 
     fs.mkdirSync(auditDir, { recursive: true });
     expect(validateAclTargetDir(path.join(fakeHome, '.vibe'), fakeHome).ok).toBe(false);
@@ -48,9 +50,12 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     expect(validateAclTargetDir(evilLink, fakeHome).ok).toBe(false);
   });
 
-  it('POSITIVE: applies recursive setfacl grants, persists pinned/temporary flags, and logs to AuditLedger', async () => {
+  it('POSITIVE: applies recursive physical (-P) setfacl grants, persists pinned/temporary flags, preserves parent rw bits, and logs to AuditLedger', async () => {
     const calls: Array<{ cmd: string; args: string[] }> = [];
     const ledger = new AuditLedger(auditDir);
+    const projectsParent = fs.realpathSync(path.join(fakeHome, 'projects'));
+    // Remove other-execute on projectsParent so parent traverse check runs
+    fs.chmodSync(projectsParent, 0o700);
     const mgr = new WorkspaceAclManager({
       baseDir: auditDir,
       ledger,
@@ -58,6 +63,10 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
       platform: 'linux',
       execFn: async (cmd, args) => {
         calls.push({ cmd, args });
+        if (cmd === 'getfacl' && args.includes(projectsParent)) {
+          // Existing group:vibe:r-- without execute -> must preserve 'r' and produce 'r-x'
+          return { stdout: `# file: ${projectsParent}\nuser::rwx\ngroup:vibe:r--\nother::---\n`, stderr: '' };
+        }
         return { stdout: '', stderr: '' };
       },
     });
@@ -66,10 +75,13 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     expect(rwRes.success).toBe(true);
     expect(rwRes.grant?.access).toBe('rw');
     expect(rwRes.grant?.pinned).toBe(false);
-    expect(calls[0]).toEqual({
+    const setfaclCalls = calls.filter((c) => c.cmd === 'setfacl');
+    expect(setfaclCalls[0]).toEqual({
       cmd: 'setfacl',
-      args: ['-R', '-m', 'g:vibe:rwX', '-m', 'd:g:vibe:rwX', fs.realpathSync(projA)],
+      args: ['-R', '-P', '-m', 'g:vibe:rwX', '-m', 'd:g:vibe:rwX', fs.realpathSync(projA)],
     });
+    // Parent ACL preserved 'r' and added 'x' instead of clobbering to '--x'
+    expect(setfaclCalls.some((c) => c.args.includes('g:vibe:r-x') && c.args.includes(projectsParent))).toBe(true);
 
     const roPinRes = await mgr.grantWorkspaceAcl(pinnedDir, { readOnly: true, pinned: true });
     expect(roPinRes.success).toBe(true);
@@ -92,9 +104,11 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     expect(ledger.verifyIntegrity().intact).toBe(true);
   });
 
-  it('POSITIVE: auto-revokes unpinned workspace on switch while preserving Pinned persistent directories', async () => {
+  it('POSITIVE: auto-revokes unpinned workspace on switch while preserving Pinned ancestors and descendants', async () => {
     const calls: Array<{ cmd: string; args: string[] }> = [];
     const ledger = new AuditLedger(auditDir);
+    const pinnedSub = path.join(pinnedDir, 'nested-pkg');
+    fs.mkdirSync(pinnedSub, { recursive: true });
     const mgr = new WorkspaceAclManager({
       baseDir: auditDir,
       ledger,
@@ -106,7 +120,8 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
       },
     });
 
-    await mgr.grantWorkspaceAcl(pinnedDir, { pinned: true });
+    await mgr.grantWorkspaceAcl(pinnedDir, { readOnly: true, pinned: true });
+    await mgr.grantWorkspaceAcl(pinnedSub, { pinned: false });
     await mgr.grantWorkspaceAcl(projA, { pinned: false });
 
     // Switching from unpinned projA -> projB with autoRevokeUnpinned=true revokes projA, grants projB, keeps pinnedDir
@@ -121,6 +136,14 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     expect(mgr.getGrantForPath(pinnedDir)?.pinned).toBe(true);
     expect(calls.some((c) => c.args.includes('-x') && c.args.includes(fs.realpathSync(projA)))).toBe(true);
 
+    // Switching away from an unpinned child INSIDE a PINNED ancestor MUST NOT recursively revoke the child
+    const swNested = await mgr.handleWorkspaceSwitch(pinnedSub, projB, {
+      autoGrant: false,
+      autoRevokeUnpinned: true,
+    });
+    expect(swNested.revokedPrevious).toBeUndefined();
+    expect(mgr.getGrantForPath(pinnedSub)).not.toBeNull();
+
     // Switching away from a PINNED directory does NOT revoke it
     const sw2 = await mgr.handleWorkspaceSwitch(pinnedDir, projA, {
       autoGrant: true,
@@ -128,6 +151,51 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     });
     expect(sw2.revokedPrevious).toBeUndefined();
     expect(mgr.getGrantForPath(pinnedDir)?.pinned).toBe(true);
+  });
+
+  it('NEGATIVE: rejects replaceable ancestors, rolls back/tracks failed grants, and retains failed revokes for retry', async () => {
+    const ledger = new AuditLedger(auditDir);
+
+    // 1. World-writable non-sticky ancestor must be rejected before setfacl runs
+    const openParent = path.join(fakeHome, 'open-parent');
+    const nestedTarget = path.join(openParent, 'child');
+    fs.mkdirSync(nestedTarget, { recursive: true });
+    fs.chmodSync(openParent, 0o777);
+    const safeMgr = new WorkspaceAclManager({
+      baseDir: auditDir,
+      ledger,
+      homeDir: fakeHome,
+      platform: 'linux',
+      execFn: async () => ({ stdout: '', stderr: '' }),
+    });
+    const refused = await safeMgr.grantWorkspaceAcl(nestedTarget);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toMatch(/world-writable/i);
+
+    // 2. Partial grant failure where rollback also fails MUST track path as revokePending
+    const failMgr = new WorkspaceAclManager({
+      baseDir: auditDir,
+      ledger,
+      homeDir: fakeHome,
+      platform: 'linux',
+      execFn: async (cmd) => {
+        if (cmd === 'setfacl') throw new Error('EIO partial failure');
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const failedGrant = await failMgr.grantWorkspaceAcl(projA);
+    expect(failedGrant.success).toBe(false);
+    expect(failMgr.getGrantForPath(projA)?.revokePending).toBe(true);
+
+    // 3. Failed revoke MUST retain grant record with revokePending for retry
+    const failedRevoke = await failMgr.revokeWorkspaceAcl(projA);
+    expect(failedRevoke.success).toBe(false);
+    expect(failMgr.getGrantForPath(projA)?.revokePending).toBe(true);
+
+    // 4. Subsequent successful revoke removes the record cleanly
+    const okRevoke = await safeMgr.revokeWorkspaceAcl(projA);
+    expect(okRevoke.success).toBe(true);
+    expect(safeMgr.getGrantForPath(projA)).toBeNull();
   });
 
   it('NEGATIVE: returns actionable error when setfacl is missing', async () => {

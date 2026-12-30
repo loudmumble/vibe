@@ -150,4 +150,83 @@ describe('AuditLedger — Tamper-Evident Unified Audit Log (positive & negative)
       ledger.record({ category: 'bash_exec', action: 'bash', outcome: 'ok', summary: 'Should fail closed' }, now),
     ).toThrow(AuditWriteError);
   });
+
+  it('POSITIVE: orders segment indices beyond 999 numerically and prunes only contiguous prefixes', () => {
+    const ledger = new AuditLedger(tmpDir);
+    ledger.setConfig({ retentionDays: 7, maxStorageMB: 100 });
+    const segDir = path.join(tmpDir, 'segments');
+    const day = new Date('2026-05-01T12:00:00.000Z');
+    const e1 = ledger.record({ category: 'tool_call', action: 'a', outcome: 'ok', summary: 'one' }, day)!;
+    const e2 = ledger.record({ category: 'tool_call', action: 'b', outcome: 'ok', summary: 'two' }, day)!;
+    const e3 = ledger.record({ category: 'tool_call', action: 'c', outcome: 'ok', summary: 'three' }, day)!;
+
+    // Distribute the 3 entries across segments 999, 1000, and 1001 to verify numeric ordering
+    const origSeg = path.join(segDir, 'audit-2026-05-01-001.jsonl');
+    const lines = fs.readFileSync(origSeg, 'utf8').trim().split('\n');
+    fs.unlinkSync(origSeg);
+    const s999 = path.join(segDir, 'audit-2026-05-01-999.jsonl');
+    const s1000 = path.join(segDir, 'audit-2026-05-01-1000.jsonl');
+    const s1001 = path.join(segDir, 'audit-2026-05-01-1001.jsonl');
+    fs.writeFileSync(s999, lines[0] + '\n', 'utf8');
+    fs.writeFileSync(s1000, lines[1] + '\n', 'utf8');
+    fs.writeFileSync(s1001, lines[2] + '\n', 'utf8');
+
+    const freshLedger = new AuditLedger(tmpDir);
+    expect(freshLedger.verifyIntegrity().intact).toBe(true);
+    expect(freshLedger.queryRecent({ limit: 1 })[0].seq).toBe(e3.seq);
+    expect(freshLedger.getStorageStats().segmentsCount).toBe(3);
+
+    // Make segment 1000 expired while segment 999 is fresh -> contiguous prefix check MUST prune 0 segments
+    const freshTime = new Date();
+    const expiredTime = new Date(Date.now() - 20 * 86_400_000);
+    fs.utimesSync(s999, freshTime, freshTime);
+    fs.utimesSync(s1000, expiredTime, expiredTime);
+    fs.utimesSync(s1001, freshTime, freshTime);
+
+    const noGapPrune = freshLedger.prune(freshTime);
+    expect(noGapPrune.prunedSegments).toBe(0);
+    expect(freshLedger.verifyIntegrity().intact).toBe(true);
+    expect(e1.seq).toBe(1);
+    expect(e2.seq).toBe(2);
+  });
+
+  it('POSITIVE: recovers an interrupted prune via prune-intent.json and truncates partial trailing lines before next append', () => {
+    const ledger = new AuditLedger(tmpDir);
+    ledger.setConfig({ retentionDays: 7, maxStorageMB: 100 });
+    const oldDate = new Date(Date.now() - 20 * 86_400_000);
+    const today = new Date();
+    const e1 = ledger.record({ category: 'tool_call', action: 'old', outcome: 'ok', summary: 'old' }, oldDate)!;
+    ledger.record({ category: 'tool_call', action: 'new', outcome: 'ok', summary: 'new' }, today);
+
+    // Simulate a crash after partial trailing garbage was written without a newline
+    const segDir = path.join(tmpDir, 'segments');
+    const segs = fs.readdirSync(segDir).sort();
+    const newestSeg = path.join(segDir, segs[segs.length - 1]);
+    fs.appendFileSync(newestSeg, '{"v":1,"seq":999,"truncated', 'utf8');
+
+    const recovered = new AuditLedger(tmpDir);
+    const e3 = recovered.record({ category: 'tool_call', action: 'after', outcome: 'ok', summary: 'after' }, today);
+    expect(e3?.seq).toBe(3);
+    expect(recovered.verifyIntegrity().intact).toBe(true);
+
+    // Simulate an interrupted prune where old segment was deleted and prune-intent.json survived
+    const crypto = require('node:crypto') as typeof import('node:crypto');
+    const keyHex = fs.readFileSync(path.join(tmpDir, 'hmac.key'), 'utf8').trim();
+    const intentBase = {
+      v: 1 as const,
+      segments: [segs[0]],
+      anchorSeq: e1.seq,
+      anchorHash: e1.hash,
+      createdAt: today.toISOString(),
+    };
+    const mac = crypto.createHmac('sha256', Buffer.from(keyHex, 'hex')).update(JSON.stringify(intentBase), 'utf8').digest('hex');
+    fs.writeFileSync(path.join(tmpDir, 'prune-intent.json'), JSON.stringify({ ...intentBase, mac }), 'utf8');
+    fs.unlinkSync(path.join(segDir, segs[0]));
+
+    const restarted = new AuditLedger(tmpDir);
+    const verify = restarted.verifyIntegrity();
+    expect(verify.intact).toBe(true);
+    expect(verify.prunedBeforeSeq).toBe(e1.seq);
+    expect(fs.existsSync(path.join(tmpDir, 'prune-intent.json'))).toBe(false);
+  });
 });

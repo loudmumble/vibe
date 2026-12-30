@@ -408,7 +408,7 @@ export const PermissionsSettingsPanel: React.FC = () => {
       </div>
 
       {/* ── 2. Hardened Separate-UID Mode, Workspace ACLs & Tamper-Evident Audit ── */}
-      <HardenedAuditSection onRunnerChanged={() => void refresh()} />
+      <HardenedAuditSection activeWorkspace={activeCwd} onRunnerChanged={() => void refresh()} />
 
       {/* ── 3. Unified Bash Sandbox & Audit ───────────────────────────────── */}
       {state.unifiedRunner && (

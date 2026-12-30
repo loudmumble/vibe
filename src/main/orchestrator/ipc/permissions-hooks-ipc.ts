@@ -218,7 +218,20 @@ export function registerPermissionsAndHooksIpc(deps: PermissionsAndHooksIpcDeps)
 
   ipcMain.handle('audit:set-config', async (_event, partial: Partial<AuditLedgerConfig>) => {
     try {
-      const next = auditLedger.setConfig(partial ?? {});
+      const current = auditLedger.getConfig();
+      if (
+        partial &&
+        typeof partial.hardenedMode === 'boolean' &&
+        partial.hardenedMode !== current.hardenedMode
+      ) {
+        return {
+          ...(await buildAuditState()),
+          success: false,
+          error: 'Use audit:set-hardened-mode to toggle Hardened Separate-UID Mode.',
+        };
+      }
+      const { hardenedMode: _ignoredHardenedMode, ...safePartial } = partial ?? {};
+      const next = auditLedger.setConfig(safePartial);
       auditLedger.record({
         category: 'hardened_mode',
         action: 'update_audit_config',

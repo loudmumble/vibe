@@ -137,13 +137,25 @@ async function handle(req: RunnerRequest, socket: net.Socket, abort: AbortContro
       // keep c.cwd
     }
     const existingCount = Number.parseInt(process.env.GIT_CONFIG_COUNT || '0', 10);
-    const baseCount = Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0;
+    let nextIdx = 0;
+    if (Number.isFinite(existingCount) && existingCount > 0) {
+      for (let i = 0; i < existingCount; i++) {
+        const key = process.env[`GIT_CONFIG_KEY_${i}`];
+        const value = process.env[`GIT_CONFIG_VALUE_${i}`];
+        if (typeof key === 'string' && typeof value === 'string') {
+          reqEnv[`GIT_CONFIG_KEY_${nextIdx}`] = key;
+          reqEnv[`GIT_CONFIG_VALUE_${nextIdx}`] = value;
+          nextIdx++;
+        }
+      }
+    }
     const dirs = realCwd !== c.cwd ? [c.cwd, realCwd] : [c.cwd];
-    reqEnv.GIT_CONFIG_COUNT = String(baseCount + dirs.length);
-    dirs.forEach((dir, idx) => {
-      reqEnv[`GIT_CONFIG_KEY_${baseCount + idx}`] = 'safe.directory';
-      reqEnv[`GIT_CONFIG_VALUE_${baseCount + idx}`] = dir;
+    dirs.forEach((dir) => {
+      reqEnv[`GIT_CONFIG_KEY_${nextIdx}`] = 'safe.directory';
+      reqEnv[`GIT_CONFIG_VALUE_${nextIdx}`] = dir;
+      nextIdx++;
     });
+    reqEnv.GIT_CONFIG_COUNT = String(nextIdx);
   }
   const ctx: ToolContext = {
     sessionId: String(c.sessionId ?? ''),
