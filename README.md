@@ -6,7 +6,7 @@
 
 **Next-generation Electron IDE for security engineering, binary exploitation, and AI-assisted development.**
 
-Vibe combines a Monaco-powered code editor with a complete binary analysis suite, multi-provider AI chat, an autonomous multi-agent orchestrator, a real PTY terminal, an interactive gamification system, and over 30 specialized tool panels — all in one native desktop application with no external service dependencies. This is a project I've been working on internally for some time, and while I wouldn't consider it "fully complete" just yet, it's at a point where it would benefit from some external perspective & feedback.
+Vibe combines a Monaco-powered code editor with a complete binary analysis suite, multi-provider AI chat, an autonomous multi-agent orchestrator, a real PTY terminal, an interactive gamification system, and over 30 specialized tool panels — all in one native desktop application with no external service dependencies. Actively developed and open for community review, issues, and external feedback.
 
 Originally inspired by opencode and massively grown over time, absorbed numerous projects, features, enhancements and ideas. This project has provided an opportunity for me to experiment with ai and agentic frameworks, gain exposure to competing ideologies on the best approach for optimally developing agentic systems, allowing me to directly compare the outcome of their results under the same conditions as an objective measure.
 
@@ -388,3 +388,9 @@ wired and working.
 Ongoing and optional work lives in [`docs/ROADMAP.md`](docs/ROADMAP.md); the only open
 items are low-priority polish (e.g. AutoResearch eval presets). The **Vibe mobile app** is
 the one separate in-progress effort — see [`docs/MOBILE-ROADMAP.md`](docs/MOBILE-ROADMAP.md).
+
+---
+
+### Commercial Licensing, Audits & Advisory
+Maintained by **loudmumble LLC** ([loudmumble.com](https://loudmumble.com)).  
+Available for agentic AI & MCP security audits, sovereign local-first AI isolation pilots, custom security tooling, and commercial licensing inquiries: **dev@loudmumble.com**.
