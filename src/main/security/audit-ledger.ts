@@ -600,16 +600,27 @@ export class AuditLedger {
     const lastNl = buf.lastIndexOf(0x0a);
     const trailing = buf.subarray(lastNl + 1).toString('utf8').trim();
     if (!trailing) return;
+    let isValidJson = false;
     try {
       JSON.parse(trailing);
-      // Complete JSON object missing only trailing newline: append newline cleanly
+      isValidJson = true;
+    } catch {
+      isValidJson = false;
+    }
+
+    if (isValidJson) {
+      // Complete JSON object missing only trailing newline: append newline cleanly.
+      // Never truncate a valid entry if appending the newline fails — propagate so caller can retry.
       const wfd = fs.openSync(segPath, fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NOFOLLOW_FLAG);
       try {
-        fs.writeSync(wfd, Buffer.from('\n', 'utf8'), 0, 1);
+        const n = fs.writeSync(wfd, Buffer.from('\n', 'utf8'), 0, 1);
+        if (n !== 1) {
+          throw new AuditWriteError('Incomplete newline append during audit segment recovery');
+        }
       } finally {
         fs.closeSync(wfd);
       }
-    } catch {
+    } else {
       // Partial trailing JSON fragment: truncate back to the last complete line
       fs.truncateSync(segPath, lastNl + 1);
     }

@@ -216,4 +216,73 @@ describe('WorkspaceAclManager — Recursive POSIX ACLs, Pinning & Auto-Revoke (p
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/setfacl not found|acl/i);
   });
+
+  it('POSITIVE: failed parent grant rollback restores pinned child ACLs and failure saves preserve concurrent grants', async () => {
+    const ledger = new AuditLedger(auditDir);
+    const parentDir = path.join(fakeHome, 'projects');
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+
+    const okMgr = new WorkspaceAclManager({
+      baseDir: auditDir,
+      ledger,
+      homeDir: fakeHome,
+      platform: 'linux',
+      execFn: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return { stdout: '', stderr: '' };
+      },
+    });
+    // Pin projA inside parentDir first
+    const pinChild = await okMgr.grantWorkspaceAcl(projA, { readOnly: true, pinned: true });
+    expect(pinChild.success).toBe(true);
+    calls.length = 0;
+
+    // Attempt granting parentDir where the recursive grant fails, triggering rollback
+    const parentFailMgr = new WorkspaceAclManager({
+      baseDir: auditDir,
+      ledger,
+      homeDir: fakeHome,
+      platform: 'linux',
+      execFn: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd === 'setfacl' && args.includes('-m') && args.includes(fs.realpathSync(parentDir))) {
+          throw new Error('EIO parent grant failure');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const parentFail = await parentFailMgr.grantWorkspaceAcl(parentDir);
+    expect(parentFail.success).toBe(false);
+    // Rollback removed parentDir ACLs and immediately restored pinned child projA's rX access + default ACLs
+    expect(calls.some((c) => c.cmd === 'setfacl' && c.args.includes('-x') && c.args.includes(fs.realpathSync(parentDir)))).toBe(true);
+    expect(
+      calls.some(
+        (c) =>
+          c.cmd === 'setfacl' &&
+          c.args.includes('g:vibe:rX') &&
+          c.args.includes('d:g:vibe:rX') &&
+          c.args.includes(fs.realpathSync(projA)),
+      ),
+    ).toBe(true);
+
+    // Concurrent grant B completes while grant A fails (and A's rollback also fails): B MUST remain persisted
+    const concurrentMgr = new WorkspaceAclManager({
+      baseDir: auditDir,
+      ledger,
+      homeDir: fakeHome,
+      platform: 'linux',
+      execFn: async (cmd, args) => {
+        if (cmd === 'setfacl' && args.includes(fs.realpathSync(projB))) {
+          // Simulate concurrent grant of pinnedDir completing before projB's failure saves
+          await okMgr.grantWorkspaceAcl(pinnedDir, { pinned: true });
+          throw new Error('EIO concurrent failure');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const failB = await concurrentMgr.grantWorkspaceAcl(projB);
+    expect(failB.success).toBe(false);
+    expect(concurrentMgr.getGrantForPath(projB)?.revokePending).toBe(true);
+    expect(concurrentMgr.getGrantForPath(pinnedDir)?.pinned).toBe(true);
+  });
 });

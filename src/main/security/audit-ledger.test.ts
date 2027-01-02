@@ -1,7 +1,23 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+
+const { writeSyncOverride } = vi.hoisted(() => ({
+  writeSyncOverride: { fn: null as null | ((...args: unknown[]) => number) },
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    writeSync: (...args: unknown[]) => {
+      if (writeSyncOverride.fn) return writeSyncOverride.fn(...args);
+      return (actual.writeSync as (...a: unknown[]) => number)(...args);
+    },
+  };
+});
+
 import { AuditLedger, AuditWriteError } from './audit-ledger';
 
 describe('AuditLedger — Tamper-Evident Unified Audit Log (positive & negative)', () => {
@@ -228,5 +244,46 @@ describe('AuditLedger — Tamper-Evident Unified Audit Log (positive & negative)
     expect(verify.intact).toBe(true);
     expect(verify.prunedBeforeSeq).toBe(e1.seq);
     expect(fs.existsSync(path.join(tmpDir, 'prune-intent.json'))).toBe(false);
+  });
+
+  it('NEGATIVE & POSITIVE: failed newline append during trailing recovery preserves valid complete entry and retries cleanly', () => {
+    const ledger = new AuditLedger(tmpDir);
+    ledger.setConfig({ hardenedMode: true, failClosed: true });
+    const now = new Date();
+    const e1 = ledger.record({ category: 'tool_call', action: 'a', outcome: 'ok', summary: 'valid entry' }, now)!;
+    expect(e1.seq).toBe(1);
+
+    // Strip only the trailing newline from the valid complete JSON entry
+    const segDir = path.join(tmpDir, 'segments');
+    const segFile = path.join(segDir, fs.readdirSync(segDir)[0]);
+    const originalNoNl = fs.readFileSync(segFile, 'utf8').replace(/\n$/, '');
+    fs.writeFileSync(segFile, originalNoNl, 'utf8');
+
+    // Fault-inject fs.writeSync to fail on the 1-byte newline append during recovery
+    writeSyncOverride.fn = (...args: unknown[]) => {
+      const buf = args[1];
+      if (Buffer.isBuffer(buf) && buf.length === 1 && buf[0] === 0x0a) {
+        throw new Error('ENOSPC simulated newline append failure');
+      }
+      throw new Error('Unexpected writeSync call during fault window');
+    };
+
+    try {
+      const fresh = new AuditLedger(tmpDir);
+      // Error MUST reach the caller in fail-closed mode AND MUST NOT truncate the valid complete entry
+      expect(() =>
+        fresh.record({ category: 'tool_call', action: 'b', outcome: 'ok', summary: 'second entry' }, now),
+      ).toThrow(AuditWriteError);
+      expect(fs.readFileSync(segFile, 'utf8')).toBe(originalNoNl);
+
+      // Once disk space recovers, retrying on the SAME instance appends newline + seq #2 cleanly
+      writeSyncOverride.fn = null;
+      const e2 = fresh.record({ category: 'tool_call', action: 'b', outcome: 'ok', summary: 'second entry' }, now);
+      expect(e2?.seq).toBe(2);
+      expect(e2?.prevHash).toBe(e1.hash);
+      expect(fresh.verifyIntegrity().intact).toBe(true);
+    } finally {
+      writeSyncOverride.fn = null;
+    }
   });
 });

@@ -452,13 +452,45 @@ export class WorkspaceAclManager {
       let rolledBack = false;
       if (code !== 'ENOENT') {
         if (!prev) {
-          // Attempt best-effort rollback of any partially applied ACL entries
+          // Attempt best-effort rollback of any partially applied ACL entries,
+          // restoring pre-existing overlapping grants (such as pinned children) afterward.
           try {
+            const overlappingChildren = this.listGrants()
+              .filter((g) => g.path !== target && isSameOrInside(g.path, target) && !g.revokePending)
+              .sort((a, b) => a.path.length - b.path.length);
+
             await this.execFn(
               'setfacl',
               ['-R', '-P', '-x', `g:${this.groupName}`, '-x', `d:g:${this.groupName}`, target],
               20_000,
             );
+
+            for (const child of overlappingChildren) {
+              const childPerm = child.access === 'r' ? 'rX' : 'rwX';
+              await this.execFn(
+                'setfacl',
+                ['-R', '-P', '-m', `g:${this.groupName}:${childPerm}`, '-m', `d:g:${this.groupName}:${childPerm}`, child.path],
+                20_000,
+              );
+              let anc = path.dirname(child.path);
+              while (anc && isSameOrInside(anc, target)) {
+                try {
+                  const st = fs.lstatSync(anc);
+                  if (!st.isSymbolicLink() && st.isDirectory() && (st.mode & 0o001) === 0) {
+                    const ancAcl = await this.readGroupAclPerms(anc);
+                    if (ancAcl.ok && !ancAcl.acl?.effectivePerms.includes('x')) {
+                      const raw = ancAcl.acl?.rawPerms ?? '---';
+                      const nextPerm = `${raw.includes('r') ? 'r' : '-'}${raw.includes('w') ? 'w' : '-'}x`;
+                      await this.execFn('setfacl', ['-P', '-m', `g:${this.groupName}:${nextPerm}`, anc], 5_000);
+                    }
+                  }
+                } catch {
+                  // Best-effort intermediate traverse restore
+                }
+                if (anc === target || anc === path.dirname(anc)) break;
+                anc = path.dirname(anc);
+              }
+            }
             rolledBack = true;
           } catch {
             // Rollback failed: track target as pending cleanup so Settings and auto-revoke can reach it
@@ -472,17 +504,20 @@ export class WorkspaceAclManager {
               revokePending: true,
               lastError: friendly,
             };
-            this.saveGrants([partialGrant, ...existing.filter((g) => g.path !== target)]);
+            const latestAfterFailure = this.listGrants();
+            this.saveGrants([partialGrant, ...latestAfterFailure.filter((g) => g.path !== target)]);
             trackedForCleanup = true;
           }
         } else {
-          // Keep existing grant tracked with the failure recorded
+          // Keep existing grant tracked with the failure recorded, preserving concurrently saved grants
+          const latestAfterFailure = this.listGrants();
+          const latestPrev = latestAfterFailure.find((g) => g.path === target) ?? prev;
           const updatedPrev: WorkspaceAclGrant = {
-            ...prev,
+            ...latestPrev,
             updatedAt: new Date().toISOString(),
             lastError: friendly,
           };
-          this.saveGrants([updatedPrev, ...existing.filter((g) => g.path !== target)]);
+          this.saveGrants([updatedPrev, ...latestAfterFailure.filter((g) => g.path !== target)]);
           trackedForCleanup = true;
         }
       }
