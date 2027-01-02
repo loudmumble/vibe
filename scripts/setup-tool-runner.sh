@@ -210,7 +210,7 @@ target="$(readlink -f "${1:?folder required}")"
 command -v setfacl >/dev/null || { echo "setfacl not found — install the 'acl' package" >&2; exit 1; }
 home_real="$(readlink -f "${HOME:-/nonexistent}")"
 case "$target" in
-    /|/home|/etc|/usr|/root|/var|/boot|"$home_real"|"$home_real"/.ssh|"$home_real"/.ssh/*|"$home_real"/.gnupg|"$home_real"/.gnupg/*|"$home_real"/.aws|"$home_real"/.aws/*|"$home_real"/.vibe|"$home_real"/.vibe/*)
+    /|/home|/etc|/usr|/root|/var|/boot|"$home_real"|"$home_real"/.ssh|"$home_real"/.ssh/*|"$home_real"/.gnupg|"$home_real"/.gnupg/*|"$home_real"/.aws|"$home_real"/.aws/*|"$home_real"/.vibe|"$home_real"/.vibe/*|"$home_real"/.config/vibe|"$home_real"/.config/vibe/*|"$home_real"/.kube|"$home_real"/.kube/*|"$home_real"/.docker|"$home_real"/.docker/*)
         echo "Refusing to grant sensitive directory: $target" >&2
         exit 1
         ;;

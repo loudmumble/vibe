@@ -12,6 +12,7 @@ import {
   buildGroupedPermissionTools,
   setToolsInRiskySet,
 } from './permissionToolGroups';
+import { HardenedAuditSection } from './HardenedAuditSection';
 
 /**
  * Settings ▸ Permissions & Sandbox — granular tool approval & execution isolation controls.
@@ -406,7 +407,10 @@ export const PermissionsSettingsPanel: React.FC = () => {
         )}
       </div>
 
-      {/* ── 2. Unified Bash Sandbox & Audit ───────────────────────────────── */}
+      {/* ── 2. Hardened Separate-UID Mode, Workspace ACLs & Tamper-Evident Audit ── */}
+      <HardenedAuditSection activeWorkspace={activeCwd} onRunnerChanged={() => void refresh()} />
+
+      {/* ── 3. Unified Bash Sandbox & Audit ───────────────────────────────── */}
       {state.unifiedRunner && (
         <div className="panel p-3 space-y-2">
           <div className="flex items-center gap-2 flex-wrap">

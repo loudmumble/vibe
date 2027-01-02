@@ -127,6 +127,36 @@ async function handle(req: RunnerRequest, socket: net.Socket, abort: AbortContro
       reqEnv[name] = v;
     }
   }
+  // Scope Git safe.directory strictly to the verified workspace directory (never '*')
+  // so git operations succeed in human-owned folders granted via POSIX ACLs.
+  if (req.toolId === 'bash' || req.toolId.startsWith('git_')) {
+    let realCwd = c.cwd;
+    try {
+      realCwd = fs.realpathSync(c.cwd);
+    } catch {
+      // keep c.cwd
+    }
+    const existingCount = Number.parseInt(process.env.GIT_CONFIG_COUNT || '0', 10);
+    let nextIdx = 0;
+    if (Number.isFinite(existingCount) && existingCount > 0) {
+      for (let i = 0; i < existingCount; i++) {
+        const key = process.env[`GIT_CONFIG_KEY_${i}`];
+        const value = process.env[`GIT_CONFIG_VALUE_${i}`];
+        if (typeof key === 'string' && typeof value === 'string') {
+          reqEnv[`GIT_CONFIG_KEY_${nextIdx}`] = key;
+          reqEnv[`GIT_CONFIG_VALUE_${nextIdx}`] = value;
+          nextIdx++;
+        }
+      }
+    }
+    const dirs = realCwd !== c.cwd ? [c.cwd, realCwd] : [c.cwd];
+    dirs.forEach((dir) => {
+      reqEnv[`GIT_CONFIG_KEY_${nextIdx}`] = 'safe.directory';
+      reqEnv[`GIT_CONFIG_VALUE_${nextIdx}`] = dir;
+      nextIdx++;
+    });
+    reqEnv.GIT_CONFIG_COUNT = String(nextIdx);
+  }
   const ctx: ToolContext = {
     sessionId: String(c.sessionId ?? ''),
     messageId: String(c.messageId ?? ''),

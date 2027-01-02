@@ -98,6 +98,9 @@ describe('API Server Static Security Validators (positive & negative)', () => {
       'publish:create-repo',
       'git:publish-push',
       'library:list',
+      'remote:get-state',
+      'audit:set-hardened-mode',
+      'audit:set-config',
     ]) {
       expect(isBlockedRpcChannel(blocked)).toBe(true);
     }

@@ -63,6 +63,7 @@ export interface McpAuditEntry {
   toolName: string;
   registeredId: string;
   allowed: boolean;
+  success?: boolean;
   durationMs: number;
   reason?: string;
 }
@@ -1004,6 +1005,26 @@ export class McpClientManager {
     if (this.auditLog.length > MAX_AUDIT_ENTRIES) {
       this.auditLog.splice(0, this.auditLog.length - MAX_AUDIT_ENTRIES);
     }
+    try {
+      // Lazy require avoids circular init while persisting every MCP call to the signed ledger
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { auditLedger } = require('../security/audit-ledger') as typeof import('../security/audit-ledger');
+      auditLedger.record({
+        category: 'mcp_call',
+        action: `${entry.serverId}:${entry.toolName}`,
+        outcome: !entry.allowed ? 'denied' : entry.success === false ? 'error' : 'ok',
+        summary: `MCP ${entry.serverId}/${entry.toolName} (${entry.durationMs}ms)${entry.reason ? `: ${entry.reason}` : ''}`,
+        details: {
+          serverId: entry.serverId,
+          toolName: entry.toolName,
+          registeredId: entry.registeredId,
+          durationMs: entry.durationMs,
+          ...(entry.reason ? { reason: entry.reason } : {}),
+        },
+      });
+    } catch {
+      // Non-fatal in isolated MCP unit tests
+    }
   }
 
   private registerTool(
@@ -1070,6 +1091,7 @@ export class McpClientManager {
             toolName: tool.name,
             registeredId,
             allowed: false,
+            success: false,
             durationMs: Date.now() - startedAt,
             reason,
           });
@@ -1135,6 +1157,7 @@ export class McpClientManager {
             toolName: tool.name,
             registeredId,
             allowed: true,
+            success: !isError,
             durationMs: Date.now() - startedAt,
             ...(isError ? { reason: 'tool_error' } : {}),
           });
@@ -1151,6 +1174,7 @@ export class McpClientManager {
             toolName: tool.name,
             registeredId,
             allowed: true,
+            success: false,
             durationMs: Date.now() - startedAt,
             reason: message,
           });

@@ -31,6 +31,7 @@ import { runPostEditDiagnostics } from './tools/post-edit-diagnostics';
 import { stripInvisibleUnicode, suggestSimilarToolNames, validateToolArgs } from './tool-sanitize';
 import { redactSecrets } from './secret-redactor';
 import { checkUnattendedShippingGuard } from './unattended-guard';
+import { auditLedger } from '../security/audit-ledger';
 
 function expandHomePath(p: string): string {
   if (p === '~') return os.homedir();
@@ -453,6 +454,18 @@ export async function executeSingleToolCall(
     auth.release();
     const errOut = auth.message ?? deniedToolMessage(normalizedId, 'denied');
     log.info(`${logPrefix} Tool "${normalizedId}" not run: ${auth.outcome}`);
+    try {
+      auditLedger.record({
+        category: 'approval',
+        action: normalizedId,
+        outcome: auth.outcome === 'aborted' ? 'aborted' : 'denied',
+        summary: `Tool "${normalizedId}" blocked (${auth.outcome})`,
+        actor: { agentId: toolCtx.agentId, sessionId: toolCtx.sessionId },
+        details: { cwd: toolCtx.cwd, authOutcome: auth.outcome },
+      });
+    } catch {
+      // Denial itself already blocks execution
+    }
     return {
       toolCallId: toolCall.id,
       normalizedId,
@@ -510,6 +523,33 @@ export async function executeSingleToolCall(
       undoManager.captureBeforeToolExecution(normalizedId, effectiveArgs, toolCtx.cwd);
     }
 
+    // Fail-closed pre-execution audit check when Hardened Mode + failClosed is active:
+    // if the audit ledger cannot be written, refuse tool execution before it starts.
+    const auditCfg = auditLedger.getConfig();
+    const auditCategory = MUTATING_FILE_TOOLS.has(normalizedId)
+      ? 'file_mutation'
+      : normalizedId === 'bash'
+        ? 'bash_exec'
+        : 'tool_call';
+    if (auditCfg.hardenedMode && auditCfg.failClosed) {
+      auditLedger.record({
+        category: auditCategory,
+        action: `${normalizedId}:start`,
+        outcome: 'ok',
+        summary: `Starting ${normalizedId}${resolvedTargetPath ? ` on ${resolvedTargetPath}` : ''}`,
+        actor: {
+          agentId: toolCtx.agentId,
+          sessionId: toolCtx.sessionId,
+          backend: 'vibe-agent',
+          isolated: true,
+        },
+        details: {
+          cwd: toolCtx.cwd,
+          ...(resolvedTargetPath ? { path: resolvedTargetPath } : {}),
+        },
+      });
+    }
+
     // Always route through toolRegistry.execute so sensitive-path, path-jail,
     // command blocklist, ~ expansion, and canary checks are enforced uniformly.
     const effectiveToolCtx: ToolContext = {
@@ -558,6 +598,27 @@ export async function executeSingleToolCall(
       ? { ...(rawResult.metadata ?? {}), spillPath: spilled.spillPath, originalChars: spilled.originalChars }
       : rawResult.metadata;
     const wasAborted = Boolean(signal?.aborted || rawResult.metadata?.aborted);
+
+    try {
+      auditLedger.record({
+        category: auditCategory,
+        action: normalizedId,
+        outcome: wasAborted ? 'aborted' : (rawResult.success ?? true) ? 'ok' : 'error',
+        summary: `${normalizedId}${resolvedTargetPath ? ` (${resolvedTargetPath})` : ''} — ${wasAborted ? 'aborted' : (rawResult.success ?? true) ? 'ok' : 'failed'} (${durationMs}ms)`,
+        actor: {
+          agentId: toolCtx.agentId,
+          sessionId: toolCtx.sessionId,
+        },
+        details: {
+          cwd: toolCtx.cwd,
+          durationMs,
+          ...(resolvedTargetPath ? { path: resolvedTargetPath } : {}),
+          ...(rawResult.error ? { error: rawResult.error } : {}),
+        },
+      });
+    } catch {
+      // Pre-exec fail-closed check already enforced before execution
+    }
 
     return {
       toolCallId: toolCall.id,

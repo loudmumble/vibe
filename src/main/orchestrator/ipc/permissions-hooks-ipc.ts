@@ -19,6 +19,15 @@ import {
   getRecentUnifiedAuditEntries,
   getUnifiedRunnerStatus,
 } from '../../sandbox/unified-bash-runner';
+import {
+  auditLedger,
+  type AuditCategory,
+  type AuditLedgerConfig,
+} from '../../security/audit-ledger';
+import { workspaceAclManager } from '../../security/workspace-acl';
+import { workspaceManager } from '../../workspace-manager';
+
+let workspaceAclListenerRegistered = false;
 
 export interface PermissionsAndHooksIpcDeps {
   ipcMain: IpcMain;
@@ -40,6 +49,28 @@ export function registerPermissionsAndHooksIpc(deps: PermissionsAndHooksIpcDeps)
     getProviderRegistry,
     getSessionCwd,
   } = deps;
+
+  // Automatically grant (and optionally auto-revoke unpinned) workspace POSIX ACLs
+  // whenever the user assigns a new project folder while Hardened Mode is ON.
+  if (!workspaceAclListenerRegistered) {
+    workspaceAclListenerRegistered = true;
+    workspaceManager.onDidChangeCwd(async (event) => {
+      const cfg = auditLedger.getConfig();
+      if (!cfg.hardenedMode) return;
+      if (!cfg.autoGrantWorkspaceAcl && !cfg.autoRevokeOnWorkspaceSwitch) return;
+      try {
+        const res = await workspaceAclManager.handleWorkspaceSwitch(event.previousCwd, event.cwd, {
+          autoGrant: cfg.autoGrantWorkspaceAcl,
+          autoRevokeUnpinned: cfg.autoRevokeOnWorkspaceSwitch,
+        });
+        if (res.error) {
+          log.warn('[WorkspaceACL] Auto-grant warning on folder switch:', res.error);
+        }
+      } catch (err: unknown) {
+        log.warn('[WorkspaceACL] Switch handler error:', err instanceof Error ? err.message : String(err));
+      }
+    });
+  }
 
   // ── permissions:* — Settings ▸ Permissions ───────────────────────────────
   const permissionsSnapshot = async () => {
@@ -156,5 +187,197 @@ export function registerPermissionsAndHooksIpc(deps: PermissionsAndHooksIpcDeps)
   ipcMain.handle('permissions:clear-rules', async () => {
     permissionStore.clearRules();
     return { success: true, ...(await permissionsSnapshot()) };
+  });
+
+  // ── audit:* — Hardened Separate-UID Isolation, Workspace ACLs & Tamper-Evident Ledger ─
+  const buildAuditState = async () => {
+    const config = auditLedger.getConfig();
+    const runnerStatus = await toolRunnerClient.status(true);
+    const activeCwd = getSessionCwd();
+    const setfaclAvailable = await workspaceAclManager.isSetfaclAvailable();
+    return {
+      success: true,
+      platform: process.platform,
+      config,
+      stats: auditLedger.getStorageStats(),
+      toolRunner: { mode: permissionStore.getRunnerMode(), ...runnerStatus },
+      setfaclAvailable,
+      activeWorkspace: activeCwd,
+      activeWorkspaceGrant: activeCwd ? workspaceAclManager.getGrantForPath(activeCwd) : null,
+      aclGrants: workspaceAclManager.listGrants(),
+    };
+  };
+
+  ipcMain.handle('audit:get-state', async () => {
+    try {
+      return await buildAuditState();
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('audit:set-config', async (_event, partial: Partial<AuditLedgerConfig>) => {
+    try {
+      const current = auditLedger.getConfig();
+      if (
+        partial &&
+        typeof partial.hardenedMode === 'boolean' &&
+        partial.hardenedMode !== current.hardenedMode
+      ) {
+        return {
+          ...(await buildAuditState()),
+          success: false,
+          error: 'Use audit:set-hardened-mode to toggle Hardened Separate-UID Mode.',
+        };
+      }
+      const { hardenedMode: _ignoredHardenedMode, ...safePartial } = partial ?? {};
+      const next = auditLedger.setConfig(safePartial);
+      auditLedger.record({
+        category: 'hardened_mode',
+        action: 'update_audit_config',
+        outcome: 'ok',
+        summary: `Updated audit config (retention=${next.retentionDays === 0 ? 'unlimited' : `${next.retentionDays}d`}, max=${next.maxStorageMB}MB, autoGrant=${next.autoGrantWorkspaceAcl}, autoRevoke=${next.autoRevokeOnWorkspaceSwitch})`,
+        details: next as unknown as Record<string, unknown>,
+      });
+      return await buildAuditState();
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'audit:set-hardened-mode',
+    async (_event, enabled: boolean, opts?: { grantActiveWorkspace?: boolean }) => {
+      try {
+        const want = Boolean(enabled);
+        if (want) {
+          if (process.platform !== 'linux') {
+            return {
+              ...(await buildAuditState()),
+              success: false,
+              error: 'Hardened Separate-UID Mode requires Linux with vibe-tool-runner.service.',
+            };
+          }
+          const runnerStatus = await toolRunnerClient.status(true);
+          if (!runnerStatus.available) {
+            return {
+              ...(await buildAuditState()),
+              success: false,
+              error:
+                `Cannot enable Hardened Separate-UID Mode: vibe-agent service is not reachable (${runnerStatus.error ?? 'not installed'}). ` +
+                'Install/start it once with: sudo scripts/setup-tool-runner.sh --runner dist/vibe-tool-runner.js --user "$USER"',
+            };
+          }
+          auditLedger.setConfig({ hardenedMode: true, failClosed: true });
+          permissionStore.setRunnerMode('required');
+
+          // Ensure all Pinned persistent directories + optionally active workspace have ACLs
+          const pinnedRes = await workspaceAclManager.ensureAllPinnedAcls();
+          let activeGrantWarning: string | undefined;
+          const activeCwd = getSessionCwd();
+          const shouldGrantActive = opts?.grantActiveWorkspace ?? auditLedger.getConfig().autoGrantWorkspaceAcl;
+          if (shouldGrantActive && activeCwd) {
+            const existing = workspaceAclManager.getGrantForPath(activeCwd);
+            const grantRes = await workspaceAclManager.grantWorkspaceAcl(activeCwd, {
+              readOnly: existing?.access === 'r',
+              pinned: existing?.pinned ?? false,
+            });
+            if (!grantRes.success) activeGrantWarning = grantRes.error;
+            else if (grantRes.warning) activeGrantWarning = grantRes.warning;
+          }
+
+          auditLedger.record({
+            category: 'hardened_mode',
+            action: 'enable',
+            outcome: 'ok',
+            summary: `Enabled Hardened Separate-UID Mode (${runnerStatus.user ?? 'vibe-agent'} uid=${runnerStatus.uid ?? '?'}) + fail-closed signed ledger`,
+            actor: { backend: 'vibe-agent', isolated: true },
+            details: {
+              pinnedEnsured: pinnedRes.ensured.length,
+              pinnedErrors: pinnedRes.errors.length,
+              activeWorkspace: activeCwd,
+            },
+          });
+          log.info('[audit:set-hardened-mode] enabled (vibe-agent required + fail-closed ledger)');
+          return {
+            ...(await buildAuditState()),
+            ...(activeGrantWarning ? { warning: activeGrantWarning } : {}),
+          };
+        } else {
+          // Record the downgrade in the signed ledger BEFORE switching out of hardened mode
+          auditLedger.record({
+            category: 'hardened_mode',
+            action: 'disable',
+            outcome: 'ok',
+            summary: 'Disabled Hardened Separate-UID Mode (switched back to standard execution; signed audit ledger remains active)',
+          });
+          auditLedger.setConfig({ hardenedMode: false });
+          permissionStore.setRunnerMode('off');
+          log.info('[audit:set-hardened-mode] disabled (standard mode restored)');
+          return await buildAuditState();
+        }
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle('audit:verify-integrity', async () => {
+    try {
+      return { success: true, result: auditLedger.verifyIntegrity() };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('audit:query', async (_event, opts?: { limit?: number; category?: AuditCategory | 'all' }) => {
+    try {
+      return {
+        success: true,
+        entries: auditLedger.queryRecent(opts),
+        stats: auditLedger.getStorageStats(),
+      };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('audit:prune-now', async () => {
+    try {
+      const pruned = auditLedger.prune();
+      return { ...(await buildAuditState()), pruned };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'audit:grant-workspace-acl',
+    async (_event, dirPath: string, opts?: { readOnly?: boolean; pinned?: boolean }) => {
+      try {
+        const res = await workspaceAclManager.grantWorkspaceAcl(String(dirPath || ''), opts);
+        return { ...res, state: await buildAuditState() };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle('audit:set-workspace-acl-pinned', async (_event, dirPath: string, pinned: boolean) => {
+    try {
+      const res = workspaceAclManager.setWorkspaceAclPinned(String(dirPath || ''), Boolean(pinned));
+      return { ...res, state: await buildAuditState() };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('audit:revoke-workspace-acl', async (_event, dirPath: string) => {
+    try {
+      const res = await workspaceAclManager.revokeWorkspaceAcl(String(dirPath || ''));
+      return { ...res, state: await buildAuditState() };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 }
