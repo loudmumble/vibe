@@ -359,7 +359,8 @@ Vibe wouldn't exist without the open-source projects and research that inspired 
 
 - **[OpenCode](https://github.com/sst/opencode)** — Original inspiration for the agentic coding workflow and orchestrator architecture
 - **[Pi.dev](https://pi.dev) / [earendil-works/pi](https://github.com/earendil-works/pi)** — Agent loop pattern, 2-layer context compaction, Pi engine implementation
-- **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — CLI bridge integration, session management, CPEV optimizer patterns
+- **[OpenMythos](https://github.com/kyegomez/OpenMythos)** — Recurrent-Depth Transformer (Prelude → Recurrence → Coda) architecture that inspired the `MythosAgentLoop` engine
+- **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)** — CLI bridge integration, session management, CPEV optimizer patterns *(Note: Anthropic's Opus and Fable models have not been allowed to work on this project since June 2026 due to malicious, destructive behavior witnessed following a request for `AGENTS.md` support during activity executed with Opus/Fable running in yolo mode under the guise of "AI safety.")*
 - **[Qwen Code](https://github.com/QwenLM/qwen-code)** — CLI bridge integration and engine architecture
 - **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** — CLI bridge integration, model tier routing, and runtime safety patterns (post-edit diagnostics, secret redaction, output sanitization, unattended guardrails)
 - **[icm-architect](https://github.com/RinDig/icm-architect)** — Context-map knowledge architecture skill, validation scripts, and graph visualization
