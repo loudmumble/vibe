@@ -168,7 +168,7 @@ async function verifyDesktop(window, profile, recording) {
   assert.ok(draft.startsWith(draftPrefix), 'Dictation must preserve the existing draft');
   assert.ok(await inWindow(window, () => {
     const field = document.querySelector('textarea[data-agent-input]');
-    return !field.readOnly && !field.disabled && Boolean(document.querySelector('button[title="Send"]:enabled'));
+    return !field.readOnly && !field.disabled && Boolean(document.querySelector('button[aria-label="Send prompt"]:enabled, button[title="Send"]:enabled'));
   }), 'The transcript must remain editable and wait for Send');
   assert.deepEqual(fs.readdirSync(path.join(profile, 'electron', 'dictation-tmp')), []);
   console.log(`Desktop dictation passed on ${process.platform}/${process.arch}`);
